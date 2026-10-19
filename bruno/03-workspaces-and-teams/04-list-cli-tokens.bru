@@ -22,7 +22,15 @@ tests {
   test("Security check: plaintext keys are NEVER exposed", function() {
     if (res.getStatus() === 200) {
       const body = JSON.stringify(res.getBody());
-      expect(body).to.not.include("kodus_sec_");
+      // The plaintext CLI token is issued as `scandrix_team_<entropy>` (see
+      // internal/auth/clitokens/service.go). This endpoint returns only the
+      // 8-character key prefix, so the full secret prefix must never appear
+      // in the body.
+      //
+      // The assertion previously named a prefix that no longer exists in the
+      // codebase, so it passed no matter what this endpoint returned and
+      // tested nothing.
+      expect(body).to.not.include("scandrix_team_");
     }
   });
 }

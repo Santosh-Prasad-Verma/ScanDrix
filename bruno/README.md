@@ -68,7 +68,7 @@ bruno/
 
 ### In Bruno Desktop GUI:
 1. Open [Bruno](https://www.usebruno.com/).
-2. Click **Open Collection** and select the `/home/tarun/Videos/kodus-ai/ScanDrix/bruno` folder.
+2. Click **Open Collection** and select the `bruno` folder in this repository.
 3. Select the `local`, `staging`, or `production` environment in the top-right environment picker.
 4. Run requests or use the **Collection Runner** to run all tests in sequence.
 
