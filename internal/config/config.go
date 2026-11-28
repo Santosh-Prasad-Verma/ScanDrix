@@ -574,10 +574,9 @@ func LoadPEMFromEnvOrFile(envKey, filePathKey string) string {
 				return ""
 			}
 		}
-		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
-			if b, err := os.ReadFile(clean); err == nil { // #nosec G703 -- filePathKey is an explicit operator-configured PEM file path checked against '..' traversal
-				return strings.TrimSpace(string(b))
-			}
+		b, err := os.ReadFile(clean) // #nosec G703 -- filePathKey is an explicit operator-configured PEM file path validated against '..' traversal
+		if err == nil {
+			return strings.TrimSpace(string(b))
 		}
 	}
 	return ""

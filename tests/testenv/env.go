@@ -62,30 +62,39 @@ func JWTSecret() string {
 	return sec
 }
 
-// DatabaseURL retrieves the database connection string from .env.
+// DatabaseURL retrieves the database connection string from .env or CI test env vars.
 func DatabaseURL() string {
 	Load()
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = os.Getenv("SUPABASE_POOLER_URL")
+	for _, key := range []string{
+		"DATABASE_URL",
+		"SCANDRIX_TEST_DATABASE_URL",
+		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
+		"SUPABASE_POOLER_URL",
+		"DIRECT_URL",
+		"MIGRATION_DATABASE_URL",
+	} {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
 	}
-	if dbURL == "" {
-		dbURL = os.Getenv("DIRECT_URL")
-	}
-	return dbURL
+	return ""
 }
 
-// DirectURL retrieves the direct session connection string from .env.
+// DirectURL retrieves the direct session connection string from .env or CI test env vars.
 func DirectURL() string {
 	Load()
-	directURL := os.Getenv("DIRECT_URL")
-	if directURL == "" {
-		directURL = os.Getenv("SUPABASE_DIRECT_URL")
+	for _, key := range []string{
+		"DIRECT_URL",
+		"SUPABASE_DIRECT_URL",
+		"MIGRATION_DATABASE_URL",
+		"SCANDRIX_TEST_DATABASE_URL",
+		"DATABASE_URL",
+	} {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
 	}
-	if directURL == "" {
-		directURL = os.Getenv("DATABASE_URL")
-	}
-	return directURL
+	return ""
 }
 
 // PoolerURL retrieves the transaction pooler connection string from .env.

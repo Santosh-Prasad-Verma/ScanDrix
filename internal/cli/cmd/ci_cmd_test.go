@@ -50,6 +50,7 @@ func TestCIStatusExecution(t *testing.T) {
 }
 
 func TestCITokenExecution(t *testing.T) {
+	t.Setenv("SCANDRIX_CI_SIGNING_KEY", "test-ci-signing-key-at-least-32-bytes-long")
 	root := cmd.RootCmd
 
 	buf := new(bytes.Buffer)

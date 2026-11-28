@@ -52,6 +52,7 @@ jobs:
       #                     NOBYPASSRLS). Four RLS tests deliberately FAIL when
       #                     they detect a superuser connection, because a
       #                     superuser bypasses RLS and would make them vacuous.
+      DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
       MIGRATION_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
       SCANDRIX_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
       # The billing, auth-session, repository-settings and review-analytics suites
@@ -60,6 +61,10 @@ jobs:
       # PostgreSQL exposes, so the name has to be provided here too.
       SCANDRIX_ANALYTICS_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
       SCANDRIX_E2E_RUNTIME_DSN: postgres://scandrix_runtime:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      # Throwaway test-only signing secrets for ephemeral CI security/webhook suites.
+      JWT_SECRET: ci-ephemeral-test-jwt-secret-key-minimum-32-bytes
+      GITHUB_WEBHOOK_SECRET: ci-ephemeral-test-webhook-secret-key-32b
+      SCANDRIX_CI_SIGNING_KEY: ci-ephemeral-test-signing-key-minimum-32b
 
     steps:
       - name: Checkout Code
