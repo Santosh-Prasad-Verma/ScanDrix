@@ -628,22 +628,35 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 			role = memberdomain.RoleAdmin
 		}
 		results, err := c.createMemberUC.Execute(r.Context(), wsID, teamID, []memberdomain.MemberItem{
-			{Email: req.Email, TeamRole: role},
+			{Email: req.Email, TeamRole: role, Active: true},
 		}, inviterEmail)
 		if err != nil {
+			slog.Error("CreateOrUpdateTeamMembers failed", "workspace_id", wsID, "team_id", teamID, "email", req.Email, "error", err)
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return
 		}
 		if results != nil && len(results.Results) > 0 {
 			res := results.Results[0]
-			newID := uuid.New()
+			switch res.Status {
+			case memberdomain.StatusError:
+				slog.Error("Team member persistence failed", "workspace_id", wsID, "team_id", teamID, "email", res.Email, "error", res.Message)
+				http.Error(w, fmt.Sprintf(`{"error":%q}`, res.Message), http.StatusInternalServerError)
+				return
+			case memberdomain.StatusUserAlreadyRegisteredInOtherOrg:
+				http.Error(w, fmt.Sprintf(`{"error":%q}`, res.Message), http.StatusConflict)
+				return
+			}
+			memberID := uuid.New()
+			if res.UUID != nil && *res.UUID != uuid.Nil {
+				memberID = *res.UUID
+			}
 			c.invalidateTeamCache(r.Context(), wsID)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(dtos.TeamMemberResponse{
-				ID:          newID,
+				ID:          memberID,
 				TeamID:      teamID,
-				UserID:      newID,
+				UserID:      memberID,
 				Email:       res.Email,
 				DisplayName: res.Email,
 				Role:        req.Role,

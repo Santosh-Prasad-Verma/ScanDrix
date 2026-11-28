@@ -385,7 +385,7 @@ func (r *PostgresTeamMemberRepository) Create(ctx context.Context, entity *membe
 			name, avatar, status, code_management, communication, project_management,
 			communication_id, review_count
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, $13, $14)
 		ON CONFLICT (team_id, user_id) DO UPDATE SET
 			email = EXCLUDED.email,
 			role = EXCLUDED.role,
@@ -409,7 +409,7 @@ func (r *PostgresTeamMemberRepository) Create(ctx context.Context, entity *membe
 		return tx.QueryRow(
 			ctx, query,
 			entity.UUID, entity.TeamID, entity.UserID, entity.Email, string(entity.Role), entity.JoinedAt,
-			entity.Name, entity.Avatar, entity.Status, codeMgmtBytes, commBytes, pmBytes,
+			entity.Name, entity.Avatar, entity.Status, string(codeMgmtBytes), string(commBytes), string(pmBytes),
 			entity.CommunicationID, entity.ReviewCount,
 		).Scan(&id, &teamID, &userID, &email, &roleStr, &createdAt, &name, &avatar, &status, &commID, &reviewCount)
 	})

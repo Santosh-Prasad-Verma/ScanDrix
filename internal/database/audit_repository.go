@@ -266,7 +266,7 @@ func (r *Repository) ListTeamMembers(ctx context.Context, wsID, teamID uuid.UUID
 	}
 
 	query := `
-		SELECT id, team_id, user_id, email, role, created_at
+		SELECT tm.id, tm.team_id, tm.user_id, tm.email, tm.role, tm.created_at
 		FROM team_members tm
 		JOIN teams t ON t.id = tm.team_id
 		WHERE tm.team_id = $1 AND t.workspace_id = $2

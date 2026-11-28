@@ -1196,7 +1196,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						if r.Method == http.MethodGet || r.Method == http.MethodHead ||
 							strings.HasSuffix(r.URL.Path, "/rules/test") ||
-							strings.HasSuffix(r.URL.Path, "/rules/test/batch") {
+							strings.HasSuffix(r.URL.Path, "/rules/test/batch") ||
+							strings.HasSuffix(r.URL.Path, "/change-status-drixy-rules") {
 							next.ServeHTTP(w, r)
 							return
 						}

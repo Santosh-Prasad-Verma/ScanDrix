@@ -817,9 +817,11 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 	}
 
 	var teamMembersCount int
+	var referralInvitesCount int
 	var hasCLIKeys bool
+	var hasReviewMode bool
+	var firstReviewTriggered bool
 	var isDismissed bool
-	var reviewParamsRaw []byte
 	var providers []string
 
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
@@ -827,11 +829,35 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 			SELECT
 				COALESCE((SELECT ARRAY_AGG(provider) FROM integration_connections WHERE workspace_id = $1 AND is_connected = true), ARRAY[]::text[]),
 				COALESCE((SELECT COUNT(*) FROM tracked_repositories WHERE workspace_id = $1 AND is_active = true), 0)::int,
-				COALESCE((SELECT MAX(cnt) FROM (SELECT COUNT(*)::int AS cnt FROM team_members tm JOIN teams t ON t.id = tm.team_id WHERE t.workspace_id = $1 GROUP BY tm.team_id) sub), 0)::int,
-				EXISTS(SELECT 1 FROM team_cli_key WHERE workspace_id = $1 AND active = true),
-				COALESCE((SELECT config_value::text FROM organization_parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'platform_configs') AND is_active = true ORDER BY updated_at DESC LIMIT 1), ''),
+				COALESCE((SELECT COUNT(*) FROM team_members tm JOIN teams t ON t.id = tm.team_id WHERE t.workspace_id = $1), 0)::int,
+				COALESCE((SELECT COUNT(*) FROM user_referrals WHERE workspace_id = $1), 0)::int,
+				(
+					EXISTS(SELECT 1 FROM team_cli_key WHERE workspace_id = $1 AND active = true) OR
+					EXISTS(SELECT 1 FROM cli_devices WHERE workspace_id = $1) OR
+					EXISTS(SELECT 1 FROM cli_auth_sessions WHERE workspace_id = $1 AND status IN ('completed', 'authorized', 'active'))
+				),
+				(
+					EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'review_mode') AND active = true) OR
+					EXISTS(SELECT 1 FROM organization_parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'platform_configs', 'review_mode') AND is_active = true) OR
+					EXISTS(SELECT 1 FROM workspace_parameters WHERE workspace_id = $1)
+				),
+				(
+					EXISTS(SELECT 1 FROM pull_request_reviews WHERE workspace_id = $1) OR
+					EXISTS(SELECT 1 FROM code_findings WHERE workspace_id = $1) OR
+					EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key = 'platform_configs' AND active = true AND COALESCE((config_value->>'finishOnboard')::boolean, false)) OR
+					EXISTS(SELECT 1 FROM organization_parameters WHERE workspace_id = $1 AND config_key = 'platform_configs' AND is_active = true AND COALESCE((config_value->>'finishOnboard')::boolean, false))
+				),
 				COALESCE((SELECT (config_value->>'dismissed')::boolean FROM organization_parameters WHERE workspace_id = $1 AND config_key = 'checklist_dismissed' AND is_active = true LIMIT 1), false)
-		`, wsID).Scan(&providers, &out.TrackedRepoCount, &teamMembersCount, &hasCLIKeys, &reviewParamsRaw, &isDismissed)
+		`, wsID).Scan(
+			&providers,
+			&out.TrackedRepoCount,
+			&teamMembersCount,
+			&referralInvitesCount,
+			&hasCLIKeys,
+			&hasReviewMode,
+			&firstReviewTriggered,
+			&isDismissed,
+		)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed loading checklist summary: %w", err)
@@ -846,40 +872,10 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 	}
 	out.VcsConnected = len(out.VcsProviders) > 0 || out.TrackedRepoCount > 0
 	out.RepositoriesSelected = out.TrackedRepoCount > 0
-	out.TeamInvited = teamMembersCount > 1
+	out.TeamInvited = teamMembersCount >= 1 || referralInvitesCount >= 1
 	out.CliInstalled = hasCLIKeys
-	if len(reviewParamsRaw) > 2 {
-		out.ReviewModeConfigured = true
-	}
-
-	// Also check Clean Architecture parameters table best-effort in one query.
-	_ = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		var hasReviewCfg, hasFinishOnboard bool
-		qErr := tx.QueryRow(ctx, `
-			SELECT
-				EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key = 'code_review_config' AND active = true),
-				EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key = 'platform_configs' AND active = true AND COALESCE((config_value->>'finishOnboard')::boolean, false))
-		`, wsID).Scan(&hasReviewCfg, &hasFinishOnboard)
-		if qErr == nil {
-			if hasReviewCfg {
-				out.ReviewModeConfigured = true
-			}
-			if hasFinishOnboard {
-				out.FirstReviewTriggered = true
-			}
-		}
-		return nil
-	})
-
-	if !out.FirstReviewTriggered {
-		_ = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-			var hasReview bool
-			if qErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pull_request_reviews WHERE workspace_id = $1)`, wsID).Scan(&hasReview); qErr == nil && hasReview {
-				out.FirstReviewTriggered = true
-			}
-			return nil
-		})
-	}
+	out.ReviewModeConfigured = hasReviewMode
+	out.FirstReviewTriggered = firstReviewTriggered
 
 	cache.SetJSON(ctx, r.cache, cKey, out, 20*time.Second)
 	return out, nil

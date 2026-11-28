@@ -227,8 +227,9 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 
 		// Check if user already exists in this team
 		existingTeamMember, _ := s.repo.FindOne(ctx, memberdomain.TeamMemberFilter{
-			TeamID: &teamID,
-			Email:  &email,
+			WorkspaceID: &wsID,
+			TeamID:      &teamID,
+			Email:       &email,
 		})
 
 		var userID uuid.UUID
@@ -253,6 +254,7 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 		}
 
 		if existingTeamMember != nil {
+			wasInactive := !existingTeamMember.Status
 			// Update existing membership
 			existingTeamMember.Name = name
 			existingTeamMember.Status = member.Active
@@ -273,19 +275,26 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 				existingTeamMember.ProjectManagement = member.ProjectManagement
 			}
 
-			_, err := s.repo.Create(ctx, existingTeamMember)
+			updated, err := s.repo.Create(ctx, existingTeamMember)
 			if err != nil {
+				slog.Error("TeamMembersService: failed updating team member", "workspace_id", wsID, "team_id", teamID, "email", email, "error", err)
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusError,
 					Message: err.Error(),
 				})
 			} else {
+				msg := "Team member updated successfully"
+				if wasInactive {
+					if mailMsg, sent := s.dispatchInviteEmail(ctx, wsID, updated.UUID, email, teamRole, inviterEmail); !sent && mailMsg != "" {
+						msg = mailMsg
+					}
+				}
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusAlreadyMember,
 					UUID:    &existingTeamMember.UUID,
-					Message: "Team member updated successfully",
+					Message: msg,
 				})
 			}
 		} else {
@@ -300,6 +309,7 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 
 			created, err := s.repo.Create(ctx, newMember)
 			if err != nil {
+				slog.Error("TeamMembersService: failed creating team member", "workspace_id", wsID, "team_id", teamID, "email", email, "error", err)
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusError,
@@ -307,26 +317,8 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 				})
 			} else {
 				msg := "Invite sent successfully"
-				if s.emailSender != nil {
-					orgName := "your ScanDrix workspace"
-					if s.workspaceLookup != nil {
-						if looked := strings.TrimSpace(s.workspaceLookup(ctx, wsID)); looked != "" {
-							orgName = looked
-						}
-					}
-					inviter := strings.TrimSpace(inviterEmail)
-					if inviter == "" {
-						inviter = "A workspace administrator"
-					}
-					baseURL := s.appBaseURL
-					if baseURL == "" {
-						baseURL = "https://app.scandrix.dev"
-					}
-					inviteURL := baseURL + "/invite/" + created.UUID.String()
-					if mailErr := s.emailSender.SendTeamInviteEmail(ctx, email, inviter, orgName, string(teamRole), inviteURL); mailErr != nil {
-						slog.Warn("Team member added but invitation email delivery failed", "recipient", email, "workspace_id", wsID, "error", mailErr)
-						msg = "Member added to team, but invitation email failed to send — check mailer configuration"
-					}
+				if mailMsg, sent := s.dispatchInviteEmail(ctx, wsID, created.UUID, email, teamRole, inviterEmail); !sent && mailMsg != "" {
+					msg = mailMsg
 				}
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
@@ -342,6 +334,33 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 		Success: true,
 		Results: results,
 	}, nil
+}
+
+func (s *TeamMembersService) dispatchInviteEmail(ctx context.Context, wsID, memberID uuid.UUID, email string, teamRole memberdomain.TeamMemberRole, inviterEmail string) (string, bool) {
+	if s.emailSender == nil {
+		slog.Warn("Team member added without emailSender configured; skipping invitation email", "recipient", email, "workspace_id", wsID)
+		return "", false
+	}
+	orgName := "your ScanDrix workspace"
+	if s.workspaceLookup != nil {
+		if looked := strings.TrimSpace(s.workspaceLookup(ctx, wsID)); looked != "" {
+			orgName = looked
+		}
+	}
+	inviter := strings.TrimSpace(inviterEmail)
+	if inviter == "" {
+		inviter = "A workspace administrator"
+	}
+	baseURL := s.appBaseURL
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+	inviteURL := baseURL + "/invite/" + memberID.String()
+	if mailErr := s.emailSender.SendTeamInviteEmail(ctx, email, inviter, orgName, string(teamRole), inviteURL); mailErr != nil {
+		slog.Warn("Team member added but invitation email delivery failed", "recipient", email, "workspace_id", wsID, "error", mailErr)
+		return "Member added to team, but invitation email failed to send — check mailer configuration", false
+	}
+	return "", true
 }
 
 // InviteMembers processes invitations, creating or updating membership profiles.
