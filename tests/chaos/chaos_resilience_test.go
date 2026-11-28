@@ -276,7 +276,7 @@ func TestChaos_GitHubSecondaryRateLimitBackoff(t *testing.T) {
 	defer ts.Close()
 
 	pacer := github.NewRedisInstallationPacer(nil, github.PacerConfig{
-		MinSpacing: 10 * time.Millisecond,
+		MinSpacing: 50 * time.Millisecond,
 	})
 
 	instID := int64(888)

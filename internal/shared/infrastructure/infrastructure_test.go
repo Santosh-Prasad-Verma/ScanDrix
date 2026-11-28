@@ -20,6 +20,18 @@ import (
 )
 
 func TestSharedConfig_CascadingAndValidation(t *testing.T) {
+	for _, key := range []string{"PORT", "DATABASE_URL", "FEATURE_A"} {
+		prev, had := os.LookupEnv(key)
+		_ = os.Unsetenv(key)
+		k := key
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, prev)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
 	tmpDir := t.TempDir()
 	envPath := filepath.Join(tmpDir, ".env")
 	envLocalPath := filepath.Join(tmpDir, ".env.local")
