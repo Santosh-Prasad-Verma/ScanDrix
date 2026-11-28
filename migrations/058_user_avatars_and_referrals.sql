@@ -3,7 +3,7 @@
 -- ═══════════════════════════════════════════════════════════════
 
 CREATE TABLE IF NOT EXISTS user_avatars (
-    user_id     UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    user_id     UUID PRIMARY KEY REFERENCES users("uuid") ON DELETE CASCADE,
     content_type VARCHAR(32) NOT NULL,
     image_data  BYTEA NOT NULL,
     sha256_hash VARCHAR(64) NOT NULL DEFAULT '',
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS user_avatars (
 
 CREATE TABLE IF NOT EXISTS user_referrals (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    referrer_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    referrer_user_id UUID NOT NULL REFERENCES users("uuid") ON DELETE CASCADE,
     workspace_id     UUID REFERENCES workspaces(id) ON DELETE SET NULL,
     referral_code    VARCHAR(32) NOT NULL,
     invitee_email    VARCHAR(255) NOT NULL,
