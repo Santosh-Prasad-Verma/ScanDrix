@@ -463,7 +463,7 @@ func (r *Repository) UntrackAllRepositories(ctx context.Context, wsID uuid.UUID,
 	})
 }
 
-// UpdateIntegrationRepoCount updates the tracked repository count on the active integration.
+// UpdateIntegrationRepoCount updates the tracked repository count on active integrations.
 func (r *Repository) UpdateIntegrationRepoCount(ctx context.Context, wsID uuid.UUID, count int) error {
 	if r == nil || r.client == nil {
 		return fmt.Errorf("database unavailable")
@@ -472,6 +472,19 @@ func (r *Repository) UpdateIntegrationRepoCount(ctx context.Context, wsID uuid.U
 	query := `UPDATE integration_connections SET repo_count = $1, last_synced_at = NOW(), updated_at = NOW() WHERE workspace_id = $2;`
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, count, wsID)
+		return err
+	})
+}
+
+// UpdateProviderIntegrationRepoCount updates the repository count for a single SCM provider in the workspace.
+func (r *Repository) UpdateProviderIntegrationRepoCount(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, count int) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+
+	query := `UPDATE integration_connections SET repo_count = $1, last_synced_at = NOW(), updated_at = NOW() WHERE workspace_id = $2 AND provider = $3;`
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, count, wsID, string(provider))
 		return err
 	})
 }

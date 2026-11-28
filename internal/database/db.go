@@ -51,7 +51,7 @@ func DefaultPoolOptions() PoolOptions {
 		}
 	}
 
-	acquireTimeout := 3 * time.Second
+	acquireTimeout := 8 * time.Second
 	if val := os.Getenv("DATABASE_ACQUIRE_TIMEOUT"); val != "" {
 		if parsed, err := time.ParseDuration(val); err == nil && parsed > 0 {
 			acquireTimeout = parsed
@@ -71,6 +71,11 @@ func DefaultPoolOptions() PoolOptions {
 // NewClient initializes a connection pool using default environment-derived options.
 func NewClient(ctx context.Context, databaseURL string) (*Client, error) {
 	return NewClientWithOptions(ctx, databaseURL, DefaultPoolOptions())
+}
+
+// NewClientWithPool wraps an existing pgxpool.Pool with DefaultPoolOptions.
+func NewClientWithPool(pool *pgxpool.Pool) *Client {
+	return &Client{Pool: pool, opts: DefaultPoolOptions()}
 }
 
 // NewClientWithOptions initializes a connection pool with explicit programmatic pool options.

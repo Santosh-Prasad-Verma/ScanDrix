@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -90,6 +91,7 @@ func (c *CodeManagementController) SetGitHubAPIBase(apiBase string) {
 // WebRepositoryItem represents a repository summary for the frontend dashboard.
 type WebRepositoryItem struct {
 	ID               string `json:"id"`
+	Provider         string `json:"provider,omitempty"`
 	Name             string `json:"name"`
 	FullName         string `json:"full_name"`
 	DefaultBranch    string `json:"default_branch"`
@@ -109,6 +111,10 @@ type WebPullRequestItem struct {
 	PullNumber     int        `json:"pull_number"`
 	Repository     WebRepoRef `json:"repository"`
 	Title          string     `json:"title"`
+	State          string     `json:"state,omitempty"`
+	Author         string     `json:"author,omitempty"`
+	SourceBranch   string     `json:"sourceBranch,omitempty"`
+	TargetBranch   string     `json:"targetBranch,omitempty"`
 	URL            string     `json:"url"`
 	LastActivityAt string     `json:"lastActivityAt,omitempty"`
 }
@@ -168,6 +174,18 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 	if platform == "" {
 		platform = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
 	}
+	if platform == "all" {
+		platform = ""
+	}
+
+	if connIDRaw := strings.TrimSpace(r.URL.Query().Get("connectionId")); connIDRaw != "" && platform == "" && c.repo != nil {
+		if connID, parseErr := uuid.Parse(connIDRaw); parseErr == nil {
+			if conn, lookupErr := c.repo.GetIntegrationConnectionByID(r.Context(), wsID, connID); lookupErr == nil && conn != nil {
+				platform = strings.ToLower(string(conn.Provider))
+			}
+		}
+	}
+	syncRequested := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("sync")), "true")
 
 	// 2. Fetch tracked repositories to mark which ones are currently selected
 	trackedMap := make(map[string]bool)
@@ -181,11 +199,54 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 	}
 
 	repos := make([]WebRepositoryItem, 0)
+	authFailureCount := 0
+	var authFailureMsg string
+
+	type providerUpdater interface {
+		UpdateProviderIntegrationRepoCount(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, count int) error
+	}
+
 	if platform == "github" || platform == "" {
-		repos = append(repos, c.listWorkspaceGitHubRepositories(r.Context(), wsID, trackedMap)...)
+		if token, isApp := c.resolveGitHubToken(r.Context(), wsID); token != "" {
+			ghRepos, status := c.executeFetchGitHub(r.Context(), token, isApp, wsID, trackedMap)
+			repos = append(repos, ghRepos...)
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+				authFailureCount++
+				authFailureMsg = "GitHub credentials were rejected by GitHub. Please reconnect your GitHub integration."
+			} else if syncRequested && status == http.StatusOK && c.repo != nil {
+				if pu, ok := c.repo.(providerUpdater); ok {
+					_ = pu.UpdateProviderIntegrationRepoCount(r.Context(), wsID, models.ProviderGitHub, len(ghRepos))
+				}
+			}
+		}
 	}
 	if platform == "gitlab" || platform == "" {
-		repos = append(repos, c.listWorkspaceGitLabRepositories(r.Context(), wsID, trackedMap)...)
+		if c.repo != nil && wsID != uuid.Nil {
+			if glConn, glErr := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitLab); glErr == nil && glConn != nil && glConn.IsConnected && glConn.AccessTokenEnc != "" {
+				glRepos, status := c.executeFetchGitLab(r.Context(), glConn.AccessTokenEnc, wsID, trackedMap)
+				repos = append(repos, glRepos...)
+				if status == http.StatusUnauthorized || status == http.StatusForbidden {
+					authFailureCount++
+					if authFailureMsg == "" {
+						authFailureMsg = "GitLab credentials were rejected by GitLab. Please reconnect your GitLab integration."
+					}
+				} else if syncRequested && status == http.StatusOK {
+					if pu, ok := c.repo.(providerUpdater); ok {
+						_ = pu.UpdateProviderIntegrationRepoCount(r.Context(), wsID, models.ProviderGitLab, len(glRepos))
+					}
+				}
+			}
+		}
+	}
+
+	if len(repos) == 0 && authFailureCount > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": authFailureMsg,
+			"data":  []WebRepositoryItem{},
+		})
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -330,8 +391,21 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 			extID = repo.FullName
 		}
 		provider := models.ProviderGitHub
-		if strings.Contains(repo.HTTPUrl, "gitlab.com") {
+		switch strings.ToLower(strings.TrimSpace(repo.Provider)) {
+		case "gitlab":
 			provider = models.ProviderGitLab
+		case "bitbucket":
+			provider = models.ProviderBitbucket
+		case "azure", "azure_repos", "azure_devops":
+			provider = models.SCMProviderAzureDevOps
+		case "forgejo", "gitea":
+			provider = models.ProviderForgejo
+		case "github":
+			provider = models.ProviderGitHub
+		default:
+			if strings.Contains(strings.ToLower(repo.HTTPUrl), "gitlab.com") {
+				provider = models.ProviderGitLab
+			}
 		}
 		_, err := c.repo.TrackRepository(r.Context(), wsID, provider, extID, repo.FullName, defBranch)
 		if err == nil {
@@ -671,6 +745,10 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 	if repoNameFilter == "" {
 		repoNameFilter = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("repository")))
 	}
+	stateFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
+	if stateFilter != "open" && stateFilter != "closed" {
+		stateFilter = "all"
+	}
 
 	prs := make([]WebPullRequestItem, 0)
 
@@ -693,8 +771,12 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 		}
 	}
 
-	// 1. Fetch from tracked repositories if any exist
+	// 1. Fetch from tracked repositories if any exist (bounded parallelism)
 	if len(trackedRepos) > 0 {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+
 		for _, tr := range trackedRepos {
 			if repoIDFilter != "" && tr.ExternalID != repoIDFilter && tr.ID.String() != repoIDFilter {
 				continue
@@ -703,22 +785,43 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 				continue
 			}
 
-			if tr.Provider == models.ProviderGitHub && ghToken != "" {
-				ghPrs := c.fetchGitHubPullRequestsForRepo(r.Context(), ghToken, tr.NamespacePath, tr.ExternalID)
-				prs = append(prs, ghPrs...)
-			} else if tr.Provider == models.ProviderGitLab && glToken != "" {
-				glPrs := c.fetchGitLabMergeRequestsForProject(r.Context(), glToken, tr.NamespacePath, tr.ExternalID)
-				prs = append(prs, glPrs...)
-			}
+			tr := tr
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				var fetched []WebPullRequestItem
+				if tr.Provider == models.ProviderGitHub && ghToken != "" {
+					fetched = c.fetchGitHubPullRequestsForRepoWithState(r.Context(), ghToken, tr.NamespacePath, tr.ExternalID, stateFilter)
+				} else if tr.Provider == models.ProviderGitLab && glToken != "" {
+					glState := stateFilter
+					if glState == "open" {
+						glState = "opened"
+					}
+					fetched = c.fetchGitLabMergeRequestsForProjectWithState(r.Context(), glToken, tr.NamespacePath, tr.ExternalID, glState)
+				}
+				if len(fetched) > 0 {
+					mu.Lock()
+					prs = append(prs, fetched...)
+					mu.Unlock()
+				}
+			}()
 		}
+		wg.Wait()
 	} else {
 		// If no repos are tracked yet, fetch active PRs from connected repositories
 		if ghToken != "" {
-			ghPrs := c.fetchGitHubUserPullRequests(r.Context(), ghToken, ghIsApp)
+			ghPrs := c.fetchGitHubUserPullRequestsWithState(r.Context(), ghToken, ghIsApp, stateFilter)
 			prs = append(prs, ghPrs...)
 		}
 		if glToken != "" {
-			glPrs := c.fetchGitLabUserMergeRequests(r.Context(), glToken)
+			glState := stateFilter
+			if glState == "open" {
+				glState = "opened"
+			}
+			glPrs := c.fetchGitLabUserMergeRequestsWithState(r.Context(), glToken, glState)
 			prs = append(prs, glPrs...)
 		}
 	}
@@ -748,8 +851,15 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 }
 
 func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Context, token, repoFullName, repoID string) []WebPullRequestItem {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/pulls?state=all&per_page=20&sort=updated&direction=desc", repoFullName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	return c.fetchGitHubPullRequestsForRepoWithState(ctx, token, repoFullName, repoID, "all")
+}
+
+func (c *CodeManagementController) fetchGitHubPullRequestsForRepoWithState(ctx context.Context, token, repoFullName, repoID, state string) []WebPullRequestItem {
+	if state != "open" && state != "closed" {
+		state = "all"
+	}
+	reqURL := fmt.Sprintf("https://api.github.com/repos/%s/pulls?state=%s&per_page=20&sort=updated&direction=desc", repoFullName, state)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil
 	}
@@ -771,8 +881,18 @@ func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Co
 		ID        int64  `json:"id"`
 		Number    int    `json:"number"`
 		Title     string `json:"title"`
+		State     string `json:"state"`
 		HTMLURL   string `json:"html_url"`
 		UpdatedAt string `json:"updated_at"`
+		User      struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rawPulls); err != nil {
 		return nil
@@ -788,6 +908,10 @@ func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Co
 				Name: repoFullName,
 			},
 			Title:          p.Title,
+			State:          p.State,
+			Author:         p.User.Login,
+			SourceBranch:   p.Head.Ref,
+			TargetBranch:   p.Base.Ref,
 			URL:            p.HTMLURL,
 			LastActivityAt: p.UpdatedAt,
 		})
@@ -796,9 +920,13 @@ func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Co
 }
 
 func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Context, token string, isApp bool) []WebPullRequestItem {
-	endpoint := "https://api.github.com/user/repos?per_page=5&sort=updated"
+	return c.fetchGitHubUserPullRequestsWithState(ctx, token, isApp, "all")
+}
+
+func (c *CodeManagementController) fetchGitHubUserPullRequestsWithState(ctx context.Context, token string, isApp bool, state string) []WebPullRequestItem {
+	endpoint := "https://api.github.com/user/repos?per_page=10&sort=updated"
 	if isApp {
-		endpoint = "https://api.github.com/installation/repositories?per_page=5"
+		endpoint = "https://api.github.com/installation/repositories?per_page=10"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -839,7 +967,7 @@ func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Conte
 
 	var allPRs []WebPullRequestItem
 	for _, r := range rawRepos {
-		prs := c.fetchGitHubPullRequestsForRepo(ctx, token, r.FullName, fmt.Sprintf("%d", r.ID))
+		prs := c.fetchGitHubPullRequestsForRepoWithState(ctx, token, r.FullName, fmt.Sprintf("%d", r.ID), state)
 		allPRs = append(allPRs, prs...)
 		if len(allPRs) >= 20 {
 			break
@@ -849,8 +977,15 @@ func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Conte
 }
 
 func (c *CodeManagementController) fetchGitLabMergeRequestsForProject(ctx context.Context, token, projectPath, projectID string) []WebPullRequestItem {
-	url := fmt.Sprintf("https://gitlab.com/api/v4/projects/%s/merge_requests?state=all&per_page=20", projectID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	return c.fetchGitLabMergeRequestsForProjectWithState(ctx, token, projectPath, projectID, "all")
+}
+
+func (c *CodeManagementController) fetchGitLabMergeRequestsForProjectWithState(ctx context.Context, token, projectPath, projectID, state string) []WebPullRequestItem {
+	if state != "opened" && state != "closed" && state != "merged" {
+		state = "all"
+	}
+	reqURL := fmt.Sprintf("https://gitlab.com/api/v4/projects/%s/merge_requests?state=%s&per_page=20", projectID, state)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil
 	}
@@ -869,12 +1004,18 @@ func (c *CodeManagementController) fetchGitLabMergeRequestsForProject(ctx contex
 	}
 
 	var rawMRs []struct {
-		ID        int64  `json:"id"`
-		IID       int    `json:"iid"`
-		Title     string `json:"title"`
-		WebURL    string `json:"web_url"`
-		UpdatedAt string `json:"updated_at"`
-		ProjectID int64  `json:"project_id"`
+		ID           int64  `json:"id"`
+		IID          int    `json:"iid"`
+		Title        string `json:"title"`
+		State        string `json:"state"`
+		SourceBranch string `json:"source_branch"`
+		TargetBranch string `json:"target_branch"`
+		WebURL       string `json:"web_url"`
+		UpdatedAt    string `json:"updated_at"`
+		ProjectID    int64  `json:"project_id"`
+		Author       struct {
+			Username string `json:"username"`
+		} `json:"author"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rawMRs); err != nil {
 		return nil
@@ -890,6 +1031,10 @@ func (c *CodeManagementController) fetchGitLabMergeRequestsForProject(ctx contex
 				Name: projectPath,
 			},
 			Title:          m.Title,
+			State:          m.State,
+			Author:         m.Author.Username,
+			SourceBranch:   m.SourceBranch,
+			TargetBranch:   m.TargetBranch,
 			URL:            m.WebURL,
 			LastActivityAt: m.UpdatedAt,
 		})
@@ -898,7 +1043,14 @@ func (c *CodeManagementController) fetchGitLabMergeRequestsForProject(ctx contex
 }
 
 func (c *CodeManagementController) fetchGitLabUserMergeRequests(ctx context.Context, token string) []WebPullRequestItem {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gitlab.com/api/v4/merge_requests?scope=all&state=all&per_page=20", nil)
+	return c.fetchGitLabUserMergeRequestsWithState(ctx, token, "all")
+}
+
+func (c *CodeManagementController) fetchGitLabUserMergeRequestsWithState(ctx context.Context, token, state string) []WebPullRequestItem {
+	if state != "opened" && state != "closed" && state != "merged" {
+		state = "all"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://gitlab.com/api/v4/merge_requests?scope=all&state=%s&per_page=20", state), nil)
 	if err != nil {
 		return nil
 	}
@@ -917,12 +1069,18 @@ func (c *CodeManagementController) fetchGitLabUserMergeRequests(ctx context.Cont
 	}
 
 	var rawMRs []struct {
-		ID         int64  `json:"id"`
-		IID        int    `json:"iid"`
-		Title      string `json:"title"`
-		WebURL     string `json:"web_url"`
-		UpdatedAt  string `json:"updated_at"`
-		ProjectID  int64  `json:"project_id"`
+		ID           int64  `json:"id"`
+		IID          int    `json:"iid"`
+		Title        string `json:"title"`
+		State        string `json:"state"`
+		SourceBranch string `json:"source_branch"`
+		TargetBranch string `json:"target_branch"`
+		WebURL       string `json:"web_url"`
+		UpdatedAt    string `json:"updated_at"`
+		ProjectID    int64  `json:"project_id"`
+		Author       struct {
+			Username string `json:"username"`
+		} `json:"author"`
 		References struct {
 			Full string `json:"full"`
 		} `json:"references"`
@@ -945,6 +1103,10 @@ func (c *CodeManagementController) fetchGitLabUserMergeRequests(ctx context.Cont
 				Name: name,
 			},
 			Title:          m.Title,
+			State:          m.State,
+			Author:         m.Author.Username,
+			SourceBranch:   m.SourceBranch,
+			TargetBranch:   m.TargetBranch,
 			URL:            m.WebURL,
 			LastActivityAt: m.UpdatedAt,
 		})
@@ -1045,6 +1207,7 @@ func (c *CodeManagementController) executeFetchGitHub(ctx context.Context, token
 
 			items = append(items, WebRepositoryItem{
 				ID:               idStr,
+				Provider:         "github",
 				Name:             r.Name,
 				FullName:         r.FullName,
 				DefaultBranch:    defBranch,
@@ -1123,6 +1286,7 @@ func (c *CodeManagementController) executeFetchGitLab(ctx context.Context, token
 
 		items = append(items, WebRepositoryItem{
 			ID:               idStr,
+			Provider:         "gitlab",
 			Name:             p.Name,
 			FullName:         p.PathWithNamespace,
 			DefaultBranch:    defBranch,

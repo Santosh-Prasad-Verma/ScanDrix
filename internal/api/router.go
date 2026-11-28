@@ -16,7 +16,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 	"github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/persistence"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/runner"
@@ -367,6 +369,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	var (
 		revocationMemCache sync.Map
 		identityMemCache   sync.Map
+		revocationSF       singleflight.Group
+		identitySF         singleflight.Group
 	)
 
 	if cfg.AuthService != nil && authRepo != nil {
@@ -381,44 +385,54 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				revocationMemCache.Delete(cacheKey)
 			}
 
-			if cfg.CacheClient != nil {
-				redisKey := "auth:revoked:" + cacheKey
-				if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil {
-					rev := val == "1"
-					revocationMemCache.Store(cacheKey, cachedRevocation{
-						revoked:   rev,
-						expiresAt: time.Now().Add(15 * time.Second),
-					})
-					return rev
+			// Singleflight coalesces concurrent revocation cache misses across dashboard widgets
+			// so a cache expiry triggers one DB query instead of starving the pool.
+			v, _, _ := revocationSF.Do(cacheKey, func() (any, error) {
+				if item, ok := revocationMemCache.Load(cacheKey); ok {
+					if entry, valid := item.(cachedRevocation); valid && time.Now().Before(entry.expiresAt) {
+						return entry.revoked, nil
+					}
 				}
-			}
+				if cfg.CacheClient != nil {
+					redisKey := "auth:revoked:" + cacheKey
+					if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil {
+						rev := val == "1"
+						revocationMemCache.Store(cacheKey, cachedRevocation{
+							revoked:   rev,
+							expiresAt: time.Now().Add(15 * time.Second),
+						})
+						return rev, nil
+					}
+				}
 
-			// Bound DB lookup to 2s to fail fast under connection pool pressure
-			checkCtx, checkCancel := context.WithTimeout(rctx, 2*time.Second)
-			revoked, err := authRepo.IsAccessTokenRevoked(checkCtx, userID, issuedAt)
-			checkCancel()
-			if err != nil {
-				slog.Error("access-token revocation lookup failed; rejecting request",
-					"user_id", userID, "error", err)
-				return true
-			}
+				checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
+				revoked, err := authRepo.IsAccessTokenRevoked(checkCtx, userID, issuedAt)
+				checkCancel()
+				if err != nil {
+					slog.Error("access-token revocation lookup failed; rejecting request",
+						"user_id", userID, "error", err)
+					return true, err
+				}
 
-			ttlMem := 15 * time.Second
-			ttlRedis := 30 * time.Second
-			valRedis := "0"
-			if revoked {
-				ttlMem = 5 * time.Minute
-				ttlRedis = 10 * time.Minute
-				valRedis = "1"
-			}
-			revocationMemCache.Store(cacheKey, cachedRevocation{
-				revoked:   revoked,
-				expiresAt: time.Now().Add(ttlMem),
+				ttlMem := 15 * time.Second
+				ttlRedis := 30 * time.Second
+				valRedis := "0"
+				if revoked {
+					ttlMem = 5 * time.Minute
+					ttlRedis = 10 * time.Minute
+					valRedis = "1"
+				}
+				revocationMemCache.Store(cacheKey, cachedRevocation{
+					revoked:   revoked,
+					expiresAt: time.Now().Add(ttlMem),
+				})
+				if cfg.CacheClient != nil {
+					_ = cfg.CacheClient.Set(context.Background(), "auth:revoked:"+cacheKey, valRedis, ttlRedis)
+				}
+				return revoked, nil
 			})
-			if cfg.CacheClient != nil {
-				_ = cfg.CacheClient.Set(context.Background(), "auth:revoked:"+cacheKey, valRedis, ttlRedis)
-			}
-			return revoked
+			rev, _ := v.(bool)
+			return rev
 		})
 		cfg.AuthService.SetIdentityValidator(func(rctx context.Context, userID, workspaceID uuid.UUID) (*models.AccountProfile, error) {
 			memKey := userID.String() + ":" + workspaceID.String()
@@ -431,59 +445,86 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				identityMemCache.Delete(memKey)
 			}
 
-			if cfg.CacheClient != nil {
-				redisKey := "auth:identity:" + memKey
-				if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil && val != "" {
-					var prof models.AccountProfile
-					if err := json.Unmarshal([]byte(val), &prof); err == nil && prof.ID != uuid.Nil {
-						identityMemCache.Store(memKey, cachedIdentity{
-							profile:   &prof,
-							expiresAt: time.Now().Add(15 * time.Second),
-						})
-						return &prof, nil
+			v, err, _ := identitySF.Do(memKey, func() (any, error) {
+				if item, ok := identityMemCache.Load(memKey); ok {
+					if entry, valid := item.(cachedIdentity); valid && time.Now().Before(entry.expiresAt) {
+						return entry.profile, nil
 					}
 				}
-			}
+				if cfg.CacheClient != nil {
+					redisKey := "auth:identity:" + memKey
+					if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil && val != "" {
+						var prof models.AccountProfile
+						if err := json.Unmarshal([]byte(val), &prof); err == nil && prof.ID != uuid.Nil {
+							identityMemCache.Store(memKey, cachedIdentity{
+								profile:   &prof,
+								expiresAt: time.Now().Add(15 * time.Second),
+							})
+							return &prof, nil
+						}
+					}
+				}
 
-			valCtx, valCancel := context.WithTimeout(rctx, 2*time.Second)
-			user, err := authRepo.GetUserByID(valCtx, userID)
-			valCancel()
-			if err != nil || user == nil {
+				valCtx, valCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
+				user, err := authRepo.GetUserByID(valCtx, userID)
+				valCancel()
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil, errors.New("user not found")
+					}
+					return nil, err
+				}
+				if user == nil {
+					return nil, errors.New("user not found")
+				}
+				if user.Status != "active" {
+					return nil, errors.New("user account is not active")
+				}
+				if user.OrganizationID == nil || *user.OrganizationID == uuid.Nil {
+					return nil, errors.New("user has no active workspace")
+				}
+
+				wsCtx, wsCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
+				ws, err := authRepo.GetWorkspaceByID(wsCtx, *user.OrganizationID)
+				wsCancel()
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil, errors.New("workspace not found")
+					}
+					return nil, err
+				}
+				if ws == nil {
+					return nil, errors.New("workspace not found")
+				}
+				if ws.Status != models.TenantStatusActive && strings.ToUpper(string(ws.Status)) != "ACTIVE" {
+					return nil, errors.New("workspace is not active")
+				}
+				profile := &models.AccountProfile{
+					ID:          user.UUID,
+					WorkspaceID: *user.OrganizationID,
+					Email:       user.Email,
+					Role:        models.UserRole(user.Role),
+				}
+
+				identityMemCache.Store(memKey, cachedIdentity{
+					profile:   profile,
+					expiresAt: time.Now().Add(15 * time.Second),
+				})
+				if cfg.CacheClient != nil {
+					if b, err := json.Marshal(profile); err == nil {
+						_ = cfg.CacheClient.Set(context.Background(), "auth:identity:"+memKey, string(b), 30*time.Second)
+					}
+				}
+				return profile, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			prof, ok := v.(*models.AccountProfile)
+			if !ok || prof == nil {
 				return nil, errors.New("user not found")
 			}
-			if user.Status != "active" {
-				return nil, errors.New("user account is not active")
-			}
-			if user.OrganizationID == nil || *user.OrganizationID == uuid.Nil {
-				return nil, errors.New("user has no active workspace")
-			}
-
-			wsCtx, wsCancel := context.WithTimeout(rctx, 2*time.Second)
-			ws, err := authRepo.GetWorkspaceByID(wsCtx, *user.OrganizationID)
-			wsCancel()
-			if err != nil || ws == nil {
-				return nil, errors.New("workspace not found")
-			}
-			if ws.Status != models.TenantStatusActive && strings.ToUpper(string(ws.Status)) != "ACTIVE" {
-				return nil, errors.New("workspace is not active")
-			}
-			profile := &models.AccountProfile{
-				ID:          user.UUID,
-				WorkspaceID: *user.OrganizationID,
-				Email:       user.Email,
-				Role:        models.UserRole(user.Role),
-			}
-
-			identityMemCache.Store(memKey, cachedIdentity{
-				profile:   profile,
-				expiresAt: time.Now().Add(15 * time.Second),
-			})
-			if cfg.CacheClient != nil {
-				if b, err := json.Marshal(profile); err == nil {
-					_ = cfg.CacheClient.Set(context.Background(), "auth:identity:"+memKey, string(b), 30*time.Second)
-				}
-			}
-			return profile, nil
+			return prof, nil
 		})
 	} else if cfg.AuthService != nil {
 		slog.Warn("no repository available: access-token revocation cannot be enforced, tokens will be accepted without a revocation check")
@@ -545,6 +586,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	}
 
 	reviewCtrl := controllers.NewReviewController(reviewRepo, cfg.Orchestrator, cfg.StreamHub)
+	reviewCtrl.SetTokenRotator(cfg.GitHubTokenRotator)
 	rulesCtrl := controllers.NewRulesController(cfg.Evaluator, rulesRepos...)
 
 	var dbClient *database.Client

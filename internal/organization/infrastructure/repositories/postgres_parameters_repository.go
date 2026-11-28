@@ -44,7 +44,7 @@ type PostgresParametersRepository struct {
 // NewPostgresParametersRepository creates a new repository.
 func NewPostgresParametersRepository(pool *pgxpool.Pool) *PostgresParametersRepository {
 	return &PostgresParametersRepository{
-		client: &database.Client{Pool: pool},
+		client: database.NewClientWithPool(pool),
 		pool:   pool,
 		memory: make(map[string]*paramdomain.ParametersEntity),
 	}
@@ -93,7 +93,7 @@ func (r *PostgresParametersRepository) Find(ctx context.Context, filter paramdom
 	}
 
 	query := `
-		SELECT id, workspace_id, team_id, config_key, config_value, description, active, version, created_at, updated_at
+		SELECT id, workspace_id, team_id, config_key, config_value, COALESCE(description, ''), active, version, created_at, updated_at
 		FROM parameters
 		WHERE ($1::uuid IS NULL OR id = $1)
 		  AND ($2::uuid IS NULL OR workspace_id = $2)

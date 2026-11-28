@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/feedback"
@@ -41,6 +43,8 @@ type ReviewController struct {
 	orchestrator    *review.Orchestrator
 	streamHub       *review.StreamHub
 	feedbackService *feedback.SemanticFeedbackService
+	tokenRotator    *platformgithub.AppTokenRotator
+	httpClient      *http.Client
 	sem             chan struct{}
 }
 
@@ -53,8 +57,14 @@ func NewReviewController(repo ReviewRepository, orchestrator *review.Orchestrato
 		repo:         repo,
 		orchestrator: orchestrator,
 		streamHub:    streamHub,
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
 		sem:          make(chan struct{}, 16),
 	}
+}
+
+// SetTokenRotator configures the GitHub App token rotator for fetching manual/onboarding PR diffs.
+func (c *ReviewController) SetTokenRotator(rotator *platformgithub.AppTokenRotator) {
+	c.tokenRotator = rotator
 }
 
 // SetFeedbackService binds a semantic feedback service for learning from dismissals.
@@ -121,29 +131,100 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 
 	reviewID := uuid.New()
 
-	// Ensure valid repository exists for this workspace
+	// Resolve tracked repository and optional PR metadata/diff for real repo triggers.
 	repoID := req.RepositoryID
-	if repoID == uuid.Nil && c.repo != nil {
-		if repos, err := c.repo.ListTrackedRepositories(r.Context(), wsID); err == nil && len(repos) > 0 {
-			repoID = repos[0].ID
-		} else {
+	var matchedRepo *models.TrackedRepository
+	if c.repo != nil {
+		if repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID); listErr == nil {
+			for i := range repos {
+				tr := &repos[i]
+				if repoID != uuid.Nil && tr.ID == repoID {
+					matchedRepo = tr
+					break
+				}
+				if req.RepositoryExternalID != "" && tr.ExternalID == req.RepositoryExternalID {
+					matchedRepo = tr
+					break
+				}
+				if req.RepoNamespace != "" && strings.EqualFold(tr.NamespacePath, req.RepoNamespace) {
+					matchedRepo = tr
+					break
+				}
+			}
+			if matchedRepo != nil {
+				repoID = matchedRepo.ID
+			} else if repoID == uuid.Nil && len(repos) > 0 {
+				matchedRepo = &repos[0]
+				repoID = matchedRepo.ID
+			}
+		}
+		if repoID == uuid.Nil {
 			if tr, err := c.repo.TrackRepository(r.Context(), wsID, models.ProviderGitHub, "manual-scan", "workspace/manual-review", "main"); err == nil && tr != nil {
+				matchedRepo = tr
 				repoID = tr.ID
 			}
 		}
 	}
 
+	repoNamespace := strings.TrimSpace(req.RepoNamespace)
+	if repoNamespace == "" && matchedRepo != nil && matchedRepo.NamespacePath != "" {
+		repoNamespace = matchedRepo.NamespacePath
+	}
+	if repoNamespace == "" {
+		repoNamespace = "api-triggered"
+	}
+
+	var providerModel models.SCMProvider
+	var installationID int64
+	if matchedRepo != nil {
+		providerModel = matchedRepo.Provider
+	}
+
+	if req.RawDiff == "" && req.PullNumber > 0 && c.repo != nil && repoNamespace != "api-triggered" && repoNamespace != "workspace/manual-review" {
+		if connReader, ok := c.repo.(interface {
+			GetIntegrationConnection(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (*models.IntegrationConnection, error)
+		}); ok {
+			targetProvider := providerModel
+			if targetProvider == "" {
+				targetProvider = models.ProviderGitHub
+			}
+			if conn, connErr := connReader.GetIntegrationConnection(r.Context(), wsID, targetProvider); connErr == nil && conn != nil && conn.IsConnected {
+				if targetProvider == models.ProviderGitHub {
+					installationID = conn.InstallationID
+					token := conn.AccessTokenEnc
+					if conn.AuthType == "app" && conn.InstallationID > 0 && c.tokenRotator != nil {
+						if minted, mintErr := c.tokenRotator.GetInstallationToken(r.Context(), conn.InstallationID); mintErr == nil {
+							token = minted
+						}
+					}
+					if token != "" {
+						c.enrichGitHubPRDetails(r.Context(), token, repoNamespace, &req)
+					}
+				} else if targetProvider == models.ProviderGitLab && conn.AccessTokenEnc != "" {
+					extID := req.RepositoryExternalID
+					if matchedRepo != nil && matchedRepo.ExternalID != "" {
+						extID = matchedRepo.ExternalID
+					}
+					c.enrichGitLabMRDetails(r.Context(), conn.AccessTokenEnc, extID, &req)
+				}
+			}
+		}
+	}
+
 	task := review.ExecutionTask{
-		ReviewID:      reviewID,
-		WorkspaceID:   wsID,
-		RepositoryID:  repoID,
-		RepoNamespace: "api-triggered",
-		PullNumber:    req.PullNumber,
-		Title:         req.Title,
-		HeadSHA:       req.HeadSHA,
-		BaseSHA:       req.BaseSHA,
-		Author:        req.Author,
-		RawDiff:       req.RawDiff,
+		ReviewID:       reviewID,
+		WorkspaceID:    wsID,
+		RepositoryID:   repoID,
+		RepoNamespace:  repoNamespace,
+		PullNumber:     req.PullNumber,
+		Title:          req.Title,
+		HeadSHA:        req.HeadSHA,
+		BaseSHA:        req.BaseSHA,
+		Author:         req.Author,
+		RawDiff:        req.RawDiff,
+		InstallationID: installationID,
+		Manual:         true,
+		Provider:       providerModel,
 	}
 
 	// Insert initial review record and durable Outbox Record atomically for worker persistence and audit trail
@@ -496,4 +577,115 @@ func (c *ReviewController) handleVerifyAttestation(w http.ResponseWriter, r *htt
 		"statement": stmt,
 		"key_id":    keyID,
 	})
+}
+
+func (c *ReviewController) enrichGitHubPRDetails(ctx context.Context, token, repoFullName string, req *dtos.TriggerReviewRequest) {
+	if c.httpClient == nil || token == "" || repoFullName == "" || req.PullNumber <= 0 {
+		return
+	}
+	metaURL := fmt.Sprintf("https://api.github.com/repos/%s/pulls/%d", repoFullName, req.PullNumber)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Accept", "application/vnd.github+json")
+	httpReq.Header.Set("User-Agent", "ScanDrix-Platform")
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err == nil {
+		if resp.StatusCode == http.StatusOK {
+			var pr struct {
+				Title string `json:"title"`
+				User  struct {
+					Login string `json:"login"`
+				} `json:"user"`
+				Head struct {
+					SHA string `json:"sha"`
+				} `json:"head"`
+				Base struct {
+					SHA string `json:"sha"`
+				} `json:"base"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&pr) == nil {
+				if req.Title == "" {
+					req.Title = pr.Title
+				}
+				if req.Author == "" {
+					req.Author = pr.User.Login
+				}
+				if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
+					req.HeadSHA = pr.Head.SHA
+				}
+				if req.BaseSHA == "" || req.BaseSHA == "main" {
+					req.BaseSHA = pr.Base.SHA
+				}
+			}
+		}
+		resp.Body.Close()
+	}
+
+	diffReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return
+	}
+	diffReq.Header.Set("Authorization", "Bearer "+token)
+	diffReq.Header.Set("Accept", "application/vnd.github.v3.diff")
+	diffReq.Header.Set("User-Agent", "ScanDrix-Platform")
+
+	diffResp, err := c.httpClient.Do(diffReq)
+	if err != nil {
+		return
+	}
+	defer diffResp.Body.Close()
+	if diffResp.StatusCode == http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(diffResp.Body, 512*1024))
+		req.RawDiff = string(body)
+	}
+}
+
+func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, projectID string, req *dtos.TriggerReviewRequest) {
+	if c.httpClient == nil || token == "" || projectID == "" || req.PullNumber <= 0 {
+		return
+	}
+	metaURL := fmt.Sprintf("https://gitlab.com/api/v4/projects/%s/merge_requests/%d", projectID, req.PullNumber)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("PRIVATE-TOKEN", token)
+	httpReq.Header.Set("User-Agent", "ScanDrix-Platform")
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		var mr struct {
+			Title    string `json:"title"`
+			DiffRefs struct {
+				HeadSHA string `json:"head_sha"`
+				BaseSHA string `json:"base_sha"`
+			} `json:"diff_refs"`
+			Author struct {
+				Username string `json:"username"`
+			} `json:"author"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&mr) == nil {
+			if req.Title == "" {
+				req.Title = mr.Title
+			}
+			if req.Author == "" {
+				req.Author = mr.Author.Username
+			}
+			if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
+				req.HeadSHA = mr.DiffRefs.HeadSHA
+			}
+			if req.BaseSHA == "" || req.BaseSHA == "main" {
+				req.BaseSHA = mr.DiffRefs.BaseSHA
+			}
+		}
+	}
 }

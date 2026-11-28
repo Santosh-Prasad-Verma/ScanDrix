@@ -22,6 +22,11 @@ type WorkspaceRepository interface {
 	GetCockpitMetrics(ctx context.Context, id uuid.UUID) (*models.CockpitMetrics, error)
 }
 
+// WorkspaceSwitchCreator optionally creates a workspace and binds the authenticated caller to it.
+type WorkspaceSwitchCreator interface {
+	CreateAndSwitchWorkspaceForUser(ctx context.Context, ws *models.Workspace, userID uuid.UUID, email string) error
+}
+
 // WorkspaceController handles multi-tenant workspace management and executive metrics.
 type WorkspaceController struct {
 	repo WorkspaceRepository
@@ -58,6 +63,27 @@ func (c *WorkspaceController) handleCreateWorkspace(w http.ResponseWriter, r *ht
 		Name:   req.Name,
 		Slug:   req.Slug,
 		Status: models.TenantStatusActive,
+	}
+
+	profile, hasProfile := auth.AccountProfileFromContext(r.Context())
+	if hasProfile && profile != nil && profile.ID != uuid.Nil {
+		if switcher, ok := c.repo.(WorkspaceSwitchCreator); ok {
+			if err := switcher.CreateAndSwitchWorkspaceForUser(r.Context(), &ws, profile.ID, profile.Email); err != nil {
+				slog.Error("Failed creating workspace for user", "name", req.Name, "user_id", profile.ID, "error", err)
+				http.Error(w, `{"error":"failed creating workspace"}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(dtos.WorkspaceResponse{
+				ID:        ws.ID,
+				Name:      ws.Name,
+				Slug:      ws.Slug,
+				Status:    ws.Status,
+				CreatedAt: ws.CreatedAt,
+			})
+			return
+		}
 	}
 
 	if err := c.repo.CreateWorkspace(r.Context(), &ws); err != nil {

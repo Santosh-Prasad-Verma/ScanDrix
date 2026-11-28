@@ -592,10 +592,26 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 		return
 	}
 
-	teamID, err := uuid.Parse(req.TeamID)
-	if err != nil {
-		http.Error(w, `{"error":"invalid team ID"}`, http.StatusBadRequest)
-		return
+	var teamID uuid.UUID
+	if strings.TrimSpace(req.TeamID) == "" {
+		if c.repo != nil && wsID != uuid.Nil {
+			if teams, listErr := c.repo.ListTeams(r.Context(), wsID); listErr == nil && len(teams) > 0 {
+				teamID = teams[0].ID
+			} else if created, createErr := c.repo.CreateTeam(r.Context(), wsID, "Engineering", "Default engineering team"); createErr == nil && created != nil {
+				teamID = created.ID
+			}
+		}
+		if teamID == uuid.Nil {
+			http.Error(w, `{"error":"teamId is required"}`, http.StatusBadRequest)
+			return
+		}
+	} else {
+		var parseErr error
+		teamID, parseErr = uuid.Parse(req.TeamID)
+		if parseErr != nil {
+			http.Error(w, `{"error":"invalid team ID"}`, http.StatusBadRequest)
+			return
+		}
 	}
 
 	inviterEmail := ""

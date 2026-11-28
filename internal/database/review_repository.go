@@ -130,6 +130,84 @@ func (r *Repository) CreateWorkspace(ctx context.Context, ws *models.Workspace) 
 	return nil
 }
 
+// CreateAndSwitchWorkspaceForUser atomically creates a workspace, binds the caller's
+// user account to it as owner, initializes profile/license/team rows, and switches
+// their active workspace.
+func (r *Repository) CreateAndSwitchWorkspaceForUser(ctx context.Context, ws *models.Workspace, userID uuid.UUID, email string) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	if ws.ID == uuid.Nil {
+		ws.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	ws.CreatedAt = now
+	ws.UpdatedAt = now
+	if ws.Status == "" {
+		ws.Status = models.TenantStatusActive
+	}
+	displayName := strings.TrimSpace(email)
+	if at := strings.Index(displayName, "@"); at > 0 {
+		displayName = displayName[:at]
+	}
+	if displayName == "" {
+		displayName = "Owner"
+	}
+
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO workspaces (id, slug, name, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+			ws.ID, ws.Slug, ws.Name, ws.Status, ws.CreatedAt, ws.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("failed creating workspace: %w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE users SET organization_id = $1, "updatedAt" = now() WHERE uuid = $2`,
+			ws.ID, userID,
+		); err != nil {
+			return fmt.Errorf("failed switching user workspace: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return r.client.ExecWithTenant(ctx, ws.ID, func(tx pgx.Tx) error {
+		if email != "" {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO account_profiles (id, workspace_id, email, display_name, role, last_active_at, created_at, updated_at)
+				VALUES (gen_random_uuid(), $1, $2, $3, 'OWNER', now(), now(), now())
+				ON CONFLICT (workspace_id, email) DO UPDATE SET last_active_at = now(), updated_at = now()
+			`, ws.ID, email, displayName); err != nil {
+				return fmt.Errorf("failed creating workspace profile: %w", err)
+			}
+		}
+
+		defaultLicenseKey := fmt.Sprintf("COMMUNITY-%s", ws.ID.String())
+		featuresJSON, _ := json.Marshal([]string{"pr_reviews", "basic_rules", "community_models"})
+		expiresAt := now.AddDate(10, 0, 0)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO organization_licenses (
+				id, workspace_id, license_key, organization_name, plan_tier,
+				total_seats, allocated_seats, expires_at, is_air_gapped, features_enabled,
+				activated_at, updated_at
+			) VALUES ($1, $2, $3, $4, 'COMMUNITY', 5, 1, $5, false, $6, now(), now())
+			ON CONFLICT (license_key) DO NOTHING
+		`, uuid.New(), ws.ID, defaultLicenseKey, ws.Name, expiresAt, string(featuresJSON)); err != nil {
+			return fmt.Errorf("failed provisioning workspace license: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO teams (id, workspace_id, name, created_at, updated_at)
+			VALUES ($1, $2, 'Engineering', now(), now())
+		`, uuid.New(), ws.ID); err != nil {
+			return fmt.Errorf("failed creating default workspace team: %w", err)
+		}
+		return nil
+	})
+}
+
 // GetWorkspaceByID retrieves a workspace by its unique identifier.
 func (r *Repository) GetWorkspaceByID(ctx context.Context, id uuid.UUID) (*models.Workspace, error) {
 	if r == nil || r.client == nil {

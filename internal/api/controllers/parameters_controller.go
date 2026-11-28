@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -228,7 +229,15 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 
 	if c.createOrUpdateUC != nil && wsID != uuid.Nil {
 		entity, err := c.createOrUpdateUC.Execute(r.Context(), wsID, teamUUID, paramdomain.ParameterKey(req.Key), req.ConfigValue, "")
-		if err == nil && entity != nil {
+		if err != nil {
+			slog.Error("Failed persisting workspace parameter", "workspace_id", wsID, "key", req.Key, "error", err)
+			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			return
+		}
+		if c.findByKeyUC != nil {
+			c.findByKeyUC.Invalidate(wsID, teamUUID, paramdomain.ParameterKey(req.Key))
+		}
+		if entity != nil {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statusCode": http.StatusOK,
@@ -245,9 +254,20 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 	}
 
 	if req.Key == "code_review_config" && c.repo != nil && wsID != uuid.Nil {
-		if bytes, err := json.Marshal(req.ConfigValue); err == nil {
-			_ = c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes)
+		bytes, err := json.Marshal(req.ConfigValue)
+		if err != nil {
+			http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
+			return
 		}
+		if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
+			slog.Error("Failed persisting review parameters", "workspace_id", wsID, "error", err)
+			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			return
+		}
+	} else if c.createOrUpdateUC == nil {
+		slog.Error("Parameters persistence unavailable", "workspace_id", wsID, "key", req.Key)
+		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -278,9 +298,20 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 	}
 
 	if c.repo != nil && wsID != uuid.Nil {
-		if bytes, err := json.Marshal(req.ConfigValue); err == nil {
-			_ = c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes)
+		bytes, err := json.Marshal(req.ConfigValue)
+		if err != nil {
+			http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
+			return
 		}
+		if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
+			slog.Error("Failed persisting code review parameters", "workspace_id", wsID, "error", err)
+			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			return
+		}
+	} else if c.repo == nil {
+		slog.Error("Code review parameters persistence unavailable", "workspace_id", wsID)
+		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -44,6 +44,16 @@ func (uc *FindByKeyParametersUseCase) getCacheKey(wsID uuid.UUID, teamID *uuid.U
 	return fmt.Sprintf("%s:%s:%s", key, wsID.String(), tID)
 }
 
+// Invalidate clears cached lookups after a parameter write so subsequent reads see the saved value.
+func (uc *FindByKeyParametersUseCase) Invalidate(wsID uuid.UUID, teamID *uuid.UUID, key paramdomain.ParameterKey) {
+	if uc == nil {
+		return
+	}
+	uc.mu.Lock()
+	delete(uc.cache, uc.getCacheKey(wsID, teamID, key))
+	uc.mu.Unlock()
+}
+
 func (uc *FindByKeyParametersUseCase) Execute(ctx context.Context, wsID uuid.UUID, teamID *uuid.UUID, key paramdomain.ParameterKey) (*paramdomain.ParametersEntity, error) {
 	cacheKey := uc.getCacheKey(wsID, teamID, key)
 
