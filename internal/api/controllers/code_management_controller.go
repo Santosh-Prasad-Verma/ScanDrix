@@ -745,10 +745,8 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 	if repoNameFilter == "" {
 		repoNameFilter = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("repository")))
 	}
-	stateFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
-	if stateFilter != "open" && stateFilter != "closed" {
-		stateFilter = "all"
-	}
+	stateFilter := normalizeGitHubPRState(r.URL.Query().Get("state"))
+	glStateFilter := normalizeGitLabMRState(r.URL.Query().Get("state"))
 
 	prs := make([]WebPullRequestItem, 0)
 
@@ -796,11 +794,7 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 				if tr.Provider == models.ProviderGitHub && ghToken != "" {
 					fetched = c.fetchGitHubPullRequestsForRepoWithState(r.Context(), ghToken, tr.NamespacePath, tr.ExternalID, stateFilter)
 				} else if tr.Provider == models.ProviderGitLab && glToken != "" {
-					glState := stateFilter
-					if glState == "open" {
-						glState = "opened"
-					}
-					fetched = c.fetchGitLabMergeRequestsForProjectWithState(r.Context(), glToken, tr.NamespacePath, tr.ExternalID, glState)
+					fetched = c.fetchGitLabMergeRequestsForProjectWithState(r.Context(), glToken, tr.NamespacePath, tr.ExternalID, glStateFilter)
 				}
 				if len(fetched) > 0 {
 					mu.Lock()
@@ -817,11 +811,7 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 			prs = append(prs, ghPrs...)
 		}
 		if glToken != "" {
-			glState := stateFilter
-			if glState == "open" {
-				glState = "opened"
-			}
-			glPrs := c.fetchGitLabUserMergeRequestsWithState(r.Context(), glToken, glState)
+			glPrs := c.fetchGitLabUserMergeRequestsWithState(r.Context(), glToken, glStateFilter)
 			prs = append(prs, glPrs...)
 		}
 	}
@@ -850,16 +840,62 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 	})
 }
 
+func normalizeGitHubPRState(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open":
+		return "open"
+	case "closed":
+		return "closed"
+	default:
+		return "all"
+	}
+}
+
+func normalizeGitLabMRState(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open", "opened":
+		return "opened"
+	case "closed":
+		return "closed"
+	case "merged":
+		return "merged"
+	default:
+		return "all"
+	}
+}
+
+func safeOwnerRepoPath(fullName string) (string, string, bool) {
+	parts := strings.Split(strings.TrimSpace(fullName), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	if strings.ContainsAny(fullName, "?#@\\") || strings.Contains(fullName, "..") {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
 func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Context, token, repoFullName, repoID string) []WebPullRequestItem {
 	return c.fetchGitHubPullRequestsForRepoWithState(ctx, token, repoFullName, repoID, "all")
 }
 
 func (c *CodeManagementController) fetchGitHubPullRequestsForRepoWithState(ctx context.Context, token, repoFullName, repoID, state string) []WebPullRequestItem {
-	if state != "open" && state != "closed" {
-		state = "all"
+	owner, repoName, ok := safeOwnerRepoPath(repoFullName)
+	if !ok {
+		return nil
 	}
-	reqURL := fmt.Sprintf("https://api.github.com/repos/%s/pulls?state=%s&per_page=20&sort=updated&direction=desc", repoFullName, state)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	q := url.Values{}
+	q.Set("state", normalizeGitHubPRState(state))
+	q.Set("per_page", "20")
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+	u := url.URL{
+		Scheme:   "https",
+		Host:     "api.github.com",
+		Path:     "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repoName) + "/pulls",
+		RawQuery: q.Encode(),
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil
 	}
@@ -981,11 +1017,20 @@ func (c *CodeManagementController) fetchGitLabMergeRequestsForProject(ctx contex
 }
 
 func (c *CodeManagementController) fetchGitLabMergeRequestsForProjectWithState(ctx context.Context, token, projectPath, projectID, state string) []WebPullRequestItem {
-	if state != "opened" && state != "closed" && state != "merged" {
-		state = "all"
+	trimmedProject := strings.TrimSpace(projectID)
+	if trimmedProject == "" || strings.ContainsAny(trimmedProject, "/?#@\\") || strings.Contains(trimmedProject, "..") {
+		return nil
 	}
-	reqURL := fmt.Sprintf("https://gitlab.com/api/v4/projects/%s/merge_requests?state=%s&per_page=20", projectID, state)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	q := url.Values{}
+	q.Set("state", normalizeGitLabMRState(state))
+	q.Set("per_page", "20")
+	u := url.URL{
+		Scheme:   "https",
+		Host:     "gitlab.com",
+		Path:     "/api/v4/projects/" + url.PathEscape(trimmedProject) + "/merge_requests",
+		RawQuery: q.Encode(),
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil
 	}
@@ -1047,10 +1092,17 @@ func (c *CodeManagementController) fetchGitLabUserMergeRequests(ctx context.Cont
 }
 
 func (c *CodeManagementController) fetchGitLabUserMergeRequestsWithState(ctx context.Context, token, state string) []WebPullRequestItem {
-	if state != "opened" && state != "closed" && state != "merged" {
-		state = "all"
+	q := url.Values{}
+	q.Set("scope", "all")
+	q.Set("state", normalizeGitLabMRState(state))
+	q.Set("per_page", "20")
+	u := url.URL{
+		Scheme:   "https",
+		Host:     "gitlab.com",
+		Path:     "/api/v4/merge_requests",
+		RawQuery: q.Encode(),
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://gitlab.com/api/v4/merge_requests?scope=all&state=%s&per_page=20", state), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil
 	}
