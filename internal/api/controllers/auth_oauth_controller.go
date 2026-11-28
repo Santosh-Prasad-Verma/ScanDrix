@@ -286,7 +286,7 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 	var userID uuid.UUID
 	var wsID uuid.UUID
 	var userRole models.UserRole
-	sessionEmail := oauthProfile.Email
+	var sessionEmail string
 	sessionDisplayName := oauthProfile.DisplayName
 
 	if c.repo != nil {

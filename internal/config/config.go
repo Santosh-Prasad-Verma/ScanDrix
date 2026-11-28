@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -567,8 +568,16 @@ func LoadPEMFromEnvOrFile(envKey, filePathKey string) string {
 		return raw
 	}
 	if p := strings.TrimSpace(os.Getenv(filePathKey)); p != "" {
-		if b, err := os.ReadFile(p); err == nil {
-			return strings.TrimSpace(string(b))
+		clean := filepath.Clean(p)
+		for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+			if seg == ".." {
+				return ""
+			}
+		}
+		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+			if b, err := os.ReadFile(clean); err == nil { // #nosec G703 -- filePathKey is an explicit operator-configured PEM file path checked against '..' traversal
+				return strings.TrimSpace(string(b))
+			}
 		}
 	}
 	return ""

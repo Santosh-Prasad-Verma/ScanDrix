@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -94,8 +95,9 @@ func RunStageIdempotent[T any](
 		ON CONFLICT (tenant_id, review_id, commit_sha, stage_index) DO NOTHING
 	`, tenantID, reviewID, commitSHA, stageIdx, stageName, string(outputBytes), promptTokens, compTokens, durationMs)
 	if err != nil {
-		// Log warning or continue: a checkpoint write failure should not abort the review,
-		// but we still return the computed result to the caller.
+		// Log warning and continue: a checkpoint write failure should not abort the review,
+		// so we still return the computed result to the caller.
+		slog.Warn("Failed to persist review stage checkpoint", "stage", stageName, "review_id", reviewID, "error", err)
 	}
 
 	typedResult, ok := result.(T)
