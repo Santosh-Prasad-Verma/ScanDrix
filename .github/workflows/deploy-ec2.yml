@@ -81,6 +81,7 @@ jobs:
             fi
 
             echo "Building and launching containers..."
+            docker compose -f docker-compose.prod.yml rm -sf scandrix-migrate 2>/dev/null || true
             docker rm -f scandrix-migrate 2>/dev/null || true
             STALE_MIGRATORS=$(docker ps -aq --filter "name=scandrix-migrate" || true)
             if [ -n "$STALE_MIGRATORS" ]; then
