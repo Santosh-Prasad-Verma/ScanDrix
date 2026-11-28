@@ -72,6 +72,13 @@ func Resolve(base string, elems ...string) (string, error) {
 		if e == "" {
 			continue
 		}
+		if strings.ContainsRune(e, 0) {
+			return "", &ErrEscapes{
+				Base:      base,
+				Candidate: e,
+				Reason:    "path contains null byte",
+			}
+		}
 		if filepath.IsAbs(e) {
 			return "", &ErrEscapes{
 				Base:      base,
@@ -123,6 +130,9 @@ func ResolveUnder(base, candidate string) (string, error) {
 	}
 	if candidate == "" {
 		return "", &ErrEscapes{Base: base, Candidate: candidate, Reason: "path is empty"}
+	}
+	if strings.ContainsRune(candidate, 0) {
+		return "", &ErrEscapes{Base: base, Candidate: candidate, Reason: "path contains null byte"}
 	}
 
 	absBase, err := filepath.Abs(base)

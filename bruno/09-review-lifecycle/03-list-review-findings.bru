@@ -1,0 +1,31 @@
+meta {
+  name: 03 - List Review Findings Returns An Array
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/reviews/{{lifecycleReviewId}}/findings
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+script:pre-request {
+  if (!bru.getVar('lifecycleReviewId')) {
+    throw new Error('Run 01 - Trigger Review first: lifecycleReviewId is not set');
+  }
+}
+
+tests {
+  test("Findings endpoint returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Body is a JSON array (empty while the review is still processing)", function() {
+    expect(res.getBody()).to.be.an('array');
+  });
+}

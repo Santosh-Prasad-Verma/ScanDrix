@@ -32,6 +32,20 @@ build/
 /scandrix-covmerge
 /scandrix-e2e-setup
 /scandrix-export-emails
+/loadtest
+/analytics-cli
+/ast-cli
+/covmerge
+/devserver
+/e2e-setup
+/export-emails
+/mcp-manager
+/migrate
+/server
+/try
+/webhooks
+/worker
+/api
 
 # Sibling repositories. ScanDrix-Dashboard and ScanDrix-website are separate
 # GitHub repositories with their own remotes and their own release cadence.
@@ -58,6 +72,7 @@ trace.out
 *-summary.md
 /test-results/
 /playwright-report/
+tests/load/results/
 
 # Logs & Debugging
 *.log
@@ -120,6 +135,7 @@ temp/
 .scratch/
 scratch/
 audits/
+MD_Files/
 /cli
 prompt.md
 SCANDRIX_ENGINEERING_MASTERCLASS.md
@@ -148,3 +164,6 @@ scratch.md
 
 # Terraform backend config: environment-specific endpoints and credentials
 infra/terraform/backend.hcl
+
+# Test Companion onboarding (local, per-machine)
+.test-companion/

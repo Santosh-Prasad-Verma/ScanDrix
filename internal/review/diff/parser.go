@@ -227,7 +227,7 @@ func ParseUnifiedDiff(r io.Reader) ([]*FilePatch, error) {
 	if currentHunk != nil && currentPatch != nil {
 		currentPatch.Hunks = append(currentPatch.Hunks, *currentHunk)
 	}
-	if currentPatch != nil {
+	if currentPatch != nil && len(patches) < MaxDiffFiles {
 		patches = append(patches, currentPatch)
 	}
 

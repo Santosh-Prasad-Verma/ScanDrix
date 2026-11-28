@@ -1,0 +1,17 @@
+meta {
+  name: 06 - List Teams Without Token Is Rejected (Negative)
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/teams
+  body: none
+  auth: none
+}
+
+tests {
+  test("Request without Authorization header returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

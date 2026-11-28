@@ -15,9 +15,6 @@ func TestRepositoryConstructors(t *testing.T) {
 	wsRepo := repositories.NewWorkspaceRepository(nil)
 	assert.NotNil(t, wsRepo)
 
-	orgRepo := repositories.NewOrganizationRepository(nil)
-	assert.NotNil(t, orgRepo)
-
 	userRepo := repositories.NewUserRepository(nil)
 	assert.NotNil(t, userRepo)
 

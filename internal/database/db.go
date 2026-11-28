@@ -19,6 +19,7 @@ import (
 // Client wraps a thread-safe PostgreSQL connection pool with tenant RLS isolation support.
 type Client struct {
 	Pool *pgxpool.Pool
+	opts PoolOptions
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -50,7 +51,7 @@ func DefaultPoolOptions() PoolOptions {
 		}
 	}
 
-	acquireTimeout := 20 * time.Second
+	acquireTimeout := 3 * time.Second
 	if val := os.Getenv("DATABASE_ACQUIRE_TIMEOUT"); val != "" {
 		if parsed, err := time.ParseDuration(val); err == nil && parsed > 0 {
 			acquireTimeout = parsed
@@ -61,7 +62,7 @@ func DefaultPoolOptions() PoolOptions {
 		MaxConns:          maxConns,
 		MinConns:          minConns,
 		MaxConnLifetime:   1 * time.Hour,
-		MaxConnIdleTime:   15 * time.Minute,
+		MaxConnIdleTime:   2 * time.Minute,
 		HealthCheckPeriod: 1 * time.Minute,
 		AcquireTimeout:    acquireTimeout,
 	}
@@ -79,9 +80,13 @@ func NewClientWithOptions(ctx context.Context, databaseURL string, opts PoolOpti
 		return nil, fmt.Errorf("failed to parse database configuration: %w", err)
 	}
 
-	// Disable client-side prepared statement caching when connecting through PgBouncer / Supabase pooler
-	// to prevent SQLSTATE 26000 (prepared statement does not exist).
-	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	// CRITICAL for Supabase Supavisor Transaction Mode (Port 6543) / PgBouncer:
+	// Use QueryExecModeExec on port 6543 to eliminate prepared statement collisions (SQLSTATE 26000).
+	if config.ConnConfig.Port == 6543 {
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	} else {
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	}
 
 	if opts.MaxConns > 0 {
 		config.MaxConns = opts.MaxConns
@@ -126,7 +131,7 @@ func NewClientWithOptions(ctx context.Context, databaseURL string, opts PoolOpti
 		return nil, fmt.Errorf("database unreachable: %w", err)
 	}
 
-	return &Client{Pool: pool}, nil
+	return &Client{Pool: pool, opts: opts}, nil
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -158,14 +163,26 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
 	}
-	tx, err := c.Pool.Begin(ctx)
+	acquireTimeout := c.opts.AcquireTimeout
+	if acquireTimeout <= 0 {
+		acquireTimeout = 3 * time.Second
+	}
+	acquireCtx, cancelAcquire := context.WithTimeout(ctx, acquireTimeout)
+	tx, err := c.Pool.Begin(acquireCtx)
+	cancelAcquire()
 	if err != nil {
 		return fmt.Errorf("failed to begin tenant transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelRollback()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 
-	// Set session tenant ID for RLS policies (Master Rule 4.4)
-	setTenantSQL := `SELECT set_config('app.current_tenant_id', $1, true), set_config('app.current_workspace_id', $1, true)`
+	// Set session tenant ID for RLS policies (Master Rule 4.4) and relaxed iterative HNSW scan for pgvector
+	setTenantSQL := `SELECT set_config('app.current_tenant_id', $1, true), 
+	                        set_config('app.current_workspace_id', $1, true),
+	                        set_config('hnsw.iterative_scan', 'relaxed_order', true)`
 	if _, err := tx.Exec(ctx, setTenantSQL, tenantID.String()); err != nil {
 		return fmt.Errorf("failed to set tenant RLS context: %w", err)
 	}
@@ -183,11 +200,21 @@ func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) err
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
 	}
-	tx, err := c.Pool.Begin(ctx)
+	acquireTimeout := c.opts.AcquireTimeout
+	if acquireTimeout <= 0 {
+		acquireTimeout = 3 * time.Second
+	}
+	acquireCtx, cancelAcquire := context.WithTimeout(ctx, acquireTimeout)
+	tx, err := c.Pool.Begin(acquireCtx)
+	cancelAcquire()
 	if err != nil {
 		return fmt.Errorf("failed to begin system transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelRollback()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 
 	setSystemSQL := `SELECT set_config('app.is_system_worker', 'true', true)`
 	if _, err := tx.Exec(ctx, setSystemSQL); err != nil {

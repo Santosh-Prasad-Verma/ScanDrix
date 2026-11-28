@@ -75,6 +75,10 @@ func (m *mockBillingRepo) ListPlanConfigurations(ctx context.Context) ([]models.
 	return m.plans, nil
 }
 
+func (m *mockBillingRepo) RecordWebhookEvent(ctx context.Context, eventID, paymentID, eventType string) (bool, error) {
+	return true, nil
+}
+
 func TestBillingController_TenantIsolation_UnauthorizedWithoutContext(t *testing.T) {
 	repo := newMockBillingRepo()
 	ctrl := controllers.NewBillingController(nil, repo, nil, "test-secret")

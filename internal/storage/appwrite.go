@@ -11,6 +11,9 @@ import (
 )
 
 // ArtifactClient interacts with Appwrite Storage buckets to archive review diffs and reports.
+//
+// Deprecated: Appwrite has been superseded by S3StorageDriver (AWS S3 / Cloudflare R2
+// with zstandard compression) as the primary storage engine. Use S3StorageDriver instead.
 type ArtifactClient struct {
 	endpoint   string
 	projectID  string

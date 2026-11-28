@@ -69,16 +69,22 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 
 			orgID, _ := claims["organizationId"].(string)
 			if orgID == "" {
-				// Fallback to "org_id" or "orgId"
-				if alt, ok := claims["org_id"].(string); ok {
+				// Fallback to "org_id", "orgId", "workspace_id", "workspaceId", or standard "ws"
+				if alt, ok := claims["org_id"].(string); ok && alt != "" {
 					orgID = alt
-				} else if alt, ok := claims["orgId"].(string); ok {
+				} else if alt, ok := claims["orgId"].(string); ok && alt != "" {
+					orgID = alt
+				} else if alt, ok := claims["ws"].(string); ok && alt != "" {
+					orgID = alt
+				} else if alt, ok := claims["workspace_id"].(string); ok && alt != "" {
+					orgID = alt
+				} else if alt, ok := claims["workspaceId"].(string); ok && alt != "" {
 					orgID = alt
 				}
 			}
 
 			if orgID == "" {
-				writeError(w, http.StatusForbidden, "Token missing organizationId claim")
+				writeError(w, http.StatusForbidden, "Token missing organizationId/workspaceId claim")
 				return
 			}
 

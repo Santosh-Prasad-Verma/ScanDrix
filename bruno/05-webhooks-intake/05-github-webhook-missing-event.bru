@@ -1,0 +1,27 @@
+meta {
+  name: 05 - GitHub Webhook Without Event Header Is Rejected (Negative)
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{webhooksBaseUrl}}/webhooks/github
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "action": "opened"
+  }
+}
+
+tests {
+  test("Missing X-GitHub-Event returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+}

@@ -91,6 +91,7 @@ type DrixyRule struct {
 	Status          DrixyRuleStatus       `json:"status"`
 	Origin          DrixyRuleOrigin       `json:"origin"`
 	Inheritable     bool                  `json:"inheritable"`
+	IsLocked        bool                  `json:"is_locked,omitempty"`
 	ExcludedRepos   []string              `json:"excluded_repos,omitempty"`
 	IncludedRepos   []string              `json:"included_repos,omitempty"`
 	RemediationHint string                `json:"remediation_hint,omitempty"`

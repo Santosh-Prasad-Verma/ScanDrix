@@ -279,6 +279,17 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 			return fmt.Errorf("failed upserting organization_billing_seats: %w", err)
 		}
 
+		if paymentID != "" {
+			queryLedger := `
+				INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason)
+				VALUES ($1, $2, $3, 1000, 'RAZORPAY_CAPTURE')
+				ON CONFLICT (payment_id) DO NOTHING;
+			`
+			if _, err := pgTx.Exec(ctx, queryLedger, wsID, orderID, paymentID); err != nil {
+				return fmt.Errorf("failed recording credit ledger entry: %w", err)
+			}
+		}
+
 		return nil
 	})
 }
@@ -446,7 +457,7 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 	orgName := "Community Workspace"
 	totalSeats := 5
 	allocatedSeats := 1
-	expiresAt := time.Now().AddDate(10, 0, 0)
+	var expiresAt time.Time
 	features := []string{"automated_reviews", "custom_rules"}
 	subscriptionStatus := "ACTIVE"
 	isExpired := false
@@ -611,6 +622,31 @@ func (r *Repository) LookupBillingTransactionByOrderID(ctx context.Context, orde
 	return &tx, nil
 }
 
+// LookupBillingTransactionByPaymentID retrieves a billing transaction by payment ID across all tenants (system background lookup).
+func (r *Repository) LookupBillingTransactionByPaymentID(ctx context.Context, paymentID string) (*models.BillingTransaction, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, nil
+	}
+	query := `
+		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''), created_at, updated_at
+		FROM billing_transactions
+		WHERE payment_id = $1
+		LIMIT 1;
+	`
+	var tx models.BillingTransaction
+	err := r.client.ExecAsSystem(ctx, func(pgTx pgx.Tx) error {
+		return pgTx.QueryRow(ctx, query, paymentID).Scan(
+			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &tx, nil
+}
+
 // ClaimBillingUpgrade atomically claims an order for upgrade processing, preventing duplicate webhook/checkout races.
 func (r *Repository) ClaimBillingUpgrade(ctx context.Context, wsID uuid.UUID, orderID string) (bool, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
@@ -699,8 +735,40 @@ func (r *Repository) ReconcileTransactionLedger(ctx context.Context, wsID uuid.U
 		if _, err := tx.Exec(ctx, query, reconciledStatus, paymentID, wsID, orderID); err != nil {
 			return err
 		}
+		if reconciledStatus == "captured" {
+			var planTier string
+			_ = tx.QueryRow(ctx, `SELECT plan_tier FROM billing_transactions WHERE workspace_id = $1 AND order_id = $2`, wsID, orderID).Scan(&planTier)
+			if planTier == "" {
+				planTier = "TEAM"
+			}
+			licenseKey := fmt.Sprintf("SUB-%s-%s", strings.ToUpper(planTier), wsID.String())
+			expiresAt := time.Now().UTC().AddDate(0, 1, 0)
+			featuresJSON, _ := json.Marshal([]string{"saml_sso", "scim_provisioning", "custom_rules", "priority_ai_router", "audit_log_cef", "dora_metrics"})
+			queryLicense := `
+				INSERT INTO organization_licenses (
+					id, workspace_id, license_key, organization_name, plan_tier,
+					total_seats, allocated_seats, expires_at, is_air_gapped, features_enabled,
+					activated_at, updated_at
+				) VALUES ($1, $2, $3, $4, $5, 5, 1, $6, false, $7, now(), now())
+				ON CONFLICT (license_key) DO UPDATE SET
+					plan_tier = EXCLUDED.plan_tier,
+					total_seats = EXCLUDED.total_seats,
+					expires_at = EXCLUDED.expires_at,
+					updated_at = now();
+			`
+			_, _ = tx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, expiresAt, string(featuresJSON))
+			_ = upsertBillingSeats(ctx, tx, wsID, planTier, 5, expiresAt)
+			if paymentID != "" {
+				queryLedger := `
+					INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason)
+					VALUES ($1, $2, $3, 1000, 'RAZORPAY_RECONCILIATION_CAPTURE')
+					ON CONFLICT (payment_id) DO NOTHING;
+				`
+				_, _ = tx.Exec(ctx, queryLedger, wsID, orderID, paymentID)
+			}
+		}
 		payload := fmt.Sprintf(`{"actor_name":"Ledger Reconciliation Engine","order_id":"%s","status":"%s","notes":"%s"}`, orderID, reconciledStatus, notes)
-		_, err := tx.Exec(ctx, auditQuery, uuid.New(), wsID, orderID, []byte(payload))
+		_, err := tx.Exec(ctx, auditQuery, uuid.New(), wsID, orderID, payload)
 		return err
 	})
 }
@@ -913,3 +981,166 @@ func (r *Repository) GetWorkspaceDailyUsageHistory(ctx context.Context, wsID uui
 	})
 	return summaries, err
 }
+
+// CreditLedgerEntry represents an entry in the double-entry credit ledger.
+type CreditLedgerEntry struct {
+	ID           uuid.UUID `json:"id"`
+	WorkspaceID  uuid.UUID `json:"workspace_id"`
+	OrderID      string    `json:"order_id"`
+	PaymentID    string    `json:"payment_id"`
+	DeltaCredits int       `json:"delta_credits"`
+	Reason       string    `json:"reason"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// RecordCreditLedgerEntry inserts a record into org_credit_ledger idempotently based on payment_id.
+func (r *Repository) RecordCreditLedgerEntry(ctx context.Context, wsID uuid.UUID, orderID, paymentID, reason string, deltaCredits int) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return true, nil
+	}
+	query := `
+		INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason, created_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (payment_id) DO NOTHING;
+	`
+	var inserted bool
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		tag, err := pgTx.Exec(ctx, query, wsID, orderID, paymentID, deltaCredits, reason)
+		if err == nil && tag.RowsAffected() > 0 {
+			inserted = true
+		}
+		return err
+	})
+	return inserted, err
+}
+
+// GetCreditLedgerEntries retrieves all ledger entries for a workspace.
+func (r *Repository) GetCreditLedgerEntries(ctx context.Context, wsID uuid.UUID) ([]CreditLedgerEntry, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, nil
+	}
+	query := `
+		SELECT id, workspace_id, order_id, COALESCE(payment_id, ''), delta_credits, reason, created_at
+		FROM org_credit_ledger
+		WHERE workspace_id = $1
+		ORDER BY created_at ASC;
+	`
+	var entries []CreditLedgerEntry
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		rows, err := pgTx.Query(ctx, query, wsID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var e CreditLedgerEntry
+			if err := rows.Scan(&e.ID, &e.WorkspaceID, &e.OrderID, &e.PaymentID, &e.DeltaCredits, &e.Reason, &e.CreatedAt); err != nil {
+				return err
+			}
+			entries = append(entries, e)
+		}
+		return rows.Err()
+	})
+	return entries, err
+}
+
+// RecordWebhookEvent records an incoming webhook event by event_id for idempotency.
+func (r *Repository) RecordWebhookEvent(ctx context.Context, eventID, paymentID, eventType string) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return true, nil
+	}
+	if eventID == "" {
+		return true, nil
+	}
+	query := `
+		INSERT INTO razorpay_webhook_events (event_id, payment_id, event_type, received_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (event_id) DO NOTHING;
+	`
+	var inserted bool
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, query, eventID, paymentID, eventType)
+		if err == nil && tag.RowsAffected() > 0 {
+			inserted = true
+		}
+		return err
+	})
+	return inserted, err
+}
+
+// RevokePaymentCredits records a clawback in the double-entry ledger and halts or downgrades the tenant.
+func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, orderID, paymentID, reason string, deltaCredits int) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil
+	}
+	queryLedger := `
+		INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason, created_at)
+		VALUES ($1, $2, $3, $4, $5, NOW());
+	`
+	queryTx := `
+		UPDATE billing_transactions
+		SET status = CASE WHEN $4 LIKE '%dispute%' THEN 'disputed' ELSE 'refunded' END,
+		    updated_at = NOW()
+		WHERE workspace_id = $1 AND (payment_id = $2 OR order_id = $3);
+	`
+	queryLicense := `
+		UPDATE organization_licenses
+		SET plan_tier = 'FREE',
+		    total_seats = 1,
+		    updated_at = NOW()
+		WHERE workspace_id = $1;
+	`
+	querySeats := `
+		UPDATE organization_billing_seats
+		SET tier = 'FREE',
+		    max_seats = 1,
+		    updated_at = NOW()
+		WHERE workspace_id = $1;
+	`
+	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		refundPaymentID := fmt.Sprintf("%s_%s_%d", paymentID, reason, time.Now().UnixNano())
+		if _, err := pgTx.Exec(ctx, queryLedger, wsID, orderID, refundPaymentID, -deltaCredits, reason); err != nil {
+			return err
+		}
+		if _, err := pgTx.Exec(ctx, queryTx, wsID, paymentID, orderID, reason); err != nil {
+			return err
+		}
+		if reason == "FULL_REFUND" || strings.Contains(strings.ToLower(reason), "dispute") {
+			_, _ = pgTx.Exec(ctx, queryLicense, wsID)
+			_, _ = pgTx.Exec(ctx, querySeats, wsID)
+		}
+		return nil
+	})
+}
+
+// UpdateSeatCapacity updates the seat limit for a workspace while enforcing that the seat cap cannot be downgraded below the active committer count.
+func (r *Repository) UpdateSeatCapacity(ctx context.Context, wsID uuid.UUID, newSeats int) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var allocated int
+		err := pgTx.QueryRow(ctx, `SELECT allocated_seats FROM organization_billing_seats WHERE workspace_id = $1`, wsID).Scan(&allocated)
+		if err != nil {
+			allocated = 1
+		}
+		if newSeats < allocated {
+			return fmt.Errorf("cannot downgrade seat capacity to %d: %d active committers are currently allocated", newSeats, allocated)
+		}
+		_, err = pgTx.Exec(ctx, `
+			UPDATE organization_billing_seats
+			SET max_seats = $2, updated_at = NOW()
+			WHERE workspace_id = $1;
+		`, wsID, newSeats)
+		if err != nil {
+			return err
+		}
+		_, err = pgTx.Exec(ctx, `
+			UPDATE organization_licenses
+			SET total_seats = $2, updated_at = NOW()
+			WHERE workspace_id = $1;
+		`, wsID, newSeats)
+		return err
+	})
+}
+

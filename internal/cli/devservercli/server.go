@@ -38,14 +38,19 @@ func StartDevServer(port int) error {
 	evaluator, _ := rules.NewEvaluator(rules.DefaultCatalog())
 	inMemStore := cliauth.NewInMemorySessionStore()
 	deviceFlow := cliauth.NewDeviceFlowManager(inMemStore, fmt.Sprintf("http://127.0.0.1:%d", port))
-	artifactClient := storage.NewArtifactClient("", "", "")
+	artifactClient := storage.NewDualRailStorage(nil, nil)
 	aiGateway := llm.NewGateway("", "", "", "")
 	orchestrator := review.NewOrchestrator(nil, aiGateway, artifactClient, evaluator)
 
 	oauthService := oauth.NewOAuthService(
 		oauth.ProviderConfig{ClientID: os.Getenv("GITHUB_OAUTH_CLIENT_ID"), ClientSecret: os.Getenv("GITHUB_OAUTH_CLIENT_SECRET")},
 		oauth.ProviderConfig{ClientID: os.Getenv("GITLAB_OAUTH_CLIENT_ID"), ClientSecret: os.Getenv("GITLAB_OAUTH_CLIENT_SECRET")},
-	)
+		oauth.ProviderConfig{},
+	).WithGoogle(oauth.ProviderConfig{
+		ClientID:     os.Getenv("API_GOOGLE_CLIENT_ID"),
+		ClientSecret: os.Getenv("API_GOOGLE_CLIENT_SECRET"),
+		RedirectURI:  os.Getenv("GOOGLE_OAUTH_REDIRECT_URI"),
+	})
 	mockMailer := mailer.NewNoopSender()
 
 	router := api.BuildRouter(api.RouterConfig{

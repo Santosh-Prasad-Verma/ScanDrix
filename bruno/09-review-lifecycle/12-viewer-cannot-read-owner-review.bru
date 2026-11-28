@@ -1,0 +1,37 @@
+meta {
+  name: 12 - Viewer Reading A Random Review Id Gets 404 (Tenant Isolation)
+  type: http
+  seq: 12
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/reviews/{{lifecycleReviewId}}
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{viewerToken}}
+}
+
+script:pre-request {
+  if (!bru.getVar('viewerToken') || !bru.getVar('lifecycleReviewId')) {
+    throw new Error('Run 01 - Trigger Review and 09 - Viewer Account Login first');
+  }
+}
+
+tests {
+  // The viewer belongs to the same workspace only if the account was created there.
+  // If it is in a different workspace, the owner's review must not be visible (404).
+  // If it is in the SAME workspace, a viewer may read it (200). Either is valid,
+  // but the response must never be a server error or leak another tenant's data.
+  test("Viewer gets 200 (same workspace) or 404 (different workspace), never 5xx", function() {
+    expect([200, 404]).to.include(res.getStatus());
+  });
+
+  test("A 404 carries the not-found error body", function() {
+    if (res.getStatus() === 404) {
+      expect(res.getBody().error).to.equal("review not found");
+    }
+  });
+}

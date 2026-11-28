@@ -7,6 +7,7 @@ package teamusecases
 
 import (
 	"context"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/organization/domain/team"
@@ -31,8 +32,9 @@ func (uc *ListTeamsUseCase) ExecuteWithRole(ctx context.Context, wsID uuid.UUID,
 		return []*teamdomain.TeamEntity{}, nil
 	}
 
+	upperRole := strings.ToUpper(strings.TrimSpace(role))
 	// Owners, Admins, or unspecified callers view all teams
-	if userID == nil || *userID == uuid.Nil || role == "OWNER" || role == "ADMIN" || role == "" {
+	if userID == nil || *userID == uuid.Nil || upperRole == "OWNER" || upperRole == "ADMIN" || upperRole == "" {
 		return uc.teamRepo.Find(ctx, teamdomain.TeamFilter{
 			WorkspaceID: &wsID,
 		})

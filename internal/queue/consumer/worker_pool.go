@@ -88,24 +88,35 @@ func (p *WorkerPool) worker(ctx context.Context) {
 	defer p.wg.Done()
 
 	for job := range p.jobChan {
-		res := p.consumer.ProcessTask(ctx, job.Task)
-		if job.OnComplete != nil {
-			job.OnComplete(res)
-		} else if p.hasResultsReader.Load() {
-			// A reader is registered: block until the result is delivered (or the
-			// pool's context is cancelled) so delivery is never lossy.
-			select {
-			case p.results <- res:
-			case <-ctx.Done():
-				return
-			}
-		} else {
-			// No reader: deliver if there is room, otherwise discard. Blocking here
-			// would deadlock the workers once the buffer fills and nothing drains it.
-			select {
-			case p.results <- res:
-			default:
-			}
+		if ctx.Err() != nil {
+			return
+		}
+		p.processJobSafely(ctx, job)
+	}
+}
+
+func (p *WorkerPool) processJobSafely(ctx context.Context, job WorkerJob) {
+	defer func() {
+		_ = recover()
+	}()
+
+	res := p.consumer.ProcessTask(ctx, job.Task)
+	if job.OnComplete != nil {
+		job.OnComplete(res)
+	} else if p.hasResultsReader.Load() {
+		// A reader is registered: block until the result is delivered (or the
+		// pool's context is cancelled) so delivery is never lossy.
+		select {
+		case p.results <- res:
+		case <-ctx.Done():
+			return
+		}
+	} else {
+		// No reader: deliver if there is room, otherwise discard. Blocking here
+		// would deadlock the workers once the buffer fills and nothing drains it.
+		select {
+		case p.results <- res:
+		default:
 		}
 	}
 }

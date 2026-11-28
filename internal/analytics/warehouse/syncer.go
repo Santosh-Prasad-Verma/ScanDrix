@@ -192,7 +192,6 @@ func (s *WarehouseSyncer) ExtractBatch(ctx context.Context, wsID uuid.UUID) (*Wa
 				LIMIT 100
 			`, wsID)
 			if err == nil {
-				defer rows.Close()
 				for rows.Next() {
 					var id, repoID, state string
 					var prNum int
@@ -222,6 +221,7 @@ func (s *WarehouseSyncer) ExtractBatch(ctx context.Context, wsID uuid.UUID) (*Wa
 						})
 					}
 				}
+				rows.Close()
 			}
 
 			// Query findings
@@ -233,7 +233,6 @@ func (s *WarehouseSyncer) ExtractBatch(ctx context.Context, wsID uuid.UUID) (*Wa
 				LIMIT 250
 			`, wsID)
 			if err == nil {
-				defer fRows.Close()
 				for fRows.Next() {
 					var id, reviewID, ruleID, category, severity, filePath, status string
 					var lineNum int
@@ -255,6 +254,7 @@ func (s *WarehouseSyncer) ExtractBatch(ctx context.Context, wsID uuid.UUID) (*Wa
 						})
 					}
 				}
+				fRows.Close()
 			}
 		}
 	}

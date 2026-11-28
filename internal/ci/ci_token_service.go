@@ -49,14 +49,17 @@ type CITokenService struct {
 }
 
 // NewCITokenService constructs a token validation service.
-func NewCITokenService(secretKey string) *CITokenService {
-	if secretKey == "" {
-		secretKey = "scandrix_ci_default_signing_key_secret_2026"
+func NewCITokenService(secretKey string) (*CITokenService, error) {
+	if strings.TrimSpace(secretKey) == "" {
+		return nil, errors.New("SCANDRIX_CI_SIGNING_KEY is required and cannot be empty (Master Rule 1.6)")
+	}
+	if len(secretKey) < 32 {
+		return nil, errors.New("SCANDRIX_CI_SIGNING_KEY must be at least 32 characters for HMAC-SHA256 security")
 	}
 	return &CITokenService{
 		secretKey:    []byte(secretKey),
 		revokedToken: make(map[uuid.UUID]bool),
-	}
+	}, nil
 }
 
 // IssueToken mints a new scoped CI token.

@@ -86,10 +86,20 @@ func (b *MessageBrokerService) Publish(ctx context.Context, exchange, routingKey
 	})
 
 	// Dispatch to in-process subscribers if matching
-	if handlers, ok := b.subscribers[routingKey]; ok {
-		for _, h := range handlers {
+	if handlers, ok := b.subscribers[routingKey]; ok && len(handlers) > 0 {
+		handlersCopy := make([]MessageHandler, len(handlers))
+		copy(handlersCopy, handlers)
+		for _, h := range handlersCopy {
 			go func(handler MessageHandler, msg MessagePayload) {
-				_ = handler(ctx, msg)
+				defer func() {
+					if r := recover(); r != nil {
+						b.logger.Error(log.LogArguments{
+							Message: fmt.Sprintf("panic in in-process subscriber handler: %v", r),
+							Context: "MessageBroker",
+						})
+					}
+				}()
+				_ = handler(context.WithoutCancel(ctx), msg)
 			}(h, env)
 		}
 	}

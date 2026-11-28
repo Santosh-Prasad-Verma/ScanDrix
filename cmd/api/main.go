@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/enterprise/scim"
 	"github.com/scandrix/backend/internal/llm"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/internal/storage"
@@ -94,7 +96,21 @@ func main() {
 		streamHub.SetRedisClient(cacheClient)
 	}
 	var primaryStorage storage.Driver
-	if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
+	if cfg.S3Bucket != "" {
+		s3Driver, err := storage.NewS3StorageDriver(storage.S3Config{
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
+			Bucket:          cfg.S3Bucket,
+			AccessKeyID:     cfg.S3AccessKeyID,
+			SecretAccessKey: cfg.S3SecretAccessKey,
+			ForcePathStyle:  cfg.S3ForcePathStyle,
+		})
+		if err != nil {
+			slog.Error("Failed to initialize primary S3 storage driver", "error", err)
+		} else {
+			primaryStorage = s3Driver
+		}
+	} else if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
 		primaryStorage = storage.NewArtifactClient(cfg.AppwriteEndpoint, cfg.AppwriteProjectID, cfg.AppwriteAPIKey)
 	}
 	var fallbackStorage storage.Driver
@@ -209,6 +225,11 @@ func main() {
 	gitlabRedirect := cfg.GitLabOAuthRedirectURI
 	bitbucketRedirect := cfg.BitbucketOAuthRedirectURI
 
+	googleRedirect := cfg.GoogleOAuthRedirectURI
+	if googleRedirect == "" && cfg.APIPublicURL != "" {
+		googleRedirect = strings.TrimRight(cfg.APIPublicURL, "/") + "/api/v1/auth/oauth/google/callback"
+	}
+
 	oauthService := oauth.NewOAuthService(
 		oauth.ProviderConfig{
 			ClientID:     cfg.GitHubOAuthClientID,
@@ -225,7 +246,11 @@ func main() {
 			ClientSecret: cfg.BitbucketOAuthClientSecret,
 			RedirectURI:  bitbucketRedirect,
 		},
-	)
+	).WithGoogle(oauth.ProviderConfig{
+		ClientID:     cfg.GoogleOAuthClientID,
+		ClientSecret: cfg.GoogleOAuthClientSecret,
+		RedirectURI:  googleRedirect,
+	})
 	emailSender := mailer.NewSender(mailer.SMTPConfig{
 		Host:     cfg.SMTPHost,
 		Port:     cfg.SMTPPort,
@@ -281,6 +306,13 @@ func main() {
 		slog.Info("SCIM provisioning bound to workspace", "workspace_id", scimWS.String())
 	}
 
+	ghTokenRotator, err := platformgithub.InitAppTokenRotator(cfg.GitHubAppID, cfg.GitHubAppPrivateKey)
+	if err != nil {
+		slog.Warn("Failed initializing GitHub App token rotator", "error", err)
+	} else if ghTokenRotator != nil {
+		slog.Info("GitHub App token rotator initialized", "app_id", cfg.GitHubAppID)
+	}
+
 	r := api.BuildRouter(api.RouterConfig{
 		Repo:                     repo,
 		AuthService:              authenticator,
@@ -301,6 +333,10 @@ func main() {
 		LoopbackManager:          loopbackManager,
 		HelpdeskService:          helpdeskService,
 		DeviceQuotaManager:       deviceQuotaManager,
+		GitHubTokenRotator:       ghTokenRotator,
+		GitHubAppClientID:        cfg.GitHubAppClientID,
+		GitHubAppClientSecret:    cfg.GitHubAppClientSecret,
+		WebhookPublicURL:         cfg.WebhookPublicURL,
 		RequireEmailVerification: cfg.RequireEmailVerification,
 		BlockedEmailDomains:      cfg.BlockedEmailDomains,
 		TurnstileSecretKey:       cfg.TurnstileSecretKey,

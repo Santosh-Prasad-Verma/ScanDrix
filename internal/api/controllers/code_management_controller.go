@@ -2,12 +2,15 @@ package controllers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
-	"os"
+	"net/url"
 	"strings"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/oauth"
 	"github.com/scandrix/backend/internal/codeanalysis/graph"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -31,15 +35,19 @@ type CodeManagementRepository interface {
 	UpsertIntegrationConnection(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, accountName, tokenPlain string, isConnected bool, repoCount int) error
 	DeleteIntegrationConnection(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) error
 	UntrackAllRepositories(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) error
+	SetWebhookSecretForRepo(ctx context.Context, wsID uuid.UUID, provider, namespacePath, secretPlain string) error
 	InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
 	GetASTNodesByRepository(ctx context.Context, wsID, repoID uuid.UUID) ([]graph.ASTNode, error)
 }
 
 // CodeManagementController manages tracked repositories, branches, and code structures.
 type CodeManagementController struct {
-	repo         CodeManagementRepository
-	oauthService *oauth.OAuthService
-	httpClient   *http.Client
+	repo           CodeManagementRepository
+	oauthService   *oauth.OAuthService
+	tokenRotator   *platformgithub.AppTokenRotator
+	webhookBaseURL string
+	githubAPIBase  string
+	httpClient     *http.Client
 }
 
 // NewCodeManagementController initializes the repository management controller with repository persistence.
@@ -48,7 +56,8 @@ func NewCodeManagementController(repo CodeManagementRepository) *CodeManagementC
 		repo = nil
 	}
 	return &CodeManagementController{
-		repo: repo,
+		repo:          repo,
+		githubAPIBase: "https://api.github.com",
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -58,6 +67,24 @@ func NewCodeManagementController(repo CodeManagementRepository) *CodeManagementC
 // SetOAuthService sets the OAuth service for authorization code exchange.
 func (c *CodeManagementController) SetOAuthService(svc *oauth.OAuthService) {
 	c.oauthService = svc
+}
+
+// SetTokenRotator configures the GitHub App token rotator for installation-scoped API calls.
+func (c *CodeManagementController) SetTokenRotator(rotator *platformgithub.AppTokenRotator) {
+	c.tokenRotator = rotator
+}
+
+// SetWebhookBaseURL sets the public HTTPS base or GitHub webhook endpoint used for PAT repo webhook creation.
+func (c *CodeManagementController) SetWebhookBaseURL(webhookURL string) {
+	c.webhookBaseURL = strings.TrimSpace(webhookURL)
+}
+
+// SetGitHubAPIBase overrides the GitHub REST API base URL (used in tests).
+func (c *CodeManagementController) SetGitHubAPIBase(apiBase string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if trimmed != "" {
+		c.githubAPIBase = trimmed
+	}
 }
 
 // WebRepositoryItem represents a repository summary for the frontend dashboard.
@@ -101,7 +128,6 @@ func (c *CodeManagementController) Routes() chi.Router {
 	r.Get("/repositories/selected", c.handleListSelectedRepositories)
 	r.Post("/repositories", c.handleSaveRepositories)
 	r.Post("/auth-integration", c.handleAuthIntegration)
-	r.Post("/finish-onboarding", c.handleFinishOnboarding)
 	r.Delete("/delete-integration", c.handleDeleteIntegration)
 	r.Delete("/delete-integration-and-repositories", c.handleDeleteIntegration)
 	r.Get("/get-prs", c.handleGetPullRequests)
@@ -139,6 +165,9 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 	}
 
 	platform := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform")))
+	if platform == "" {
+		platform = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
+	}
 
 	// 2. Fetch tracked repositories to mark which ones are currently selected
 	trackedMap := make(map[string]bool)
@@ -151,53 +180,60 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 		}
 	}
 
-	var repos []WebRepositoryItem
-
-	if platform == "github" {
-		token := os.Getenv("GITHUB_TOKEN")
-		if c.repo != nil && wsID != uuid.Nil {
-			if ghConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitHub); err == nil && ghConn.IsConnected && ghConn.AccessTokenEnc != "" {
-				token = ghConn.AccessTokenEnc
-			}
-		}
-		repos = c.fetchGitHubRepositories(r.Context(), token, wsID, trackedMap)
-	} else if platform == "gitlab" {
-		token := os.Getenv("GITLAB_TOKEN")
-		if c.repo != nil && wsID != uuid.Nil {
-			if glConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitLab); err == nil && glConn.IsConnected && glConn.AccessTokenEnc != "" {
-				token = glConn.AccessTokenEnc
-			}
-		}
-		repos = c.fetchGitLabRepositories(r.Context(), token, wsID, trackedMap)
-	} else {
-		// No specific platform query (standard web dashboard call) -> aggregate from all connected providers
-		ghToken := os.Getenv("GITHUB_TOKEN")
-		if c.repo != nil && wsID != uuid.Nil {
-			if ghConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitHub); err == nil && ghConn.IsConnected && ghConn.AccessTokenEnc != "" {
-				ghToken = ghConn.AccessTokenEnc
-			}
-		}
-		if ghToken != "" {
-			ghRepos := c.fetchGitHubRepositories(r.Context(), ghToken, wsID, trackedMap)
-			repos = append(repos, ghRepos...)
-		}
-
-		glToken := os.Getenv("GITLAB_TOKEN")
-		if c.repo != nil && wsID != uuid.Nil {
-			if glConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitLab); err == nil && glConn.IsConnected && glConn.AccessTokenEnc != "" {
-				glToken = glConn.AccessTokenEnc
-			}
-		}
-		if glToken != "" {
-			glRepos := c.fetchGitLabRepositories(r.Context(), glToken, wsID, trackedMap)
-			repos = append(repos, glRepos...)
-		}
+	repos := make([]WebRepositoryItem, 0)
+	if platform == "github" || platform == "" {
+		repos = append(repos, c.listWorkspaceGitHubRepositories(r.Context(), wsID, trackedMap)...)
+	}
+	if platform == "gitlab" || platform == "" {
+		repos = append(repos, c.listWorkspaceGitLabRepositories(r.Context(), wsID, trackedMap)...)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": repos,
 	})
+}
+
+func (c *CodeManagementController) resolveGitHubToken(ctx context.Context, wsID uuid.UUID) (string, bool) {
+	if c.repo == nil || wsID == uuid.Nil {
+		return "", false
+	}
+	ghConn, err := c.repo.GetIntegrationConnection(ctx, wsID, models.ProviderGitHub)
+	if err != nil || ghConn == nil || !ghConn.IsConnected {
+		return "", false
+	}
+	if ghConn.AuthType == "app" && ghConn.InstallationID > 0 {
+		if c.tokenRotator == nil {
+			slog.Warn("GitHub App connection exists but AppTokenRotator is not configured", "workspace_id", wsID)
+			return "", true
+		}
+		tok, err := c.tokenRotator.GetInstallationToken(ctx, ghConn.InstallationID)
+		if err != nil {
+			slog.Error("Failed minting GitHub App installation token", "workspace_id", wsID, "installation_id", ghConn.InstallationID, "error", err)
+			return "", true
+		}
+		return tok, true
+	}
+	return ghConn.AccessTokenEnc, false
+}
+
+func (c *CodeManagementController) listWorkspaceGitHubRepositories(ctx context.Context, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {
+	token, isApp := c.resolveGitHubToken(ctx, wsID)
+	if token == "" {
+		return nil
+	}
+	return c.fetchGitHubRepositories(ctx, token, isApp, wsID, tracked)
+}
+
+func (c *CodeManagementController) listWorkspaceGitLabRepositories(ctx context.Context, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {
+	if c.repo == nil || wsID == uuid.Nil {
+		return nil
+	}
+	glConn, err := c.repo.GetIntegrationConnection(ctx, wsID, models.ProviderGitLab)
+	if err != nil || glConn == nil || !glConn.IsConnected || glConn.AccessTokenEnc == "" {
+		return nil
+	}
+	return c.fetchGitLabRepositories(ctx, glConn.AccessTokenEnc, wsID, tracked)
 }
 
 // handleListSelectedRepositories returns the repositories currently tracked in the database.
@@ -280,6 +316,7 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 	}
 
 	savedCount := 0
+	var savedGitHubRepos []string
 	for _, repo := range req.Repositories {
 		if repo.FullName == "" {
 			continue
@@ -299,20 +336,168 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 		_, err := c.repo.TrackRepository(r.Context(), wsID, provider, extID, repo.FullName, defBranch)
 		if err == nil {
 			savedCount++
+			if provider == models.ProviderGitHub {
+				savedGitHubRepos = append(savedGitHubRepos, repo.FullName)
+			}
 		}
 	}
 
 	// Update integration connection repository count
 	_ = c.repo.UpdateIntegrationRepoCount(r.Context(), wsID, savedCount)
 
+	webhooksSummary := c.ensureGitHubPATRepoWebhooks(r.Context(), wsID, savedGitHubRepos)
+
+	dataPayload := map[string]any{
+		"success": true,
+		"count":   savedCount,
+	}
+	if webhooksSummary != nil {
+		dataPayload["webhooks"] = webhooksSummary
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
-		"data": map[string]any{
-			"success": true,
-			"count":   savedCount,
-		},
+		"data":       dataPayload,
 	})
+}
+
+type webhookSyncSummary struct {
+	Status   string   `json:"status"`
+	Target   string   `json:"targetUrl,omitempty"`
+	Created  int      `json:"created"`
+	Existing int      `json:"existing"`
+	Skipped  int      `json:"skipped"`
+	Failed   int      `json:"failed"`
+	Errors   []string `json:"errors,omitempty"`
+}
+
+func resolveGitHubWebhookTarget(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".localhost") {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast()) {
+		return "", false
+	}
+	if parsed.Path == "" || parsed.Path == "/" {
+		parsed.Path = "/webhooks/github"
+	}
+	return parsed.String(), true
+}
+
+func generateWebhookSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// ensureGitHubPATRepoWebhooks registers idempotent GitHub repository webhooks for PAT/OAuth
+// connections (GitHub App installations already receive App-level webhooks).
+func (c *CodeManagementController) ensureGitHubPATRepoWebhooks(ctx context.Context, wsID uuid.UUID, repos []string) *webhookSyncSummary {
+	if c.repo == nil || len(repos) == 0 {
+		return nil
+	}
+	conn, err := c.repo.GetIntegrationConnection(ctx, wsID, models.ProviderGitHub)
+	if err != nil || conn == nil || !conn.IsConnected || conn.AuthType == "app" || strings.TrimSpace(conn.AccessTokenEnc) == "" {
+		return nil
+	}
+
+	targetURL, ok := resolveGitHubWebhookTarget(c.webhookBaseURL)
+	if !ok {
+		return &webhookSyncSummary{
+			Status:  "skipped_no_public_url",
+			Skipped: len(repos),
+		}
+	}
+
+	summary := &webhookSyncSummary{
+		Status: "synced",
+		Target: targetURL,
+	}
+	apiBase := strings.TrimRight(c.githubAPIBase, "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	svc := platformgithub.NewGitHubTreesAndHooksService(apiBase, conn.AccessTokenEnc, c.httpClient)
+
+	for _, fullName := range repos {
+		parts := strings.SplitN(fullName, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			summary.Skipped++
+			continue
+		}
+		owner, repoName := parts[0], parts[1]
+
+		hooks, listErr := svc.ListHooks(ctx, owner, repoName)
+		if listErr == nil {
+			alreadyPresent := false
+			for _, h := range hooks {
+				if h.Active && strings.TrimRight(h.Config.URL, "/") == strings.TrimRight(targetURL, "/") {
+					alreadyPresent = true
+					break
+				}
+			}
+			if alreadyPresent {
+				summary.Existing++
+				continue
+			}
+		}
+
+		secret, secErr := generateWebhookSecret()
+		if secErr != nil {
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: failed generating webhook secret", fullName))
+			continue
+		}
+		if saveErr := c.repo.SetWebhookSecretForRepo(ctx, wsID, string(models.ProviderGitHub), fullName, secret); saveErr != nil {
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: failed storing webhook secret", fullName))
+			continue
+		}
+
+		_, createErr := svc.CreateHook(ctx, owner, repoName, platformgithub.CreateGitHubHookRequest{
+			Name:   "web",
+			Active: true,
+			Events: []string{"pull_request", "issue_comment", "pull_request_review_comment", "push"},
+			Config: platformgithub.GitHubHookConfig{
+				URL:         targetURL,
+				ContentType: "json",
+				Secret:      secret,
+				InsecureSSL: "0",
+			},
+		})
+		if createErr != nil {
+			if strings.Contains(createErr.Error(), "Hook already exists") {
+				summary.Existing++
+				continue
+			}
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", fullName, createErr))
+			slog.Warn("Failed registering GitHub PAT webhook", "workspace_id", wsID, "repo", fullName, "error", createErr)
+			continue
+		}
+		summary.Created++
+	}
+
+	if summary.Failed > 0 {
+		if summary.Created == 0 && summary.Existing == 0 {
+			summary.Status = "failed"
+		} else {
+			summary.Status = "partial"
+		}
+	}
+	return summary
 }
 
 // handleAuthIntegration completes the OAuth handshake or App installation handshake.
@@ -364,11 +549,8 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 		}
 	}
 	if token == "" {
-		if provider == models.ProviderGitHub {
-			token = os.Getenv("GITHUB_TOKEN")
-		} else {
-			token = os.Getenv("GITLAB_TOKEN")
-		}
+		http.Error(w, `{"error":"authorization token or code is required"}`, http.StatusBadRequest)
+		return
 	}
 
 	// Query real user info from provider to avoid any hardcoded accounts
@@ -381,10 +563,11 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 	}
 
 	if accountName == "" {
-		accountName = req.OrgName
+		accountName = strings.TrimSpace(req.OrgName)
 	}
 	if accountName == "" {
-		accountName = "Connected Account"
+		http.Error(w, `{"error":"unable to verify provider account with supplied credentials"}`, http.StatusUnauthorized)
+		return
 	}
 
 	if c.repo != nil {
@@ -397,17 +580,6 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 		"data": map[string]any{
 			"success": true,
 			"status":  "SUCCESS",
-		},
-	})
-}
-
-// handleFinishOnboarding concludes the initial workspace setup.
-func (c *CodeManagementController) handleFinishOnboarding(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"statusCode": http.StatusOK,
-		"data": map[string]any{
-			"success": true,
 		},
 	})
 }
@@ -510,16 +682,11 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 		}
 	}
 
-	// Resolve GitHub token
-	ghToken := os.Getenv("GITHUB_TOKEN")
-	if c.repo != nil && wsID != uuid.Nil {
-		if ghConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitHub); err == nil && ghConn.IsConnected && ghConn.AccessTokenEnc != "" {
-			ghToken = ghConn.AccessTokenEnc
-		}
-	}
+	// Resolve GitHub token (GitHub App installation or stored OAuth/PAT)
+	ghToken, ghIsApp := c.resolveGitHubToken(r.Context(), wsID)
 
 	// Resolve GitLab token
-	glToken := os.Getenv("GITLAB_TOKEN")
+	glToken := ""
 	if c.repo != nil && wsID != uuid.Nil {
 		if glConn, err := c.repo.GetIntegrationConnection(r.Context(), wsID, models.ProviderGitLab); err == nil && glConn.IsConnected && glConn.AccessTokenEnc != "" {
 			glToken = glConn.AccessTokenEnc
@@ -545,9 +712,9 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 			}
 		}
 	} else {
-		// If no repos are tracked yet, fetch active PRs from connected user repositories
+		// If no repos are tracked yet, fetch active PRs from connected repositories
 		if ghToken != "" {
-			ghPrs := c.fetchGitHubUserPullRequests(r.Context(), ghToken)
+			ghPrs := c.fetchGitHubUserPullRequests(r.Context(), ghToken, ghIsApp)
 			prs = append(prs, ghPrs...)
 		}
 		if glToken != "" {
@@ -628,8 +795,12 @@ func (c *CodeManagementController) fetchGitHubPullRequestsForRepo(ctx context.Co
 	return items
 }
 
-func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Context, token string) []WebPullRequestItem {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/repos?per_page=5&sort=updated", nil)
+func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Context, token string, isApp bool) []WebPullRequestItem {
+	endpoint := "https://api.github.com/user/repos?per_page=5&sort=updated"
+	if isApp {
+		endpoint = "https://api.github.com/installation/repositories?per_page=5"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil
 	}
@@ -647,12 +818,23 @@ func (c *CodeManagementController) fetchGitHubUserPullRequests(ctx context.Conte
 		return nil
 	}
 
-	var rawRepos []struct {
+	type rawPRRepo struct {
 		ID       int64  `json:"id"`
 		FullName string `json:"full_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&rawRepos); err != nil {
-		return nil
+	var rawRepos []rawPRRepo
+	if isApp {
+		var envelope struct {
+			Repositories []rawPRRepo `json:"repositories"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+			return nil
+		}
+		rawRepos = envelope.Repositories
+	} else {
+		if err := json.NewDecoder(resp.Body).Decode(&rawRepos); err != nil {
+			return nil
+		}
 	}
 
 	var allPRs []WebPullRequestItem
@@ -774,109 +956,122 @@ func (c *CodeManagementController) fetchGitLabUserMergeRequests(ctx context.Cont
 // Real Provider Resolvers & Fetchers (GitHub & GitLab)
 // ============================================================================
 
-func (c *CodeManagementController) fetchGitHubRepositories(ctx context.Context, token string, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {
-	if token == "" {
-		token = os.Getenv("GITHUB_TOKEN")
-	}
+type rawGitHubRepo struct {
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	FullName      string `json:"full_name"`
+	DefaultBranch string `json:"default_branch"`
+	HTMLURL       string `json:"html_url"`
+	Language      string `json:"language"`
+	Private       bool   `json:"private"`
+	UpdatedAt     string `json:"updated_at"`
+	Owner         struct {
+		Login     string `json:"login"`
+		AvatarURL string `json:"avatar_url"`
+	} `json:"owner"`
+}
+
+func (c *CodeManagementController) fetchGitHubRepositories(ctx context.Context, token string, isApp bool, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {
 	if token == "" {
 		return []WebRepositoryItem{}
 	}
-
-	repos, status := c.executeFetchGitHub(ctx, token, wsID, tracked)
-	if status == http.StatusUnauthorized && token != os.Getenv("GITHUB_TOKEN") && os.Getenv("GITHUB_TOKEN") != "" {
-		slog.Info("Retrying GitHub repos fetch with environment GITHUB_TOKEN")
-		repos, _ = c.executeFetchGitHub(ctx, os.Getenv("GITHUB_TOKEN"), wsID, tracked)
-	}
+	repos, _ := c.executeFetchGitHub(ctx, token, isApp, wsID, tracked)
 	return repos
 }
 
-func (c *CodeManagementController) executeFetchGitHub(ctx context.Context, token string, wsID uuid.UUID, tracked map[string]bool) ([]WebRepositoryItem, int) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user/repos?per_page=100&sort=updated", nil)
-	if err != nil {
-		return []WebRepositoryItem{}, 0
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "ScanDrix-Platform")
+func (c *CodeManagementController) executeFetchGitHub(ctx context.Context, token string, isApp bool, wsID uuid.UUID, tracked map[string]bool) ([]WebRepositoryItem, int) {
+	const maxPages = 10
+	items := make([]WebRepositoryItem, 0)
+	lastStatus := 0
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		slog.Error("Failed fetching GitHub repositories", "error", err)
-		return []WebRepositoryItem{}, 0
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		slog.Warn("GitHub repository API non-200", "status", resp.StatusCode)
-		return []WebRepositoryItem{}, resp.StatusCode
-	}
-
-	var rawRepos []struct {
-		ID            int64  `json:"id"`
-		Name          string `json:"name"`
-		FullName      string `json:"full_name"`
-		DefaultBranch string `json:"default_branch"`
-		HTMLURL       string `json:"html_url"`
-		Language      string `json:"language"`
-		Private       bool   `json:"private"`
-		UpdatedAt     string `json:"updated_at"`
-		Owner         struct {
-			Login     string `json:"login"`
-			AvatarURL string `json:"avatar_url"`
-		} `json:"owner"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&rawRepos); err != nil {
-		return []WebRepositoryItem{}, resp.StatusCode
-	}
-
-	items := make([]WebRepositoryItem, 0, len(rawRepos))
-	for _, r := range rawRepos {
-		defBranch := r.DefaultBranch
-		if defBranch == "" {
-			defBranch = "main"
+	for page := 1; page <= maxPages; page++ {
+		endpoint := fmt.Sprintf("https://api.github.com/user/repos?per_page=100&sort=updated&page=%d", page)
+		if isApp {
+			endpoint = fmt.Sprintf("https://api.github.com/installation/repositories?per_page=100&page=%d", page)
 		}
-		lang := r.Language
-		if lang == "" {
-			lang = "Unknown"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return items, lastStatus
 		}
-		vis := "public"
-		if r.Private {
-			vis = "private"
-		}
-		idStr := fmt.Sprintf("%d", r.ID)
-		isSelected := tracked[r.FullName] || tracked[idStr]
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "ScanDrix-Platform")
 
-		items = append(items, WebRepositoryItem{
-			ID:               idStr,
-			Name:             r.Name,
-			FullName:         r.FullName,
-			DefaultBranch:    defBranch,
-			HTTPUrl:          r.HTMLURL,
-			AvatarURL:        r.Owner.AvatarURL,
-			Language:         lang,
-			OrganizationName: r.Owner.Login,
-			Visibility:       vis,
-			WorkspaceID:      wsID.String(),
-			Selected:         isSelected,
-			LastActivityAt:   r.UpdatedAt,
-		})
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			slog.Error("Failed fetching GitHub repositories", "error", err, "page", page)
+			return items, lastStatus
+		}
+		lastStatus = resp.StatusCode
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			slog.Warn("GitHub repository API non-200", "status", resp.StatusCode, "page", page)
+			return items, resp.StatusCode
+		}
+
+		var rawRepos []rawGitHubRepo
+		totalCount := -1
+		if isApp {
+			var envelope struct {
+				TotalCount   int             `json:"total_count"`
+				Repositories []rawGitHubRepo `json:"repositories"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&envelope)
+			rawRepos = envelope.Repositories
+			totalCount = envelope.TotalCount
+		} else {
+			err = json.NewDecoder(resp.Body).Decode(&rawRepos)
+		}
+		resp.Body.Close()
+		if err != nil {
+			return items, lastStatus
+		}
+
+		for _, r := range rawRepos {
+			defBranch := r.DefaultBranch
+			if defBranch == "" {
+				defBranch = "main"
+			}
+			lang := r.Language
+			if lang == "" {
+				lang = "Unknown"
+			}
+			vis := "public"
+			if r.Private {
+				vis = "private"
+			}
+			idStr := fmt.Sprintf("%d", r.ID)
+			isSelected := tracked[r.FullName] || tracked[idStr]
+
+			items = append(items, WebRepositoryItem{
+				ID:               idStr,
+				Name:             r.Name,
+				FullName:         r.FullName,
+				DefaultBranch:    defBranch,
+				HTTPUrl:          r.HTMLURL,
+				AvatarURL:        r.Owner.AvatarURL,
+				Language:         lang,
+				OrganizationName: r.Owner.Login,
+				Visibility:       vis,
+				WorkspaceID:      wsID.String(),
+				Selected:         isSelected,
+				LastActivityAt:   r.UpdatedAt,
+			})
+		}
+
+		if len(rawRepos) < 100 || (totalCount >= 0 && len(items) >= totalCount) {
+			break
+		}
 	}
+
 	return items, http.StatusOK
 }
 
 func (c *CodeManagementController) fetchGitLabRepositories(ctx context.Context, token string, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {
 	if token == "" {
-		token = os.Getenv("GITLAB_TOKEN")
-	}
-	if token == "" {
 		return []WebRepositoryItem{}
 	}
-
-	repos, status := c.executeFetchGitLab(ctx, token, wsID, tracked)
-	if status == http.StatusUnauthorized && token != os.Getenv("GITLAB_TOKEN") && os.Getenv("GITLAB_TOKEN") != "" {
-		slog.Info("Retrying GitLab projects fetch with environment GITLAB_TOKEN")
-		repos, _ = c.executeFetchGitLab(ctx, os.Getenv("GITLAB_TOKEN"), wsID, tracked)
-	}
+	repos, _ := c.executeFetchGitLab(ctx, token, wsID, tracked)
 	return repos
 }
 
@@ -946,9 +1141,6 @@ func (c *CodeManagementController) executeFetchGitLab(ctx context.Context, token
 
 func (c *CodeManagementController) resolveGitHubIdentity(ctx context.Context, token string) (string, int) {
 	if token == "" {
-		token = os.Getenv("GITHUB_TOKEN")
-	}
-	if token == "" {
 		return "", 0
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user", nil)
@@ -961,6 +1153,9 @@ func (c *CodeManagementController) resolveGitHubIdentity(ctx context.Context, to
 		return "", 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0
+	}
 
 	var u struct {
 		Login             string `json:"login"`
@@ -975,9 +1170,6 @@ func (c *CodeManagementController) resolveGitHubIdentity(ctx context.Context, to
 
 func (c *CodeManagementController) resolveGitLabIdentity(ctx context.Context, token string) (string, int) {
 	if token == "" {
-		token = os.Getenv("GITLAB_TOKEN")
-	}
-	if token == "" {
 		return "", 0
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://gitlab.com/api/v4/user", nil)
@@ -989,6 +1181,9 @@ func (c *CodeManagementController) resolveGitLabIdentity(ctx context.Context, to
 		return "", 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0
+	}
 
 	var u struct {
 		Username string `json:"username"`

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -27,12 +28,14 @@ import (
 	_ "github.com/scandrix/backend/internal/platform/azuredevops"
 	_ "github.com/scandrix/backend/internal/platform/bitbucket"
 	_ "github.com/scandrix/backend/internal/platform/forgejo"
-	_ "github.com/scandrix/backend/internal/platform/github"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	_ "github.com/scandrix/backend/internal/platform/gitlab"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/consumer"
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/review"
+	"github.com/scandrix/backend/internal/review/cancellation"
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/internal/sandbox"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
@@ -43,6 +46,7 @@ import (
 	"github.com/scandrix/backend/internal/storage"
 	"github.com/scandrix/backend/internal/telemetry/beacon"
 	"github.com/scandrix/backend/internal/telemetry/enterprise"
+	"github.com/scandrix/backend/internal/webhooks/ingestion"
 	"github.com/scandrix/backend/internal/worker"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -132,10 +136,30 @@ func main() {
 		defer shutdownCancel()
 		_ = healthServer.Shutdown(shutdownCtx)
 	}()
-	//	// Initialize Appwrite Storage client
+	// ═══════════════════════════════════════════════════════════════
+	// 3.2 ARTIFACT OBJECT STORAGE (Primary S3 / Cloudflare R2 + zstd compression, Dual-Rail Fallback)
 	// ═══════════════════════════════════════════════════════════════
 	var primaryStorage storage.Driver
-	if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
+	if cfg.S3Bucket != "" {
+		s3Driver, err := storage.NewS3StorageDriver(storage.S3Config{
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
+			Bucket:          cfg.S3Bucket,
+			AccessKeyID:     cfg.S3AccessKeyID,
+			SecretAccessKey: cfg.S3SecretAccessKey,
+			ForcePathStyle:  cfg.S3ForcePathStyle,
+		})
+		if err != nil {
+			slog.Error("Failed to initialize primary S3 storage driver", "error", err)
+		} else {
+			primaryStorage = s3Driver
+			slog.Info("Primary storage engine initialized with AWS S3 / zstd compression",
+				"bucket", cfg.S3Bucket,
+				"region", cfg.S3Region,
+				"endpoint", cfg.S3Endpoint)
+		}
+	} else if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
+		// Deprecated legacy fallback
 		primaryStorage = storage.NewArtifactClient(cfg.AppwriteEndpoint, cfg.AppwriteProjectID, cfg.AppwriteAPIKey)
 	}
 	var fallbackStorage storage.Driver
@@ -259,12 +283,37 @@ func main() {
 	autoTicketMgr := pm.NewAutoTicketManager(repo, nil)
 	orchestrator.SetAutoTicketManager(autoTicketMgr)
 	scmRouter := scm.NewRouter()
+	ghTokenRotator, rotErr := platformgithub.InitAppTokenRotator(cfg.GitHubAppID, cfg.GitHubAppPrivateKey)
+	if rotErr != nil {
+		slog.Warn("Failed initializing GitHub App token rotator in worker", "error", rotErr)
+	} else if ghTokenRotator != nil {
+		orchestrator.SetTokenRotator(ghTokenRotator)
+		slog.Info("GitHub App token rotator attached to review worker", "app_id", cfg.GitHubAppID)
+	}
+
 	var githubClient *github.Client
 	if cfg.GitHubToken != "" {
 		githubClient = github.NewClient(cfg.GitHubToken)
 		scmRouter.Register(models.ProviderGitHub, scmgithub.NewClient(cfg.GitHubToken))
 		orchestrator.SetSCMPublisher(githubClient)
-		slog.Info("GitHub SCM publisher attached to review worker")
+	}
+	if ghTokenRotator != nil || cfg.GitHubToken != "" {
+		var redisRaw *redis.Client
+		if cacheClient != nil {
+			redisRaw = cacheClient.Raw()
+		}
+		pacer := platformgithub.NewRedisInstallationPacer(redisRaw, platformgithub.PacerConfig{
+			MinSpacing:     800 * time.Millisecond,
+			MaxBurstTokens: 1,
+			MaxWaitTimeout: 90 * time.Second,
+		})
+		tokens := &workerGitHubTokenProvider{
+			rotator:       ghTokenRotator,
+			fallbackToken: cfg.GitHubToken,
+		}
+		batchPub := platformgithub.NewReviewPublisher(nil, tokens, pacer, slog.Default())
+		orchestrator.SetSCMBatchPublisher(batchPub)
+		slog.Info("GitHub atomic batched review publisher & distributed rate pacer attached to review worker")
 	}
 	if cfg.GitLabToken != "" {
 		gitlabClient := scmgitlab.NewClient("https://gitlab.com", cfg.GitLabToken)
@@ -319,7 +368,13 @@ func main() {
 		var activeAdapter platform.SCMAdapter
 		provider := task.Provider
 
-		// 1. Resolve workspace ID if unpopulated from repo namespace
+		// 1. Resolve workspace ID from installation_id or repo namespace
+		if repo != nil && task.WorkspaceID == uuid.Nil && task.InstallationID > 0 && provider == models.ProviderGitHub {
+			if conn, err := repo.GetIntegrationConnectionByInstallationID(traceCtx, task.InstallationID); err == nil && conn != nil {
+				task.WorkspaceID = conn.WorkspaceID
+				slog.Info("Resolved workspace ID from GitHub App installation", "installation_id", task.InstallationID, "workspace_id", conn.WorkspaceID)
+			}
+		}
 		if repo != nil && task.WorkspaceID == uuid.Nil && task.RepoNamespace != "" {
 			if wsID, err := repo.GetWorkspaceIDByRepoNamespace(traceCtx, string(provider), task.RepoNamespace); err == nil && wsID != uuid.Nil {
 				task.WorkspaceID = wsID
@@ -385,25 +440,42 @@ func main() {
 			}
 		}
 
-		// 2. Check workspace-specific integration connections (per-tenant decrypted tokens)
+		// 2. Check workspace-specific integration connections (GitHub App installation or per-tenant tokens)
+		activeInstallationID := task.InstallationID
 		if repo != nil && task.WorkspaceID != uuid.Nil {
 			if conns, err := repo.ListIntegrationConnections(traceCtx, task.WorkspaceID); err == nil {
 				for _, conn := range conns {
-					if conn.IsConnected && conn.AccessTokenEnc != "" {
-						if provider == "" || conn.Provider == provider {
-							adapter, err := platform.NewAdapter(platform.AdapterConfig{
-								Provider: conn.Provider,
-								Token:    conn.AccessTokenEnc,
-							})
-							if err == nil {
-								if d, err := adapter.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
-									rawDiff = d
-									activeAdapter = adapter
-									provider = conn.Provider
-									slog.Info("Successfully fetched PR diff via workspace integration adapter", "provider", conn.Provider, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
-									break
-								}
-							}
+					if !conn.IsConnected || (provider != "" && conn.Provider != provider) {
+						continue
+					}
+					credToken := conn.AccessTokenEnc
+					if conn.Provider == models.ProviderGitHub && conn.AuthType == "app" && conn.InstallationID > 0 {
+						if ghTokenRotator == nil {
+							slog.Warn("GitHub App connection exists but AppTokenRotator is not configured", "workspace_id", task.WorkspaceID, "installation_id", conn.InstallationID)
+							continue
+						}
+						tok, err := ghTokenRotator.GetInstallationToken(traceCtx, conn.InstallationID)
+						if err != nil {
+							slog.Warn("Failed minting GitHub App installation token in worker", "installation_id", conn.InstallationID, "error", err)
+							continue
+						}
+						credToken = tok
+						activeInstallationID = conn.InstallationID
+					}
+					if credToken == "" {
+						continue
+					}
+					adapter, err := platform.NewAdapter(platform.AdapterConfig{
+						Provider: conn.Provider,
+						Token:    credToken,
+					})
+					if err == nil {
+						if d, err := adapter.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
+							rawDiff = d
+							activeAdapter = adapter
+							provider = conn.Provider
+							slog.Info("Successfully fetched PR diff via workspace integration adapter", "provider", conn.Provider, "auth_type", conn.AuthType, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
+							break
 						}
 					}
 				}
@@ -446,12 +518,13 @@ func main() {
 		}
 
 		reviewTask := review.ExecutionTask{
-			ReviewID:      task.TaskID,
-			WorkspaceID:   task.WorkspaceID,
-			RepositoryID:  task.RepositoryID,
-			RepoNamespace: task.RepoNamespace,
-			PullNumber:    task.PullRequestNumber,
-			HeadSHA:       task.HeadSHA,
+			ReviewID:       task.TaskID,
+			WorkspaceID:    task.WorkspaceID,
+			RepositoryID:   task.RepositoryID,
+			RepoNamespace:  task.RepoNamespace,
+			PullNumber:     task.PullRequestNumber,
+			InstallationID: activeInstallationID,
+			HeadSHA:        task.HeadSHA,
 			BaseSHA:       task.BaseSHA,
 			Author:        task.Sender,
 			RawDiff:       rawDiff,
@@ -469,6 +542,34 @@ func main() {
 		}
 		reviewCtx, reviewCancel := context.WithTimeout(traceCtx, workerTimeout)
 		defer reviewCancel()
+
+		// Real-time superseded commit cancellation listener (Rapid Force-Push protection)
+		var redisRawClient *redis.Client
+		if cacheClient != nil {
+			redisRawClient = cacheClient.Raw()
+		}
+		repoIDStr := ""
+		if task.RepositoryID != uuid.Nil {
+			repoIDStr = task.RepositoryID.String()
+		}
+		stopWatcher := cancellation.WatchSuperseded(
+			reviewCtx,
+			redisRawClient,
+			task.RepoNamespace,
+			repoIDStr,
+			task.PullRequestNumber,
+			task.HeadSHA,
+			func(newerSHA string) {
+				slog.Warn("Cancelling review for superseded commit (rapid force-push)",
+					"task_id", task.TaskID.String(),
+					"pr", task.PullRequestNumber,
+					"old_sha", task.HeadSHA,
+					"new_sha", newerSHA,
+				)
+				reviewCancel()
+			},
+		)
+		defer stopWatcher()
 
 		if err := orchestrator.ProcessReview(reviewCtx, reviewTask); err != nil {
 			span.RecordError(err)
@@ -492,7 +593,7 @@ func main() {
 		workerPool.Start(ctx)
 
 		// Outbox Relay goroutine: polls PostgreSQL outbox_events and publishes to RabbitMQ
-		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr)
+		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator)
 		slog.Info("Worker code review consumers and outbox relay activated", "concurrency", consumerCfg.Concurrency)
 	} else {
 		slog.Info("Worker code review consumers disabled (WORKER_ROLE=analytics)")
@@ -548,6 +649,7 @@ func main() {
 		go runConsumer(ctx, broker, workerPool, reviewConsumer)
 		go runBillingConsumer(ctx, broker, billingService)
 		go runSandboxInvalidateConsumer(ctx, broker, sandboxLeaseMgr)
+		go runLifecycleConsumer(ctx, broker, repo, ghTokenRotator)
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -563,7 +665,7 @@ func main() {
 // ═══════════════════════════════════════════════════════════════
 // 7. OUTBOX RELAY PUBLISHER (PostgreSQL outbox events to RabbitMQ)
 // ═══════════════════════════════════════════════════════════════
-func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager) {
+func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -573,15 +675,19 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			var (
+				events []models.OutboxRecord
+				err    error
+			)
 			if broker == nil {
 				if time.Since(lastBrokerWarn) > 30*time.Second {
-					slog.Warn("Outbox relay paused: RabbitMQ broker is not connected; waiting for message broker")
+					slog.Warn("Outbox relay running in-process fallback only (lifecycle + sandbox invalidation): RabbitMQ broker is not connected")
 					lastBrokerWarn = time.Now()
 				}
-				continue
+				events, err = repo.FetchPendingInProcessOutboxEvents(ctx, 50)
+			} else {
+				events, err = repo.FetchPendingOutboxEvents(ctx, 50)
 			}
-
-			events, err := repo.FetchPendingOutboxEvents(ctx, 50)
 			if err != nil || len(events) == 0 {
 				continue
 			}
@@ -607,10 +713,23 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 					continue
 				}
 
+				if broker == nil {
+					if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
+						if lErr := handleLifecycleEvent(ctx, repo, rotator, evt.Payload); lErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, lErr.Error())
+						} else {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						}
+					}
+					continue
+				}
+
 				if broker != nil {
 					targetQueue := queue.ReviewTaskQueue
 					if strings.HasPrefix(evt.EventType, "billing.") {
 						targetQueue = queue.BillingEventQueue
+					} else if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
+						targetQueue = queue.LifecycleEventQueue
 					}
 
 					var priority uint8 = 1 // Default Community tier priority
@@ -878,4 +997,175 @@ func runSandboxInvalidateConsumer(ctx context.Context, broker *queue.Broker, lea
 			}
 		}
 	}
+}
+
+type workerGitHubTokenProvider struct {
+	rotator       *platformgithub.AppTokenRotator
+	fallbackToken string
+}
+
+func (p *workerGitHubTokenProvider) GetInstallationToken(ctx context.Context, installationID int64) (string, error) {
+	if installationID > 0 && p.rotator != nil {
+		return p.rotator.GetInstallationToken(ctx, installationID)
+	}
+	if p.fallbackToken != "" {
+		return p.fallbackToken, nil
+	}
+	return "", fmt.Errorf("github installation_id %d unavailable and no fallback token configured", installationID)
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 11. SCM LIFECYCLE CONSUMER LOOP (GitHub App installation events)
+// ═══════════════════════════════════════════════════════════════
+func runLifecycleConsumer(ctx context.Context, broker *queue.Broker, repo *database.Repository, rotator *platformgithub.AppTokenRotator) {
+	if repo == nil || broker == nil {
+		return
+	}
+	backoff := time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		deliveries, err := broker.Consume(queue.LifecycleEventQueue, 4)
+		if err != nil {
+			slog.Error("Failed to start lifecycle queue consumer, retrying...", "error", err, "retry_in", backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 30*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+		backoff = time.Second
+
+		slog.Info("RabbitMQ SCM lifecycle consumer active")
+		channelClosed := false
+		for !channelClosed {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-deliveries:
+				if !ok {
+					slog.Warn("Lifecycle consumer delivery channel closed, reconnecting consumer...")
+					channelClosed = true
+					time.Sleep(1 * time.Second)
+					break
+				}
+
+				processCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				err := handleLifecycleEvent(processCtx, repo, rotator, msg.Body)
+				cancel()
+
+				if err != nil {
+					slog.Error("Failed processing SCM lifecycle event", "error", err)
+					_ = msg.Nack(false, false)
+				} else {
+					_ = msg.Ack(false)
+				}
+			}
+		}
+	}
+}
+
+func handleLifecycleEvent(ctx context.Context, repo *database.Repository, rotator *platformgithub.AppTokenRotator, body []byte) error {
+	var evt ingestion.NormalizedWebhookEvent
+	if err := json.Unmarshal(body, &evt); err != nil {
+		return fmt.Errorf("invalid lifecycle payload: %w", err)
+	}
+	if evt.InstallationID <= 0 {
+		return nil
+	}
+
+	switch evt.Action {
+	case ingestion.ActionInstallationDeleted:
+		return repo.SetGitHubInstallationActiveStatus(ctx, evt.InstallationID, false)
+
+	case ingestion.ActionInstallationCreated:
+		wsID := evt.WorkspaceID
+		if wsID == uuid.Nil {
+			if conn, err := repo.GetIntegrationConnectionByInstallationID(ctx, evt.InstallationID); err == nil && conn != nil {
+				wsID = conn.WorkspaceID
+			}
+		}
+		if wsID != uuid.Nil {
+			repoCount := fetchInstallationRepoCount(ctx, rotator, evt.InstallationID, len(evt.Repositories))
+			if err := repo.UpsertGitHubAppInstallation(ctx, wsID, evt.RepoNamespace, evt.InstallationID, repoCount); err != nil {
+				return err
+			}
+		}
+		return repo.SetGitHubInstallationActiveStatus(ctx, evt.InstallationID, true)
+
+	case ingestion.ActionReposRemoved:
+		wsID := evt.WorkspaceID
+		if wsID == uuid.Nil {
+			if conn, err := repo.GetIntegrationConnectionByInstallationID(ctx, evt.InstallationID); err == nil && conn != nil {
+				wsID = conn.WorkspaceID
+			}
+		}
+		if wsID != uuid.Nil && len(evt.Repositories) > 0 {
+			if err := repo.DeactivateTrackedRepositoriesByNamespace(ctx, wsID, models.ProviderGitHub, evt.Repositories); err != nil {
+				return err
+			}
+			if count := fetchInstallationRepoCount(ctx, rotator, evt.InstallationID, -1); count >= 0 {
+				_ = repo.UpdateIntegrationRepoCount(ctx, wsID, count)
+			}
+		}
+		return nil
+
+	case ingestion.ActionReposAdded:
+		wsID := evt.WorkspaceID
+		if wsID == uuid.Nil {
+			if conn, err := repo.GetIntegrationConnectionByInstallationID(ctx, evt.InstallationID); err == nil && conn != nil {
+				wsID = conn.WorkspaceID
+			}
+		}
+		if wsID != uuid.Nil {
+			if count := fetchInstallationRepoCount(ctx, rotator, evt.InstallationID, -1); count >= 0 {
+				_ = repo.UpdateIntegrationRepoCount(ctx, wsID, count)
+			}
+		}
+		return repo.SetGitHubInstallationActiveStatus(ctx, evt.InstallationID, true)
+	}
+
+	return nil
+}
+
+func fetchInstallationRepoCount(ctx context.Context, rotator *platformgithub.AppTokenRotator, installationID int64, fallback int) int {
+	if rotator == nil || installationID <= 0 {
+		return fallback
+	}
+	tok, err := rotator.GetInstallationToken(ctx, installationID)
+	if err != nil || tok == "" {
+		return fallback
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/installation/repositories?per_page=1", nil)
+	if err != nil {
+		return fallback
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "ScanDrix-Worker")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fallback
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fallback
+	}
+	var body struct {
+		TotalCount int `json:"total_count"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return fallback
+	}
+	return body.TotalCount
 }

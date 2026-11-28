@@ -43,8 +43,20 @@ func (c *PaymentReconciliationCron) Name() string {
 	return "PaymentReconciliationCron"
 }
 
+// SetStaleAge configures the age threshold for pending transaction reconciliation.
+func (c *PaymentReconciliationCron) SetStaleAge(d time.Duration) {
+	if d > 0 {
+		c.staleAge = d
+	}
+}
+
 func (c *PaymentReconciliationCron) Interval() time.Duration {
 	return c.interval
+}
+
+// PaymentOrderPaymentsFetcher fetches payments associated with a Razorpay order.
+type PaymentOrderPaymentsFetcher interface {
+	FetchOrderPayments(ctx context.Context, orderID string) ([]razorpay.PaymentResponse, error)
 }
 
 func (c *PaymentReconciliationCron) Run(ctx context.Context) error {
@@ -64,17 +76,48 @@ func (c *PaymentReconciliationCron) Run(ctx context.Context) error {
 
 	for _, tx := range txs {
 		if c.client != nil {
-			order, err := c.client.FetchOrder(ctx, tx.OrderID)
-			if err == nil && order != nil {
-				if order.Status == "paid" {
-					_ = c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, tx.PaymentID, "captured", "Reconciled via Razorpay API order verification")
-					slog.Info("Transaction ledger reconciled to captured", "order_id", tx.OrderID, "workspace_id", tx.WorkspaceID)
-					continue
-				} else if order.Status == "attempted" && time.Since(tx.CreatedAt) > 24*time.Hour {
-					_ = c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, tx.PaymentID, "failed", "Reconciled via Razorpay API: order expired after 24h")
-					slog.Info("Transaction ledger reconciled to failed", "order_id", tx.OrderID, "workspace_id", tx.WorkspaceID)
-					continue
+			var isPaid bool
+			var capturedPaymentID string
+
+			// 1. Check if client supports FetchOrderPayments (GET /v1/orders/:id/payments)
+			if fetcher, ok := c.client.(PaymentOrderPaymentsFetcher); ok {
+				payments, err := fetcher.FetchOrderPayments(ctx, tx.OrderID)
+				if err == nil {
+					for _, p := range payments {
+						if p.Status == "captured" {
+							isPaid = true
+							capturedPaymentID = p.ID
+							break
+						}
+					}
 				}
+			}
+
+			// 2. Check Order Status
+			if !isPaid {
+				order, err := c.client.FetchOrder(ctx, tx.OrderID)
+				if err == nil && order != nil {
+					if order.Status == "paid" {
+						isPaid = true
+					} else if order.Status == "attempted" && time.Since(tx.CreatedAt) > 24*time.Hour {
+						_ = c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, tx.PaymentID, "failed", "Reconciled via Razorpay API: order expired after 24h")
+						slog.Info("Transaction ledger reconciled to failed", "order_id", tx.OrderID, "workspace_id", tx.WorkspaceID)
+						continue
+					}
+				}
+			}
+
+			if isPaid {
+				pID := tx.PaymentID
+				if capturedPaymentID != "" {
+					pID = capturedPaymentID
+				}
+				if err := c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, pID, "captured", "Reconciled via Razorpay API order verification"); err != nil {
+					slog.Error("CRITICAL RECONCILIATION ERROR in ReconcileTransactionLedger", "order_id", tx.OrderID, "error", err)
+				} else {
+					slog.Info("Transaction ledger reconciled to captured", "order_id", tx.OrderID, "workspace_id", tx.WorkspaceID, "payment_id", pID)
+				}
+				continue
 			}
 		}
 

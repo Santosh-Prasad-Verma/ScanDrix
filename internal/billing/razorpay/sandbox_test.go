@@ -12,7 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/joho/godotenv"
+	"github.com/scandrix/backend/tests/testenv"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/billing/razorpay"
@@ -20,18 +20,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This opt-in test uses real Razorpay sandbox credentials and disposable
+// This test uses real Razorpay sandbox credentials and disposable
 // PostgreSQL. It never accepts a live key or replaces the payment transport.
 func TestBillingSandbox(t *testing.T) {
-	if os.Getenv("SCANDRIX_RAZORPAY_SANDBOX_CHECK") != "1" {
-		t.Skip("SCANDRIX_RAZORPAY_SANDBOX_CHECK is not enabled")
-	}
-	if err := godotenv.Load("../../../.env"); err != nil {
-		t.Fatal("sandbox environment could not be loaded")
-	}
+	testenv.Load()
 	keyID, keySecret := os.Getenv("RAZORPAY_KEY_ID"), os.Getenv("RAZORPAY_KEY_SECRET")
 	if !strings.HasPrefix(keyID, "rzp_test_") || keySecret == "" {
-		t.Fatal("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be configured for sandbox")
+		t.Skip("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be configured for sandbox")
 	}
 	repository, workspace := billingTestRepository(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
@@ -64,7 +59,7 @@ func TestBillingSandbox(t *testing.T) {
 		plan, err := repository.GetWorkspacePlanDetails(ctx, workspace)
 		require.NoError(t, err)
 		require.Equal(t, "DEVELOPER", plan.PlanTier)
-		require.NotNil(t, plan.ExpiresAt)
+		require.False(t, plan.ExpiresAt.IsZero())
 		return
 	}
 	order, err := service.CreateSubscriptionOrder(ctx, workspace, "DEVELOPER", "INR", "monthly")
@@ -76,6 +71,6 @@ func TestBillingSandbox(t *testing.T) {
 	plan, err := repository.GetWorkspacePlanDetails(ctx, workspace)
 	require.NoError(t, err)
 	require.Equal(t, "COMMUNITY", plan.PlanTier)
-	require.Nil(t, plan.ExpiresAt, "order creation must not activate paid access")
+	require.True(t, plan.ExpiresAt.IsZero(), "order creation must not activate paid access")
 	t.Log("Real Razorpay sandbox order created and read back from PostgreSQL; paid access remains inactive")
 }

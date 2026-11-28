@@ -137,6 +137,30 @@ func (g *GraphIndexer) QueryCallers(targetNodeID uuid.UUID) []ASTNode {
 	return callers
 }
 
+// RemoveFile deletes all indexed nodes and related edges for a deleted or tombstoned file.
+func (g *GraphIndexer) RemoveFile(repoID uuid.UUID, filePath string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	deletedNodeIDs := make(map[uuid.UUID]struct{})
+	for id, n := range g.nodes {
+		if n.RepositoryID == repoID && n.FilePath == filePath {
+			deletedNodeIDs[id] = struct{}{}
+			delete(g.nodes, id)
+		}
+	}
+
+	remainingEdges := make([]ASTEdge, 0, len(g.edges))
+	for _, e := range g.edges {
+		_, fromDeleted := deletedNodeIDs[e.FromNodeID]
+		_, toDeleted := deletedNodeIDs[e.ToNodeID]
+		if !fromDeleted && !toDeleted {
+			remainingEdges = append(remainingEdges, e)
+		}
+	}
+	g.edges = remainingEdges
+}
+
 // IndexGoFile parses a Go source string, extracts declarations and calls, and updates the graph.
 func (g *GraphIndexer) IndexGoFile(ctx context.Context, repoID uuid.UUID, filePath, content string) ([]ASTNode, error) {
 	fset := token.NewFileSet()

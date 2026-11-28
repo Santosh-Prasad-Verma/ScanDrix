@@ -1,0 +1,30 @@
+meta {
+  name: 04 - Verify Payment Missing Order And Payment Ids Is Rejected (Negative)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/billing/verify
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {}
+}
+
+tests {
+  test("Missing order and payment ids returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body names the required Razorpay fields", function() {
+    expect(res.getBody().error).to.equal("razorpay_order_id and razorpay_payment_id are required");
+  });
+}

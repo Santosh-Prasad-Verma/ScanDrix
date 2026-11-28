@@ -17,6 +17,7 @@ const (
 	ProviderGitHub    OAuthProvider = "github"
 	ProviderGitLab    OAuthProvider = "gitlab"
 	ProviderBitbucket OAuthProvider = "bitbucket"
+	ProviderGoogle    OAuthProvider = "google"
 )
 
 var (
@@ -121,6 +122,27 @@ func NewOAuthService(githubCfg, gitlabCfg ProviderConfig, bitbucketCfgs ...Provi
 	}
 }
 
+// WithGoogle registers Google OAuth 2.0 / OpenID Connect configuration on the service.
+func (s *OAuthService) WithGoogle(googleCfg ProviderConfig) *OAuthService {
+	if s == nil {
+		return s
+	}
+	if googleCfg.AuthURL == "" {
+		googleCfg.AuthURL = "https://accounts.google.com/o/oauth2/v2/auth"
+	}
+	if googleCfg.TokenURL == "" {
+		googleCfg.TokenURL = "https://oauth2.googleapis.com/token"
+	}
+	if googleCfg.UserURL == "" {
+		googleCfg.UserURL = "https://openidconnect.googleapis.com/v1/userinfo"
+	}
+	if googleCfg.Scope == "" {
+		googleCfg.Scope = "openid email profile"
+	}
+	s.providers[ProviderGoogle] = googleCfg
+	return s
+}
+
 // SetHTTPClient enables injecting mock HTTP client for unit tests.
 func (s *OAuthService) SetHTTPClient(client *http.Client) {
 	s.httpClient = client
@@ -168,26 +190,8 @@ func (s *OAuthService) GetAuthorizationURLWithPKCE(provider OAuthProvider, state
 	return u.String(), nil
 }
 
-// ExchangeAccessToken exchanges an authorization code directly for the provider's OAuth access token.
-func (s *OAuthService) ExchangeAccessToken(ctx context.Context, provider OAuthProvider, code string) (string, error) {
-	cfg, ok := s.providers[provider]
-	if !ok {
-		return "", ErrUnsupportedProvider
-	}
-
-	tokenValues := url.Values{
-		"client_id":     {cfg.ClientID},
-		"client_secret": {cfg.ClientSecret},
-		"code":          {code},
-	}
-	if cfg.RedirectURI != "" {
-		tokenValues.Set("redirect_uri", cfg.RedirectURI)
-	}
-	if provider == ProviderGitLab {
-		tokenValues.Set("grant_type", "authorization_code")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", cfg.TokenURL, strings.NewReader(tokenValues.Encode()))
+func (s *OAuthService) postTokenRequest(ctx context.Context, tokenURL string, values url.Values) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(values.Encode()))
 	if err != nil {
 		return "", err
 	}
@@ -212,8 +216,43 @@ func (s *OAuthService) ExchangeAccessToken(ctx context.Context, provider OAuthPr
 	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil || tokenResp.AccessToken == "" {
 		return "", ErrInvalidOAuthCode
 	}
-
 	return tokenResp.AccessToken, nil
+}
+
+// ExchangeGitHubAppCode exchanges a user authorization code issued during GitHub App
+// installation using the GitHub App's client credentials.
+func (s *OAuthService) ExchangeGitHubAppCode(ctx context.Context, clientID, clientSecret, code string) (string, error) {
+	tokenURL := "https://github.com/login/oauth/access_token"
+	if cfg, ok := s.providers[ProviderGitHub]; ok && cfg.TokenURL != "" {
+		tokenURL = cfg.TokenURL
+	}
+	return s.postTokenRequest(ctx, tokenURL, url.Values{
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"code":          {code},
+	})
+}
+
+// ExchangeAccessToken exchanges an authorization code directly for the provider's OAuth access token.
+func (s *OAuthService) ExchangeAccessToken(ctx context.Context, provider OAuthProvider, code string) (string, error) {
+	cfg, ok := s.providers[provider]
+	if !ok {
+		return "", ErrUnsupportedProvider
+	}
+
+	tokenValues := url.Values{
+		"client_id":     {cfg.ClientID},
+		"client_secret": {cfg.ClientSecret},
+		"code":          {code},
+	}
+	if cfg.RedirectURI != "" {
+		tokenValues.Set("redirect_uri", cfg.RedirectURI)
+	}
+	if provider == ProviderGitLab || provider == ProviderGoogle || provider == ProviderBitbucket {
+		tokenValues.Set("grant_type", "authorization_code")
+	}
+
+	return s.postTokenRequest(ctx, cfg.TokenURL, tokenValues)
 }
 
 // ExchangeCode exchanges an authorization code for user profile details.
@@ -239,7 +278,7 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 	if cfg.RedirectURI != "" {
 		tokenValues.Set("redirect_uri", cfg.RedirectURI)
 	}
-	if provider == ProviderGitLab {
+	if provider == ProviderGitLab || provider == ProviderGoogle || provider == ProviderBitbucket {
 		tokenValues.Set("grant_type", "authorization_code")
 	}
 
@@ -249,30 +288,9 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 		tokenValues.Set("code_verifier", codeVerifier)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", cfg.TokenURL, strings.NewReader(tokenValues.Encode()))
+	accessToken, err := s.postTokenRequest(ctx, cfg.TokenURL, tokenValues)
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("token exchange failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, ErrInvalidOAuthCode
-	}
-
-	var tokenResp struct {
-		AccessToken string `json:"access_token"`
-		TokenType   string `json:"token_type"`
-		Error       string `json:"error"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil || tokenResp.AccessToken == "" {
-		return nil, ErrInvalidOAuthCode
 	}
 
 	// 2. Fetch user profile
@@ -280,7 +298,7 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 	if err != nil {
 		return nil, err
 	}
-	userReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	userReq.Header.Set("Authorization", "Bearer "+accessToken)
 	userReq.Header.Set("Accept", "application/json")
 
 	userResp, err := s.httpClient.Do(userReq)
@@ -300,7 +318,7 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 
 	profile := &OAuthUserProfile{
 		Provider:    provider,
-		AccessToken: tokenResp.AccessToken,
+		AccessToken: accessToken,
 	}
 
 	if provider == ProviderGitHub {
@@ -318,7 +336,25 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 		}
 		if cfg.EmailURL != "" {
 			// Always fetch verified primary email from GitHub /user/emails
-			profile.Email = s.fetchGitHubPrimaryEmail(ctx, tokenResp.AccessToken, cfg.EmailURL)
+			profile.Email = s.fetchGitHubPrimaryEmail(ctx, accessToken, cfg.EmailURL)
+		}
+	} else if provider == ProviderGoogle {
+		if sub, ok := rawUser["sub"].(string); ok {
+			profile.ProviderID = sub
+		}
+		if name, ok := rawUser["name"].(string); ok {
+			profile.DisplayName = name
+		}
+		if pic, ok := rawUser["picture"].(string); ok {
+			profile.AvatarURL = pic
+		}
+		email, _ := rawUser["email"].(string)
+		verified, _ := rawUser["email_verified"].(bool)
+		if verified && strings.TrimSpace(email) != "" {
+			profile.Email = strings.ToLower(strings.TrimSpace(email))
+		}
+		if profile.Email != "" {
+			profile.Username = strings.Split(profile.Email, "@")[0]
 		}
 	} else if provider == ProviderGitLab {
 		if id, ok := rawUser["id"].(float64); ok {
@@ -358,7 +394,7 @@ func (s *OAuthService) ExchangeCodeWithPKCE(ctx context.Context, provider OAuthP
 			}
 		}
 		if cfg.EmailURL != "" {
-			profile.Email = s.fetchBitbucketPrimaryEmail(ctx, tokenResp.AccessToken, cfg.EmailURL)
+			profile.Email = s.fetchBitbucketPrimaryEmail(ctx, accessToken, cfg.EmailURL)
 		}
 	}
 

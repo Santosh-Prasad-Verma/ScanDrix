@@ -22,6 +22,9 @@ var (
 	aiKeyRegex     = regexp.MustCompile(`(?:sk-[a-zA-Z0-9_-]{20,}|anthropic-key-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{36}|glpat-[a-zA-Z0-9_-]{20,})`)
 	bearerRegex    = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9_\-\.]{15,}`)
 	scandrixKeyReg = regexp.MustCompile(`scandrix_live_[a-zA-Z0-9]{20,}`)
+	awsRegex       = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	stripeRegex    = regexp.MustCompile(`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b`)
+	pemRegex       = regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`)
 )
 
 // SanitizationConfig configures the SanitizationProcessor.
@@ -179,10 +182,13 @@ func (p *SanitizationProcessor) SanitizeString(s string) string {
 	}
 
 	// Regex-based redaction
+	s = pemRegex.ReplaceAllString(s, p.redactionToken)
 	s = jwtRegex.ReplaceAllString(s, p.redactionToken)
 	s = aiKeyRegex.ReplaceAllString(s, p.redactionToken)
 	s = bearerRegex.ReplaceAllString(s, "Bearer "+p.redactionToken)
 	s = scandrixKeyReg.ReplaceAllString(s, p.redactionToken)
+	s = awsRegex.ReplaceAllString(s, p.redactionToken)
+	s = stripeRegex.ReplaceAllString(s, p.redactionToken)
 	return s
 }
 

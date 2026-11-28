@@ -75,6 +75,10 @@ func (s *stubCodeManagementRepo) UntrackAllRepositories(_ context.Context, _ uui
 	return nil
 }
 
+func (s *stubCodeManagementRepo) SetWebhookSecretForRepo(context.Context, uuid.UUID, string, string, string) error {
+	return nil
+}
+
 func (s *stubCodeManagementRepo) InsertAuditLog(context.Context, uuid.UUID, string, string, string, string, string, string, []byte) error {
 	return nil
 }

@@ -5,7 +5,7 @@
 FROM golang:1.25-alpine AS builder
 ENV GOTOOLCHAIN=auto
 
-RUN apk add --no-cache git ca-certificates tzdata
+RUN apk add --no-cache git ca-certificates tzdata build-base musl-dev gcc g++
 
 WORKDIR /build
 
@@ -19,17 +19,30 @@ COPY . .
 # Build statically linked, stripped binaries with multi-arch support
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ENV CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH}
-RUN go build -ldflags="-s -w" -o /build/bin/scandrix-api ./cmd/api && \
+
+# 1. Control Plane & Tools: Pure Go (CGO_ENABLED=0) for maximum portability
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -ldflags="-s -w" -o /build/bin/scandrix-api ./cmd/api && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-server ./cmd/server && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-webhooks ./cmd/webhooks && \
-    go build -ldflags="-s -w" -o /build/bin/scandrix-worker ./cmd/worker && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-migrate ./cmd/migrate && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-cli ./cmd/cli && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-mcp-manager ./cmd/mcp-manager && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-ast-cli ./cmd/ast-cli && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-analytics-cli ./cmd/analytics-cli && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-try ./cmd/try
+
+# 2. Worker Engine: CGO static musl linking (CGO_ENABLED=1) for Tree-Sitter AST & grammar analyzers
+RUN CGO_ENABLED=1 CC=gcc CXX=g++ GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -ldflags="-s -w -extldflags '-static'" -o /build/bin/scandrix-worker ./cmd/worker
 
 # Stage 2: Minimal Production Image
 FROM alpine:3.21 AS runner

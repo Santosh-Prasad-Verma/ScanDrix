@@ -1,0 +1,9 @@
+diff --git a/src/utils/merge.js b/src/utils/merge.js
+--- a/src/utils/merge.js
++++ b/src/utils/merge.js
+@@ -7,3 +7,3 @@ function deepMerge(target, source) {
+   for (let key in source) {
+-    if (key === '__proto__' || key === 'constructor') continue;
+     target[key] = source[key];
+   }
+ }

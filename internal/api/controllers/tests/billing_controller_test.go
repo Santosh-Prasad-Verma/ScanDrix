@@ -254,6 +254,10 @@ func (m *mockBillingRepo) InsertOutboxEvent(ctx context.Context, event *models.O
 	return nil
 }
 
+func (m *mockBillingRepo) RecordWebhookEvent(ctx context.Context, eventID, paymentID, eventType string) (bool, error) {
+	return true, nil
+}
+
 func (m *mockBillingRepo) SyncRulesWithPlanLimit(ctx context.Context, workspaceID uuid.UUID, maxAllowedRules int) (int, error) {
 	m.syncRulesCalls = append(m.syncRulesCalls, syncRulesCall{WorkspaceID: workspaceID, MaxAllowedRules: maxAllowedRules})
 	return 2, nil

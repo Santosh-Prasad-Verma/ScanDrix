@@ -16,15 +16,26 @@ headers {
 
 tests {
   test("Status code is 200 OK", function() {
-    expect([200, 401]).to.include(res.getStatus());
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Body is a paginated envelope", function() {
+    const data = res.getBody();
+    expect(data.data).to.be.an('array');
+    ['total', 'page', 'limit', 'total_pages'].forEach(function(k) {
+      expect(data[k], k).to.be.a('number');
+    });
+    // Default page size is 20 unless SCANDRIX_PR_PAGE_LIMIT overrides it
+    expect(data.limit).to.be.above(0);
+    expect(data.data.length).to.be.at.most(data.limit);
   });
 
   test("Extract first reviewId if present", function() {
-    if (res.getStatus() === 200) {
-      const data = res.getBody();
-      const list = Array.isArray(data) ? data : (data.items || data.pull_requests || []);
-      if (list.length > 0 && list[0].id) {
-        bru.setVar('reviewId', list[0].id);
+    const list = res.getBody().data;
+    if (list.length > 0) {
+      const id = list[0].id || list[0].review_id;
+      if (id) {
+        bru.setVar('reviewId', id);
       }
     }
   });

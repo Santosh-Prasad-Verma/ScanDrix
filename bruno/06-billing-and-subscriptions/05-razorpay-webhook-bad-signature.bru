@@ -1,0 +1,38 @@
+meta {
+  name: 05 - Razorpay Webhook With Invalid Signature Is Rejected (Negative)
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/webhooks/billing/webhook
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-Razorpay-Signature: {{badSignature}}
+}
+
+body:json {
+  {
+    "event": "subscription.charged",
+    "payload": {}
+  }
+}
+
+script:pre-request {
+  // 64 hex chars (valid shape) that cannot match the HMAC of this body
+  bru.setVar('badSignature', 'f'.repeat(64));
+}
+
+tests {
+  test("Invalid signature returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+
+  test("Error body reports an unauthorized delivery", function() {
+    expect(res.getBody().error).to.equal("unauthorized webhook delivery");
+  });
+}

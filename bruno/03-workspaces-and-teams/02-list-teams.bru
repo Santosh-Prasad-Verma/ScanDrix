@@ -16,13 +16,17 @@ headers {
 
 tests {
   test("Status code is 200 OK", function() {
-    expect([200, 401]).to.include(res.getStatus());
+    expect(res.getStatus()).to.equal(200);
   });
 
-  test("Response returns array of teams", function() {
-    if (res.getStatus() === 200) {
-      const data = res.getBody();
-      expect(Array.isArray(data.teams || data)).to.be.true;
-    }
+  test("Response is a bare array of TeamResponse objects", function() {
+    const data = res.getBody();
+    expect(data).to.be.an('array');
+    data.forEach(function(t) {
+      expect(t.id).to.be.a('string');
+      expect(t.workspace_id).to.be.a('string');
+      expect(t.name).to.be.a('string');
+      expect(t.member_count).to.be.a('number');
+    });
   });
 }

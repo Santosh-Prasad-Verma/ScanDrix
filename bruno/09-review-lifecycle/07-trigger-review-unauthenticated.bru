@@ -1,0 +1,31 @@
+meta {
+  name: 07 - Trigger Review Without Token Is Rejected (Negative)
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reviews
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "pull_number": 1,
+    "title": "unauthenticated",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "author": "nobody"
+  }
+}
+
+tests {
+  test("No Authorization header returns 401 and no review is created", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

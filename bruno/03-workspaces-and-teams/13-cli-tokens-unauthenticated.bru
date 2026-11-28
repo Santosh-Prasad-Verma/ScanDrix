@@ -1,0 +1,17 @@
+meta {
+  name: 13 - List CLI Tokens Without Token Is Rejected (Negative)
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/cli/tokens
+  body: none
+  auth: none
+}
+
+tests {
+  test("No Authorization header returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

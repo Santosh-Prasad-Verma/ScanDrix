@@ -15,8 +15,10 @@ tests {
     expect(res.getStatus()).to.equal(200);
   });
 
-  test("Returns available enterprise plans list", function() {
+  test("Returns success flag and a plans collection", function() {
     const data = res.getBody();
-    expect(data.plans || data).to.be.ok;
+    expect(data.success).to.equal(true);
+    expect(data).to.have.property('plans');
+    expect(data.plans).to.satisfy(function(p) { return Array.isArray(p) || p === null; });
   });
 }

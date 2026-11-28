@@ -376,7 +376,10 @@ func (s *MCPService) InitiateOAuthIntegration(ctx context.Context, orgID, provid
 	var clientID, clientSecret string
 
 	if providerType == string(models.ProviderScandrixMCP) {
-		mp := p.(*scandrixmcp.ScandrixMCPProvider)
+		mp, ok := p.(*scandrixmcp.ScandrixMCPProvider)
+		if !ok {
+			return "", errors.New("provider does not support managed configuration")
+		}
 		cfg, err := mp.GetManagedConfig(dto.IntegrationID)
 		if err != nil {
 			return "", err

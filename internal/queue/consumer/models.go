@@ -20,6 +20,7 @@ type ReviewTaskPayload struct {
 	// a foreign key and a review cannot persist without it.
 	RepositoryID      uuid.UUID `json:"repository_id,omitempty"`
 	PullRequestNumber int       `json:"pull_request_number"`
+	InstallationID    int64     `json:"installation_id,omitempty"`
 	HeadSHA           string    `json:"head_sha"`
 	BaseSHA           string    `json:"base_sha"`
 	Sender            string    `json:"sender"`

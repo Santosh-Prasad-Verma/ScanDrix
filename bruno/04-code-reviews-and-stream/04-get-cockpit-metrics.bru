@@ -5,7 +5,7 @@ meta {
 }
 
 get {
-  url: {{apiBaseUrl}}/api/v1/workspaces/cockpit
+  url: {{apiBaseUrl}}/api/v1/cockpit/overview
   body: none
   auth: none
 }
@@ -16,6 +16,19 @@ headers {
 
 tests {
   test("Status code is 200 OK", function() {
-    expect([200, 401]).to.include(res.getStatus());
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Overview matches CockpitOverview and reports unavailable metrics explicitly", function() {
+    const d = res.getBody();
+    expect(d.workspaceId).to.be.a('string').and.not.empty;
+    ['activeReviews', 'activeRepositories', 'completedReviews', 'failedReviews'].forEach(function(k) {
+      expect(d[k], k).to.be.a('number').and.at.least(0);
+    });
+    // nil means "not computable", never zero: each is a number or null
+    ['meanTimeToReviewMin', 'passRatePercentage', 'securityScore', 'developerHoursSaved'].forEach(function(k) {
+      expect(d[k] === null || typeof d[k] === 'number', k + ' is number or null').to.equal(true);
+    });
+    expect(d.unavailable === null || Array.isArray(d.unavailable)).to.equal(true);
   });
 }

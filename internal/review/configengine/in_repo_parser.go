@@ -31,7 +31,9 @@ func (p *InRepoConfigParser) IsConfigFilePath(filePath string) bool {
 	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "./"), "/")
 	base := filepath.Base(clean)
 
-	if base == ".scandrix.yml" || base == ".scandrix.yaml" || base == ".scandrix.json" {
+	if base == ".scandrix.yml" || base == ".scandrix.yaml" || base == ".scandrix.json" ||
+		base == ".coderabbit.yaml" || base == ".coderabbit.yml" ||
+		base == ".kodus.yaml" || base == ".kodus.yml" {
 		return true
 	}
 	if clean == ".scandrix/config.json" || clean == ".scandrix/config.yml" || clean == ".scandrix/config.yaml" {

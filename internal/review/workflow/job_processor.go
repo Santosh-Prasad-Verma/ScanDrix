@@ -15,13 +15,14 @@ import (
 
 // ReviewJobPayload embodies the message payload for asynchronous review execution.
 type ReviewJobPayload struct {
-	ReviewID      uuid.UUID          `json:"review_id"`
-	WorkspaceID   uuid.UUID          `json:"workspace_id"`
-	RepositoryID  uuid.UUID          `json:"repository_id"`
-	RepoNamespace string             `json:"repo_namespace"`
-	Provider      models.SCMProvider `json:"provider"`
-	PullNumber    int                `json:"pull_number"`
-	Title         string             `json:"title"`
+	ReviewID       uuid.UUID          `json:"review_id"`
+	WorkspaceID    uuid.UUID          `json:"workspace_id"`
+	RepositoryID   uuid.UUID          `json:"repository_id"`
+	RepoNamespace  string             `json:"repo_namespace"`
+	Provider       models.SCMProvider `json:"provider"`
+	PullNumber     int                `json:"pull_number"`
+	InstallationID int64              `json:"installation_id,omitempty"`
+	Title          string             `json:"title"`
 	HeadSHA       string             `json:"head_sha"`
 	BaseSHA       string             `json:"base_sha"`
 	Author        string             `json:"author"`
@@ -80,13 +81,14 @@ func (p *ReviewJobProcessor) ProcessReviewJob(ctx context.Context, rawPayload []
 
 	// 2. Build PipelineContext
 	pCtx := &pipeline.PipelineContext{
-		ReviewID:      payload.ReviewID,
-		WorkspaceID:   payload.WorkspaceID,
-		RepositoryID:  payload.RepositoryID,
-		RepoNamespace: payload.RepoNamespace,
-		Provider:      payload.Provider,
-		PullNumber:    payload.PullNumber,
-		Title:         payload.Title,
+		ReviewID:       payload.ReviewID,
+		WorkspaceID:    payload.WorkspaceID,
+		RepositoryID:   payload.RepositoryID,
+		RepoNamespace:  payload.RepoNamespace,
+		Provider:       payload.Provider,
+		PullNumber:     payload.PullNumber,
+		InstallationID: payload.InstallationID,
+		Title:          payload.Title,
 		HeadSHA:       payload.HeadSHA,
 		BaseSHA:       payload.BaseSHA,
 		Author:        payload.Author,

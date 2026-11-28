@@ -12,8 +12,8 @@ type Driver interface {
 	DownloadArtifact(ctx context.Context, bucketID, fileID string) ([]byte, error)
 }
 
-// DualRailStorage wraps a primary storage driver (e.g. Appwrite) and automatically
-// fails over to a secondary storage driver (e.g. Supabase S3) if the primary fails.
+// DualRailStorage wraps a primary storage driver (e.g. AWS S3 with zstd compression) and automatically
+// fails over to a secondary storage driver (e.g. Supabase Storage) if the primary fails.
 type DualRailStorage struct {
 	Primary  Driver
 	Fallback Driver

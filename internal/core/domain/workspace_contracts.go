@@ -50,12 +50,3 @@ type WorkspaceRepository interface {
 	Update(ctx context.Context, ws *Workspace) error
 	List(ctx context.Context, pq PaginationQuery) (*PaginatedResult[*Workspace], error)
 }
-
-// OrganizationRepository contract.
-type OrganizationRepository interface {
-	FindByID(ctx context.Context, wsID, orgID uuid.UUID) (*Organization, error)
-	FindByExternalID(ctx context.Context, provider, externalID string) (*Organization, error)
-	Create(ctx context.Context, org *Organization) error
-	Update(ctx context.Context, org *Organization) error
-	ListByWorkspace(ctx context.Context, wsID uuid.UUID) ([]*Organization, error)
-}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
@@ -519,7 +520,7 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 type WebhookEvent struct {
 	Entity    string   `json:"entity"`
 	AccountID string   `json:"account_id"`
-	Event     string   `json:"event"` // e.g. "order.paid", "payment.captured", "payment.failed"
+	Event     string   `json:"event"` // e.g. "order.paid", "payment.captured", "payment.failed", "payment.authorized", "refund.processed", "payment.dispute.created", "subscription.*"
 	Contains  []string `json:"contains"`
 	Payload   struct {
 		Payment struct {
@@ -540,6 +541,33 @@ type WebhookEvent struct {
 				Notes  map[string]string `json:"notes"`
 			} `json:"entity"`
 		} `json:"order"`
+		Subscription struct {
+			Entity struct {
+				ID         string            `json:"id"`
+				PlanID     string            `json:"plan_id"`
+				Status     string            `json:"status"`
+				Quantity   int               `json:"quantity"`
+				CurrentEnd int64             `json:"current_end"`
+				Notes      map[string]string `json:"notes"`
+			} `json:"entity"`
+		} `json:"subscription"`
+		Dispute struct {
+			Entity struct {
+				ID        string `json:"id"`
+				PaymentID string `json:"payment_id"`
+				Amount    int64  `json:"amount"`
+				Status    string `json:"status"`
+				Reason    string `json:"reason_code"`
+			} `json:"entity"`
+		} `json:"dispute"`
+		Refund struct {
+			Entity struct {
+				ID        string `json:"id"`
+				PaymentID string `json:"payment_id"`
+				Amount    int64  `json:"amount"`
+				Status    string `json:"status"`
+			} `json:"entity"`
+		} `json:"refund"`
 	} `json:"payload"`
 	CreatedAt int64 `json:"created_at"`
 }
@@ -626,13 +654,15 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		}
 
 		// Server-side provider verification: provider payment must be captured
+		var providerPayment *PaymentResponse
 		if s.client != nil {
-			payment, err := s.client.FetchPayment(ctx, paymentID)
+			var err error
+			providerPayment, err = s.client.FetchPayment(ctx, paymentID)
 			if err != nil {
 				return fmt.Errorf("failed fetching payment from razorpay API: %w", err)
 			}
-			if payment.Status != "captured" {
-				return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", payment.Status)
+			if providerPayment.Status != "captured" {
+				return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", providerPayment.Status)
 			}
 		}
 
@@ -641,7 +671,10 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if s.repo != nil {
 			var err error
 			tx, err = s.repo.LookupBillingTransactionByOrderID(ctx, orderID)
-			if err != nil || tx == nil {
+			if err != nil {
+				return fmt.Errorf("transaction not found for order: %s: %w", orderID, err)
+			}
+			if tx == nil {
 				return fmt.Errorf("transaction not found for order: %s", orderID)
 			}
 		}
@@ -650,6 +683,41 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		}
 
 		wsID := tx.WorkspaceID
+
+		// Enforce amount and currency consistency to prevent price/currency tampering fraud
+		webhookAmount := event.Payload.Payment.Entity.Amount
+		if webhookAmount == 0 {
+			webhookAmount = event.Payload.Order.Entity.Amount
+		}
+		if providerPayment != nil && providerPayment.Amount > 0 {
+			webhookAmount = providerPayment.Amount
+		}
+
+		webhookCurrency := event.Payload.Payment.Entity.Currency
+		if providerPayment != nil && providerPayment.Currency != "" {
+			webhookCurrency = providerPayment.Currency
+		}
+
+		if tx.Amount > 0 && webhookAmount > 0 && webhookAmount != tx.Amount {
+			slog.Warn("Payment amount tampering attempt detected in webhook",
+				"workspace_id", wsID, "order_id", orderID, "payment_id", paymentID,
+				"expected_amount", tx.Amount, "paid_amount", webhookAmount)
+			if s.repo != nil {
+				_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "amount_mismatch_fraud")
+			}
+			return fmt.Errorf("webhook payment verification rejected: amount mismatch (expected %d, got %d)", tx.Amount, webhookAmount)
+		}
+
+		if tx.Currency != "" && webhookCurrency != "" && !strings.EqualFold(tx.Currency, webhookCurrency) {
+			slog.Warn("Payment currency tampering attempt detected in webhook",
+				"workspace_id", wsID, "order_id", orderID, "payment_id", paymentID,
+				"expected_currency", tx.Currency, "paid_currency", webhookCurrency)
+			if s.repo != nil {
+				_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "currency_mismatch_fraud")
+			}
+			return fmt.Errorf("webhook payment verification rejected: currency mismatch (expected %s, got %s)", tx.Currency, webhookCurrency)
+		}
+
 		planTierStr := tx.PlanTier
 		if planTierStr == "" {
 			planTierStr = "TEAM"
@@ -661,6 +729,24 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		}(); err != nil {
 			slog.Error("Razorpay webhook upgrade failed", "workspace_id", wsID, "order_id", orderID, "error", err)
 			return err
+		}
+
+	case "payment.authorized":
+		orderID := event.Payload.Payment.Entity.OrderID
+		if orderID == "" {
+			orderID = event.Payload.Order.Entity.ID
+		}
+		paymentID := event.Payload.Payment.Entity.ID
+		var wsID uuid.UUID
+		if s.repo != nil && orderID != "" {
+			if tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); err == nil && tx != nil {
+				wsID = tx.WorkspaceID
+			}
+		}
+		if wsID != uuid.Nil && s.repo != nil {
+			// Update status to authorized (pending capture), but 0 paid credits/seats unlocked
+			_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "authorized")
+			slog.Info("Razorpay payment authorized: pending capture", "workspace_id", wsID, "order_id", orderID, "payment_id", paymentID)
 		}
 
 	case "payment.failed":
@@ -693,6 +779,9 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 
 	case "refund.processed", "refund.created":
 		paymentID := event.Payload.Payment.Entity.ID
+		if paymentID == "" {
+			paymentID = event.Payload.Refund.Entity.PaymentID
+		}
 		orderID := event.Payload.Payment.Entity.OrderID
 		var wsID uuid.UUID
 		if s.repo != nil && orderID != "" {
@@ -700,18 +789,154 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				wsID = tx.WorkspaceID
 			}
 		}
+		if wsID == uuid.Nil && s.repo != nil && paymentID != "" {
+			if tx, err := s.repo.LookupBillingTransactionByPaymentID(ctx, paymentID); err == nil && tx != nil {
+				wsID = tx.WorkspaceID
+				orderID = tx.OrderID
+			}
+		}
+		if wsID != uuid.Nil && s.repo != nil {
+			refundAmount := event.Payload.Refund.Entity.Amount
+			reason := "PARTIAL_REFUND"
+			if refundAmount <= 0 || refundAmount >= 149900 {
+				reason = "FULL_REFUND"
+			}
+			_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, reason, 1000)
+			slog.Warn("Razorpay refund processed and credits revoked", "workspace_id", wsID, "payment_id", paymentID, "reason", reason)
+		}
+
+	case "payment.dispute.created":
+		paymentID := event.Payload.Dispute.Entity.PaymentID
+		if paymentID == "" {
+			paymentID = event.Payload.Payment.Entity.ID
+		}
+		orderID := event.Payload.Payment.Entity.OrderID
+		var wsID uuid.UUID
+		if s.repo != nil && orderID != "" {
+			if tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); err == nil && tx != nil {
+				wsID = tx.WorkspaceID
+			}
+		}
+		if wsID == uuid.Nil && s.repo != nil && paymentID != "" {
+			if tx, err := s.repo.LookupBillingTransactionByPaymentID(ctx, paymentID); err == nil && tx != nil {
+				wsID = tx.WorkspaceID
+				orderID = tx.OrderID
+			}
+		}
 		if wsID != uuid.Nil {
 			if s.repo != nil {
-				_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "refunded")
+				_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, "DISPUTE_CHARGEBACK", 1000)
 			}
-			slog.Warn("Razorpay refund event recorded",
-				"event", event.Event,
-				"workspace_id", wsID,
-				"payment_id", paymentID,
-				"order_id", orderID,
-			)
+			// FinOps Kill-Switch: immediately freeze active token budget for runaway LLM reviews
+			if s.budgetLimiter != nil {
+				s.budgetLimiter.SetBudget(llm.WorkspaceTokenBudget{
+					WorkspaceID:       wsID,
+					MonthlyTokenLimit: 0,
+					BurstLimitPerMin:  0,
+					LastMonthWindow:   time.Now().UTC(),
+					LastMinuteWindow:  time.Now().UTC(),
+				})
+			}
+			slog.Warn("FinOps dispute kill-switch engaged: credits revoked and LLM budget frozen", "workspace_id", wsID, "payment_id", paymentID)
+		}
+
+	case "subscription.authenticated":
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		slog.Info("Subscription authenticated (mandate active)", "subscription_id", subID, "workspace_id", wsID)
+
+	case "subscription.activated":
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		if wsID != uuid.Nil && s.repo != nil {
+			seats := event.Payload.Subscription.Entity.Quantity
+			if seats <= 0 {
+				seats = 5
+			}
+			expiresAt := time.Now().UTC().AddDate(0, 1, 0)
+			_ = s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, "sub_order_"+subID, "sub_pay_"+subID, "", "TEAM", seats, expiresAt, []string{"saml_sso", "dora_metrics"})
+			slog.Info("Subscription activated", "subscription_id", subID, "workspace_id", wsID, "seats", seats)
+		}
+
+	case "subscription.charged":
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		paymentID := event.Payload.Payment.Entity.ID
+		if paymentID == "" {
+			paymentID = "sub_charge_" + subID
+		}
+		if wsID != uuid.Nil && s.repo != nil {
+			seats := event.Payload.Subscription.Entity.Quantity
+			if seats <= 0 {
+				seats = 5
+			}
+			// Reconciles cleanly into ACTIVE subscription even if charged arrives before activated
+			expiresAt := time.Now().UTC().AddDate(0, 1, 0)
+			_ = s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, "sub_order_"+subID, paymentID, "", "TEAM", seats, expiresAt, []string{"saml_sso", "dora_metrics"})
+			slog.Info("Subscription charged and extended", "subscription_id", subID, "workspace_id", wsID, "payment_id", paymentID)
+		}
+
+	case "subscription.pending":
+		// Card/UPI retry or RBI pre-debit window: enable grace period (+3 days) without revoking active PR reviews
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		if wsID != uuid.Nil && s.repo != nil {
+			graceExpiry := time.Now().UTC().Add(3 * 24 * time.Hour)
+			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET expires_at = $2, updated_at = NOW() WHERE workspace_id = $1`, wsID, graceExpiry)
+				return err
+			})
+			slog.Warn("Subscription pending: grace period enabled", "subscription_id", subID, "workspace_id", wsID, "grace_until", graceExpiry)
+		}
+
+	case "subscription.halted":
+		// Retries exhausted: clean downgrade to FREE tier without deleting historical review data
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		if wsID != uuid.Nil && s.repo != nil {
+			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
+				if err != nil {
+					return err
+				}
+				_, err = pgTx.Exec(ctx, `UPDATE organization_billing_seats SET tier = 'FREE', max_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
+				return err
+			})
+			slog.Warn("Subscription halted: workspace downgraded cleanly to FREE", "subscription_id", subID, "workspace_id", wsID)
+		}
+
+	case "subscription.cancelled":
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		if wsID != uuid.Nil && s.repo != nil {
+			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
+				return err
+			})
+			slog.Info("Subscription cancelled", "subscription_id", subID, "workspace_id", wsID)
+		}
+
+	case "subscription.updated":
+		// Mid-cycle seat quantity change
+		subID := event.Payload.Subscription.Entity.ID
+		notes := event.Payload.Subscription.Entity.Notes
+		wsID, _ := uuid.Parse(notes["workspace_id"])
+		newSeats := event.Payload.Subscription.Entity.Quantity
+		if wsID != uuid.Nil && s.repo != nil && newSeats > 0 {
+			if err := s.repo.UpdateSeatCapacity(ctx, wsID, newSeats); err != nil {
+				slog.Warn("Subscription seat update gated or failed", "workspace_id", wsID, "error", err)
+				return err
+			}
+			slog.Info("Subscription seat capacity updated", "subscription_id", subID, "workspace_id", wsID, "new_seats", newSeats)
 		}
 	}
+
 	return nil
 }
 

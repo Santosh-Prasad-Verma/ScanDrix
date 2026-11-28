@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
 	"github.com/scandrix/backend/internal/database"
@@ -79,6 +80,33 @@ func main() {
 	}
 
 	enqueueSvc := controllers.NewWebhookEnqueueService(repo, outboxStore, resolver)
+	if cfg.RedisURL != "" {
+		if rc, err := cache.NewClient(ctx, cfg.RedisURL); err == nil {
+			defer rc.Close()
+			enqueueSvc.SetRedisClient(rc.Raw())
+			slog.Info("Redis connection pool initialized for webhook PR cancellation broadcasting")
+		} else {
+			slog.Warn("Redis connection deferred in webhooks", "error", err)
+		}
+	}
+
+	// ═══════════════════════════════════════════════════════════════
+	// 3b. ASYNCHRONOUS SQS FIFO CONSUMER (Drains events enqueued by wake-gateway or LocalStack)
+	// ═══════════════════════════════════════════════════════════════
+	sqsQueueURL := os.Getenv("SQS_FIFO_QUEUE_URL")
+	var sqsConsumer *ingestion.SQSConsumer
+	if sqsQueueURL != "" {
+		sqsEndpoint := os.Getenv("AWS_ENDPOINT_URL")
+		if sqsEndpoint == "" {
+			sqsEndpoint = os.Getenv("SQS_ENDPOINT")
+		}
+		sqsClient := ingestion.NewRestSQSClient(sqsEndpoint, nil)
+		sqsConsumer = ingestion.NewSQSConsumer(sqsClient, enqueueSvc, sqsQueueURL, logger)
+		sqsConsumer.Start(ctx)
+		defer sqsConsumer.Stop()
+		slog.Info("Attached asynchronous SQS FIFO webhook ingestion consumer", "queue", sqsQueueURL)
+	}
+
 	githubCtrl := controllers.NewGitHubController(enqueueSvc)
 	gitlabCtrl := controllers.NewGitLabController(enqueueSvc)
 	bitbucketCtrl := controllers.NewBitbucketController(enqueueSvc)

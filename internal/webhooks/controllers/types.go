@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
@@ -18,15 +20,22 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+type repoMetaCacheEntry struct {
+	workspaceID uuid.UUID
+	repoID      uuid.UUID
+	expiresAt   time.Time
+}
 
 // WebhookEnqueueService encapsulates normalized event creation, deduplication,
 // and transactional outbox persistence across all provider controllers.
 type WebhookEnqueueService struct {
-	repo     *database.Repository
-	outbox   *relay.OutboxStore
-	verifier *ingestion.WebhookVerifier
-	parser   *ingestion.WebhookParser
-	resolver ingestion.SecretResolver
+	repo          *database.Repository
+	outbox        *relay.OutboxStore
+	verifier      *ingestion.WebhookVerifier
+	parser        *ingestion.WebhookParser
+	resolver      ingestion.SecretResolver
+	rdb           *redis.Client
+	repoMetaCache sync.Map
 }
 
 // NewWebhookEnqueueService creates a new shared enqueue service for webhook controllers.
@@ -42,6 +51,16 @@ func NewWebhookEnqueueService(
 		parser:   ingestion.NewWebhookParser(),
 		resolver: resolver,
 	}
+}
+
+// SetRedisClient attaches a Redis connection client for publishing PR cancellation events.
+func (s *WebhookEnqueueService) SetRedisClient(rdb *redis.Client) {
+	s.rdb = rdb
+}
+
+// RedisClient returns the configured Redis client if available.
+func (s *WebhookEnqueueService) RedisClient() *redis.Client {
+	return s.rdb
 }
 
 // Verifier returns the cryptographic verifier.
@@ -102,11 +121,60 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 	event.TaskID = event.ID
 	event.EventID = event.ID
 
-	// Resolve workspace ID if repo namespace is known
-	if s.repo != nil && event.WorkspaceID == uuid.Nil && event.RepoNamespace != "" {
-		if wsID, err := s.repo.GetWorkspaceIDByRepoNamespace(ctx, string(provider), event.RepoNamespace); err == nil && wsID != uuid.Nil {
-			event.WorkspaceID = wsID
+	// Resolve workspace ID and tracked repository ID if repo namespace is known
+	var repoID uuid.UUID
+	if s.repo != nil && event.RepoNamespace != "" {
+		cacheKey := string(provider) + ":" + event.RepoNamespace
+		now := time.Now()
+		var found bool
+		if val, ok := s.repoMetaCache.Load(cacheKey); ok {
+			if entry, ok := val.(repoMetaCacheEntry); ok && now.Before(entry.expiresAt) {
+				if event.WorkspaceID == uuid.Nil {
+					event.WorkspaceID = entry.workspaceID
+				}
+				repoID = entry.repoID
+				found = true
+			}
 		}
+
+		if !found {
+			metaCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if tr, err := s.repo.GetTrackedRepositoryByNamespace(metaCtx, provider, event.RepoNamespace); err == nil && tr != nil {
+				if event.WorkspaceID == uuid.Nil {
+					event.WorkspaceID = tr.WorkspaceID
+				}
+				repoID = tr.ID
+				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+					workspaceID: event.WorkspaceID,
+					repoID:      repoID,
+					expiresAt:   now.Add(60 * time.Second),
+				})
+			} else if event.WorkspaceID == uuid.Nil {
+				if wsID, err := s.repo.GetWorkspaceIDByRepoNamespace(metaCtx, string(provider), event.RepoNamespace); err == nil && wsID != uuid.Nil {
+					event.WorkspaceID = wsID
+					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+						workspaceID: wsID,
+						repoID:      uuid.Nil,
+						expiresAt:   now.Add(60 * time.Second),
+					})
+				} else {
+					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+						workspaceID: uuid.Nil,
+						repoID:      uuid.Nil,
+						expiresAt:   now.Add(15 * time.Second),
+					})
+				}
+			}
+			cancel()
+		}
+	}
+
+	if s.repo != nil && event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
+		instCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if conn, err := s.repo.GetIntegrationConnectionByInstallationID(instCtx, event.InstallationID); err == nil && conn != nil {
+			event.WorkspaceID = conn.WorkspaceID
+		}
+		cancel()
 	}
 
 	// Write to Transactional Outbox
@@ -126,11 +194,15 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		}
 
 		var initialReview *models.PullRequestReview
-		if event.PullRequestNumber > 0 && (event.Action == ingestion.ActionOpened || event.Action == ingestion.ActionSynchronize || event.Action == ingestion.ActionReopened) {
+		// Only create initialReview if repository is tracked in tracked_repositories and workspace is resolved
+		// to satisfy foreign key constraints:
+		// pull_request_reviews.workspace_id REFERENCES workspaces(id) ON DELETE CASCADE
+		// pull_request_reviews.repository_id REFERENCES tracked_repositories(id) ON DELETE CASCADE
+		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && (event.Action == ingestion.ActionOpened || event.Action == ingestion.ActionSynchronize || event.Action == ingestion.ActionReopened) {
 			initialReview = &models.PullRequestReview{
 				ID:             event.ID,
 				WorkspaceID:    event.WorkspaceID,
-				RepositoryID:   uuid.Nil,
+				RepositoryID:   repoID,
 				PullNumber:     event.PullRequestNumber,
 				Title:          fmt.Sprintf("PR #%d: %s", event.PullRequestNumber, event.RepoNamespace),
 				HeadSHA:        event.HeadSHA,
@@ -183,4 +255,12 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 	}
 
 	return event, nil
+}
+
+// EnqueueRawEvent implements ingestion.EventEnqueuer for asynchronous consumers such as SQS FIFO.
+func (s *WebhookEnqueueService) EnqueueRawEvent(ctx context.Context, provider models.SCMProvider, eventType string, body []byte, deliveryID string) error {
+	_, err := s.EnqueueEvent(ctx, provider, eventType, body, EnqueueOptions{
+		DeliveryID: deliveryID,
+	})
+	return err
 }

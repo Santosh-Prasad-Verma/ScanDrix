@@ -21,7 +21,8 @@ Conventions: **Required** = boot fails without it (in the stated env). **Rotatio
 | `DATABASE_URL` | Yes | PostgreSQL (pgx pool). Supabase pooler URL supported (`sslmode=require`) | Rotate DB password → update secret → rolling restart (pool drains) | Must point at in-perimeter PG |
 | `RABBITMQ_URL` | Yes | RabbitMQ (quorum queues, DLQ, delayed exchange) | Same as DB | In-perimeter broker |
 | `REDIS_URL` | Yes | Redis (locks, idempotency, rate limit, cache) | Same as DB | In-perimeter Redis |
-| `APPWRITE_ENDPOINT` / `APPWRITE_PROJECT_ID` / `APPWRITE_API_KEY` | Yes (artifacts) | Object storage for review artifacts | Rotate API key in Appwrite → update secret → restart | Replace with S3-compatible in-perimeter endpoint |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` | Yes (artifacts) | Object storage for review artifacts (AWS S3 / Cloudflare R2 with zstd compression) | Rotate IAM credentials → update secret → restart | Point to S3 / R2 / MinIO in-perimeter |
+| `APPWRITE_ENDPOINT` / `APPWRITE_PROJECT_ID` / `APPWRITE_API_KEY` | Deprecated | Legacy object storage (superseded by S3StorageDriver) | Rotate API key in Appwrite → update secret → restart | Replace with S3-compatible in-perimeter endpoint |
 | `DOPPLER_TOKEN` / `DOPPLER_PROJECT` / `DOPPLER_CONFIG` | No | Secret-manager source (preferred in staging/prod over flat `.env`) | Per Doppler policy | Replace with customer vault |
 
 ## Auth & sessions

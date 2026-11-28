@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,25 @@ func NewAppTokenRotator(appID string, privateKeyPEM []byte) (*AppTokenRotator, e
 		cachedTokens: make(map[int64]*AppInstallationToken),
 		limiters:     make(map[int64]*limiter.TokenBucketLimiter),
 	}, nil
+}
+
+// InitAppTokenRotator initializes an AppTokenRotator when both App ID and private
+// key PEM are configured. When neither is provided, it returns (nil, nil) so callers
+// can treat GitHub App support as optional.
+func InitAppTokenRotator(appID, privateKeyPEM string) (*AppTokenRotator, error) {
+	appID = strings.TrimSpace(appID)
+	privateKeyPEM = strings.TrimSpace(privateKeyPEM)
+	if appID == "" || privateKeyPEM == "" {
+		return nil, nil
+	}
+	return NewAppTokenRotator(appID, []byte(privateKeyPEM))
+}
+
+// SetHTTPClient overrides the outbound HTTP client (primarily used in tests).
+func (r *AppTokenRotator) SetHTTPClient(client *http.Client) {
+	if client != nil {
+		r.httpClient = client
+	}
 }
 
 // AllowInstallationRequest verifies that an installation has not exhausted its API request allocation (§16.5).

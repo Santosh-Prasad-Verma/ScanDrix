@@ -40,7 +40,7 @@ func TestOrchestratorSCMReviewDispatch(t *testing.T) {
 	catalog := rules.DefaultCatalog()
 	evaluator, _ := rules.NewEvaluator(catalog)
 	aiGateway := llm.NewGateway("", "", "", "")
-	artifactClient := storage.NewArtifactClient("http://localhost", "proj", "key")
+	artifactClient := storage.NewDualRailStorage(nil, nil)
 
 	orchestrator := review.NewOrchestrator(nil, aiGateway, artifactClient, evaluator)
 	mockPub := &mockSCMPublisher{}
@@ -110,7 +110,7 @@ func TestOrchestratorAISynthesisFailure_ZeroFindings(t *testing.T) {
 	defer failingServer.Close()
 
 	aiGateway := llm.NewGateway("", "", "", failingServer.URL)
-	artifactClient := storage.NewArtifactClient("http://localhost", "proj", "key")
+	artifactClient := storage.NewDualRailStorage(nil, nil)
 
 	orchestrator := review.NewOrchestrator(nil, aiGateway, artifactClient, evaluator)
 	mockPub := &mockSCMPublisher{}
@@ -161,7 +161,7 @@ func TestOrchestratorSandboxPipelineIntegration(t *testing.T) {
 	catalog := rules.DefaultCatalog()
 	evaluator, _ := rules.NewEvaluator(catalog)
 	aiGateway := llm.NewGateway("", "", "", "")
-	artifactClient := storage.NewArtifactClient("http://localhost", "proj", "key")
+	artifactClient := storage.NewDualRailStorage(nil, nil)
 
 	orchestrator := review.NewOrchestrator(nil, aiGateway, artifactClient, evaluator)
 

@@ -19,6 +19,7 @@ type ResilientConsumer struct {
 	workerCount int
 	handler     TaskHandler
 	stopChan    chan struct{}
+	stopOnce    sync.Once
 	wg          sync.WaitGroup
 }
 
@@ -96,12 +97,16 @@ func (rc *ResilientConsumer) dispatchLoop(ctx context.Context, deliveries <-chan
 			rc.wg.Add(1)
 			go func(d amqp.Delivery) {
 				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("Panic recovered in task handler; dead-lettering message", "panic", r)
+						_ = d.Nack(false, false)
+					}
 					<-sem
 					rc.wg.Done()
 				}()
 
-				// Create isolated job context with timeout protection
-				jobCtx, jobCancel := context.WithTimeout(ctx, 10*time.Minute)
+				// Create isolated job context with timeout protection that preserves trace values and allows graceful drain
+				jobCtx, jobCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 				defer jobCancel()
 
 				if err := rc.handler(jobCtx, d.Body); err != nil {
@@ -123,9 +128,11 @@ func (rc *ResilientConsumer) dispatchLoop(ctx context.Context, deliveries <-chan
 
 // Stop initiates graceful drain of in-flight review tasks.
 func (rc *ResilientConsumer) Stop() {
-	close(rc.stopChan)
-	rc.wg.Wait()
-	slog.Info("Worker consumer drained and terminated safely")
+	rc.stopOnce.Do(func() {
+		close(rc.stopChan)
+		rc.wg.Wait()
+		slog.Info("Worker consumer drained and terminated safely")
+	})
 }
 
 func getDeliveryAttempts(d amqp.Delivery) int64 {

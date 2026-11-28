@@ -42,6 +42,11 @@ type PullRequestFilesProvider interface {
 	GetFilesByPullRequestId(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int) ([]*types.PullRequestFile, error)
 }
 
+// InstallationTokenSource mints short-lived installation access tokens for GitHub App connections.
+type InstallationTokenSource interface {
+	GetInstallationToken(ctx context.Context, installationID int64) (string, error)
+}
+
 // SCMPullRequestFileFetcher reads real pull request diffs from the SCM provider.
 //
 // PullRequestController serves GET /pull-requests/files. The diff itself is only
@@ -54,7 +59,8 @@ type SCMPullRequestFileFetcher struct {
 	source SCMSourceRepository
 	// byProvider holds one adapter per provider. A nil entry means that provider
 	// is not wired in this deployment.
-	byProvider map[models.SCMProvider]PullRequestFilesProvider
+	byProvider   map[models.SCMProvider]PullRequestFilesProvider
+	tokenRotator InstallationTokenSource
 }
 
 // NewSCMPullRequestFileFetcher builds the bridge.
@@ -63,6 +69,13 @@ func NewSCMPullRequestFileFetcher(
 	byProvider map[models.SCMProvider]PullRequestFilesProvider,
 ) *SCMPullRequestFileFetcher {
 	return &SCMPullRequestFileFetcher{source: source, byProvider: byProvider}
+}
+
+// WithTokenRotator attaches a GitHub App token rotator so App installations can
+// mint short-lived tokens when fetching pull request files.
+func (f *SCMPullRequestFileFetcher) WithTokenRotator(rotator InstallationTokenSource) *SCMPullRequestFileFetcher {
+	f.tokenRotator = rotator
+	return f
 }
 
 // GetPullRequestFiles returns the provider's own view of a pull request's files,
@@ -110,6 +123,16 @@ func (f *SCMPullRequestFileFetcher) GetPullRequestFiles(
 		return nil, fmt.Errorf("%s: %w", tracked.Provider, ErrNotConnected)
 	}
 	token := strings.TrimSpace(connection.AccessTokenEnc)
+	if tracked.Provider == models.ProviderGitHub && (connection.AuthType == "app" || token == "") && connection.InstallationID > 0 {
+		if f.tokenRotator == nil {
+			return nil, fmt.Errorf("github app token rotator unavailable: %w", ErrNotConnected)
+		}
+		minted, tErr := f.tokenRotator.GetInstallationToken(ctx, connection.InstallationID)
+		if tErr != nil {
+			return nil, fmt.Errorf("failed obtaining github installation token: %w", tErr)
+		}
+		token = minted
+	}
 	if token == "" {
 		return nil, fmt.Errorf("%s credential is empty: %w", tracked.Provider, ErrNotConnected)
 	}

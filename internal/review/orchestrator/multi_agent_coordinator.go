@@ -160,6 +160,19 @@ func (c *MultiAgentCoordinator) CoordinateReview(
 			defer func() { <-sem }()
 
 			agentStart := time.Now()
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					failures = append(failures, OrchestratorAgentFailure{
+						AgentName:  s.Name(),
+						Category:   s.Category(),
+						Error:      fmt.Sprintf("panic in coordinator specialist review: %v", r),
+						DurationMs: time.Since(agentStart).Milliseconds(),
+					})
+					mu.Unlock()
+				}
+			}()
+
 			agentCtx, agentCancel := context.WithTimeout(reviewCtx, c.config.AgentTimeout)
 			defer agentCancel()
 

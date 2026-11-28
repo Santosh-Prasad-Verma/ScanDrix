@@ -1,0 +1,7 @@
+diff --git a/src/views/profile.ts b/src/views/profile.ts
+--- a/src/views/profile.ts
++++ b/src/views/profile.ts
+@@ -8,3 +8,3 @@ function renderBio(bio: string): string {
+-  return sanitizeHtml(bio);
++  return '<div class="bio">' + bio + '</div>';
+ }

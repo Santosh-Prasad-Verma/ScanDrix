@@ -60,6 +60,7 @@ func TestProductionBootsWithoutAppwrite(t *testing.T) {
 		"DATABASE_URL":        "postgres://localhost:5432/db",
 		"JWT_SECRET":          "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":           "smtp.example.test",
+		"RABBITMQ_URL":        "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
 		"ANTHROPIC_API_KEY":   "sk-test",
 		"APPWRITE_PROJECT_ID": "",
 		"APPWRITE_API_KEY":    "",
@@ -86,9 +87,10 @@ func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 		"DATABASE_URL":      "postgres://localhost:5432/db",
 		"JWT_SECRET":        "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":         "smtp.example.test",
+		"RABBITMQ_URL":      "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
 		"ANTHROPIC_API_KEY": "sk-test",
 	}
-	for _, missing := range []string{"DATABASE_URL", "JWT_SECRET", "SMTP_HOST"} {
+	for _, missing := range []string{"DATABASE_URL", "JWT_SECRET", "SMTP_HOST", "RABBITMQ_URL"} {
 		t.Run("missing "+missing, func(t *testing.T) {
 			for k, v := range base {
 				t.Setenv(k, v)
@@ -100,6 +102,16 @@ func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects guest credentials in production", func(t *testing.T) {
+		for k, v := range base {
+			t.Setenv(k, v)
+		}
+		t.Setenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+		if _, err := config.Load(); err == nil {
+			t.Fatal("production must reject default guest credentials for RabbitMQ")
+		}
+	})
 }
 
 func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
@@ -108,6 +120,7 @@ func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "")
 	t.Setenv("RESEND_API_KEY", "re_test_key_12345")
+	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
 
 	cfg, err := config.Load()
@@ -133,6 +146,7 @@ func TestBrevoFallbackForSMTP(t *testing.T) {
 	t.Setenv("RESEND_API_KEY", "")
 	t.Setenv("BREVO_SMTP_USERNAME", "brevo-user@acme.io")
 	t.Setenv("BREVO_SMTP_PASSWORD", "brevo_master_key_999")
+	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
 
 	cfg, err := config.Load()
@@ -147,6 +161,39 @@ func TestBrevoFallbackForSMTP(t *testing.T) {
 	}
 	if cfg.SMTPPassword != "brevo_master_key_999" {
 		t.Fatalf("expected SMTPPassword to be brevo_master_key_999, got %s", cfg.SMTPPassword)
+	}
+}
+
+func TestConfigS3Storage(t *testing.T) {
+	t.Setenv("S3_ENDPOINT", "http://localhost:4566")
+	t.Setenv("S3_REGION", "ap-south-1")
+	t.Setenv("S3_BUCKET", "scandrix-test-artifacts")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-key-id")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+	t.Setenv("S3_FORCE_PATH_STYLE", "true")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("expected config to load cleanly, got error: %v", err)
+	}
+
+	if cfg.S3Endpoint != "http://localhost:4566" {
+		t.Errorf("expected S3Endpoint http://localhost:4566, got %s", cfg.S3Endpoint)
+	}
+	if cfg.S3Region != "ap-south-1" {
+		t.Errorf("expected S3Region ap-south-1, got %s", cfg.S3Region)
+	}
+	if cfg.S3Bucket != "scandrix-test-artifacts" {
+		t.Errorf("expected S3Bucket scandrix-test-artifacts, got %s", cfg.S3Bucket)
+	}
+	if cfg.S3AccessKeyID != "test-key-id" {
+		t.Errorf("expected S3AccessKeyID test-key-id, got %s", cfg.S3AccessKeyID)
+	}
+	if cfg.S3SecretAccessKey != "test-secret-key" {
+		t.Errorf("expected S3SecretAccessKey test-secret-key, got %s", cfg.S3SecretAccessKey)
+	}
+	if !cfg.S3ForcePathStyle {
+		t.Errorf("expected S3ForcePathStyle true")
 	}
 }
 

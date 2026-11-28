@@ -1,0 +1,37 @@
+meta {
+  name: 08 - GitHub PR Webhook Unsupported Action Is Ignored
+  type: http
+  seq: 8
+}
+
+post {
+  url: {{webhooksBaseUrl}}/webhooks/github
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-GitHub-Event: pull_request
+}
+
+body:json {
+  {
+    "action": "labeled",
+    "number": 1,
+    "repository": {
+      "id": 990182,
+      "full_name": "scandrix/scandrix-core"
+    }
+  }
+}
+
+tests {
+  test("Unsupported pull_request action is acknowledged with 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Body says the action was ignored", function() {
+    expect(res.getBody()).to.contain("Webhook ignored (action not supported)");
+  });
+}

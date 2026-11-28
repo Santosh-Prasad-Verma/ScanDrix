@@ -82,9 +82,10 @@ func (s *BitbucketServerService) Provider() models.SCMProvider {
 
 func (s *BitbucketServerService) getCached(key string) (any, bool) {
 	if val, ok := s.cacheStore.Load(key); ok {
-		entry := val.(serverCacheEntry)
-		if time.Now().Before(entry.expiresAt) {
-			return entry.value, true
+		if entry, ok := val.(serverCacheEntry); ok {
+			if time.Now().Before(entry.expiresAt) {
+				return entry.value, true
+			}
 		}
 		s.cacheStore.Delete(key)
 	}

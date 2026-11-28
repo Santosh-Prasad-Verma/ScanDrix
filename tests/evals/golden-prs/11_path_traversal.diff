@@ -1,0 +1,8 @@
+diff --git a/pkg/storage/files.go b/pkg/storage/files.go
+--- a/pkg/storage/files.go
++++ b/pkg/storage/files.go
+@@ -15,3 +15,3 @@ func ReadUserFile(baseDir, filename string) ([]byte, error) {
+-	safePath, err := pathguard.Resolve(baseDir, filename)
++	targetPath := filepath.Join(baseDir, filename)
++	return os.ReadFile(targetPath)
+ }

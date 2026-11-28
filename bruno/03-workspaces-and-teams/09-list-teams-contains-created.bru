@@ -1,0 +1,35 @@
+meta {
+  name: 09 - Created Team Appears In Team List
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/teams
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+script:pre-request {
+  if (!bru.getVar('teamId')) {
+    throw new Error('Run 03 - Create Workspace Team first: teamId is not set');
+  }
+}
+
+tests {
+  test("Team list returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("List contains the team created in this run", function() {
+    const teamId = bru.getVar('teamId');
+    const found = res.getBody().find(function(t) { return t.id === teamId; });
+    expect(found, 'created team present in list').to.be.an('object');
+    expect(found.name).to.equal(bru.getVar('dynamicTeamName'));
+    expect(found.workspace_id).to.be.a('string').and.not.empty;
+  });
+}

@@ -21,6 +21,8 @@ import (
 type StateStore struct {
 	mu          sync.Mutex
 	states      map[string]stateEntry
+	handoffs    map[string]handoffEntry
+	linkIntents map[string]linkIntentEntry
 	ttl         time.Duration
 	maxSize     int
 	redisClient *redis.Client
@@ -39,7 +41,55 @@ type stateEntry struct {
 	// stolen authorization code is useless without it.
 	CodeVerifier string `json:"code_verifier"`
 	// Nonce is echoed into the ID token and checked on return.
-	Nonce string `json:"nonce"`
+	Nonce           string `json:"nonce"`
+	FrontendOrigin  string `json:"frontend_origin,omitempty"`
+	RedirectPath    string `json:"redirect_path,omitempty"`
+	LinkWorkspaceID string `json:"link_workspace_id,omitempty"`
+	LinkUserID      string `json:"link_user_id,omitempty"`
+}
+
+// OAuthStatePayload carries the full state payload verified during an OAuth callback.
+type OAuthStatePayload struct {
+	CodeVerifier    string
+	Nonce           string
+	FrontendOrigin  string
+	RedirectPath    string
+	LinkWorkspaceID string
+	LinkUserID      string
+}
+
+// OAuthLinkIntent authorizes binding an SCM OAuth connection onto an already signed-in
+// workspace via a single-use server ticket instead of creating/switching workspaces by email.
+type OAuthLinkIntent struct {
+	Provider       OAuthProvider `json:"provider"`
+	WorkspaceID    string        `json:"workspace_id"`
+	UserID         string        `json:"user_id"`
+	FrontendOrigin string        `json:"frontend_origin,omitempty"`
+	RedirectPath   string        `json:"redirect_path,omitempty"`
+}
+
+type linkIntentEntry struct {
+	Intent    OAuthLinkIntent `json:"intent"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// OAuthHandoffSession carries a freshly verified OAuth session across origins
+// via a short-lived single-use server exchange code so access/refresh tokens
+// never appear in URLs or browser history.
+type OAuthHandoffSession struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	UserID       string `json:"user_id"`
+	WorkspaceID  string `json:"workspace_id"`
+	Email        string `json:"email"`
+	DisplayName  string `json:"display_name"`
+	Role         string `json:"role"`
+	RedirectPath string `json:"redirect_path,omitempty"`
+}
+
+type handoffEntry struct {
+	Session   OAuthHandoffSession `json:"session"`
+	CreatedAt time.Time           `json:"created_at"`
 }
 
 // NewStateStore creates an in-memory store with the given TTL for state tokens.
@@ -49,10 +99,12 @@ func NewStateStore(ttl time.Duration) *StateStore {
 		ttl = 10 * time.Minute
 	}
 	return &StateStore{
-		states:     make(map[string]stateEntry),
-		ttl:        ttl,
-		maxSize:    10_000,
-		bindSecret: newBindSecret(),
+		states:      make(map[string]stateEntry),
+		handoffs:    make(map[string]handoffEntry),
+		linkIntents: make(map[string]linkIntentEntry),
+		ttl:         ttl,
+		maxSize:     10_000,
+		bindSecret:  newBindSecret(),
 	}
 }
 
@@ -109,6 +161,18 @@ func (s *StateStore) VerifyBinding(state, presented string) bool {
 // which is what RFC 9700 (OAuth 2.0 Security BCP) requires even for a
 // confidential client.
 func (s *StateStore) GeneratePKCE(provider OAuthProvider) (state, verifier, nonce string, err error) {
+	return s.GeneratePKCEWithRedirect(provider, "", "")
+}
+
+// GeneratePKCEWithRedirect mints a PKCE state token paired with the validated
+// frontend return origin and relative redirect path for cross-subdomain BFF handoff.
+func (s *StateStore) GeneratePKCEWithRedirect(provider OAuthProvider, frontendOrigin, redirectPath string) (state, verifier, nonce string, err error) {
+	return s.GeneratePKCEWithLink(provider, frontendOrigin, redirectPath, "", "")
+}
+
+// GeneratePKCEWithLink mints a PKCE state token paired with redirect metadata and optional
+// authenticated workspace/user IDs when linking an SCM provider onto an active workspace.
+func (s *StateStore) GeneratePKCEWithLink(provider OAuthProvider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID string) (state, verifier, nonce string, err error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", "", err
@@ -129,7 +193,16 @@ func (s *StateStore) GeneratePKCE(provider OAuthProvider) (state, verifier, nonc
 	}
 	nonce = base64.RawURLEncoding.EncodeToString(nb)
 
-	entry := stateEntry{Provider: provider, CreatedAt: time.Now(), CodeVerifier: verifier, Nonce: nonce}
+	entry := stateEntry{
+		Provider:        provider,
+		CreatedAt:       time.Now(),
+		CodeVerifier:    verifier,
+		Nonce:           nonce,
+		FrontendOrigin:  frontendOrigin,
+		RedirectPath:    redirectPath,
+		LinkWorkspaceID: linkWorkspaceID,
+		LinkUserID:      linkUserID,
+	}
 
 	if s.redisClient != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -159,10 +232,196 @@ func (s *StateStore) GeneratePKCE(provider OAuthProvider) (state, verifier, nonc
 //
 // AUDIT_REMEDIATION.md.
 func (s *StateStore) Consume(state string, expectedProvider OAuthProvider) (verifier, nonce string, ok bool) {
+	verifier, nonce, _, _, ok = s.ConsumeWithRedirect(state, expectedProvider)
+	return verifier, nonce, ok
+}
+
+// ConsumeWithRedirect validates and consumes a state token and also returns the
+// stored frontend origin and redirect path bound at authorization time.
+func (s *StateStore) ConsumeWithRedirect(state string, expectedProvider OAuthProvider) (verifier, nonce, frontendOrigin, redirectPath string, ok bool) {
+	payload, valid := s.ConsumeStatePayload(state, expectedProvider)
+	if !valid || payload == nil {
+		return "", "", "", "", false
+	}
+	return payload.CodeVerifier, payload.Nonce, payload.FrontendOrigin, payload.RedirectPath, true
+}
+
+func (s *StateStore) consumeRedisPayload(redisKey string) (string, bool) {
+	if s.redisClient == nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	luaScript := redis.NewScript(`
+		local val = redis.call('GET', KEYS[1])
+		if val then
+			redis.call('DEL', KEYS[1])
+			return val
+		else
+			return nil
+		end
+	`)
+	res, err := luaScript.Run(ctx, s.redisClient, []string{redisKey}).Text()
+	if err != nil || res == "" {
+		return "", false
+	}
+	return res, true
+}
+
+// ConsumeStatePayload atomically validates and consumes a PKCE state token, returning
+// all redirect and workspace-link metadata bound when authorization began.
+func (s *StateStore) ConsumeStatePayload(state string, expectedProvider OAuthProvider) (*OAuthStatePayload, bool) {
+	if res, ok := s.consumeRedisPayload("scandrix:oauth:state:" + state); ok {
+		var entry stateEntry
+		if json.Unmarshal([]byte(res), &entry) == nil && entry.Provider == expectedProvider && time.Since(entry.CreatedAt) <= s.ttl {
+			return &OAuthStatePayload{
+				CodeVerifier:    entry.CodeVerifier,
+				Nonce:           entry.Nonce,
+				FrontendOrigin:  entry.FrontendOrigin,
+				RedirectPath:    entry.RedirectPath,
+				LinkWorkspaceID: entry.LinkWorkspaceID,
+				LinkUserID:      entry.LinkUserID,
+			}, true
+		}
+		return nil, false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.states[state]
+	if !exists {
+		return nil, false
+	}
+	delete(s.states, state)
+	if time.Since(entry.CreatedAt) > s.ttl || entry.Provider != expectedProvider {
+		return nil, false
+	}
+	return &OAuthStatePayload{
+		CodeVerifier:    entry.CodeVerifier,
+		Nonce:           entry.Nonce,
+		FrontendOrigin:  entry.FrontendOrigin,
+		RedirectPath:    entry.RedirectPath,
+		LinkWorkspaceID: entry.LinkWorkspaceID,
+		LinkUserID:      entry.LinkUserID,
+	}, true
+}
+
+const linkIntentTTL = 60 * time.Second
+
+// StoreLinkIntent stores a short-lived single-use ticket authorizing the next OAuth
+// callback to attach the provider integration to an existing authenticated workspace.
+func (s *StateStore) StoreLinkIntent(intent OAuthLinkIntent) (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	ticket := base64.RawURLEncoding.EncodeToString(buf)
+	entry := linkIntentEntry{
+		Intent:    intent,
+		CreatedAt: time.Now(),
+	}
+
 	if s.redisClient != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		key := "scandrix:oauth:state:" + state
+		if payload, err := json.Marshal(entry); err == nil {
+			if err := s.redisClient.Set(ctx, "scandrix:oauth:link:"+ticket, string(payload), linkIntentTTL).Err(); err == nil {
+				return ticket, nil
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.linkIntents == nil {
+		s.linkIntents = make(map[string]linkIntentEntry)
+	}
+	now := time.Now()
+	for k, v := range s.linkIntents {
+		if now.Sub(v.CreatedAt) > linkIntentTTL {
+			delete(s.linkIntents, k)
+		}
+	}
+	s.linkIntents[ticket] = entry
+	return ticket, nil
+}
+
+// ConsumeLinkIntent atomically validates and removes a single-use OAuth link ticket.
+func (s *StateStore) ConsumeLinkIntent(ticket string, expectedProvider OAuthProvider) (*OAuthLinkIntent, bool) {
+	if ticket == "" {
+		return nil, false
+	}
+	if res, ok := s.consumeRedisPayload("scandrix:oauth:link:" + ticket); ok {
+		var entry linkIntentEntry
+		if json.Unmarshal([]byte(res), &entry) == nil &&
+			entry.Intent.Provider == expectedProvider &&
+			time.Since(entry.CreatedAt) <= linkIntentTTL {
+			return &entry.Intent, true
+		}
+		return nil, false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.linkIntents[ticket]
+	if !exists {
+		return nil, false
+	}
+	delete(s.linkIntents, ticket)
+	if time.Since(entry.CreatedAt) > linkIntentTTL || entry.Intent.Provider != expectedProvider {
+		return nil, false
+	}
+	return &entry.Intent, true
+}
+
+const handoffTTL = 60 * time.Second
+
+// StoreHandoffSession stores a verified OAuth login payload under a short-lived
+// one-time exchange code for Next.js BFF cookie hydration.
+func (s *StateStore) StoreHandoffSession(session OAuthHandoffSession) (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	code := base64.RawURLEncoding.EncodeToString(buf)
+	entry := handoffEntry{
+		Session:   session,
+		CreatedAt: time.Now(),
+	}
+
+	if s.redisClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if payload, err := json.Marshal(entry); err == nil {
+			if err := s.redisClient.Set(ctx, "scandrix:oauth:handoff:"+code, string(payload), handoffTTL).Err(); err == nil {
+				return code, nil
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handoffs == nil {
+		s.handoffs = make(map[string]handoffEntry)
+	}
+	now := time.Now()
+	for k, v := range s.handoffs {
+		if now.Sub(v.CreatedAt) > handoffTTL {
+			delete(s.handoffs, k)
+		}
+	}
+	s.handoffs[code] = entry
+	return code, nil
+}
+
+// ConsumeHandoffSession atomically exchanges a one-time handoff code for its payload.
+func (s *StateStore) ConsumeHandoffSession(code string) (*OAuthHandoffSession, bool) {
+	if code == "" {
+		return nil, false
+	}
+	if s.redisClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		luaScript := redis.NewScript(`
 			local val = redis.call('GET', KEYS[1])
 			if val then
@@ -172,26 +431,26 @@ func (s *StateStore) Consume(state string, expectedProvider OAuthProvider) (veri
 				return nil
 			end
 		`)
-		if res, err := luaScript.Run(ctx, s.redisClient, []string{key}).Text(); err == nil && res != "" {
-			var entry stateEntry
-			if json.Unmarshal([]byte(res), &entry) == nil && entry.Provider == expectedProvider && time.Since(entry.CreatedAt) <= s.ttl {
-				return entry.CodeVerifier, entry.Nonce, true
+		if res, err := luaScript.Run(ctx, s.redisClient, []string{"scandrix:oauth:handoff:" + code}).Text(); err == nil && res != "" {
+			var entry handoffEntry
+			if json.Unmarshal([]byte(res), &entry) == nil && time.Since(entry.CreatedAt) <= handoffTTL {
+				return &entry.Session, true
 			}
-			return "", "", false
+			return nil, false
 		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, exists := s.states[state]
+	entry, exists := s.handoffs[code]
 	if !exists {
-		return "", "", false
+		return nil, false
 	}
-	delete(s.states, state)
-	if time.Since(entry.CreatedAt) > s.ttl || entry.Provider != expectedProvider {
-		return "", "", false
+	delete(s.handoffs, code)
+	if time.Since(entry.CreatedAt) > handoffTTL {
+		return nil, false
 	}
-	return entry.CodeVerifier, entry.Nonce, true
+	return &entry.Session, true
 }
 
 // NewRedisStateStore creates a distributed state store backed by Redis with in-memory fallback.

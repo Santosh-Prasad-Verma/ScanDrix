@@ -39,3 +39,20 @@ func VerifyWebhookSignature(body []byte, signature, webhookSecret string) bool {
 
 	return hmac.Equal([]byte(expected), []byte(signature))
 }
+
+// VerifySubscriptionSignature cryptographically validates the HMAC-SHA256 signature
+// returned by Razorpay Subscription Checkout upon authorization/activation.
+//
+// Expected signature = HMAC-SHA256(payment_id + "|" + subscription_id, key_secret)
+func VerifySubscriptionSignature(paymentID, subscriptionID, signature, keySecret string) bool {
+	if paymentID == "" || subscriptionID == "" || signature == "" || keySecret == "" {
+		return false
+	}
+
+	payload := paymentID + "|" + subscriptionID
+	mac := hmac.New(sha256.New, []byte(keySecret))
+	mac.Write([]byte(payload))
+	expected := hex.EncodeToString(mac.Sum(nil))
+
+	return hmac.Equal([]byte(expected), []byte(signature))
+}

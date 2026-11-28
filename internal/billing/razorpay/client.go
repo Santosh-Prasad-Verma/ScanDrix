@@ -192,3 +192,45 @@ func (c *RazorpayClient) FetchOrder(ctx context.Context, orderID string) (*Order
 
 	return &orderResp, nil
 }
+
+// FetchOrderPayments retrieves payments associated with an order from Razorpay API.
+// Endpoint: GET /v1/orders/:id/payments
+func (c *RazorpayClient) FetchOrderPayments(ctx context.Context, orderID string) ([]PaymentResponse, error) {
+	if c.keyID == "" || c.keySecret == "" {
+		return nil, errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET missing)")
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/orders/"+orderID+"/payments", nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed creating HTTP request: %w", err)
+	}
+
+	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
+	httpReq.Header.Set("Authorization", "Basic "+authStr)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("razorpay fetch order payments request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed reading razorpay response: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("razorpay fetch order payments failed (status %d): %s", resp.StatusCode, string(respBytes))
+	}
+
+	var collection struct {
+		Entity string            `json:"entity"`
+		Count  int               `json:"count"`
+		Items  []PaymentResponse `json:"items"`
+	}
+	if err := json.Unmarshal(respBytes, &collection); err != nil {
+		return nil, fmt.Errorf("failed unmarshaling razorpay payments collection response: %w", err)
+	}
+
+	return collection.Items, nil
+}

@@ -2,10 +2,12 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/scandrix/backend/internal/review/cancellation"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -56,8 +58,15 @@ func (c *GitHubController) HandleWebhook(w http.ResponseWriter, r *http.Request)
 
 	// 2. For pull_request events, filter unsupported actions
 	var raw struct {
-		Action     string `json:"action"`
+		Action      string `json:"action"`
+		Number      int    `json:"number"`
+		PullRequest struct {
+			Head struct {
+				SHA string `json:"sha"`
+			} `json:"head"`
+		} `json:"pull_request"`
 		Repository struct {
+			ID       int64  `json:"id"`
 			FullName string `json:"full_name"`
 		} `json:"repository"`
 	}
@@ -75,6 +84,23 @@ func (c *GitHubController) HandleWebhook(w http.ResponseWriter, r *http.Request)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("Webhook ignored (action not supported)"))
 			return
+		}
+
+		// When PR receives a newer commit (synchronize), immediately publish abort signal
+		// to cancel running worker LLM streams on the older superseded commit.
+		if raw.Action == "synchronize" && c.enqueueSvc.RedisClient() != nil && raw.PullRequest.Head.SHA != "" {
+			repoIDStr := ""
+			if raw.Repository.ID > 0 {
+				repoIDStr = fmt.Sprintf("%d", raw.Repository.ID)
+			}
+			_ = cancellation.PublishSuperseded(
+				r.Context(),
+				c.enqueueSvc.RedisClient(),
+				raw.Repository.FullName,
+				repoIDStr,
+				raw.Number,
+				raw.PullRequest.Head.SHA,
+			)
 		}
 	}
 

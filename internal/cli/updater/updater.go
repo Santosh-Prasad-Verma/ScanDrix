@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"time"
 
 	"github.com/scandrix/backend/internal/netguard"
 )
@@ -106,11 +107,15 @@ func ApplyUpdate(downloadURL string) error {
 		return fmt.Errorf("failed locating current executable: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, downloadURL, nil)
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer dlCancel()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed creating download request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	updateClient := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := updateClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed downloading update: %w", err)
 	}

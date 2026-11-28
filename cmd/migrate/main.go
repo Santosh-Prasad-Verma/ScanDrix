@@ -26,6 +26,7 @@ func main() {
 	// least-privilege DATABASE_URL. This is what stops the privileged credential
 	// from being present in every API and worker container.
 	dbURL := firstNonEmptyEnv(
+		"SUPABASE_DIRECT_URL",
 		"MIGRATION_DATABASE_URL",
 		"DIRECT_URL",
 		"SUPABASE_DATABASE_URL",

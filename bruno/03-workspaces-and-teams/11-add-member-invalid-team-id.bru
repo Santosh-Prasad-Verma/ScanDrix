@@ -1,0 +1,33 @@
+meta {
+  name: 11 - Add Team Member With Invalid Team Id Is Rejected (Negative)
+  type: http
+  seq: 11
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/teams/not-a-uuid/members
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "email": "member.invalid.team@scandrix.internal",
+    "role": "member"
+  }
+}
+
+tests {
+  test("Non-UUID team id returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body states invalid team id", function() {
+    expect(res.getBody().error).to.equal("invalid team id");
+  });
+}

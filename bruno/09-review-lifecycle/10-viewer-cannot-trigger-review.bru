@@ -1,0 +1,47 @@
+meta {
+  name: 10 - Viewer Cannot Trigger A Review (RBAC)
+  type: http
+  seq: 10
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reviews
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{viewerToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "pull_number": {{viewerPullNumber}},
+    "title": "viewer must be rejected",
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+    "author": "viewer-rbac"
+  }
+}
+
+script:pre-request {
+  if (!bru.getVar('viewerToken')) {
+    throw new Error('Run 09 - Viewer Account Login first: viewerToken is not set');
+  }
+  bru.setVar('viewerPullNumber', Math.floor(Math.random() * 900000) + 100000);
+}
+
+tests {
+  test("Viewer trigger returns 403 Forbidden", function() {
+    expect(res.getStatus()).to.equal(403);
+  });
+
+  test("Error body states viewers cannot trigger code reviews", function() {
+    expect(res.getBody().error).to.equal("forbidden: viewers cannot trigger code reviews");
+  });
+
+  test("No review was created for the viewer", function() {
+    expect(res.getBody().review_id).to.be.undefined;
+  });
+}

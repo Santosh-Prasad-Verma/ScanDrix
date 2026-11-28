@@ -3,6 +3,8 @@ package pipeline
 import (
 	"context"
 	"fmt"
+
+	"github.com/scandrix/backend/internal/review/checkpoint"
 )
 
 // IPipelineStrategy configures and supplies the ordered stages of review execution.
@@ -75,7 +77,7 @@ func (s *CanonicalCodeReviewPipelineStrategy) BuildEngine() *PipelineEngine {
 	return NewPipelineEngine(s.stages...)
 }
 
-// ExecuteStrategy runs the pipeline end-to-end with the strategy's stages.
+// Execute runs the pipeline end-to-end with the strategy's stages.
 func (s *CanonicalCodeReviewPipelineStrategy) Execute(ctx context.Context, pCtx *PipelineContext) error {
 	engine := s.BuildEngine()
 	if err := engine.Execute(ctx, pCtx); err != nil {
@@ -83,3 +85,16 @@ func (s *CanonicalCodeReviewPipelineStrategy) Execute(ctx context.Context, pCtx 
 	}
 	return nil
 }
+
+// BuildCheckpointRunner creates a Postgres16StageCheckpointRunner for crash-durable, idempotent execution.
+func (s *CanonicalCodeReviewPipelineStrategy) BuildCheckpointRunner(db checkpoint.PgxExecutor) *Postgres16StageCheckpointRunner {
+	return NewPostgres16StageCheckpointRunner(db, s.stages, nil)
+}
+
+// ExecuteWithCheckpoints executes all 16 stages utilizing PostgreSQL checkpointing for crash durability.
+func (s *CanonicalCodeReviewPipelineStrategy) ExecuteWithCheckpoints(ctx context.Context, db checkpoint.PgxExecutor, pCtx *PipelineContext) error {
+	runner := s.BuildCheckpointRunner(db)
+	return runner.Execute(ctx, pCtx)
+}
+
+

@@ -1,0 +1,13 @@
+diff --git a/pkg/math/calc.go b/pkg/math/calc.go
+--- a/pkg/math/calc.go
++++ b/pkg/math/calc.go
+@@ -10,6 +10,4 @@ func Sum(nums []int) int {
+ 	total := 0
+-	for i := 0; i < len(nums); i++ {
+-		total += nums[i]
+-	}
++	for _, n := range nums {
++		total += n
++	}
+ 	return total
+ }

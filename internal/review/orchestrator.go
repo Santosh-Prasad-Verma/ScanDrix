@@ -20,6 +20,7 @@ import (
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/embedding"
 	"github.com/scandrix/backend/internal/platform"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/feedback"
@@ -51,9 +52,11 @@ type Orchestrator struct {
 	llmGateway      *llm.Gateway
 	artifactClient  storage.Driver
 	rulesEvaluator  *rules.Evaluator
-	scmPublisher    SCMPublisher
-	platformAdapter platform.SCMAdapter
-	attestor        *intoto.ProvenanceAttestor
+	scmPublisher      SCMPublisher
+	scmBatchPublisher stages.ReviewBatchPublisher
+	platformAdapter   platform.SCMAdapter
+	tokenRotator      *platformgithub.AppTokenRotator
+	attestor          *intoto.ProvenanceAttestor
 	autoTicketMgr   *pm.AutoTicketManager
 	streamHub       *StreamHub
 	feedbackService *feedback.SemanticFeedbackService
@@ -103,9 +106,19 @@ func (o *Orchestrator) SetSCMPublisher(pub SCMPublisher) {
 	o.scmPublisher = pub
 }
 
+// SetSCMBatchPublisher binds an atomic batched SCM publisher for the pipeline stages.
+func (o *Orchestrator) SetSCMBatchPublisher(pub stages.ReviewBatchPublisher) {
+	o.scmBatchPublisher = pub
+}
+
 // SetSCMAdapter binds a unified platform adapter across GitHub, GitLab, Bitbucket, Azure DevOps, and Forgejo.
 func (o *Orchestrator) SetSCMAdapter(adapter platform.SCMAdapter) {
 	o.platformAdapter = adapter
+}
+
+// SetTokenRotator configures the GitHub App token rotator so sandbox clones can mint installation tokens.
+func (o *Orchestrator) SetTokenRotator(rotator *platformgithub.AppTokenRotator) {
+	o.tokenRotator = rotator
 }
 
 // SetProvenanceAttestor attaches an in-toto provenance signer.
@@ -144,7 +157,7 @@ func (o *Orchestrator) BuildPipelineEngine(evaluator *rules.Evaluator) *pipeline
 	if evaluator == nil {
 		evaluator = o.rulesEvaluator
 	}
-	return pipeline.NewPipelineEngine(
+	engine := pipeline.NewPipelineEngine(
 		stages.NewPrerequisitesStage(),
 		stages.NewExternalContextStage(),
 		stages.NewFileFilterStage(),
@@ -155,8 +168,12 @@ func (o *Orchestrator) BuildPipelineEngine(evaluator *rules.Evaluator) *pipeline
 		stages.NewSemanticSuppressorStage(o.feedbackService),
 		stages.NewHunkFormatterStage(),
 		stages.NewPRSummaryStage(),
-		stages.NewSCMPublisherStage(500*time.Millisecond),
+		stages.NewSCMPublisherStage(o.scmBatchPublisher),
 	)
+	if o.repo != nil && o.repo.Pool() != nil {
+		engine.SetCheckpointDB(o.repo.Pool())
+	}
+	return engine
 }
 
 // ProcessReviewWithPipeline executes the complete 10-stage pipeline with context lifecycle tracking.
@@ -181,8 +198,9 @@ type ExecutionTask struct {
 	Author        string
 	RawDiff       string
 	CustomRules   string
-	CheckRunID    int64
-	Manual        bool
+	CheckRunID     int64
+	InstallationID int64
+	Manual         bool
 	Provider      models.SCMProvider
 	SCMAdapter    platform.SCMAdapter
 }
@@ -291,11 +309,8 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	var sandboxHandle contracts.SandboxInstance
 	if o.sandboxLeaseMgr != nil && task.PullNumber > 0 && task.RepoNamespace != "" {
 		if prKey, err := contracts.BuildPrKey(task.WorkspaceID.String(), task.RepositoryID.String(), task.PullNumber); err == nil {
-			cloneURL := fmt.Sprintf("https://github.com/%s.git", task.RepoNamespace)
-			token := ""
-			if o.repo != nil && task.WorkspaceID != uuid.Nil {
-				token, _ = o.repo.GetDecryptedIntegrationToken(ctx, task.WorkspaceID, task.Provider)
-			}
+			cloneURL := scmCloneURL(task.Provider, task.RepoNamespace)
+			token := o.resolveSandboxAuthToken(ctx, task)
 			cloneParams := contracts.CreateSandboxParams{
 				CloneURL:        cloneURL,
 				AuthToken:       token,
@@ -644,7 +659,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 
 	// 7. ARTIFACT ARCHIVAL & RLS FINDINGS PERSISTENCE (Memory suppression & state updates)
 
-	// Step 4: Archive diff and audit report to Appwrite Storage
+	// Step 4: Archive diff and audit report to Object Storage (AWS S3 / zstd compressed)
 	if o.artifactClient != nil {
 		artifactID := uuid.New().String()
 		_, err := o.artifactClient.UploadArtifact(
@@ -655,7 +670,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			bytes.NewReader([]byte(task.RawDiff)),
 		)
 		if err != nil {
-			slog.Warn("Appwrite storage artifact upload deferred", "error", err)
+			slog.Warn("Object storage artifact upload deferred", "error", err)
 		}
 	}
 
@@ -727,10 +742,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 
 		// Step 6.1: Evaluate findings for automated PM ticket generation (Jira, Linear, Azure Boards)
 		if o.autoTicketMgr != nil && len(allFindings) > 0 {
-			prURL := ""
-			if task.RepoNamespace != "" && task.PullNumber > 0 {
-				prURL = fmt.Sprintf("https://github.com/%s/pull/%d", task.RepoNamespace, task.PullNumber)
-			}
+			prURL := scmPullRequestURL(task.Provider, task.RepoNamespace, task.PullNumber)
 			ticketCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_, _ = o.autoTicketMgr.ProcessFindingsForAutoTicket(ticketCtx, task.WorkspaceID, task.RepositoryID, allFindings, prURL)
 			cancel()
@@ -978,7 +990,8 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 
 // 10. COMMENT SANITIZATION & MARKDOWN FORMATTERS (XSS prevention & suggestions)
 
-func sanitizeMarkdownComment(input string) string {
+// SanitizeMarkdownComment neutralizes dangerous HTML tags, event handlers, and scripts in PR comments.
+func SanitizeMarkdownComment(input string) string {
 	// Neutralize dangerous HTML tags & event handlers in PR comments
 	sanitized := strings.ReplaceAll(input, "<script", "&lt;script")
 	sanitized = strings.ReplaceAll(sanitized, "</script>", "&lt;/script&gt;")
@@ -986,10 +999,74 @@ func sanitizeMarkdownComment(input string) string {
 	sanitized = strings.ReplaceAll(sanitized, "</iframe", "&lt;/iframe")
 	sanitized = strings.ReplaceAll(sanitized, "<object", "&lt;object")
 	sanitized = strings.ReplaceAll(sanitized, "<embed", "&lt;embed")
-	sanitized = strings.ReplaceAll(sanitized, "javascript:", "blocked-javascript:")
-	sanitized = strings.ReplaceAll(sanitized, "onerror=", "data-blocked-onerror=")
-	sanitized = strings.ReplaceAll(sanitized, "onload=", "data-blocked-onload=")
+	sanitized = strings.ReplaceAll(sanitized, "javascript:", "about:blank#blocked:")
+	sanitized = strings.ReplaceAll(sanitized, "onerror=", "data-blocked-err=")
+	sanitized = strings.ReplaceAll(sanitized, "onload=", "data-blocked-load=")
+	sanitized = strings.ReplaceAll(sanitized, "onclick=", "data-blocked-click=")
+	sanitized = strings.ReplaceAll(sanitized, "onmouseover=", "data-blocked-hover=")
+	sanitized = strings.ReplaceAll(sanitized, "ontoggle=", "data-blocked-toggle=")
+	// Mermaid script/click injection neutralization
+	sanitized = strings.ReplaceAll(sanitized, `call `, `noop `)
 	return sanitized
+}
+
+func sanitizeMarkdownComment(input string) string {
+	return SanitizeMarkdownComment(input)
+}
+
+func scmCloneURL(provider models.SCMProvider, namespace string) string {
+	ns := strings.Trim(strings.TrimSpace(namespace), "/")
+	if ns == "" {
+		return ""
+	}
+	switch strings.ToLower(string(provider)) {
+	case "", "github":
+		return fmt.Sprintf("https://github.com/%s.git", ns)
+	case "gitlab":
+		return fmt.Sprintf("https://gitlab.com/%s.git", ns)
+	case "bitbucket":
+		return fmt.Sprintf("https://bitbucket.org/%s.git", ns)
+	default:
+		return ""
+	}
+}
+
+func scmPullRequestURL(provider models.SCMProvider, namespace string, prNumber int) string {
+	ns := strings.Trim(strings.TrimSpace(namespace), "/")
+	if ns == "" || prNumber <= 0 {
+		return ""
+	}
+	switch strings.ToLower(string(provider)) {
+	case "", "github":
+		return fmt.Sprintf("https://github.com/%s/pull/%d", ns, prNumber)
+	case "gitlab":
+		return fmt.Sprintf("https://gitlab.com/%s/-/merge_requests/%d", ns, prNumber)
+	case "bitbucket":
+		return fmt.Sprintf("https://bitbucket.org/%s/pull-requests/%d", ns, prNumber)
+	default:
+		return ""
+	}
+}
+
+func (o *Orchestrator) resolveSandboxAuthToken(ctx context.Context, task ExecutionTask) string {
+	if o.repo != nil && task.WorkspaceID != uuid.Nil {
+		if conn, err := o.repo.GetIntegrationConnection(ctx, task.WorkspaceID, task.Provider); err == nil && conn != nil && conn.IsConnected {
+			if conn.Provider == models.ProviderGitHub && conn.AuthType == "app" && conn.InstallationID > 0 && o.tokenRotator != nil {
+				if tok, err := o.tokenRotator.GetInstallationToken(ctx, conn.InstallationID); err == nil && tok != "" {
+					return tok
+				}
+			}
+		}
+		if tok, err := o.repo.GetDecryptedIntegrationToken(ctx, task.WorkspaceID, task.Provider); err == nil && tok != "" {
+			return tok
+		}
+	}
+	if task.Provider == models.ProviderGitHub && task.InstallationID > 0 && o.tokenRotator != nil {
+		if tok, err := o.tokenRotator.GetInstallationToken(ctx, task.InstallationID); err == nil && tok != "" {
+			return tok
+		}
+	}
+	return ""
 }
 
 func formatCommentBody(f models.CodeFinding) string {
@@ -997,5 +1074,5 @@ func formatCommentBody(f models.CodeFinding) string {
 	if f.SuggestedDiff != "" {
 		body += fmt.Sprintf("\n\n```suggestion\n%s\n```", strings.TrimSpace(f.SuggestedDiff))
 	}
-	return sanitizeMarkdownComment(body)
+	return SanitizeMarkdownComment(body)
 }

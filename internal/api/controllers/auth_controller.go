@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,6 +98,45 @@ type AuthController struct {
 	requireEmailVerification bool
 	blockedEmailDomains      []string
 	turnstileSecretKey       string
+	allowedOrigins           []string
+}
+
+func authRateLimitConfig() limiter.RateLimitConfig {
+	capacity := 10
+	refill := 0.1
+	if s := os.Getenv("AUTH_RATE_LIMIT_CAPACITY"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v > 0 {
+			capacity = v
+			refill = float64(v)
+		}
+	} else if os.Getenv("APP_ENV") == "development" || os.Getenv("API_NODE_ENV") == "development" || os.Getenv("ENV") == "development" {
+		capacity = 250
+		refill = 50.0
+	}
+	return limiter.RateLimitConfig{
+		Capacity:          float64(capacity),
+		RefillRatePerSec:  refill,
+		ExpirationTimeout: 15 * time.Minute,
+	}
+}
+
+func registerRateLimitConfig() limiter.RateLimitConfig {
+	capacity := 3
+	refill := 0.001
+	if s := os.Getenv("REGISTER_RATE_LIMIT_CAPACITY"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v > 0 {
+			capacity = v
+			refill = float64(v)
+		}
+	} else if os.Getenv("APP_ENV") == "development" || os.Getenv("API_NODE_ENV") == "development" || os.Getenv("ENV") == "development" {
+		capacity = 100
+		refill = 25.0
+	}
+	return limiter.RateLimitConfig{
+		Capacity:          float64(capacity),
+		RefillRatePerSec:  refill,
+		ExpirationTimeout: 2 * time.Hour,
+	}
 }
 
 // NewAuthController initializes the auth controller with token bucket rate limiting and DB access.
@@ -104,16 +144,8 @@ func NewAuthController(authService *auth.Authenticator, repo AuthRepository) *Au
 	if isNilInterface(repo) {
 		repo = nil
 	}
-	tb := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
-		Capacity:          10,
-		RefillRatePerSec:  0.1, // ~6 requests per minute
-		ExpirationTimeout: 15 * time.Minute,
-	})
-	regLimiter := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
-		Capacity:          3,     // Max burst of 3 account signups per IP
-		RefillRatePerSec:  0.001, // ~3-4 signups per hour per IP
-		ExpirationTimeout: 2 * time.Hour,
-	})
+	tb := limiter.NewTokenBucketLimiter(authRateLimitConfig())
+	regLimiter := limiter.NewTokenBucketLimiter(registerRateLimitConfig())
 	acctLimiter := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
 		Capacity:          15,   // Max burst of 15 attempts against same account
 		RefillRatePerSec:  0.25, // Refill 1 every 4 seconds
@@ -247,20 +279,11 @@ func (c *AuthController) SetCacheClient(client *cache.Client) {
 	// (AUDIT_REMEDIATION.md F-28/F-29/F-32).
 	// RedisTokenBucket never returns nil: when no shared store is available and
 	// distributed limiting is required it returns an UnavailableLimiter that
-	// fails closed, so the outcome is decided there rather than here.
-	c.rateLimiter = limiter.RedisTokenBucket(rdb, limiter.RateLimitConfig{
-		Capacity:          10,
-		RefillRatePerSec:  0.1,
-		ExpirationTimeout: 15 * time.Minute,
-	})
+	c.rateLimiter = limiter.RedisTokenBucket(rdb, authRateLimitConfig())
 	// RedisTokenBucket never returns nil: when no shared store is available and
 	// distributed limiting is required it returns an UnavailableLimiter that
 	// fails closed, so the outcome is decided there rather than here.
-	c.registerRateLimiter = limiter.RedisTokenBucket(rdb, limiter.RateLimitConfig{
-		Capacity:          3,
-		RefillRatePerSec:  0.001,
-		ExpirationTimeout: 2 * time.Hour,
-	})
+	c.registerRateLimiter = limiter.RedisTokenBucket(rdb, registerRateLimitConfig())
 	// RedisTokenBucket never returns nil: when no shared store is available and
 	// distributed limiting is required it returns an UnavailableLimiter that
 	// fails closed, so the outcome is decided there rather than here.
@@ -284,6 +307,11 @@ func (c *AuthController) SetBlockedEmailDomains(domains []string) {
 // SetTurnstileSecretKey configures Cloudflare Turnstile secret key for bot verification.
 func (c *AuthController) SetTurnstileSecretKey(key string) {
 	c.turnstileSecretKey = strings.TrimSpace(key)
+}
+
+// SetAllowedOrigins sets explicitly allowed frontend origins for OAuth handoff redirects.
+func (c *AuthController) SetAllowedOrigins(origins []string) {
+	c.allowedOrigins = append([]string(nil), origins...)
 }
 
 // SetCLITokenService attaches the token service for managed team CLI keys.
@@ -370,6 +398,7 @@ func (c *AuthController) Routes() chi.Router {
 		public.Get("/oauth/{provider}/authorize", c.handleOAuthAuthorize)
 		public.Get("/oauth/{provider}/callback", c.handleOAuthCallback)
 		public.Post("/oauth/{provider}/callback", c.handleOAuthCallback)
+		public.Post("/oauth/session", c.handleExchangeOAuthHandoff)
 
 		// NOTE: There is deliberately no POST /oauth route.
 		//
@@ -400,6 +429,9 @@ func (c *AuthController) Routes() chi.Router {
 		// CLI device complete requires authenticated user approving the user code
 		pr.Post("/cli/device/complete", c.handleDeviceComplete)
 		pr.Post("/cli/auth/login-complete", c.HandleCLILoginComplete)
+
+		// Authenticated OAuth workspace-link intent ticket minting
+		pr.Post("/oauth/{provider}/link-intent", c.handleCreateOAuthLinkIntent)
 
 		// Helpdesk RS256 SSO token generation (protected, supports GET & POST)
 		pr.Get("/helpdesk-token", c.handleGenerateHelpdeskToken)

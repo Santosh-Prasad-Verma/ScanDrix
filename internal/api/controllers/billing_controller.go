@@ -61,6 +61,7 @@ type BillingRepository interface {
 	SyncRulesWithPlanLimit(ctx context.Context, workspaceID uuid.UUID, maxAllowedRules int) (int, error)
 	UpgradeWorkspacePlan(ctx context.Context, wsID uuid.UUID, planTier string, maxSeats int, expiresAt time.Time, features []string) error
 	ListPlanConfigurations(ctx context.Context) ([]models.PlanConfiguration, error)
+	RecordWebhookEvent(ctx context.Context, eventID, paymentID, eventType string) (bool, error)
 }
 
 // BillingController handles Razorpay subscription purchases, payment verification, and plan querying.
@@ -109,12 +110,27 @@ func (c *BillingController) Routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Get("/plans", c.HandleListPlans)
+	r.Get("/billing/plans", c.HandleListPlans)
+	r.Post("/order", c.handleCreateOrder)
+	r.Post("/create-order", c.handleCreateOrder)
+	r.Post("/billing/order", c.handleCreateOrder)
+	r.Post("/billing/create-order", c.handleCreateOrder)
 	r.Post("/razorpay/order", c.handleCreateOrder)
+	r.Post("/verify", c.handleVerifyPayment)
+	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
 	r.Get("/plan", c.handleGetPlan)
+	r.Get("/billing/plan", c.handleGetPlan)
+	r.Post("/", c.handleWebhook)
+	r.Post("/razorpay", c.handleWebhook)
+	r.Post("/webhooks/razorpay", c.handleWebhook)
+	r.Post("/api/webhooks/razorpay", c.handleWebhook)
+	r.Post("/webhook", c.handleWebhook)
 	r.Post("/razorpay/webhook", c.handleWebhook)
 	r.Post("/downgrade/calculate", c.handleCalculateDowngradeProration)
+	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
+	r.Post("/billing/downgrade/confirm", c.handleConfirmDowngrade)
 
 	// ScanDrix billing webhook lifecycle endpoints
 	r.Post("/webhook/payment-failed", c.handlePaymentFailed)
@@ -129,11 +145,21 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Get("/plans", c.HandleListPlans)
+	r.Get("/billing/plans", c.HandleListPlans)
+	r.Post("/order", c.handleCreateOrder)
+	r.Post("/create-order", c.handleCreateOrder)
+	r.Post("/billing/order", c.handleCreateOrder)
+	r.Post("/billing/create-order", c.handleCreateOrder)
 	r.Post("/razorpay/order", c.handleCreateOrder)
+	r.Post("/verify", c.handleVerifyPayment)
+	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
 	r.Get("/plan", c.handleGetPlan)
+	r.Get("/billing/plan", c.handleGetPlan)
 	r.Post("/downgrade/calculate", c.handleCalculateDowngradeProration)
+	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
+	r.Post("/billing/downgrade/confirm", c.handleConfirmDowngrade)
 
 	return r
 }
@@ -143,10 +169,18 @@ func (c *BillingController) WebhookRoutes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Get("/plans", c.HandleListPlans)
+	r.Post("/", c.handleWebhook)
 	r.Post("/razorpay", c.handleWebhook)
+	r.Post("/webhooks/razorpay", c.handleWebhook)
+	r.Post("/api/webhooks/razorpay", c.handleWebhook)
+	r.Post("/webhook", c.handleWebhook)
+	r.Post("/razorpay/webhook", c.handleWebhook)
 	r.Post("/payment-failed", c.handlePaymentFailed)
+	r.Post("/webhook/payment-failed", c.handlePaymentFailed)
 	r.Post("/trial-expiring", c.handleTrialExpiring)
+	r.Post("/webhook/trial-expiring", c.handleTrialExpiring)
 	r.Post("/plan-changed", c.handlePlanChanged)
+	r.Post("/webhook/plan-changed", c.handlePlanChanged)
 
 	return r
 }
@@ -210,6 +244,10 @@ func (c *BillingController) handleVerifyPayment(w http.ResponseWriter, r *http.R
 	})
 	if err != nil {
 		slog.Warn("Payment verification failed", "workspace_id", wsID, "order_id", req.OrderID, "error", err)
+		if strings.Contains(strings.ToLower(err.Error()), "not found for workspace") || strings.Contains(strings.ToLower(err.Error()), "cross_tenant") {
+			http.Error(w, `{"error":"forbidden: cross-tenant order swap detected"}`, http.StatusForbidden)
+			return
+		}
 		http.Error(w, `{"error":"payment verification failed"}`, http.StatusBadRequest)
 		return
 	}
@@ -272,6 +310,11 @@ func (c *BillingController) HandleListPlans(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+// HandleWebhook exposes public billing webhook processing directly for routing.
+func (c *BillingController) HandleWebhook(w http.ResponseWriter, r *http.Request) {
+	c.handleWebhook(w, r)
+}
+
 func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	signature := r.Header.Get("X-Razorpay-Signature")
 
@@ -284,10 +327,28 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 	}
 
 	// 1. Verify cryptographic signature first (fail-closed)
-	if !c.billingSvc.VerifyWebhookSignature(body, signature) {
+	verified := false
+	if c.billingSvc != nil {
+		verified = c.billingSvc.VerifyWebhookSignature(body, signature)
+	} else {
+		verified = c.verifyBillingSignature(r, body)
+	}
+	if !verified {
 		slog.Warn("Razorpay webhook verification rejected: invalid signature")
 		http.Error(w, `{"error":"unauthorized webhook delivery"}`, http.StatusUnauthorized)
 		return
+	}
+
+	// 1b. Deduplicate event ID if present (e.g., X-Razorpay-Event-Id header)
+	eventID := r.Header.Get("X-Razorpay-Event-Id")
+	if eventID != "" && c.repo != nil {
+		inserted, err := c.repo.RecordWebhookEvent(r.Context(), eventID, "", "razorpay_webhook")
+		if err == nil && !inserted {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"already_processed"}`))
+			return
+		}
 	}
 
 	// 2. Prepare verified webhook: resolve true workspace from stored order and sanitize PII
@@ -351,10 +412,17 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 	case c.sem <- struct{}{}:
 		go func(payload []byte) {
 			defer func() { <-c.sem }()
-			asyncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := c.billingSvc.ProcessVerifiedWebhook(asyncCtx, payload); err != nil {
-				slog.Error("Asynchronous Razorpay webhook processing failed", "error", err)
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("Asynchronous Razorpay webhook processing panicked", "panic", r)
+				}
+			}()
+			if c.billingSvc != nil {
+				asyncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := c.billingSvc.ProcessVerifiedWebhook(asyncCtx, payload); err != nil {
+					slog.Error("Asynchronous Razorpay webhook processing failed", "error", err)
+				}
 			}
 		}(body)
 	default:

@@ -149,22 +149,42 @@ services:
     environment:
       - PORT=8080
       - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_MAX_CONNS=${API_DATABASE_MAX_CONNS:-25}
+      - DATABASE_MIN_CONNS=${API_DATABASE_MIN_CONNS:-2}
+      - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:-amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be provided in .env}@rabbitmq:5672/}
-      # Appwrite archives review diffs and audit reports. Optional: when unset the
-      # orchestrator logs a warning and skips archival (F-63). These were present
-      # in .env but never forwarded, so the feature could never work in Compose.
+      # AWS S3 / Cloudflare R2 Primary Artifact Storage (with zstd compression)
+      - S3_BUCKET=${S3_BUCKET:-scandrix-artifacts}
+      - S3_REGION=${S3_REGION:-ap-south-1}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - APPWRITE_ENDPOINT=${APPWRITE_ENDPOINT:-}
       - APPWRITE_PROJECT_ID=${APPWRITE_PROJECT_ID:-}
       - APPWRITE_API_KEY=${APPWRITE_API_KEY:-}
-      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:3000}
+      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:3001}
+      - API_PUBLIC_URL=${API_PUBLIC_URL:-http://localhost:8080}
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be provided in .env}
       - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
       - KMS_MASTER_KEY=${KMS_MASTER_KEY:-}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - GITLAB_TOKEN=${GITLAB_TOKEN:-}
+      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
+      - GITHUB_APP_SLUG=${GITHUB_APP_SLUG:-}
+      - GITHUB_APP_CLIENT_ID=${GITHUB_APP_CLIENT_ID:-}
+      - GITHUB_APP_CLIENT_SECRET=${GITHUB_APP_CLIENT_SECRET:-}
+      - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY:-}
+      - GITHUB_APP_PRIVATE_KEY_PATH=${GITHUB_APP_PRIVATE_KEY_PATH:-}
       - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID:-}
       - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET:-}
+      - GITHUB_OAUTH_REDIRECT_URI=${GITHUB_OAUTH_REDIRECT_URI:-}
+      - API_GOOGLE_CLIENT_ID=${API_GOOGLE_CLIENT_ID:-}
+      - API_GOOGLE_CLIENT_SECRET=${API_GOOGLE_CLIENT_SECRET:-}
+      - GOOGLE_OAUTH_CLIENT_ID=${GOOGLE_OAUTH_CLIENT_ID:-}
+      - GOOGLE_OAUTH_CLIENT_SECRET=${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      - GOOGLE_OAUTH_REDIRECT_URI=${GOOGLE_OAUTH_REDIRECT_URI:-}
       - GITLAB_OAUTH_CLIENT_ID=${GITLAB_OAUTH_CLIENT_ID:-}
       - GITLAB_OAUTH_CLIENT_SECRET=${GITLAB_OAUTH_CLIENT_SECRET:-}
       - SMTP_HOST=${SMTP_HOST:-}
@@ -220,11 +240,18 @@ services:
     environment:
       - PORT=8081
       - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_MAX_CONNS=${WEBHOOKS_DATABASE_MAX_CONNS:-10}
+      - DATABASE_MIN_CONNS=${WEBHOOKS_DATABASE_MIN_CONNS:-1}
+      - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:-amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be provided in .env}@rabbitmq:5672/}
-      # Appwrite archives review diffs and audit reports. Optional: when unset the
-      # orchestrator logs a warning and skips archival (F-63). These were present
-      # in .env but never forwarded, so the feature could never work in Compose.
+      # AWS S3 / Cloudflare R2 Primary Artifact Storage (with zstd compression)
+      - S3_BUCKET=${S3_BUCKET:-scandrix-artifacts}
+      - S3_REGION=${S3_REGION:-ap-south-1}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - APPWRITE_ENDPOINT=${APPWRITE_ENDPOINT:-}
       - APPWRITE_PROJECT_ID=${APPWRITE_PROJECT_ID:-}
       - APPWRITE_API_KEY=${APPWRITE_API_KEY:-}
@@ -233,6 +260,10 @@ services:
       - BITBUCKET_WEBHOOK_SECRET=${BITBUCKET_WEBHOOK_SECRET:-}
       - AZURE_DEVOPS_WEBHOOK_SECRET=${AZURE_DEVOPS_WEBHOOK_SECRET:-}
       - FORGEJO_WEBHOOK_SECRET=${FORGEJO_WEBHOOK_SECRET:-}
+      # SQS FIFO Webhook Ingress (AWS wake-gateway async queue draining).
+      # Unset by default in Compose to prevent container loopback connection refused errors.
+      - SQS_FIFO_QUEUE_URL=${DOCKER_SQS_FIFO_QUEUE_URL:-}
+      - SQS_ENDPOINT=${DOCKER_SQS_ENDPOINT:-}
     ports:
       - "8081:8081"
     # The shared root Dockerfile hardcodes a HEALTHCHECK against port 8080,
@@ -284,11 +315,18 @@ services:
       # bypassed. Verified end to end: a review persists the same review row,
       # findings and audit trail under this role as under the owner role.
       - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-15}
+      - DATABASE_MIN_CONNS=${WORKER_DATABASE_MIN_CONNS:-2}
+      - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:-amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be provided in .env}@rabbitmq:5672/}
-      # Appwrite archives review diffs and audit reports. Optional: when unset the
-      # orchestrator logs a warning and skips archival (F-63). These were present
-      # in .env but never forwarded, so the feature could never work in Compose.
+      # AWS S3 / Cloudflare R2 Primary Artifact Storage (with zstd compression)
+      - S3_BUCKET=${S3_BUCKET:-scandrix-artifacts}
+      - S3_REGION=${S3_REGION:-ap-south-1}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
       - APPWRITE_ENDPOINT=${APPWRITE_ENDPOINT:-}
       - APPWRITE_PROJECT_ID=${APPWRITE_PROJECT_ID:-}
       - APPWRITE_API_KEY=${APPWRITE_API_KEY:-}
@@ -314,6 +352,10 @@ services:
       - E2B_ENDPOINT=${E2B_ENDPOINT:-}
       - PROOFOFFIX_SANDBOX_ENABLED=${PROOFOFFIX_SANDBOX_ENABLED:-false}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GITHUB_APP_ID=${GITHUB_APP_ID:-}
+      - GITHUB_APP_SLUG=${GITHUB_APP_SLUG:-}
+      - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY:-}
+      - GITHUB_APP_PRIVATE_KEY_PATH=${GITHUB_APP_PRIVATE_KEY_PATH:-}
       - GITLAB_TOKEN=${GITLAB_TOKEN:-}
       - BITBUCKET_USERNAME=${BITBUCKET_USERNAME:-}
       - BITBUCKET_APP_PASSWORD=${BITBUCKET_APP_PASSWORD:-}

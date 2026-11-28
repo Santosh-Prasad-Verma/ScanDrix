@@ -36,8 +36,10 @@ type Config struct {
 	APIPort      int
 	WebhooksPort int
 
-	// Database
-	DatabaseURL string
+	// Database & Supabase Dual-Rail Connection Strings
+	DatabaseURL       string
+	SupabasePoolerURL string
+	SupabaseDirectURL string
 
 	// Message Queue
 	RabbitMQURL string
@@ -45,7 +47,15 @@ type Config struct {
 	// Cache & Redis
 	RedisURL string
 
-	// Appwrite Platform & Storage
+	// AWS S3 / Cloudflare R2 Primary Artifact Storage (with zstd compression)
+	S3Endpoint        string
+	S3Region          string
+	S3Bucket          string
+	S3AccessKeyID     string
+	S3SecretAccessKey string
+	S3ForcePathStyle  bool
+
+	// Appwrite Platform & Storage (Deprecated: superseded by S3StorageDriver)
 	AppwriteEndpoint  string
 	AppwriteProjectID string
 	AppwriteAPIKey    string
@@ -65,15 +75,24 @@ type Config struct {
 
 	// Web App & OAuth Configuration
 	AppBaseURL                 string
+	APIPublicURL               string
+	GitHubAppID                string
+	GitHubAppSlug              string
+	GitHubAppClientID          string
+	GitHubAppClientSecret      string
+	GitHubAppPrivateKey        string
 	GitHubOAuthClientID        string
 	GitHubOAuthClientSecret    string
 	GitLabOAuthClientID        string
 	GitLabOAuthClientSecret    string
 	BitbucketOAuthClientID     string
 	BitbucketOAuthClientSecret string
+	GoogleOAuthClientID        string
+	GoogleOAuthClientSecret    string
 	GitHubOAuthRedirectURI     string
 	GitLabOAuthRedirectURI     string
 	BitbucketOAuthRedirectURI  string
+	GoogleOAuthRedirectURI     string
 
 	// Transactional Email / SMTP Configuration
 	SMTPHost     string
@@ -99,6 +118,7 @@ type Config struct {
 	GitHubToken              string
 	GitLabToken              string
 	GitHubWebhookSecret      string
+	WebhookPublicURL         string
 	GitLabWebhookSecret      string
 	BitbucketUsername        string
 	BitbucketPassword        string
@@ -269,12 +289,15 @@ func Load() (*Config, error) {
 		workerConcurrency = 8
 	}
 
-	dbURL := os.Getenv("DATABASE_URL")
+	supabasePoolerURL := os.Getenv("SUPABASE_POOLER_URL")
+	supabaseDirectURL := firstNonEmptyEnv("SUPABASE_DIRECT_URL", "MIGRATION_DATABASE_URL", "DIRECT_URL")
+
+	dbURL := supabasePoolerURL
 	if dbURL == "" {
-		dbURL = os.Getenv("SUPABASE_DATABASE_URL")
+		dbURL = os.Getenv("DATABASE_URL")
 	}
 	if dbURL == "" {
-		dbURL = os.Getenv("SUPABASE_POOLER_URL")
+		dbURL = os.Getenv("SUPABASE_DATABASE_URL")
 	}
 
 	rmqURL := os.Getenv("RABBITMQ_URL")
@@ -284,7 +307,7 @@ func Load() (*Config, error) {
 	if rmqURL == "" {
 		rmqURL = os.Getenv("CLOUDAMQP_URL")
 	}
-	if rmqURL == "" {
+	if rmqURL == "" && appEnv != EnvProduction && appEnv != EnvStaging {
 		rmqURL = "amqp://guest:guest@localhost:5672/"
 	}
 
@@ -293,12 +316,20 @@ func Load() (*Config, error) {
 		APIPort:                    apiPort,
 		WebhooksPort:               webhooksPort,
 		DatabaseURL:                dbURL,
+		SupabasePoolerURL:          supabasePoolerURL,
+		SupabaseDirectURL:          supabaseDirectURL,
 		RabbitMQURL:                rmqURL,
 		RedisURL:                   getEnvOrDefault("REDIS_URL", "redis://localhost:6379"),
+		S3Endpoint:                 getEnvOrDefault("S3_ENDPOINT", os.Getenv("AWS_S3_ENDPOINT")),
+		S3Region:                   getEnvOrDefault("S3_REGION", getEnvOrDefault("AWS_REGION", "ap-south-1")),
+		S3Bucket:                   getEnvOrDefault("S3_BUCKET", getEnvOrDefault("AWS_S3_BUCKET", "scandrix-artifacts")),
+		S3AccessKeyID:              getEnvOrDefault("AWS_ACCESS_KEY_ID", os.Getenv("S3_ACCESS_KEY_ID")),
+		S3SecretAccessKey:          getEnvOrDefault("AWS_SECRET_ACCESS_KEY", os.Getenv("S3_SECRET_ACCESS_KEY")),
+		S3ForcePathStyle:           getEnvBoolOrDefault("S3_FORCE_PATH_STYLE", os.Getenv("S3_ENDPOINT") != ""),
 		AppwriteEndpoint:           getEnvOrDefault("APPWRITE_ENDPOINT", "https://sgp.cloud.appwrite.io/v1"),
 		AppwriteProjectID:          os.Getenv("APPWRITE_PROJECT_ID"),
 		AppwriteAPIKey:             os.Getenv("APPWRITE_API_KEY"),
-		SupabaseURL:                getEnvOrDefault("SUPABASE_URL", "https://etvgozbeoobhilmrpcle.supabase.co"),
+		SupabaseURL:                os.Getenv("SUPABASE_URL"),
 		SupabaseServiceKey:         firstNonEmptyEnv("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_ANON_KEY"),
 		SupabaseStorageBucket:      getEnvOrDefault("SUPABASE_STORAGE_BUCKET", "scandrix-artifacts"),
 		GitHubToken:                os.Getenv("GITHUB_TOKEN"),
@@ -319,16 +350,26 @@ func Load() (*Config, error) {
 		HelpdeskJWTPrivateKeyPEM:   os.Getenv("HELPDESK_JWT_PRIVATE_KEY_PEM"),
 		AirGapped:                  os.Getenv("AIR_GAPPED") == "true",
 		AirGapAllowedHosts:         parseCommaSeparated(getEnvOrDefault("AIRGAP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1")),
-		AppBaseURL:                 getEnvOrDefault("APP_BASE_URL", "http://localhost:3000"),
+		AppBaseURL:                 getEnvOrDefault("APP_BASE_URL", "http://localhost:3001"),
+		APIPublicURL:               firstNonEmptyEnv("API_PUBLIC_URL", "API_URL"),
+		GitHubAppID:                strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
+		GitHubAppSlug:              strings.TrimSpace(os.Getenv("GITHUB_APP_SLUG")),
+		GitHubAppClientID:          strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_ID")),
+		GitHubAppClientSecret:      strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_SECRET")),
+		GitHubAppPrivateKey:        LoadPEMFromEnvOrFile("GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH"),
+		WebhookPublicURL:           resolveWebhookPublicURL(),
 		GitHubOAuthClientID:        os.Getenv("GITHUB_OAUTH_CLIENT_ID"),
 		GitHubOAuthClientSecret:    os.Getenv("GITHUB_OAUTH_CLIENT_SECRET"),
 		GitLabOAuthClientID:        os.Getenv("GITLAB_OAUTH_CLIENT_ID"),
 		GitLabOAuthClientSecret:    os.Getenv("GITLAB_OAUTH_CLIENT_SECRET"),
 		BitbucketOAuthClientID:     os.Getenv("BITBUCKET_OAUTH_CLIENT_ID"),
 		BitbucketOAuthClientSecret: os.Getenv("BITBUCKET_OAUTH_CLIENT_SECRET"),
+		GoogleOAuthClientID:        firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_ID", "API_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
+		GoogleOAuthClientSecret:    firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_SECRET", "API_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
 		GitHubOAuthRedirectURI:     os.Getenv("GITHUB_OAUTH_REDIRECT_URI"),
 		GitLabOAuthRedirectURI:     getEnvOrDefault("GITLAB_OAUTH_REDIRECT_URI", os.Getenv("GLOBAL_GITLAB_REDIRECT_URL")),
 		BitbucketOAuthRedirectURI:  os.Getenv("BITBUCKET_OAUTH_REDIRECT_URI"),
+		GoogleOAuthRedirectURI:     firstNonEmptyEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"),
 		SMTPHost:                   smtpHost,
 		SMTPPort:                   smtpPort,
 		SMTPUsername:               smtpUser,
@@ -415,24 +456,20 @@ func Load() (*Config, error) {
 		if strings.TrimSpace(cfg.JWTSecret) == "" {
 			validationErrors = append(validationErrors, "JWT_SECRET is required in production and staging (Master Rule 1.1 & 1.6)")
 		}
-		// Appwrite is deliberately NOT a startup requirement (F-63).
+		if strings.TrimSpace(cfg.RabbitMQURL) == "" {
+			validationErrors = append(validationErrors, "RABBITMQ_URL is required in production and staging (Master Rule 1.6)")
+		} else if strings.Contains(cfg.RabbitMQURL, "guest:guest") {
+			validationErrors = append(validationErrors, "RABBITMQ_URL cannot use default 'guest:guest' credentials in production or staging (Master Rule 1.1 & 1.6)")
+		}
+		// Artifact storage is deliberately NOT a startup requirement (F-63).
 		//
-		// It is only used to archive review diffs, and every call site already
-		// degrades: NewArtifactClient accepts empty credentials, the orchestrator
-		// guards on a nil client, and an upload failure is a warning, not an
-		// error. Requiring it here meant an optional artifact-archive feature
-		// would crash-loop the whole API in production -- taking auth, findings
-		// and dashboards down with it -- and it defeated the :? compose guard
-		// differently for Terraform, which passed neither variable at all.
-		//
-		// This is deliberately different from SMTP_HOST just below. A missing
-		// mailer silently discards password-reset and confirmation email and
-		// locks users out of their own accounts, which is a security-relevant
-		// failure. A missing artifact store loses review history and nothing
-		// else. The two are not the same class of dependency.
-		if appEnv == EnvProduction && (cfg.AppwriteProjectID == "" || cfg.AppwriteAPIKey == "") {
-			slog.Warn("Appwrite storage is not configured: review diff and audit-report " +
-				"archival will be skipped. Set APPWRITE_PROJECT_ID and APPWRITE_API_KEY to enable it. " +
+		// Primary storage is AWS S3 / Cloudflare R2 (with zstd compression),
+		// with dual-rail fallback support to Supabase. Every call site degrades
+		// gracefully: NewS3StorageDriver/NewDualRailStorage guards on nil,
+		// and upload failures are logged as warnings without crash-looping the API.
+		if appEnv == EnvProduction && strings.TrimSpace(cfg.S3Bucket) == "" && (cfg.AppwriteProjectID == "" || cfg.AppwriteAPIKey == "") {
+			slog.Warn("Primary S3 artifact storage is not configured: review diff and audit-report " +
+				"archival will be skipped. Set S3_BUCKET (and AWS credentials) to enable it. " +
 				"No other feature depends on this.")
 		}
 		// Without SMTP_HOST the mailer returns ErrSMTPNotConfigured for every
@@ -478,6 +515,16 @@ func firstNonEmptyEnv(keys ...string) string {
 	return ""
 }
 
+func resolveWebhookPublicURL() string {
+	if raw := firstNonEmptyEnv("WEBHOOK_PUBLIC_URL", "API_WEBHOOK_PUBLIC_URL"); raw != "" {
+		return raw
+	}
+	if ghWebhook := strings.TrimSpace(os.Getenv("API_GITHUB_CODE_MANAGEMENT_WEBHOOK")); strings.HasPrefix(strings.ToLower(ghWebhook), "https://") {
+		return ghWebhook
+	}
+	return ""
+}
+
 func getBillingWebhookSecret() string {
 	if val := os.Getenv("API_BILLING_WEBHOOK_SECRET"); val != "" {
 		return val
@@ -500,4 +547,29 @@ func parseCommaSeparated(val string) []string {
 		}
 	}
 	return res
+}
+
+func getEnvBoolOrDefault(key string, fallback bool) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	return strings.EqualFold(val, "true") || val == "1"
+}
+
+// LoadPEMFromEnvOrFile reads a PEM credential directly from envKey (with
+// escaped newline normalization) or from the file path in filePathKey.
+func LoadPEMFromEnvOrFile(envKey, filePathKey string) string {
+	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+		raw = strings.Trim(raw, `"'`)
+		raw = strings.ReplaceAll(raw, `\r\n`, "\n")
+		raw = strings.ReplaceAll(raw, `\n`, "\n")
+		return raw
+	}
+	if p := strings.TrimSpace(os.Getenv(filePathKey)); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
 }

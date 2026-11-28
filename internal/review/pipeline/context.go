@@ -156,6 +156,7 @@ type PipelineContext struct {
 	RepoNamespace     string             `json:"repo_namespace"`
 	Provider          models.SCMProvider `json:"provider"`
 	PullNumber        int                `json:"pull_number"`
+	InstallationID    int64              `json:"installation_id,omitempty"`
 	Title             string             `json:"title"`
 	HeadSHA           string             `json:"head_sha"`
 	BaseSHA           string             `json:"base_sha"`

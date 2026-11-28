@@ -108,13 +108,45 @@ func TestLoadPostgresConfig(t *testing.T) {
 }
 
 func TestLoadRabbitMQAndQueueConfig(t *testing.T) {
-	rmq, err := LoadRabbitMQConfig()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if rmq.ExchangeName == "" {
-		t.Fatalf("expected exchange name")
-	}
+	t.Run("development default", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("RABBITMQ_URI", "")
+		rmq, err := LoadRabbitMQConfig()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rmq.ExchangeName == "" {
+			t.Fatalf("expected exchange name")
+		}
+	})
+
+	t.Run("production requires URI", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("RABBITMQ_URI", "")
+		if _, err := LoadRabbitMQConfig(); err == nil {
+			t.Fatal("expected error when RABBITMQ_URI is empty in production")
+		}
+	})
+
+	t.Run("production rejects guest credentials", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("RABBITMQ_URI", "amqp://guest:guest@localhost:5672/")
+		if _, err := LoadRabbitMQConfig(); err == nil {
+			t.Fatal("expected error when RABBITMQ_URI uses guest:guest in production")
+		}
+	})
+
+	t.Run("production valid URI", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("RABBITMQ_URI", "amqps://secure_user:vault_pass@rmq.prod:5671/")
+		rmq, err := LoadRabbitMQConfig()
+		if err != nil {
+			t.Fatalf("unexpected error with valid production URI: %v", err)
+		}
+		if rmq.URI != "amqps://secure_user:vault_pass@rmq.prod:5671/" {
+			t.Fatalf("unexpected URI loaded: %s", rmq.URI)
+		}
+	})
 
 	wq, err := LoadWorkflowQueueConfig()
 	if err != nil {

@@ -51,7 +51,9 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	}))
 
 	// 1. Health probe with live DB ping
-	r.Get("/health", NewHealthHandler(cfg.Pool))
+	healthH := NewHealthHandler(cfg.Pool)
+	r.Get("/health", healthH)
+	r.Get("/healthz", healthH)
 
 	// 2. Interactive OpenAPI Documentation & Swagger UI
 	docsPath := cfg.DocsPath

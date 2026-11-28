@@ -47,6 +47,9 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 			PullRequest *struct {
 				Number int `json:"number"`
 			} `json:"pull_request"`
+			Installation *struct {
+				ID int64 `json:"id"`
+			} `json:"installation"`
 			Comment struct {
 				ID       int64  `json:"id"`
 				Body     string `json:"body"`
@@ -83,6 +86,11 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 			}
 		}
 
+		var instID int64
+		if commentData.Installation != nil {
+			instID = commentData.Installation.ID
+		}
+
 		return &NormalizedWebhookEvent{
 			ID:                uuid.New(),
 			Provider:          models.ProviderGitHub,
@@ -90,6 +98,7 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 			DismissalReason:   dismissReason,
 			RepoNamespace:     commentData.Repository.FullName,
 			PullRequestNumber: prNum,
+			InstallationID:    instID,
 			CommentID:         commentData.Comment.ID,
 			CommentBody:       commentData.Comment.Body,
 			CommentFilePath:   commentData.Comment.Path,
@@ -122,7 +131,7 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 
 		action := ActionIgnored
 		switch installData.Action {
-		case "created":
+		case "created", "unsuspend":
 			action = ActionInstallationCreated
 		case "deleted", "suspend":
 			action = ActionInstallationDeleted
@@ -219,6 +228,9 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		Repository struct {
 			FullName string `json:"full_name"`
 		} `json:"repository"`
+		Installation *struct {
+			ID int64 `json:"id"`
+		} `json:"installation"`
 	}
 
 	if err := json.Unmarshal(body, &data); err != nil {
@@ -230,6 +242,11 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		prNum = data.PullRequest.Number
 	}
 
+	var instID int64
+	if data.Installation != nil {
+		instID = data.Installation.ID
+	}
+
 	action := mapGitHubAction(data.Action)
 	return &NormalizedWebhookEvent{
 		ID:                uuid.New(),
@@ -237,6 +254,7 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		Action:            action,
 		RepoNamespace:     data.Repository.FullName,
 		PullRequestNumber: prNum,
+		InstallationID:    instID,
 		Title:             data.PullRequest.Title,
 		HeadSHA:           data.PullRequest.Head.SHA,
 		BaseSHA:           data.PullRequest.Base.SHA,

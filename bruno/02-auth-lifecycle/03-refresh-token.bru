@@ -21,16 +21,23 @@ body:json {
 }
 
 tests {
-  test("Refresh returns 200 or 400 when refresh_token is not simulated", function() {
-    expect([200, 400, 401]).to.include(res.getStatus());
+  test("Refresh returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
   });
 
-  test("Updates authToken if fresh token returned", function() {
-    if (res.getStatus() === 200) {
-      const data = res.getBody();
-      if (data.token) {
-        bru.setVar('authToken', data.token);
-      }
-    }
+  test("Returns a rotated Bearer token pair", function() {
+    const data = res.getBody();
+    expect(data.statusCode).to.equal(200);
+    expect(data.accessToken).to.be.a('string').and.not.empty;
+    expect(data.refreshToken).to.be.a('string').and.not.empty;
+    expect(data.refreshToken).to.not.equal(bru.getVar('refreshToken'));
+    expect(data.tokenType).to.equal('Bearer');
+    expect(data.expiresIn).to.be.a('number').and.above(0);
+  });
+
+  test("Stores the rotated tokens (refresh tokens are single-use)", function() {
+    const data = res.getBody();
+    bru.setVar('authToken', data.accessToken);
+    bru.setVar('refreshToken', data.refreshToken);
   });
 }

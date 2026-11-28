@@ -207,6 +207,11 @@ func (d *SnowflakeDriver) FormatBatchPayload(batch *WarehouseBatch) (string, err
 	sb.WriteString(fmt.Sprintf("-- Workspace ID: %s | Generated: %s\n", batch.WorkspaceID.String(), batch.GeneratedAt.Format(time.RFC3339)))
 	sb.WriteString("BEGIN TRANSACTION;\n\n")
 
+	// Helper for safe SQL string escaping
+	esc := func(s string) string {
+		return strings.ReplaceAll(s, "'", "''")
+	}
+
 	// 1. Merge PRs
 	if len(batch.PRs) > 0 {
 		sb.WriteString("-- 1. MERGE INTO SCANDRIX_PRS\n")
@@ -215,8 +220,6 @@ func (d *SnowflakeDriver) FormatBatchPayload(batch *WarehouseBatch) (string, err
 			if pr.CompletedAt != nil {
 				completedVal = fmt.Sprintf("'%s'::TIMESTAMP_TZ", pr.CompletedAt.Format(time.RFC3339))
 			}
-			titleEscaped := strings.ReplaceAll(pr.Title, "'", "''")
-			authorEscaped := strings.ReplaceAll(pr.Author, "'", "''")
 
 			sb.WriteString(fmt.Sprintf(`MERGE INTO SCANDRIX_PRS AS target
 USING (
@@ -236,8 +239,8 @@ WHEN NOT MATCHED THEN
   INSERT (id, workspace_id, repo_id, pr_number, title, author, state, additions, deletions, changed_files, cycle_time_seconds, review_latency_seconds, created_at, completed_at, synced_at)
   VALUES (src.id, src.workspace_id, src.repo_id, src.pr_number, src.title, src.author, src.state, src.additions, src.deletions, src.changed_files, src.cycle_time_seconds, src.review_latency_seconds, src.created_at, src.completed_at, CURRENT_TIMESTAMP());
 `,
-				pr.ID, pr.WorkspaceID, pr.RepoID, pr.PRNumber,
-				titleEscaped, authorEscaped, pr.State, pr.Additions,
+				esc(pr.ID), esc(pr.WorkspaceID), esc(pr.RepoID), pr.PRNumber,
+				esc(pr.Title), esc(pr.Author), esc(pr.State), pr.Additions,
 				pr.Deletions, pr.ChangedFiles, pr.CycleTimeSeconds,
 				pr.ReviewLatencySeconds, pr.CreatedAt.Format(time.RFC3339),
 				completedVal,
@@ -250,9 +253,6 @@ WHEN NOT MATCHED THEN
 	if len(batch.Findings) > 0 {
 		sb.WriteString("-- 2. MERGE INTO SCANDRIX_FINDINGS\n")
 		for _, f := range batch.Findings {
-			pathEscaped := strings.ReplaceAll(f.FilePath, "'", "''")
-			ruleEscaped := strings.ReplaceAll(f.RuleID, "'", "''")
-
 			sb.WriteString(fmt.Sprintf(`MERGE INTO SCANDRIX_FINDINGS AS target
 USING (
   SELECT '%s' AS id, '%s' AS workspace_id, '%s' AS review_id, '%s' AS rule_id,
@@ -266,9 +266,9 @@ WHEN NOT MATCHED THEN
   INSERT (id, workspace_id, review_id, rule_id, category, severity, file_path, line_number, status, confidence_score, detected_at, synced_at)
   VALUES (src.id, src.workspace_id, src.review_id, src.rule_id, src.category, src.severity, src.file_path, src.line_number, src.status, src.confidence_score, src.detected_at, CURRENT_TIMESTAMP());
 `,
-				f.ID, f.WorkspaceID, f.ReviewID, ruleEscaped,
-				f.Category, f.Severity, pathEscaped, f.LineNumber,
-				f.Status, f.ConfidenceScore, f.DetectedAt.Format(time.RFC3339),
+				esc(f.ID), esc(f.WorkspaceID), esc(f.ReviewID), esc(f.RuleID),
+				esc(f.Category), esc(f.Severity), esc(f.FilePath), f.LineNumber,
+				esc(f.Status), f.ConfidenceScore, f.DetectedAt.Format(time.RFC3339),
 			))
 		}
 		sb.WriteString("\n")
@@ -278,10 +278,6 @@ WHEN NOT MATCHED THEN
 	if len(batch.DORAMetrics) > 0 {
 		sb.WriteString("-- 3. MERGE INTO SCANDRIX_DORA_METRICS\n")
 		for _, d := range batch.DORAMetrics {
-			periodEscaped := strings.ReplaceAll(d.Period, "'", "''")
-			depFreqEscaped := strings.ReplaceAll(d.DeploymentFrequency, "'", "''")
-			ratingEscaped := strings.ReplaceAll(d.Rating, "'", "''")
-
 			sb.WriteString(fmt.Sprintf(`MERGE INTO SCANDRIX_DORA_METRICS AS target
 USING (
   SELECT '%s' AS workspace_id, '%s' AS period, '%s' AS deployment_frequency,
@@ -297,9 +293,9 @@ WHEN NOT MATCHED THEN
   INSERT (workspace_id, period, deployment_frequency, lead_time_minutes, change_failure_rate, time_to_restore_minutes, rating, computed_at, synced_at)
   VALUES (src.workspace_id, src.period, src.deployment_frequency, src.lead_time_minutes, src.change_failure_rate, src.time_to_restore_minutes, src.rating, src.computed_at, CURRENT_TIMESTAMP());
 `,
-				d.WorkspaceID, periodEscaped, depFreqEscaped,
+				esc(d.WorkspaceID), esc(d.Period), esc(d.DeploymentFrequency),
 				d.LeadTimeMinutes, d.ChangeFailureRate,
-				d.TimeToRestoreMinutes, ratingEscaped, d.ComputedAt.Format(time.RFC3339),
+				d.TimeToRestoreMinutes, esc(d.Rating), d.ComputedAt.Format(time.RFC3339),
 			))
 		}
 		sb.WriteString("\n")
@@ -309,13 +305,10 @@ WHEN NOT MATCHED THEN
 	if len(batch.TokenUsage) > 0 {
 		sb.WriteString("-- 4. INSERT INTO SCANDRIX_TOKEN_USAGE\n")
 		for _, u := range batch.TokenUsage {
-			taskEscaped := strings.ReplaceAll(u.Task, "'", "''")
-			modelEscaped := strings.ReplaceAll(u.Model, "'", "''")
-
 			sb.WriteString(fmt.Sprintf(`INSERT INTO SCANDRIX_TOKEN_USAGE (workspace_id, task, model, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, timestamp, synced_at)
 VALUES ('%s', '%s', '%s', %d, %d, %d, %.6f, '%s'::TIMESTAMP_TZ, CURRENT_TIMESTAMP());
 `,
-				u.WorkspaceID, taskEscaped, modelEscaped, u.PromptTokens, u.CompletionTokens, u.TotalTokens, u.EstimatedCostUSD, u.Timestamp.Format(time.RFC3339),
+				esc(u.WorkspaceID), esc(u.Task), esc(u.Model), u.PromptTokens, u.CompletionTokens, u.TotalTokens, u.EstimatedCostUSD, u.Timestamp.Format(time.RFC3339),
 			))
 		}
 		sb.WriteString("\n")

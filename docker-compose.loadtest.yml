@@ -1,0 +1,43 @@
+# Load-test overlay for the LOCAL stack. Use together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+#
+# What it changes (local only; never use against shared or production systems):
+#   * Adds Mailpit as the SMTP sink, so welcome emails are captured locally and
+#     no real mail leaves the machine. SMTP_HOST points at it.
+#   * Raises the auth/register rate-limit buckets so the limiter does not mask
+#     the capacity of the services behind it. The values are per second.
+#   * Disables email-verification gating so register returns tokens.
+#   * Turns Razorpay/Resend/Brevo keys OFF for the api container, so any
+#     accidental call to a payment/mail provider fails closed instead of billing.
+#
+# Resource limits from docker-compose.yml are intentionally kept: they bound what
+# this stack can do, and a breach under load tells you where those limits bite.
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: scandrix-mailpit
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:8025:8025"   # web UI / API (message counts)
+      - "127.0.0.1:1025:1025"   # SMTP
+    networks:
+      - scandrix-network
+
+  scandrix-api:
+    depends_on:
+      - mailpit
+    environment:
+      - APP_ENV=development
+      - AUTH_RATE_LIMIT_CAPACITY=${LOAD_AUTH_RATE:-100000}
+      - REGISTER_RATE_LIMIT_CAPACITY=${LOAD_REGISTER_RATE:-5000}
+      - REQUIRE_EMAIL_VERIFICATION=false
+      - SMTP_HOST=mailpit
+      - SMTP_PORT=1025
+      - SMTP_USERNAME=
+      - SMTP_PASSWORD=
+      - RESEND_API_KEY=
+      - BREVO_SMTP_USERNAME=
+      - BREVO_SMTP_PASSWORD=
+      - RAZORPAY_KEY_ID=
+      - RAZORPAY_KEY_SECRET=

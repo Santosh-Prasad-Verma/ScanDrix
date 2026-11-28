@@ -203,7 +203,19 @@ type RabbitMQConfig struct {
 // LoadRabbitMQConfig parses RabbitMQ parameters from environment.
 func LoadRabbitMQConfig() (*RabbitMQConfig, error) {
 	uri := os.Getenv("RABBITMQ_URI")
-	if uri == "" {
+	env := os.Getenv("APP_ENV")
+	if env == "" {
+		env = os.Getenv("NODE_ENV")
+	}
+
+	if env == "production" || env == "staging" {
+		if strings.TrimSpace(uri) == "" {
+			return nil, errors.New("RABBITMQ_URI is required in production and staging (Master Rule 1.6)")
+		}
+		if strings.Contains(uri, "guest:guest") {
+			return nil, errors.New("RABBITMQ_URI cannot use default 'guest:guest' credentials in production or staging (Master Rule 1.1)")
+		}
+	} else if uri == "" {
 		uri = "amqp://guest:guest@localhost:5672/"
 	}
 

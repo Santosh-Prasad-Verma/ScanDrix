@@ -1,0 +1,44 @@
+meta {
+  name: 06 - GitHub Webhook With Invalid Signature Is Rejected (Negative)
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{webhooksBaseUrl}}/webhooks/github
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-GitHub-Event: pull_request
+  X-GitHub-Delivery: {{badSigDeliveryId}}
+  X-Hub-Signature-256: sha256={{badSignature}}
+}
+
+body:json {
+  {
+    "action": "opened",
+    "number": 1,
+    "pull_request": {
+      "number": 1,
+      "head": { "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" }
+    },
+    "repository": {
+      "id": 990182,
+      "full_name": "scandrix/scandrix-core"
+    }
+  }
+}
+
+script:pre-request {
+  bru.setVar('badSigDeliveryId', 'bad-sig-' + Date.now().toString(36));
+  bru.setVar('badSignature', '0'.repeat(64));
+}
+
+tests {
+  test("Invalid HMAC signature returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

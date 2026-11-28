@@ -196,10 +196,10 @@ func (r *Repository) InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID
 
 	query := `
 		INSERT INTO audit_logs (id, workspace_id, actor_id, actor_email, ip_address, action, target_type, target_id, metadata, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now());
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, now());
 	`
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, uuid.New(), wsID, actorID, actorEmail, ipAddress, action, targetType, targetID, metadata)
+		_, err := tx.Exec(ctx, query, uuid.New(), wsID, actorID, actorEmail, ipAddress, action, targetType, targetID, string(metadata))
 		return err
 	})
 }

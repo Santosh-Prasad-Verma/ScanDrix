@@ -1,0 +1,39 @@
+meta {
+  name: 07 - Payment-Failed Webhook With Invalid Signature Is Rejected (Negative)
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/webhooks/billing/webhook/payment-failed
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-ScanDrix-Signature: sha256={{badSignature}}
+}
+
+body:json {
+  {
+    "organizationId": "00000000-0000-0000-0000-000000000000",
+    "amount": 100,
+    "currency": "USD",
+    "failureReason": "card_declined"
+  }
+}
+
+script:pre-request {
+  bru.setVar('badSignature', 'a'.repeat(64));
+}
+
+tests {
+  test("Invalid billing signature returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+
+  test("Error body reports an invalid billing signature", function() {
+    expect(res.getBody().error).to.equal("invalid billing signature");
+  });
+}

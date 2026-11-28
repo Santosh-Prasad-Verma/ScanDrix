@@ -1,0 +1,8 @@
+diff --git a/pkg/sync/notify.go b/pkg/sync/notify.go
+--- a/pkg/sync/notify.go
++++ b/pkg/sync/notify.go
+@@ -5,3 +5,3 @@ func SendNotification() {
+-	done := make(chan bool, 1)
++	done := make(chan bool) // unbuffered channel deadlocks without receiver
+ 	done <- true
+ }

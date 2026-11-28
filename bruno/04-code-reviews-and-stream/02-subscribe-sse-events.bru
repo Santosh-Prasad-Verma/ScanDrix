@@ -5,7 +5,7 @@ meta {
 }
 
 get {
-  url: {{apiBaseUrl}}/api/v1/pull-requests/executions/events?review_id={{reviewId}}
+  url: {{apiBaseUrl}}/api/v1/pull-requests/executions/events
   body: none
   auth: none
 }
@@ -15,20 +15,19 @@ headers {
   Accept: text/event-stream
 }
 
-script:pre-request {
-  if (!bru.getVar('reviewId')) {
-    bru.setVar('reviewId', '00000000-0000-0000-0000-000000000000');
-  }
-}
-
 tests {
-  test("Stream handshake responds with 200 or 400/404/500 (for nil review)", function() {
-    expect([200, 400, 401, 404, 500]).to.include(res.getStatus());
+  // The handler (pull_request_controller.go handleExecutionEvents) sets the SSE
+  // headers and flushes {"type":"connected"} immediately. The connection then
+  // stays open with 15s pings, so Bruno can assert the status and headers only.
+  test("Stream handshake returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
   });
 
-  test("Content-Type is text/event-stream on active stream", function() {
-    if (res.getStatus() === 200) {
-      expect(res.getHeader('content-type')).to.include('text/event-stream');
-    }
+  test("Content-Type is text/event-stream", function() {
+    expect(res.getHeader('content-type')).to.include('text/event-stream');
+  });
+
+  test("Response disables caching", function() {
+    expect(res.getHeader('cache-control')).to.include('no-cache');
   });
 }

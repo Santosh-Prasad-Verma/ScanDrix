@@ -145,7 +145,7 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve owning WorkspaceID and TrackedRepository for the repository namespace
+	// Resolve owning WorkspaceID and TrackedRepository for the repository namespace or App installation
 	var repoID uuid.UUID = uuid.Nil
 	if h.repo != nil {
 		targetRepo := event.RepoNamespace
@@ -162,6 +162,11 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if wsID, err := h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), string(provider), targetRepo); err == nil && wsID != uuid.Nil {
 					event.WorkspaceID = wsID
 				}
+			}
+		}
+		if event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
+			if conn, err := h.repo.GetIntegrationConnectionByInstallationID(r.Context(), event.InstallationID); err == nil && conn != nil {
+				event.WorkspaceID = conn.WorkspaceID
 			}
 		}
 	}

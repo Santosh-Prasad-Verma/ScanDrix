@@ -1,0 +1,32 @@
+meta {
+  name: 05 - Create Team Rejects Missing Name (Negative)
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/teams
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "description": "team without a name"
+  }
+}
+
+tests {
+  test("Missing team name returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body states team name is required", function() {
+    expect(res.getBody().error).to.equal("team name is required");
+  });
+}

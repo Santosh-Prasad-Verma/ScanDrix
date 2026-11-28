@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -56,6 +59,7 @@ import (
 	webhookControllers "github.com/scandrix/backend/internal/webhooks/controllers"
 	apiservices "github.com/scandrix/backend/internal/api/services"
 	cmcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
+	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -95,6 +99,12 @@ type RouterConfig struct {
 	// the map is reported as unavailable rather than being served an empty file
 	// list.
 	SCMProviders map[models.SCMProvider]cmcontracts.ICodeManagementService
+
+	// GitHub App installation & user-authorization handshake credentials
+	GitHubTokenRotator    *platformgithub.AppTokenRotator
+	GitHubAppClientID     string
+	GitHubAppClientSecret string
+	WebhookPublicURL      string
 
 	licenseResolver *license.Resolver
 
@@ -341,22 +351,103 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	// hook is never populated and logout only stops renewal, leaving a copied
 	// bearer token valid for its full lifetime.
 	//
-	// The checker is installed only when a repository is available. When the
-	// store cannot answer, the request is rejected rather than admitted:
-	// treating an unreachable revocation store as "not revoked" would turn a
-	// database outage into an authentication bypass.
+	// Caching strategy: Revocation lookups and identity validations are cached
+	// in an in-memory TTL store (15s) and Redis (30s) so that high-throughput traffic
+	// does not exhaust the PostgreSQL connection pool (preventing Supabase EMAXCONN).
+	type cachedRevocation struct {
+		revoked   bool
+		expiresAt time.Time
+	}
+
+	type cachedIdentity struct {
+		profile   *models.AccountProfile
+		expiresAt time.Time
+	}
+
+	var (
+		revocationMemCache sync.Map
+		identityMemCache   sync.Map
+	)
+
 	if cfg.AuthService != nil && authRepo != nil {
 		cfg.AuthService.SetRevocationChecker(func(rctx context.Context, userID uuid.UUID, issuedAt int64) bool {
-			revoked, err := authRepo.IsAccessTokenRevoked(rctx, userID, issuedAt)
+			cacheKey := userID.String() + ":" + strconv.FormatInt(issuedAt, 10)
+			if item, ok := revocationMemCache.Load(cacheKey); ok {
+				if entry, valid := item.(cachedRevocation); valid {
+					if time.Now().Before(entry.expiresAt) {
+						return entry.revoked
+					}
+				}
+				revocationMemCache.Delete(cacheKey)
+			}
+
+			if cfg.CacheClient != nil {
+				redisKey := "auth:revoked:" + cacheKey
+				if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil {
+					rev := val == "1"
+					revocationMemCache.Store(cacheKey, cachedRevocation{
+						revoked:   rev,
+						expiresAt: time.Now().Add(15 * time.Second),
+					})
+					return rev
+				}
+			}
+
+			// Bound DB lookup to 2s to fail fast under connection pool pressure
+			checkCtx, checkCancel := context.WithTimeout(rctx, 2*time.Second)
+			revoked, err := authRepo.IsAccessTokenRevoked(checkCtx, userID, issuedAt)
+			checkCancel()
 			if err != nil {
 				slog.Error("access-token revocation lookup failed; rejecting request",
 					"user_id", userID, "error", err)
 				return true
 			}
+
+			ttlMem := 15 * time.Second
+			ttlRedis := 30 * time.Second
+			valRedis := "0"
+			if revoked {
+				ttlMem = 5 * time.Minute
+				ttlRedis = 10 * time.Minute
+				valRedis = "1"
+			}
+			revocationMemCache.Store(cacheKey, cachedRevocation{
+				revoked:   revoked,
+				expiresAt: time.Now().Add(ttlMem),
+			})
+			if cfg.CacheClient != nil {
+				_ = cfg.CacheClient.Set(context.Background(), "auth:revoked:"+cacheKey, valRedis, ttlRedis)
+			}
 			return revoked
 		})
 		cfg.AuthService.SetIdentityValidator(func(rctx context.Context, userID, workspaceID uuid.UUID) (*models.AccountProfile, error) {
-			user, err := authRepo.GetUserByID(rctx, userID)
+			memKey := userID.String() + ":" + workspaceID.String()
+			if item, ok := identityMemCache.Load(memKey); ok {
+				if entry, valid := item.(cachedIdentity); valid {
+					if time.Now().Before(entry.expiresAt) {
+						return entry.profile, nil
+					}
+				}
+				identityMemCache.Delete(memKey)
+			}
+
+			if cfg.CacheClient != nil {
+				redisKey := "auth:identity:" + memKey
+				if val, err := cfg.CacheClient.Get(rctx, redisKey); err == nil && val != "" {
+					var prof models.AccountProfile
+					if err := json.Unmarshal([]byte(val), &prof); err == nil && prof.ID != uuid.Nil {
+						identityMemCache.Store(memKey, cachedIdentity{
+							profile:   &prof,
+							expiresAt: time.Now().Add(15 * time.Second),
+						})
+						return &prof, nil
+					}
+				}
+			}
+
+			valCtx, valCancel := context.WithTimeout(rctx, 2*time.Second)
+			user, err := authRepo.GetUserByID(valCtx, userID)
+			valCancel()
 			if err != nil || user == nil {
 				return nil, errors.New("user not found")
 			}
@@ -366,29 +457,57 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			if user.OrganizationID == nil || *user.OrganizationID == uuid.Nil {
 				return nil, errors.New("user has no active workspace")
 			}
-			ws, err := authRepo.GetWorkspaceByID(rctx, *user.OrganizationID)
+
+			wsCtx, wsCancel := context.WithTimeout(rctx, 2*time.Second)
+			ws, err := authRepo.GetWorkspaceByID(wsCtx, *user.OrganizationID)
+			wsCancel()
 			if err != nil || ws == nil {
 				return nil, errors.New("workspace not found")
 			}
 			if ws.Status != models.TenantStatusActive && strings.ToUpper(string(ws.Status)) != "ACTIVE" {
 				return nil, errors.New("workspace is not active")
 			}
-			return &models.AccountProfile{
+			profile := &models.AccountProfile{
 				ID:          user.UUID,
 				WorkspaceID: *user.OrganizationID,
 				Email:       user.Email,
 				Role:        models.UserRole(user.Role),
-			}, nil
+			}
+
+			identityMemCache.Store(memKey, cachedIdentity{
+				profile:   profile,
+				expiresAt: time.Now().Add(15 * time.Second),
+			})
+			if cfg.CacheClient != nil {
+				if b, err := json.Marshal(profile); err == nil {
+					_ = cfg.CacheClient.Set(context.Background(), "auth:identity:"+memKey, string(b), 30*time.Second)
+				}
+			}
+			return profile, nil
 		})
 	} else if cfg.AuthService != nil {
 		slog.Warn("no repository available: access-token revocation cannot be enforced, tokens will be accepted without a revocation check")
 	}
 
 	authCtrl := controllers.NewAuthController(cfg.AuthService, authRepo)
+	authCtrl.SetAllowedOrigins(corsCfg.AllowedOrigins)
 	if cfg.DeviceFlow != nil {
 		authCtrl.SetDeviceFlowManager(cfg.DeviceFlow)
 	}
 	if cfg.OAuthService != nil {
+		if cfg.CacheClient != nil || cfg.JWTSecret != "" {
+			var stateStore *oauth.StateStore
+			if cfg.CacheClient != nil {
+				stateStore = oauth.NewRedisStateStore(cfg.CacheClient.RawClient(), 10*time.Minute)
+			} else {
+				stateStore = oauth.NewStateStore(10 * time.Minute)
+			}
+			if cfg.JWTSecret != "" {
+				bindKey := sha256.Sum256([]byte("scandrix-oauth-state-bind:" + cfg.JWTSecret))
+				stateStore.WithBindSecret(bindKey[:])
+			}
+			authCtrl.SetOAuthStateStore(stateStore)
+		}
 		authCtrl.SetOAuthService(cfg.OAuthService)
 	}
 	if cfg.Mailer != nil {
@@ -512,6 +631,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		)
 	codeCtrl := controllers.NewCodeManagementController(codeRepo)
 	codeCtrl.SetOAuthService(cfg.OAuthService)
+	codeCtrl.SetTokenRotator(cfg.GitHubTokenRotator)
+	codeCtrl.SetWebhookBaseURL(cfg.WebhookPublicURL)
 
 	centStorage := centinfra.NewDefaultConfigStorage(paramRepo)
 	centTree := centinfra.NewMemoryTreeProvider()
@@ -558,6 +679,12 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	warehouseCtrl := controllers.NewWarehouseController(cfg.Repo)
 	auditCtrl := controllers.NewAuditController(auditRepo)
 	githubCtrl := controllers.NewGitHubController(ghRepo)
+	githubCtrl.SetAppIntegrationDeps(
+		cfg.OAuthService,
+		cfg.GitHubTokenRotator,
+		cfg.GitHubAppClientID,
+		cfg.GitHubAppClientSecret,
+	)
 	orgCtrl := controllers.NewOrganizationController(orgRepo).WithUseCases(
 		orgModule.GetOrganizationNameUC,
 		orgModule.GetOrganizationLanguageUC,
@@ -581,7 +708,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			}
 		}
 		prCtrl = prCtrl.WithPullRequestFileFetcher(
-			apiservices.NewSCMPullRequestFileFetcher(cfg.Repo, filesProviders),
+			apiservices.NewSCMPullRequestFileFetcher(cfg.Repo, filesProviders).
+				WithTokenRotator(cfg.GitHubTokenRotator),
 		)
 	}
 	if cfg.Repo != nil && cfg.Repo.Client() != nil && cfg.Repo.Client().Pool != nil {
@@ -707,8 +835,17 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		target.Mount("/auth", authCtrl.Routes())
 
 		// Public billing webhook receiver (authenticates via HMAC signature)
+		target.Post("/webhooks/billing/webhook", billingCtrl.HandleWebhook)
+		target.Post("/webhooks/billing/webhook/", billingCtrl.HandleWebhook)
+		target.Post("/webhooks/billing", billingCtrl.HandleWebhook)
+		target.Post("/webhooks/billing/", billingCtrl.HandleWebhook)
+		target.Post("/billing/webhook", billingCtrl.HandleWebhook)
+		target.Post("/billing/webhook/", billingCtrl.HandleWebhook)
 		target.Mount("/webhooks/billing", billingCtrl.WebhookRoutes())
+		target.Mount("/webhooks/billing/webhook", billingCtrl.WebhookRoutes())
 		target.Mount("/billing/webhook", billingCtrl.WebhookRoutes())
+		target.Mount("/webhooks/razorpay", billingCtrl.WebhookRoutes())
+		target.Mount("/api/webhooks/razorpay", billingCtrl.WebhookRoutes())
 		target.Get("/billing/plans", billingCtrl.HandleListPlans)
 
 		// Public SCM webhook receivers (GitHub, GitLab, Bitbucket, Azure DevOps, Forgejo)

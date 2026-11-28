@@ -1,0 +1,43 @@
+meta {
+  name: 02 - Get Triggered Review Summary
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/reviews/{{lifecycleReviewId}}
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+script:pre-request {
+  if (!bru.getVar('lifecycleReviewId')) {
+    throw new Error('Run 01 - Trigger Review first: lifecycleReviewId is not set');
+  }
+}
+
+tests {
+  test("Review summary returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Summary matches ReviewSummaryResponse fields", function() {
+    const data = res.getBody();
+    expect(data.review_id).to.equal(bru.getVar('lifecycleReviewId'));
+    expect(data.pull_number).to.equal(bru.getVar('reviewPullNumber'));
+    expect(data.status).to.be.a('string').and.not.empty;
+    expect(data.verdict).to.be.oneOf(['PASSED', 'ACTION_REQUIRED']);
+    ['findings_count', 'critical_count', 'high_count', 'medium_count', 'low_count'].forEach(function(k) {
+      expect(data[k], k).to.be.a('number');
+    });
+  });
+
+  test("Severity counts never exceed the findings count", function() {
+    const d = res.getBody();
+    expect(d.critical_count + d.high_count + d.medium_count + d.low_count).to.be.at.most(d.findings_count);
+  });
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -98,7 +99,21 @@ func main() {
 		streamHub.SetRedisClient(cacheClient)
 	}
 	var primaryStorage storage.Driver
-	if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
+	if cfg.S3Bucket != "" {
+		s3Driver, err := storage.NewS3StorageDriver(storage.S3Config{
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
+			Bucket:          cfg.S3Bucket,
+			AccessKeyID:     cfg.S3AccessKeyID,
+			SecretAccessKey: cfg.S3SecretAccessKey,
+			ForcePathStyle:  cfg.S3ForcePathStyle,
+		})
+		if err != nil {
+			slog.Error("Failed to initialize primary S3 storage driver", "error", err)
+		} else {
+			primaryStorage = s3Driver
+		}
+	} else if cfg.AppwriteProjectID != "" && cfg.AppwriteAPIKey != "" {
 		primaryStorage = storage.NewArtifactClient(cfg.AppwriteEndpoint, cfg.AppwriteProjectID, cfg.AppwriteAPIKey)
 	}
 	var fallbackStorage storage.Driver
@@ -142,6 +157,10 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	cliStore := database.NewPostgresCLISessionStore(repo)
 	deviceFlow := cliauth.NewDeviceFlowManager(cliStore, cfg.AppBaseURL)
+	googleRedirect := cfg.GoogleOAuthRedirectURI
+	if googleRedirect == "" && cfg.APIPublicURL != "" {
+		googleRedirect = strings.TrimRight(cfg.APIPublicURL, "/") + "/api/v1/auth/oauth/google/callback"
+	}
 	oauthService := oauth.NewOAuthService(
 		oauth.ProviderConfig{
 			ClientID:     cfg.GitHubOAuthClientID,
@@ -153,7 +172,16 @@ func main() {
 			ClientSecret: cfg.GitLabOAuthClientSecret,
 			RedirectURI:  cfg.GitLabOAuthRedirectURI,
 		},
-	)
+		oauth.ProviderConfig{
+			ClientID:     cfg.BitbucketOAuthClientID,
+			ClientSecret: cfg.BitbucketOAuthClientSecret,
+			RedirectURI:  cfg.BitbucketOAuthRedirectURI,
+		},
+	).WithGoogle(oauth.ProviderConfig{
+		ClientID:     cfg.GoogleOAuthClientID,
+		ClientSecret: cfg.GoogleOAuthClientSecret,
+		RedirectURI:  googleRedirect,
+	})
 	emailSender := mailer.NewSender(mailer.SMTPConfig{
 		Host:     cfg.SMTPHost,
 		Port:     cfg.SMTPPort,
@@ -215,10 +243,18 @@ func main() {
 	 * Without them GET /pull-requests/files can only report which paths a review
 	 * touched and must mark every diff field unavailable.
 	 */
+	ghTokenRotator, err := github.InitAppTokenRotator(cfg.GitHubAppID, cfg.GitHubAppPrivateKey)
+	if err != nil {
+		slog.Warn("Failed initializing GitHub App token rotator", "error", err)
+	} else if ghTokenRotator != nil {
+		slog.Info("GitHub App token rotator initialized", "app_id", cfg.GitHubAppID)
+	}
+
 	scmHTTPClient := &http.Client{Timeout: 30 * time.Second}
 	scmProviders := map[models.SCMProvider]contracts.ICodeManagementService{
 		models.ProviderGitHub: github.NewGitHubService(github.GitHubServiceConfig{
 			HTTPClient:     scmHTTPClient,
+			TokenRotator:   ghTokenRotator,
 			DefaultTimeout: 30 * time.Second,
 		}),
 		models.ProviderGitLab: gitlab.NewGitLabService(gitlab.GitLabServiceConfig{
@@ -248,6 +284,10 @@ func main() {
 		LoopbackManager:          loopbackManager,
 		HelpdeskService:          helpdeskService,
 		DeviceQuotaManager:       deviceQuotaManager,
+		GitHubTokenRotator:       ghTokenRotator,
+		GitHubAppClientID:        cfg.GitHubAppClientID,
+		GitHubAppClientSecret:    cfg.GitHubAppClientSecret,
+		WebhookPublicURL:         cfg.WebhookPublicURL,
 		RequireEmailVerification: cfg.RequireEmailVerification,
 		BlockedEmailDomains:      cfg.BlockedEmailDomains,
 		TurnstileSecretKey:       cfg.TurnstileSecretKey,

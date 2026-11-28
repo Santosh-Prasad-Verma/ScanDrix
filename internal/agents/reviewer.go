@@ -36,13 +36,13 @@ type ReviewPlan struct {
 	EstimatedTokens int       `json:"estimated_tokens"`
 }
 
-// AutonomousReviewer coordinates multi-turn agentic code analysis.
 type AutonomousReviewer struct {
 	ruleEvaluator   *rules.Evaluator
 	llmGateway      *llm.Gateway
 	deliberator     *deliberation.AgentDeliberator
 	syntaxValidator *syntax.SandboxSyntaxValidator
 	feedbackTracker *feedback.FeedbackTracker
+	promptGuard     *PromptGuard
 	maxIterations   int
 }
 
@@ -52,6 +52,7 @@ func NewAutonomousReviewer(evaluator *rules.Evaluator) *AutonomousReviewer {
 		ruleEvaluator:   evaluator,
 		deliberator:     deliberation.NewAgentDeliberator(0.70),
 		syntaxValidator: syntax.NewSandboxSyntaxValidator(),
+		promptGuard:     NewPromptGuard(),
 		maxIterations:   5,
 	}
 }
@@ -147,12 +148,50 @@ func (a *AutonomousReviewer) ExecuteAgenticReview(ctx context.Context, reviewID,
 	if a.llmGateway != nil && len(patches) > 0 {
 		var diffBuilder strings.Builder
 		for _, p := range patches {
-			diffBuilder.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n", p.OldPath, p.NewPath))
+			filePath := p.NewPath
+			if filePath == "" {
+				filePath = p.OldPath
+			}
+			var pBuilder strings.Builder
+			pBuilder.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n", p.OldPath, p.NewPath))
 			for _, h := range p.Hunks {
-				diffBuilder.WriteString(h.Header + "\n")
+				pBuilder.WriteString(h.Header + "\n")
 				for _, l := range h.Lines {
-					diffBuilder.WriteString(l.Content + "\n")
+					pBuilder.WriteString(l.Content + "\n")
 				}
+			}
+			rawDiff := pBuilder.String()
+
+			if a.promptGuard != nil {
+				insp, err := a.promptGuard.InspectAndWrapDiff(filePath, rawDiff)
+				if err == nil && insp != nil {
+					if len(insp.BlockedAttempts) > 0 {
+						first := insp.BlockedAttempts[0]
+						thoughts = append(thoughts, AgentThought{
+							StepIndex:   len(thoughts) + 1,
+							Phase:       "GUARD",
+							Observation: fmt.Sprintf("Prompt injection defense flagged file %s: rule %s (%s).", filePath, first.RuleID, first.Description),
+							Action:      "Neutralized invisible characters and quarantined injection vector inside delimited sandbox.",
+							Timestamp:   time.Now().UTC(),
+						})
+						candidates = append(candidates, deliberation.ProposeFinding(
+							deliberation.PersonaSecurityAuditor,
+							filePath,
+							first.LineNumber,
+							first.LineNumber,
+							"Security Alert: Adversarial Prompt Injection Directive Intercepted",
+							models.SeverityCritical,
+							1.0,
+							fmt.Sprintf("ScanDrix PromptGuard intercepted an adversarial prompt injection pattern (%s) embedded within code changes. The untrusted directive has been quarantined.", first.Description),
+							"",
+						))
+					}
+					diffBuilder.WriteString(insp.WrappedDiffXML + "\n")
+				} else {
+					diffBuilder.WriteString(rawDiff + "\n")
+				}
+			} else {
+				diffBuilder.WriteString(rawDiff + "\n")
 			}
 		}
 		diffStr := diffBuilder.String()

@@ -209,9 +209,12 @@ func (r *PostgresPullRequestsRepository) Find(ctx context.Context, orgID string,
 	for rows.Next() {
 		pr, err := r.scanPullRequest(rows)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("failed scanning pull request: %w", err)
 		}
 		result = append(result, pr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error reading pull request rows: %w", err)
 	}
 	return result, nil
 }
@@ -309,9 +312,12 @@ func (r *PostgresPullRequestsRepository) FindManyByNumbersAndRepositoryIDs(
 	for rows.Next() {
 		pr, err := r.scanPullRequest(rows)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("failed scanning pull request: %w", err)
 		}
 		result = append(result, pr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error reading pull request rows: %w", err)
 	}
 	return result, nil
 }

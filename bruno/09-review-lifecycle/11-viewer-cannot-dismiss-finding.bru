@@ -1,0 +1,42 @@
+meta {
+  name: 11 - Viewer Cannot Dismiss A Finding (RBAC)
+  type: http
+  seq: 11
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reviews/findings/{{dismissProbeId}}/dismiss
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{viewerToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "reason": "viewer must be rejected"
+  }
+}
+
+script:pre-request {
+  if (!bru.getVar('viewerToken')) {
+    throw new Error('Run 09 - Viewer Account Login first: viewerToken is not set');
+  }
+  // Valid UUID shape so the id check passes and the role check is what answers
+  const h = () => Math.floor(Math.random() * 16).toString(16);
+  const s = (n) => Array.from({ length: n }, h).join('');
+  bru.setVar('dismissProbeId', `${s(8)}-${s(4)}-4${s(3)}-a${s(3)}-${s(12)}`);
+}
+
+tests {
+  test("Viewer dismiss returns 403 Forbidden", function() {
+    expect(res.getStatus()).to.equal(403);
+  });
+
+  test("Error body states viewers cannot dismiss findings", function() {
+    expect(res.getBody().error).to.equal("forbidden: viewers cannot dismiss findings");
+  });
+}

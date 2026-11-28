@@ -44,6 +44,10 @@ type Options struct {
 	// AllowHTTPLoopback permits http:// to 127.0.0.0/8, ::1 and localhost.
 	// Set this in tests and local tooling; leave it off in servers.
 	AllowHTTPLoopback bool
+
+	// BlockPrivateNetworks blocks access to private (RFC 1918), link-local/metadata
+	// (e.g. 169.254.169.254), loopback (127.0.0.1, ::1, localhost), and unspecified IPs.
+	BlockPrivateNetworks bool
 }
 
 // Validate parses raw and returns it when it satisfies opts.
@@ -70,9 +74,17 @@ func Validate(raw string, opts Options) (*url.URL, error) {
 		return nil, fmt.Errorf("url %q has no hostname", raw)
 	}
 
+	if isMetadataTarget(host) {
+		return nil, fmt.Errorf("host %q is a cloud metadata address; connection blocked by security policy", host)
+	}
+
+	if opts.BlockPrivateNetworks && isPrivateOrLocal(host) {
+		return nil, fmt.Errorf("host %q is a private, loopback, or metadata address; connection blocked by SSRF policy", host)
+	}
+
 	switch strings.ToLower(u.Scheme) {
 	case "https":
-		// Always allowed by scheme.
+		// Allowed by scheme, subject to host checks below.
 	case "http":
 		if !opts.AllowHTTPLoopback {
 			return nil, fmt.Errorf("url %q uses http; https is required", raw)
@@ -127,7 +139,59 @@ func isLoopback(host string) bool {
 		return true
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isMetadataTarget(host string) bool {
+	lower := strings.ToLower(host)
+	if lower == "metadata.google.internal" || lower == "metadata.turing.internal" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+		if ip.String() == "100.100.100.200" || ip.String() == "169.254.169.254" || ip.String() == "169.254.170.2" {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateOrLocalIP(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast()
+}
+
+func isPrivateOrLocal(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip != nil {
+		return isPrivateOrLocalIP(ip)
+	}
+	ips, err := net.LookupIP(host)
+	if err == nil {
+		for _, resolvedIP := range ips {
+			if isPrivateOrLocalIP(resolvedIP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hostAllowed(host string, opts Options) bool {

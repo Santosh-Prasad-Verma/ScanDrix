@@ -1,0 +1,25 @@
+meta {
+  name: 04 - Get Review With Non-UUID Id Is Rejected (Negative)
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/reviews/not-a-uuid
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Invalid review id returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body states invalid review id", function() {
+    expect(res.getBody().error).to.equal("invalid review id");
+  });
+}

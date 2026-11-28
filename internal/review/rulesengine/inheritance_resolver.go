@@ -98,7 +98,10 @@ func (r *InheritanceResolver) ResolveActiveRules(ctx context.Context, input Inhe
 				continue
 			}
 			key := getRuleKey(rule)
-			if _, exists := mergedByKey[key]; exists {
+			if existing, exists := mergedByKey[key]; exists {
+				if existing.rule.IsLocked {
+					continue // Cannot override locked organization policy
+				}
 				res.OverriddenCount++
 			}
 			mergedByKey[key] = ruleWithTier{rule: rule, tier: 3}
@@ -112,20 +115,26 @@ func (r *InheritanceResolver) ResolveActiveRules(ctx context.Context, input Inhe
 				continue
 			}
 			key := getRuleKey(rule)
-			if _, exists := mergedByKey[key]; exists {
+			if existing, exists := mergedByKey[key]; exists {
+				if existing.rule.IsLocked {
+					continue // Cannot override locked organization policy
+				}
 				res.OverriddenCount++
 			}
 			mergedByKey[key] = ruleWithTier{rule: rule, tier: 4}
 		}
 	}
 
-	// Stage 5: In-Repo Rules (.scandrix/rules)
+	// Stage 5: In-Repo Rules (.scandrix/rules, .coderabbit.yaml, .kodus.yaml)
 	for _, rule := range input.InRepoRules {
 		if rule.Status != StatusActive {
 			continue
 		}
 		key := getRuleKey(rule)
-		if _, exists := mergedByKey[key]; exists {
+		if existing, exists := mergedByKey[key]; exists {
+			if existing.rule.IsLocked {
+				continue // Cannot override locked organization policy
+			}
 			res.OverriddenCount++
 		}
 		mergedByKey[key] = ruleWithTier{rule: rule, tier: 5}

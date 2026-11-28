@@ -288,6 +288,26 @@ func (r *Repository) CreateNotificationChannel(ctx context.Context, wsID uuid.UU
 	return &res, nil
 }
 
+const integrationConnectionSelectCols = `id, workspace_id, provider, account_name, auth_type, installation_id, is_connected, access_token_enc, repo_count, last_synced_at, created_at, updated_at`
+
+func scanIntegrationConnection(ctx context.Context, wsID uuid.UUID, scanner interface{ Scan(dest ...any) error }) (models.IntegrationConnection, error) {
+	var c models.IntegrationConnection
+	if err := scanner.Scan(
+		&c.ID, &c.WorkspaceID, &c.Provider, &c.AccountName, &c.AuthType, &c.InstallationID,
+		&c.IsConnected, &c.AccessTokenEnc, &c.RepoCount, &c.LastSyncedAt, &c.CreatedAt, &c.UpdatedAt,
+	); err != nil {
+		return c, err
+	}
+	if c.AccessTokenEnc != "" {
+		effectiveWS := wsID
+		if effectiveWS == uuid.Nil {
+			effectiveWS = c.WorkspaceID
+		}
+		c.AccessTokenEnc = decryptStoredSecret(ctx, effectiveWS, c.AccessTokenEnc)
+	}
+	return c, nil
+}
+
 // ListIntegrationConnections retrieves external SCM connections for the workspace.
 func (r *Repository) ListIntegrationConnections(ctx context.Context, wsID uuid.UUID) ([]models.IntegrationConnection, error) {
 	if r == nil || r.client == nil {
@@ -295,7 +315,7 @@ func (r *Repository) ListIntegrationConnections(ctx context.Context, wsID uuid.U
 	}
 
 	query := `
-		SELECT id, workspace_id, provider, account_name, is_connected, access_token_enc, repo_count, last_synced_at, created_at, updated_at
+		SELECT ` + integrationConnectionSelectCols + `
 		FROM integration_connections
 		WHERE workspace_id = $1
 		ORDER BY provider ASC;
@@ -310,15 +330,9 @@ func (r *Repository) ListIntegrationConnections(ctx context.Context, wsID uuid.U
 		defer rows.Close()
 
 		for rows.Next() {
-			var c models.IntegrationConnection
-			if err := rows.Scan(
-				&c.ID, &c.WorkspaceID, &c.Provider, &c.AccountName, &c.IsConnected,
-				&c.AccessTokenEnc, &c.RepoCount, &c.LastSyncedAt, &c.CreatedAt, &c.UpdatedAt,
-			); err != nil {
+			c, err := scanIntegrationConnection(ctx, wsID, rows)
+			if err != nil {
 				return err
-			}
-			if c.AccessTokenEnc != "" {
-				c.AccessTokenEnc = decryptStoredSecret(ctx, wsID, c.AccessTokenEnc)
 			}
 			conns = append(conns, c)
 		}
@@ -337,7 +351,7 @@ func (r *Repository) GetIntegrationConnection(ctx context.Context, wsID uuid.UUI
 	}
 
 	query := `
-		SELECT id, workspace_id, provider, account_name, is_connected, access_token_enc, repo_count, last_synced_at, created_at, updated_at
+		SELECT ` + integrationConnectionSelectCols + `
 		FROM integration_connections
 		WHERE workspace_id = $1 AND provider = $2;
 	`
@@ -345,16 +359,14 @@ func (r *Repository) GetIntegrationConnection(ctx context.Context, wsID uuid.UUI
 	var c models.IntegrationConnection
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, query, wsID, string(provider))
-		return row.Scan(
-			&c.ID, &c.WorkspaceID, &c.Provider, &c.AccountName, &c.IsConnected,
-			&c.AccessTokenEnc, &c.RepoCount, &c.LastSyncedAt, &c.CreatedAt, &c.UpdatedAt,
-		)
+		scanned, err := scanIntegrationConnection(ctx, wsID, row)
+		if err == nil {
+			c = scanned
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err
-	}
-	if c.AccessTokenEnc != "" {
-		c.AccessTokenEnc = decryptStoredSecret(ctx, wsID, c.AccessTokenEnc)
 	}
 	return &c, nil
 }
@@ -373,7 +385,7 @@ func (r *Repository) GetIntegrationConnectionByID(ctx context.Context, wsID, con
 	}
 
 	query := `
-		SELECT id, workspace_id, provider, account_name, is_connected, access_token_enc, repo_count, last_synced_at, created_at, updated_at
+		SELECT ` + integrationConnectionSelectCols + `
 		FROM integration_connections
 		WHERE workspace_id = $1 AND id = $2;
 	`
@@ -381,16 +393,46 @@ func (r *Repository) GetIntegrationConnectionByID(ctx context.Context, wsID, con
 	var c models.IntegrationConnection
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, query, wsID, connectionID)
-		return row.Scan(
-			&c.ID, &c.WorkspaceID, &c.Provider, &c.AccountName, &c.IsConnected,
-			&c.AccessTokenEnc, &c.RepoCount, &c.LastSyncedAt, &c.CreatedAt, &c.UpdatedAt,
-		)
+		scanned, err := scanIntegrationConnection(ctx, wsID, row)
+		if err == nil {
+			c = scanned
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if c.AccessTokenEnc != "" {
-		c.AccessTokenEnc = decryptStoredSecret(ctx, wsID, c.AccessTokenEnc)
+	return &c, nil
+}
+
+// GetIntegrationConnectionByInstallationID resolves a GitHub App installation ID
+// across tenants for inbound webhook ingestion and lifecycle synchronization.
+func (r *Repository) GetIntegrationConnectionByInstallationID(ctx context.Context, installationID int64) (*models.IntegrationConnection, error) {
+	if r == nil || r.client == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	if installationID <= 0 {
+		return nil, fmt.Errorf("invalid installation_id: %d", installationID)
+	}
+
+	query := `
+		SELECT ` + integrationConnectionSelectCols + `
+		FROM integration_connections
+		WHERE provider = 'github' AND installation_id = $1
+		LIMIT 1;
+	`
+
+	var c models.IntegrationConnection
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, query, installationID)
+		scanned, err := scanIntegrationConnection(ctx, uuid.Nil, row)
+		if err == nil {
+			c = scanned
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	return &c, nil
 }
@@ -482,10 +524,12 @@ func (r *Repository) UpsertIntegrationConnectionWithSecret(ctx context.Context, 
 	}
 
 	query := `
-		INSERT INTO integration_connections (id, workspace_id, provider, account_name, is_connected, access_token_enc, webhook_secret_enc, repo_count, last_synced_at, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now(), now())
+		INSERT INTO integration_connections (id, workspace_id, provider, account_name, auth_type, installation_id, is_connected, access_token_enc, webhook_secret_enc, repo_count, last_synced_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'token', 0, $5, $6, $7, $8, now(), now(), now())
 		ON CONFLICT (workspace_id, provider) DO UPDATE
 		SET account_name = EXCLUDED.account_name,
+		    auth_type = CASE WHEN EXCLUDED.access_token_enc <> '' THEN 'token' ELSE integration_connections.auth_type END,
+		    installation_id = CASE WHEN EXCLUDED.access_token_enc <> '' THEN 0 ELSE integration_connections.installation_id END,
 		    is_connected = EXCLUDED.is_connected,
 		    access_token_enc = EXCLUDED.access_token_enc,
 		    webhook_secret_enc = CASE WHEN EXCLUDED.webhook_secret_enc <> '' THEN EXCLUDED.webhook_secret_enc ELSE integration_connections.webhook_secret_enc END,
@@ -495,6 +539,71 @@ func (r *Repository) UpsertIntegrationConnectionWithSecret(ctx context.Context, 
 	`
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, string(provider), accountName, isConnected, tokenEnc, secretEnc, repoCount)
+		return err
+	})
+}
+
+// UpsertGitHubAppInstallation binds a verified GitHub App installation_id to a workspace.
+func (r *Repository) UpsertGitHubAppInstallation(ctx context.Context, wsID uuid.UUID, accountName string, installationID int64, repoCount int) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	if installationID <= 0 {
+		return fmt.Errorf("invalid GitHub installation_id: %d", installationID)
+	}
+
+	query := `
+		INSERT INTO integration_connections (id, workspace_id, provider, account_name, auth_type, installation_id, is_connected, access_token_enc, webhook_secret_enc, repo_count, last_synced_at, created_at, updated_at)
+		VALUES ($1, $2, 'github', $3, 'app', $4, true, '', '', $5, now(), now(), now())
+		ON CONFLICT (workspace_id, provider) DO UPDATE
+		SET account_name = CASE WHEN EXCLUDED.account_name <> '' THEN EXCLUDED.account_name ELSE integration_connections.account_name END,
+		    auth_type = 'app',
+		    installation_id = EXCLUDED.installation_id,
+		    is_connected = true,
+		    access_token_enc = '',
+		    repo_count = EXCLUDED.repo_count,
+		    last_synced_at = now(),
+		    updated_at = now();
+	`
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, uuid.New(), wsID, accountName, installationID, repoCount)
+		return err
+	})
+}
+
+// SetGitHubInstallationActiveStatus updates connection status when GitHub emits
+// installation lifecycle webhooks (created, suspend, unsuspend, deleted).
+func (r *Repository) SetGitHubInstallationActiveStatus(ctx context.Context, installationID int64, isConnected bool) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	if installationID <= 0 {
+		return fmt.Errorf("invalid GitHub installation_id: %d", installationID)
+	}
+
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE integration_connections
+			SET is_connected = $1,
+			    updated_at = now(),
+			    last_synced_at = now()
+			WHERE provider = 'github' AND installation_id = $2
+		`, isConnected, installationID)
+		return err
+	})
+}
+
+// DeactivateTrackedRepositoriesByNamespace marks removed repositories inactive in a workspace.
+func (r *Repository) DeactivateTrackedRepositoriesByNamespace(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, namespaces []string) error {
+	if r == nil || r.client == nil || len(namespaces) == 0 {
+		return nil
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE tracked_repositories
+			SET is_active = false, updated_at = now()
+			WHERE workspace_id = $1 AND provider = $2 AND namespace_path = ANY($3)
+		`, wsID, string(provider), namespaces)
 		return err
 	})
 }

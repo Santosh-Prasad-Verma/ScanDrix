@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -57,8 +56,6 @@ func (c *IntegrationController) Routes() chi.Router {
 	r.Get("/connections", c.handleGetConnections)
 	r.Get("/organization-id", c.handleGetOrganizationID)
 	r.Get("/check-connection-platform", c.handleCheckConnectionPlatform)
-	r.Get("/issues-supported", c.handleIssuesSupported)
-	r.Post("/clone-integration", c.handleCloneIntegration)
 
 	// SCM routes
 	r.Get("/", c.handleListIntegrations)
@@ -409,9 +406,6 @@ func (c *IntegrationController) handleTestConnection(w http.ResponseWriter, r *h
 				if conn.Provider == req.Provider && conn.IsConnected {
 					success = true
 					account = conn.AccountName
-					if account == "" {
-						account = "scandrix-bot[app]"
-					}
 					message = fmt.Sprintf("Successfully verified connection with %s API", req.Provider)
 					break
 				}
@@ -429,98 +423,73 @@ func (c *IntegrationController) handleTestConnection(w http.ResponseWriter, r *h
 
 // handleGetConnections returns active connections formatted for the web dashboard.
 func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *http.Request) {
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
 
 	type ConnectionDTO struct {
-		PlatformName    string            `json:"platformName"`
-		IsSetupComplete bool              `json:"isSetupComplete"`
-		HasConnection   bool              `json:"hasConnection"`
-		Category        string            `json:"category"`
-		Config          map[string]string `json:"config,omitempty"`
+		ID               string            `json:"id,omitempty"`
+		PlatformName     string            `json:"platformName"`
+		OrganizationName string            `json:"organizationName,omitempty"`
+		IsSetupComplete  bool              `json:"isSetupComplete"`
+		HasConnection    bool              `json:"hasConnection"`
+		Category         string            `json:"category"`
+		Config           map[string]string `json:"config,omitempty"`
 	}
 
-	var results []ConnectionDTO
-	var ghConn, glConn *models.IntegrationConnection
-
-	if c.repo != nil && wsID != uuid.Nil {
-		conns, _ := c.repo.ListIntegrationConnections(r.Context(), wsID)
-		for i := range conns {
-			if conns[i].Provider == models.ProviderGitHub && conns[i].IsConnected {
-				ghConn = &conns[i]
-			} else if conns[i].Provider == models.ProviderGitLab && conns[i].IsConnected {
-				glConn = &conns[i]
+	results := make([]ConnectionDTO, 0)
+	if c.repo != nil {
+		conns, err := c.repo.ListIntegrationConnections(r.Context(), wsID)
+		if err != nil {
+			http.Error(w, `{"error":"failed loading connections"}`, http.StatusInternalServerError)
+			return
+		}
+		for _, conn := range conns {
+			if !conn.IsConnected {
+				continue
 			}
+			authType := conn.AuthType
+			if authType == "" {
+				authType = "token"
+			}
+			cfg := map[string]string{
+				"accountName": conn.AccountName,
+				"repoCount":   fmt.Sprintf("%d", conn.RepoCount),
+				"authType":    authType,
+			}
+			if conn.InstallationID > 0 {
+				cfg["installationId"] = fmt.Sprintf("%d", conn.InstallationID)
+			}
+			if !conn.CreatedAt.IsZero() {
+				cfg["connectedAt"] = conn.CreatedAt.UTC().Format(time.RFC3339)
+			}
+			results = append(results, ConnectionDTO{
+				ID:               conn.ID.String(),
+				PlatformName:     strings.ToUpper(string(conn.Provider)),
+				OrganizationName: conn.AccountName,
+				IsSetupComplete:  true,
+				HasConnection:    true,
+				Category:         categoryForProvider(conn.Provider),
+				Config:           cfg,
+			})
 		}
-	}
-
-	// 1. GitHub Connection
-	ghToken := os.Getenv("GITHUB_TOKEN")
-	if ghConn != nil {
-		results = append(results, ConnectionDTO{
-			PlatformName:    "GITHUB",
-			IsSetupComplete: true,
-			HasConnection:   true,
-			Category:        "CODE_MANAGEMENT",
-			Config: map[string]string{
-				"accountName": ghConn.AccountName,
-				"repoCount":   fmt.Sprintf("%d", ghConn.RepoCount),
-			},
-		})
-	} else if ghToken != "" {
-		account, count := c.resolveGitHubIdentity(r.Context(), ghToken)
-		if c.repo != nil && wsID != uuid.Nil {
-			_ = c.repo.UpsertIntegrationConnection(r.Context(), wsID, models.ProviderGitHub, account, ghToken, true, count)
-		}
-		results = append(results, ConnectionDTO{
-			PlatformName:    "GITHUB",
-			IsSetupComplete: true,
-			HasConnection:   true,
-			Category:        "CODE_MANAGEMENT",
-			Config: map[string]string{
-				"accountName": account,
-				"repoCount":   fmt.Sprintf("%d", count),
-			},
-		})
-	}
-
-	// 2. GitLab Connection
-	glToken := os.Getenv("GITLAB_TOKEN")
-	if glConn != nil {
-		results = append(results, ConnectionDTO{
-			PlatformName:    "GITLAB",
-			IsSetupComplete: true,
-			HasConnection:   true,
-			Category:        "CODE_MANAGEMENT",
-			Config: map[string]string{
-				"accountName": glConn.AccountName,
-				"repoCount":   fmt.Sprintf("%d", glConn.RepoCount),
-			},
-		})
-	} else if glToken != "" {
-		account, count := c.resolveGitLabIdentity(r.Context(), glToken)
-		if c.repo != nil && wsID != uuid.Nil {
-			_ = c.repo.UpsertIntegrationConnection(r.Context(), wsID, models.ProviderGitLab, account, glToken, true, count)
-		}
-		results = append(results, ConnectionDTO{
-			PlatformName:    "GITLAB",
-			IsSetupComplete: true,
-			HasConnection:   true,
-			Category:        "CODE_MANAGEMENT",
-			Config: map[string]string{
-				"accountName": account,
-				"repoCount":   fmt.Sprintf("%d", count),
-			},
-		})
-	}
-
-	if results == nil {
-		results = []ConnectionDTO{}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": results,
 	})
+}
+
+func categoryForProvider(provider models.SCMProvider) string {
+	switch strings.ToLower(string(provider)) {
+	case "github", "gitlab", "bitbucket", "azure_devops", "gitea", "forgejo":
+		return "CODE_MANAGEMENT"
+	default:
+		return "PROJECT_MANAGEMENT"
+	}
 }
 
 // handleGetOrganizationID returns the caller's active workspace ID.
@@ -534,38 +503,55 @@ func (c *IntegrationController) handleGetOrganizationID(w http.ResponseWriter, r
 
 // handleCheckConnectionPlatform verifies connection presence for platform & category.
 func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	platformFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("platform")))
+	categoryFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("category")))
+	hasConnection := false
+
+	if c.repo != nil {
+		conns, err := c.repo.ListIntegrationConnections(r.Context(), wsID)
+		if err != nil {
+			http.Error(w, `{"error":"failed checking connection status"}`, http.StatusInternalServerError)
+			return
+		}
+		for _, conn := range conns {
+			if !conn.IsConnected {
+				continue
+			}
+			if platformFilter != "" && strings.ToUpper(string(conn.Provider)) != platformFilter {
+				continue
+			}
+			if categoryFilter != "" && categoryForProvider(conn.Provider) != categoryFilter {
+				continue
+			}
+			hasConnection = true
+			break
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": map[string]any{
-			"hasConnection": true,
+			"hasConnection": hasConnection,
 		},
 	})
 }
 
-// handleIssuesSupported returns whether issues tracking is supported for the team.
-func (c *IntegrationController) handleIssuesSupported(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"data": true,
-	})
-}
-
-// handleCloneIntegration duplicates an existing integration setup for another team.
-func (c *IntegrationController) handleCloneIntegration(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"data": map[string]any{
-			"success": true,
-		},
-	})
-}
-
-// handleGetIntegrationConfigsByCategory returns repository configuration for the web settings.
+// handleGetIntegrationConfigsByCategory returns persisted repository configuration for web settings.
 func (c *IntegrationController) handleGetIntegrationConfigsByCategory(w http.ResponseWriter, r *http.Request) {
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
 
 	var repos []map[string]any
-	if c.repo != nil && wsID != uuid.Nil {
+	if c.repo != nil {
 		if tracked, err := c.repo.ListTrackedRepositories(r.Context(), wsID); err == nil {
 			for _, tr := range tracked {
 				parts := strings.Split(tr.NamespacePath, "/")
@@ -577,16 +563,14 @@ func (c *IntegrationController) handleGetIntegrationConfigsByCategory(w http.Res
 				}
 				repos = append(repos, map[string]any{
 					"id":               tr.ExternalID,
+					"internal_id":      tr.ID.String(),
+					"provider":         string(tr.Provider),
 					"name":             name,
 					"full_name":        tr.NamespacePath,
 					"default_branch":   tr.DefaultBranch,
-					"http_url":         "https://github.com/" + tr.NamespacePath,
-					"avatar_url":       "",
-					"language":         "TypeScript",
 					"organizationName": org,
-					"visibility":       "public",
 					"workspaceId":      wsID.String(),
-					"selected":         true,
+					"selected":         tr.IsActive,
 				})
 			}
 		}
@@ -609,9 +593,6 @@ func (c *IntegrationController) handleGetIntegrationConfigsByCategory(w http.Res
 
 func (c *IntegrationController) resolveGitHubIdentity(ctx context.Context, token string) (string, int) {
 	if token == "" {
-		token = os.Getenv("GITHUB_TOKEN")
-	}
-	if token == "" {
 		return "", 0
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -625,6 +606,9 @@ func (c *IntegrationController) resolveGitHubIdentity(ctx context.Context, token
 		return "", 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0
+	}
 
 	var u struct {
 		Login             string `json:"login"`
@@ -639,9 +623,6 @@ func (c *IntegrationController) resolveGitHubIdentity(ctx context.Context, token
 
 func (c *IntegrationController) resolveGitLabIdentity(ctx context.Context, token string) (string, int) {
 	if token == "" {
-		token = os.Getenv("GITLAB_TOKEN")
-	}
-	if token == "" {
 		return "", 0
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -654,6 +635,9 @@ func (c *IntegrationController) resolveGitLabIdentity(ctx context.Context, token
 		return "", 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0
+	}
 
 	var u struct {
 		Username string `json:"username"`

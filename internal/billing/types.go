@@ -19,6 +19,7 @@ type ProviderType string
 
 const (
 	ProviderRazorpay ProviderType = "razorpay"
+	ProviderStripe   ProviderType = "stripe"
 	ProviderManual   ProviderType = "manual"
 )
 

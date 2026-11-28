@@ -64,3 +64,25 @@ clean:
 test-bruno:
 	@echo "Running Bruno API automated contract tests..."
 	cd bruno && npx --yes @usebruno/cli run --env local
+
+# Staged k6 load test (1k -> 5k -> 10k -> 20k -> 50k req/s per service) against the
+# LOCAL stack. Start it first with:
+#   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+# Requires GITHUB_WEBHOOK_SECRET and RAZORPAY_WEBHOOK_SECRET in the environment.
+load-test:
+	@echo "Running staged load test (see tests/load/README.md)..."
+	bash tests/load/run_stages.sh
+
+loadtest-smoke:
+	@echo "Running full-cluster smoke check (10s @ 50 req/s across all 7 services)..."
+	./loadtest -dry-run
+
+loadtest-cluster:
+	@echo "Running sustained cluster load test (100 req/s for 1 min across all 7 services)..."
+	./loadtest -rate=100 -duration=1m -workers=30
+
+load-test-up:
+	docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d --build
+
+load-test-down:
+	docker compose -f docker-compose.yml -f docker-compose.loadtest.yml down

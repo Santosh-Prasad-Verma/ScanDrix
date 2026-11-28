@@ -83,9 +83,10 @@ func (s *GitLabService) Provider() models.SCMProvider {
 
 func (s *GitLabService) getCached(key string) (any, bool) {
 	if val, ok := s.cacheStore.Load(key); ok {
-		entry := val.(cacheEntry)
-		if time.Now().Before(entry.expiresAt) {
-			return entry.value, true
+		if entry, ok := val.(cacheEntry); ok {
+			if time.Now().Before(entry.expiresAt) {
+				return entry.value, true
+			}
 		}
 		s.cacheStore.Delete(key)
 	}

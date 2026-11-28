@@ -1,0 +1,39 @@
+meta {
+  name: 07 - Create Duplicate Team Name Is Rejected (Negative)
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/teams
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "name": "{{dynamicTeamName}}"
+  }
+}
+
+script:pre-request {
+  // Reuses the team name created by 03 - Create Workspace Team (dynamicTeamName)
+  if (!bru.getVar('dynamicTeamName')) {
+    throw new Error('Run 03 - Create Workspace Team first: dynamicTeamName is not set');
+  }
+}
+
+tests {
+  test("Duplicate team name returns 409 Conflict", function() {
+    expect(res.getStatus()).to.equal(409);
+  });
+
+  test("Error body says the team already exists", function() {
+    expect(res.getBody().error).to.contain("already exists");
+  });
+}

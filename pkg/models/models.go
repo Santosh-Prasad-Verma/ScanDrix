@@ -301,6 +301,8 @@ type IntegrationConnection struct {
 	WorkspaceID    uuid.UUID   `json:"workspace_id" db:"workspace_id"`
 	Provider       SCMProvider `json:"provider" db:"provider"`
 	AccountName    string      `json:"account_name" db:"account_name"`
+	AuthType       string      `json:"auth_type,omitempty" db:"auth_type"`
+	InstallationID int64       `json:"installation_id,omitempty" db:"installation_id"`
 	IsConnected    bool        `json:"is_connected" db:"is_connected"`
 	AccessTokenEnc string      `json:"-" db:"access_token_enc"`
 	RepoCount      int         `json:"repo_count" db:"repo_count"`

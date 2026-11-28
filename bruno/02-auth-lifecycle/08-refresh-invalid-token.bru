@@ -1,0 +1,31 @@
+meta {
+  name: 08 - Refresh Rejects Invalid refresh_token (Negative)
+  type: http
+  seq: 8
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/refresh
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "refresh_token": "not-a-real-refresh-token"
+  }
+}
+
+tests {
+  test("Unknown refresh token returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+
+  test("Error body is a non-empty message", function() {
+    expect(res.getBody().error).to.be.a('string').and.not.empty;
+  });
+}

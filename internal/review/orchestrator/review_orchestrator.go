@@ -305,6 +305,19 @@ func (s *ReviewOrchestratorService) Execute(
 			defer func() { <-sem }()
 
 			agentStart := time.Now()
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					failures = append(failures, OrchestratorAgentFailure{
+						AgentName:  a.Name(),
+						Category:   a.Category(),
+						Error:      fmt.Sprintf("panic in specialist review: %v", r),
+						DurationMs: time.Since(agentStart).Milliseconds(),
+					})
+					mu.Unlock()
+				}
+			}()
+
 			agentCtx, agentCancel := context.WithTimeout(reviewCtx, s.config.AgentTimeout)
 			defer agentCancel()
 

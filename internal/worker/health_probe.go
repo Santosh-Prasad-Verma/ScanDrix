@@ -66,7 +66,7 @@ func StartHealthProbe(opts HealthProbeOptions) *http.Server {
 
 		// AMQP / RabbitMQ check (only required if role consumes queues)
 		if opts.RequireAmqp {
-			if opts.Broker == nil {
+			if opts.Broker == nil || !opts.Broker.IsConnected() {
 				// Inside startup grace period
 				if time.Since(bootTs) < opts.StartupGrace {
 					status.Status = "ok_starting"
@@ -75,7 +75,7 @@ func StartHealthProbe(opts HealthProbeOptions) *http.Server {
 				}
 				status.OK = false
 				status.Status = "amqp_disconnected"
-				status.Details["error"] = "rabbitmq broker unreachable"
+				status.Details["error"] = "rabbitmq broker unreachable or disconnected"
 				return status
 			}
 

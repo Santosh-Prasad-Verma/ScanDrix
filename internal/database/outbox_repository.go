@@ -28,8 +28,12 @@ func (r *Repository) InsertOutboxEvent(ctx context.Context, event *models.Outbox
 	}
 
 	runner := func(tx pgx.Tx) error {
+		var wsParam interface{} = event.WorkspaceID
+		if event.WorkspaceID == uuid.Nil {
+			wsParam = nil
+		}
 		_, err := tx.Exec(ctx, query,
-			event.ID, event.WorkspaceID, event.EventType, event.Payload,
+			event.ID, wsParam, event.EventType, event.Payload,
 			models.OutboxPending, 0, event.CreatedAt,
 		)
 		return err
@@ -46,13 +50,15 @@ func (r *Repository) IngestWebhookEventTx(ctx context.Context, rev *models.PullR
 	if r == nil || r.client == nil {
 		return errors.New("repository or database client is nil")
 	}
-	wsID := event.WorkspaceID
-	if wsID == uuid.Nil && rev != nil {
+	wsID := uuid.Nil
+	if event != nil && event.WorkspaceID != uuid.Nil {
+		wsID = event.WorkspaceID
+	} else if rev != nil && rev.WorkspaceID != uuid.Nil {
 		wsID = rev.WorkspaceID
 	}
 
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		if rev != nil {
+	runner := func(tx pgx.Tx) error {
+		if rev != nil && rev.WorkspaceID != uuid.Nil && rev.RepositoryID != uuid.Nil {
 			queryReview := `
 				INSERT INTO pull_request_reviews (
 					id, workspace_id, repository_id, pull_number, title, head_sha, base_sha, author_username, state, findings_count, created_at
@@ -85,19 +91,38 @@ func (r *Repository) IngestWebhookEventTx(ctx context.Context, rev *models.PullR
 			if event.CreatedAt.IsZero() {
 				event.CreatedAt = time.Now().UTC()
 			}
+			var wsParam interface{} = event.WorkspaceID
+			if event.WorkspaceID == uuid.Nil {
+				wsParam = nil
+			}
 			if _, err := tx.Exec(ctx, queryOutbox,
-				event.ID, event.WorkspaceID, event.EventType, event.Payload,
+				event.ID, wsParam, event.EventType, event.Payload,
 				models.OutboxPending, 0, event.CreatedAt,
 			); err != nil {
 				return fmt.Errorf("failed inserting outbox_event inside transaction: %w", err)
 			}
 		}
 		return nil
-	})
+	}
+
+	if wsID == uuid.Nil {
+		return r.client.ExecAsSystem(ctx, runner)
+	}
+	return r.client.ExecWithTenant(ctx, wsID, runner)
 }
 
 // FetchPendingOutboxEvents retrieves un-dispatched events for the background publisher relay.
 func (r *Repository) FetchPendingOutboxEvents(ctx context.Context, limit int) ([]models.OutboxRecord, error) {
+	return r.fetchPendingOutboxEventsWhere(ctx, limit, "")
+}
+
+// FetchPendingInProcessOutboxEvents claims pending sandbox invalidation and SCM lifecycle
+// events so single-node workers can process them in-process when RabbitMQ is offline.
+func (r *Repository) FetchPendingInProcessOutboxEvents(ctx context.Context, limit int) ([]models.OutboxRecord, error) {
+	return r.fetchPendingOutboxEventsWhere(ctx, limit, ` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.lifecycle.%')`)
+}
+
+func (r *Repository) fetchPendingOutboxEventsWhere(ctx context.Context, limit int, extraCondition string) ([]models.OutboxRecord, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("database unavailable")
 	}
@@ -112,8 +137,8 @@ func (r *Repository) FetchPendingOutboxEvents(ctx context.Context, limit int) ([
 		WHERE id IN (
 			SELECT id
 			FROM outbox_events
-			WHERE status = 'PENDING'
-			   OR (status = 'PROCESSING' AND visibility_timeout < NOW())
+			WHERE (status = 'PENDING'
+			   OR (status = 'PROCESSING' AND visibility_timeout < NOW()))` + extraCondition + `
 			ORDER BY created_at ASC
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED

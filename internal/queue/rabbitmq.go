@@ -17,6 +17,7 @@ import (
 const (
 	ReviewTaskQueue        = "scandrix.reviews.v1"
 	BillingEventQueue      = "scandrix.billing.v1"
+	LifecycleEventQueue    = "scandrix.lifecycle.v1"
 	SandboxInvalidateQueue = "scandrix.sandbox.invalidate.v1"
 	ReviewDLX              = "scandrix.dlx"
 	DelayedExchange        = "scandrix.delayed"
@@ -47,6 +48,18 @@ func NewBroker(url string) (*Broker, error) {
 func (b *Broker) connect() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.connectLocked()
+}
+
+func (b *Broker) connectLocked() error {
+	if b.channel != nil {
+		_ = b.channel.Close()
+		b.channel = nil
+	}
+	if b.conn != nil {
+		_ = b.conn.Close()
+		b.conn = nil
+	}
 
 	conn, err := amqp.Dial(b.url)
 	if err != nil {
@@ -55,7 +68,7 @@ func (b *Broker) connect() error {
 
 	ch, err := conn.Channel()
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return fmt.Errorf("failed to open channel: %w", err)
 	}
 
@@ -167,55 +180,38 @@ func (b *Broker) connect() error {
 		}
 	}
 
-	// Declare Billing Event Queue for asynchronous outbox payment webhook ingestion
-	billingQueueArgs := amqp.Table{
-		"x-dead-letter-exchange":    ReviewDLX,
-		"x-dead-letter-routing-key": BillingEventQueue + ".dlq",
-	}
-	if _, err := ch.QueueDeclare(
-		BillingEventQueue,
-		true,  // durable
-		false, // delete when unused
-		false, // exclusive
-		false, // no-wait
-		billingQueueArgs,
-	); err != nil {
-		_, _ = ch.QueueDeclare(
-			BillingEventQueue,
-			true,
-			false,
-			false,
-			false,
-			nil,
-		)
-	}
-
-	// Declare Sandbox Invalidation Queue for asynchronous PR invalidation / force-push sweeps
-	sandboxQueueArgs := amqp.Table{
-		"x-dead-letter-exchange":    ReviewDLX,
-		"x-dead-letter-routing-key": SandboxInvalidateQueue + ".dlq",
-	}
-	if _, err := ch.QueueDeclare(
-		SandboxInvalidateQueue,
-		true,  // durable
-		false, // delete when unused
-		false, // exclusive
-		false, // no-wait
-		sandboxQueueArgs,
-	); err != nil {
-		_, _ = ch.QueueDeclare(
-			SandboxInvalidateQueue,
-			true,
-			false,
-			false,
-			false,
-			nil,
-		)
-	}
+	// Declare auxiliary durable queues with DLX bindings
+	declareDurableQueueWithDLX(ch, BillingEventQueue)
+	declareDurableQueueWithDLX(ch, SandboxInvalidateQueue)
+	declareDurableQueueWithDLX(ch, LifecycleEventQueue)
 
 	b.conn = conn
 	b.channel = ch
 	return nil
+}
+
+func declareDurableQueueWithDLX(ch *amqp.Channel, queueName string) {
+	args := amqp.Table{
+		"x-dead-letter-exchange":    ReviewDLX,
+		"x-dead-letter-routing-key": queueName + ".dlq",
+	}
+	if _, err := ch.QueueDeclare(
+		queueName,
+		true,  // durable
+		false, // delete when unused
+		false, // exclusive
+		false, // no-wait
+		args,
+	); err != nil {
+		_, _ = ch.QueueDeclare(
+			queueName,
+			true,
+			false,
+			false,
+			false,
+			nil,
+		)
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -227,15 +223,18 @@ func (b *Broker) PublishWithPriority(ctx context.Context, queueName string, payl
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.channel == nil || b.channel.IsClosed() {
-		if b.conn != nil && !b.conn.IsClosed() {
-			var err error
-			b.channel, err = b.conn.Channel()
-			if err != nil {
-				return fmt.Errorf("failed to reopen channel: %w", err)
-			}
-		} else {
-			return fmt.Errorf("broker channel and connection are closed")
+	if b.conn == nil || b.conn.IsClosed() {
+		if b.isClosing {
+			return fmt.Errorf("broker is closing")
+		}
+		if err := b.connectLocked(); err != nil {
+			return fmt.Errorf("failed to reconnect broker: %w", err)
+		}
+	} else if b.channel == nil || b.channel.IsClosed() {
+		var err error
+		b.channel, err = b.conn.Channel()
+		if err != nil {
+			return fmt.Errorf("failed to reopen channel: %w", err)
 		}
 	}
 
@@ -269,15 +268,18 @@ func (b *Broker) PublishDelayed(ctx context.Context, routingKey string, payload 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.channel == nil || b.channel.IsClosed() {
-		if b.conn != nil && !b.conn.IsClosed() {
-			var err error
-			b.channel, err = b.conn.Channel()
-			if err != nil {
-				return fmt.Errorf("failed to reopen channel: %w", err)
-			}
-		} else {
-			return fmt.Errorf("broker channel and connection are closed")
+	if b.conn == nil || b.conn.IsClosed() {
+		if b.isClosing {
+			return fmt.Errorf("broker is closing")
+		}
+		if err := b.connectLocked(); err != nil {
+			return fmt.Errorf("failed to reconnect broker: %w", err)
+		}
+	} else if b.channel == nil || b.channel.IsClosed() {
+		var err error
+		b.channel, err = b.conn.Channel()
+		if err != nil {
+			return fmt.Errorf("failed to reopen channel: %w", err)
 		}
 	}
 
@@ -311,7 +313,12 @@ func (b *Broker) Consume(queueName string, prefetchCount int) (<-chan amqp.Deliv
 	defer b.mu.Unlock()
 
 	if b.conn == nil || b.conn.IsClosed() {
-		return nil, fmt.Errorf("broker connection is closed")
+		if b.isClosing {
+			return nil, fmt.Errorf("broker is closing")
+		}
+		if err := b.connectLocked(); err != nil {
+			return nil, fmt.Errorf("broker connection is closed: %w", err)
+		}
 	}
 
 	// Open a dedicated channel for this consumer so it does not collide with concurrent publishes
@@ -334,6 +341,13 @@ func (b *Broker) Consume(queueName string, prefetchCount int) (<-chan amqp.Deliv
 		false, // no-wait
 		nil,
 	)
+}
+
+// IsConnected reports whether the broker currently holds an open, active connection and channel.
+func (b *Broker) IsConnected() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.conn != nil && !b.conn.IsClosed() && b.channel != nil && !b.channel.IsClosed() && !b.isClosing
 }
 
 // Close cleanly shuts down RabbitMQ connections.

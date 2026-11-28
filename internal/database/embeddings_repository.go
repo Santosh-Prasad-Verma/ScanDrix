@@ -54,7 +54,7 @@ func (r *Repository) UpsertSecurityMemoryWithEmbedding(ctx context.Context, wsID
 			INSERT INTO security_memory (
 				id, workspace_id, finding_fingerprint, category, rule_id,
 				code_snippet, justification, dismissal_reason, embedding, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::vector, $10)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::halfvec, $10)
 			ON CONFLICT (id) DO UPDATE SET
 				code_snippet = EXCLUDED.code_snippet,
 				justification = EXCLUDED.justification,
@@ -70,7 +70,7 @@ func (r *Repository) UpsertSecurityMemoryWithEmbedding(ctx context.Context, wsID
 			INSERT INTO security_memory (
 				id, workspace_id, finding_fingerprint, category, rule_id,
 				code_snippet, justification, dismissal_reason, embedding, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, array_fill(0.0::real, ARRAY[1536])::vector, $9)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, array_fill(0.0::real, ARRAY[1536])::halfvec, $9)
 			ON CONFLICT (id) DO NOTHING;
 		`
 		args = []any{
@@ -101,10 +101,10 @@ func (r *Repository) SearchSimilarSecurityFindings(ctx context.Context, wsID uui
 	query := `
 		SELECT id, workspace_id, finding_fingerprint, category, rule_id,
 		       code_snippet, justification, dismissal_reason,
-		       (embedding <=> $2::vector) as distance, created_at
+		       (embedding <=> $2::halfvec) as distance, created_at
 		FROM security_memory
 		WHERE workspace_id = $1 AND ($3 = '' OR category = $3)
-		  AND (embedding <=> $2::vector) <= $4
+		  AND (embedding <=> $2::halfvec) <= $4
 		ORDER BY distance ASC
 		LIMIT $5;
 	`

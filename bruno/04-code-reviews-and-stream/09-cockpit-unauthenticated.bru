@@ -1,0 +1,17 @@
+meta {
+  name: 09 - Cockpit Overview Without Token Is Rejected (Negative)
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/cockpit/overview
+  body: none
+  auth: none
+}
+
+tests {
+  test("No Authorization header returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

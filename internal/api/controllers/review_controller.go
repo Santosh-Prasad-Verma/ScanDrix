@@ -207,6 +207,11 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), reviewTimeout)
 		go func() {
 			defer cancel()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("API review worker goroutine panicked", "review_id", reviewID, "panic", r)
+				}
+			}()
 			select {
 			case c.sem <- struct{}{}:
 				defer func() { <-c.sem }()
@@ -395,6 +400,11 @@ func (c *ReviewController) handleDismissFinding(w http.ResponseWriter, r *http.R
 
 		if c.feedbackService != nil {
 			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("Dismissal feedback recorder panicked", "finding_id", findingUUID, "panic", r)
+					}
+				}()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				finding, err := c.repo.GetFindingByID(bgCtx, wsID, findingUUID)

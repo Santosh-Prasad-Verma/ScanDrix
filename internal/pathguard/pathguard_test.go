@@ -331,3 +331,51 @@ func TestResolvePathAcceptsBothForms(t *testing.T) {
 		t.Error("expected a relative escape to be rejected")
 	}
 }
+
+func TestResolvePath_BoundaryCases(t *testing.T) {
+	root := t.TempDir()
+
+	boundaryCases := []struct {
+		name      string
+		component string
+		expectErr bool
+	}{
+		{"Null byte in path", "file\x00name.txt", true},
+		{"Deep traversal with many dots", "../../../../../../../../../etc/passwd", true},
+		{"Single dot current directory", ".", false},
+		{"Empty component", "", false},
+		{"Nested safe path with unicode", "sub/日本語/файл.go", false},
+	}
+
+	for _, tc := range boundaryCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := pathguard.Resolve(root, tc.component)
+			if tc.expectErr && err == nil {
+				t.Fatalf("expected error for %q, got nil", tc.component)
+			}
+			if !tc.expectErr && err != nil {
+				t.Fatalf("expected no error for %q, got %v", tc.component, err)
+			}
+		})
+	}
+}
+
+// FuzzPathGuard ensures Resolve and ResolvePath never panic on arbitrary input strings.
+func FuzzPathGuard(f *testing.F) {
+	f.Add("normal/path/file.go")
+	f.Add("../../../etc/shadow")
+	f.Add("/etc/passwd")
+	f.Add("")
+	f.Add(".")
+	f.Add("..")
+	f.Add("foo/bar/\x00/baz")
+	f.Add(strings.Repeat("../", 100))
+	f.Add(strings.Repeat("a/", 200) + "file.txt")
+
+	f.Fuzz(func(t *testing.T, component string) {
+		tempDir := t.TempDir()
+		_, _ = pathguard.Resolve(tempDir, component)
+		_, _ = pathguard.ResolvePath(tempDir, component)
+	})
+}
+

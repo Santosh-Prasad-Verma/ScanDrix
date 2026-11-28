@@ -378,6 +378,28 @@ func TestAPIWebhooksIngressRouting(t *testing.T) {
 		t.Fatalf("expected 200 for /api/v1/billing/webhook/payment-failed, got %d: %s", w2.Code, w2.Body.String())
 	}
 
+	// 2b. Test Billing Webhook routes via /api/v1/webhooks/billing/webhook and /billing/webhook
+	rzpBody := []byte(`{"event":"payment.captured"}`)
+	rzpMac := hmac.New(sha256.New, []byte(billingSecret))
+	rzpMac.Write(rzpBody)
+	rzpSig := hex.EncodeToString(rzpMac.Sum(nil))
+
+	reqRZP1 := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/billing/webhook", bytes.NewReader(rzpBody))
+	reqRZP1.Header.Set("X-Razorpay-Signature", rzpSig)
+	wRZP1 := httptest.NewRecorder()
+	router.ServeHTTP(wRZP1, reqRZP1)
+	if wRZP1.Code == http.StatusNotFound {
+		t.Fatalf("endpoint /api/v1/webhooks/billing/webhook should not return 404, got %d: %s", wRZP1.Code, wRZP1.Body.String())
+	}
+
+	reqRZP2 := httptest.NewRequest(http.MethodPost, "/billing/webhook", bytes.NewReader(rzpBody))
+	reqRZP2.Header.Set("X-Razorpay-Signature", rzpSig)
+	wRZP2 := httptest.NewRecorder()
+	router.ServeHTTP(wRZP2, reqRZP2)
+	if wRZP2.Code == http.StatusNotFound {
+		t.Fatalf("endpoint /billing/webhook should not return 404, got %d: %s", wRZP2.Code, wRZP2.Body.String())
+	}
+
 	// 3. Test Git Webhook route via /github/webhook with invalid sig -> 401
 	ghBody := []byte(`{"action":"opened","repository":{"full_name":"owner/repo"}}`)
 	req3 := httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(ghBody))

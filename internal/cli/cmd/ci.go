@@ -8,6 +8,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -187,7 +188,13 @@ var ciTokenCmd = &cobra.Command{
 	Short: "Mint a scoped CI pipeline token for automated reviews",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		secretKey := os.Getenv("SCANDRIX_CI_SIGNING_KEY")
-		svc := ci.NewCITokenService(secretKey)
+		if secretKey == "" {
+			return errors.New("SCANDRIX_CI_SIGNING_KEY environment variable is required to mint CI tokens (Master Rule 1.6)")
+		}
+		svc, err := ci.NewCITokenService(secretKey)
+		if err != nil {
+			return fmt.Errorf("failed to initialize CI token service: %w", err)
+		}
 
 		var orgID uuid.UUID
 		if ciTokenOrgFlag != "" {

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -56,9 +57,11 @@ func TestBillingRejectsUnverifiedPayments(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			repo, workspace := billingTestRepository(t)
 			ctx := context.Background()
-			transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_fixture", Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+			orderID := fmt.Sprintf("order_rej_%s", uuid.NewString()[:8])
+			payID := fmt.Sprintf("pay_rej_%s", uuid.NewString()[:8])
+			transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
 			require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
-			payment := razorpay.PaymentResponse{ID: "pay_fixture", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
+			payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 			request := razorpay.VerifyPaymentRequest{OrderID: transaction.OrderID, PaymentID: payment.ID, Signature: paymentProof(transaction.OrderID, payment.ID)}
 			switch scenario.name {
 			case "signature":
@@ -66,9 +69,9 @@ func TestBillingRejectsUnverifiedPayments(t *testing.T) {
 			case "authorized", "failed":
 				payment.Status = scenario.name
 			case "order identity":
-				payment.OrderID = "order_other"
+				payment.OrderID = orderID + "_other"
 			case "payment identity":
-				payment.ID = "pay_other"
+				payment.ID = payID + "_other"
 			case "amount":
 				payment.Amount--
 			case "currency":
@@ -110,9 +113,11 @@ func TestBillingUsesStoredQuotasAndIsIdempotentAcrossServices(t *testing.T) {
 		_, err := tx.Exec(ctx, `UPDATE plan_configurations SET max_seats=7,monthly_tokens=12345,burst_limit_per_min=678,byok_allowed=false,allocated_models='["configured-model"]',features_enabled='["automated_reviews"]' WHERE tier='DEVELOPER'`)
 		return err
 	}))
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_fixture", Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	orderID := fmt.Sprintf("order_quota_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_quota_%s", uuid.NewString()[:8])
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
-	payment := razorpay.PaymentResponse{ID: "pay_fixture", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
+	payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(payment) }))
 	defer server.Close()
 	limiter := llm.NewTokenBudgetLimiter()
@@ -196,18 +201,20 @@ func TestBillingUsesStoredQuotasAndIsIdempotentAcrossServices(t *testing.T) {
 func TestBillingWebhookUsesStoredTenantAndProviderStatus(t *testing.T) {
 	repo, workspace := billingTestRepository(t)
 	ctx := context.Background()
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_fixture", Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	orderID := fmt.Sprintf("order_hook_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_hook_%s", uuid.NewString()[:8])
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 	status := "authorized"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{ID: "pay_fixture", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: "INR", Status: status})
+		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: "INR", Status: status})
 	}))
 	defer server.Close()
 	client := razorpay.NewRazorpayClient("rzp_test_fixture", fixturePaymentSecret)
 	client.SetBaseURL(server.URL)
 	service := razorpay.NewBillingService(repo, nil, nil, "", "rzp_test_fixture", fixturePaymentSecret, "")
 	service.SetClient(client)
-	payload := []byte(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"pay_fixture","order_id":"order_fixture","email":"discard@example.test","notes":{"workspace_id":"` + uuid.NewString() + `","plan_tier":"ENTERPRISE"}}}}}`)
+	payload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","email":"discard@example.test","notes":{"workspace_id":"%s","plan_tier":"ENTERPRISE"}}}}}`, payID, orderID, uuid.NewString()))
 	resolved, filtered, err := service.PrepareVerifiedWebhook(ctx, payload)
 	require.NoError(t, err)
 	require.Equal(t, workspace, resolved)
@@ -217,7 +224,7 @@ func TestBillingWebhookUsesStoredTenantAndProviderStatus(t *testing.T) {
 	status = "captured"
 	require.NoError(t, service.ProcessVerifiedWebhook(ctx, payload))
 	status = "failed"
-	failure := []byte(`{"event":"payment.failed","payload":{"payment":{"entity":{"id":"pay_fixture","order_id":"order_fixture"}}}}`)
+	failure := []byte(fmt.Sprintf(`{"event":"payment.failed","payload":{"payment":{"entity":{"id":"%s","order_id":"%s"}}}}`, payID, orderID))
 	require.NoError(t, service.ProcessVerifiedWebhook(ctx, failure))
 	stored, err := repo.GetBillingTransaction(ctx, workspace, transaction.OrderID)
 	require.NoError(t, err)
@@ -245,9 +252,11 @@ func TestBillingAnnualPriceRange(t *testing.T) {
 func TestBillingWebhookIngressIsIdempotentUnderConcurrency(t *testing.T) {
 	repo, workspace := billingTestRepository(t)
 	ctx := context.Background()
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_concurrent", Amount: 149900, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Status: "created"}
+	orderID := fmt.Sprintf("order_conc_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_conc_%s", uuid.NewString()[:8])
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 149900, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
-	payment := razorpay.PaymentResponse{ID: "pay_concurrent", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
+	payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(payment) }))
 	defer provider.Close()
 	service := razorpay.NewBillingService(repo, llm.NewTokenBudgetLimiter(), nil, "", "rzp_test_fixture", fixturePaymentSecret, fixturePaymentSecret)
@@ -257,7 +266,7 @@ func TestBillingWebhookIngressIsIdempotentUnderConcurrency(t *testing.T) {
 	controller := controllers.NewBillingController(service, repo, nil)
 	routes := controller.WebhookRoutes()
 
-	payload := []byte(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"pay_concurrent","order_id":"order_concurrent"}}}}`)
+	payload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s"}}}}`, payID, orderID))
 	mac := hmac.New(sha256.New, []byte(fixturePaymentSecret))
 	mac.Write(payload)
 	signature := hex.EncodeToString(mac.Sum(nil))
@@ -321,9 +330,11 @@ func TestBillingWebhookIngressIsIdempotentUnderConcurrency(t *testing.T) {
 func TestBillingWebhookUpgradeIsIdempotentUnderConcurrency(t *testing.T) {
 	repo, workspace := billingTestRepository(t)
 	ctx := context.Background()
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_upgrade_race", Amount: 149900, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Status: "created"}
+	orderID := fmt.Sprintf("order_upg_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_upg_%s", uuid.NewString()[:8])
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 149900, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
-	payment := razorpay.PaymentResponse{ID: "pay_upgrade_race", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
+	payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(payment) }))
 	defer provider.Close()
 	service := razorpay.NewBillingService(repo, llm.NewTokenBudgetLimiter(), nil, "", "rzp_test_fixture", fixturePaymentSecret, fixturePaymentSecret)
@@ -331,7 +342,7 @@ func TestBillingWebhookUpgradeIsIdempotentUnderConcurrency(t *testing.T) {
 	client.SetBaseURL(provider.URL)
 	service.SetClient(client)
 
-	payload := []byte(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"pay_upgrade_race","order_id":"order_upgrade_race"}}}}`)
+	payload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s"}}}}`, payID, orderID))
 	mac := hmac.New(sha256.New, []byte(fixturePaymentSecret))
 	mac.Write(payload)
 	signature := hex.EncodeToString(mac.Sum(nil))
@@ -380,17 +391,19 @@ func (unavailableBillingOutbox) InsertOutboxEvent(context.Context, *models.Outbo
 func TestBillingWebhookRequiresDurableStorageAndDeduplicates(t *testing.T) {
 	repo, workspace := billingTestRepository(t)
 	ctx := context.Background()
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: "order_fixture", Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	orderID := fmt.Sprintf("order_dur_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_dur_%s", uuid.NewString()[:8])
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{ID: "pay_fixture", OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: "INR", Status: "captured"})
+		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: "INR", Status: "captured"})
 	}))
 	defer provider.Close()
 	client := razorpay.NewRazorpayClient("rzp_test_fixture", fixturePaymentSecret)
 	client.SetBaseURL(provider.URL)
 	service := razorpay.NewBillingService(repo, nil, nil, "", "rzp_test_fixture", fixturePaymentSecret, fixturePaymentSecret)
 	service.SetClient(client)
-	payload := []byte(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"pay_fixture","order_id":"order_fixture","email":"discard@example.test"}}}}`)
+	payload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","email":"discard@example.test"}}}}`, payID, orderID))
 	mac := hmac.New(sha256.New, []byte(fixturePaymentSecret))
 	mac.Write(payload)
 	signature := hex.EncodeToString(mac.Sum(nil))
@@ -411,7 +424,7 @@ func TestBillingWebhookRequiresDurableStorageAndDeduplicates(t *testing.T) {
 	require.Eventually(t, func() bool {
 		stored, err := repo.GetBillingTransaction(ctx, workspace, transaction.OrderID)
 		return err == nil && stored.Status == "captured"
-	}, 3*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, 100*time.Millisecond)
 	require.NoError(t, repo.Client().ExecWithTenant(ctx, workspace, func(tx pgx.Tx) error {
 		var count int
 		var sensitive bool

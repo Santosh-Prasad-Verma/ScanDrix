@@ -1,0 +1,48 @@
+meta {
+  name: 19 - Session Chain 1/5 - Register Isolated User
+  type: http
+  seq: 19
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/register
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "email": "{{chainEmail}}",
+    "password": "{{chainPassword}}",
+    "workspace_name": "{{workspaceName}}"
+  }
+}
+
+script:pre-request {
+  const nonce = Date.now().toString(36) + Math.random().toString(36).substring(2, 6);
+  bru.setVar('chainEmail', `session.chain.${nonce}@scandrix.internal`);
+  bru.setVar('chainPassword', 'Chain-' + nonce + '-Qx7!');
+}
+
+tests {
+  test("Chain user registered (201)", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+
+  test("Stores the chain user's first token pair", function() {
+    const data = res.getBody();
+    if (data.requiresEmailVerification === true) {
+      // Chain needs live tokens: it cannot continue when verification gating is on
+      bru.setVar('chainSkip', 'true');
+      return;
+    }
+    bru.setVar('chainSkip', 'false');
+    bru.setVar('chainAccess', data.accessToken);
+    bru.setVar('chainRefresh', data.refreshToken);
+    expect(data.accessToken).to.be.a('string').and.not.empty;
+  });
+}

@@ -589,6 +589,11 @@ func (j *DeterministicShardedJudge) JudgeSharded(ctx context.Context, input Shar
 		go func(t fileShardTask) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					shardsErrored.Add(1)
+				}
+			}()
 
 			shardsRun.Add(1)
 			userPrompt := BuildFileShardUserPrompt(t.file, t.rules, input.LanguageLabel)
@@ -618,6 +623,11 @@ func (j *DeterministicShardedJudge) JudgeSharded(ctx context.Context, input Shar
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					shardsErrored.Add(1)
+				}
+			}()
 
 			shardsRun.Add(1)
 			userPrompt := BuildPRShardUserPrompt(input.ChangedFiles, prRules, input.PRTitle, input.PRBody, input.LanguageLabel)

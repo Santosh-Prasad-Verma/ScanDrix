@@ -32,8 +32,29 @@ script:pre-request {
 }
 
 tests {
-  test("Registration returns 200 or 201", function() {
-    expect([200, 201]).to.include(res.getStatus());
+  test("Registration returns 201 Created", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+
+  test("Response has statusCode 201 and a user object with the registered email", function() {
+    const data = res.getBody();
+    expect(data.statusCode).to.equal(201);
+    expect(data.user).to.be.an('object');
+    expect(data.user.email).to.equal(bru.getVar('dynamicUserEmail'));
+  });
+
+  test("Issues Bearer tokens unless email verification is required", function() {
+    const data = res.getBody();
+    if (data.requiresEmailVerification === true) {
+      expect(data.user.status).to.equal('pending_email');
+      expect(data.accessToken).to.be.undefined;
+    } else {
+      expect(data.accessToken).to.be.a('string').and.not.empty;
+      expect(data.refreshToken).to.be.a('string').and.not.empty;
+      expect(data.tokenType).to.equal('Bearer');
+      expect(data.expiresIn).to.be.a('number').and.above(0);
+      expect(data.user.role.toLowerCase()).to.equal('owner');
+    }
   });
 
   test("Extract and dynamically store credentials", function() {

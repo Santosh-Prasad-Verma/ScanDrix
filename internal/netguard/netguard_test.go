@@ -160,3 +160,67 @@ func TestRedirectPolicyStopsHopChains(t *testing.T) {
 		t.Fatal("expected an endless redirect chain to be stopped")
 	}
 }
+
+func TestValidateRejectsMetadataEvenOverHTTPS(t *testing.T) {
+	metadataTargets := []string{
+		"https://169.254.169.254/latest/meta-data/",
+		"https://169.254.170.2/v2/metadata",
+		"https://100.100.100.200/latest/meta-data/",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://metadata.turing.internal/v1",
+		"https://[::ffff:169.254.169.254]/latest/",
+		"https://[fe80::1]/linklocal",
+	}
+
+	for _, raw := range metadataTargets {
+		t.Run(raw, func(t *testing.T) {
+			if _, err := netguard.Validate(raw, netguard.Options{}); err == nil {
+				t.Fatalf("expected metadata target %q to be blocked even over HTTPS", raw)
+			}
+		})
+	}
+}
+
+func TestValidatePrivateNetworkResolution(t *testing.T) {
+	opts := netguard.Options{BlockPrivateNetworks: true}
+
+	// Direct private IPs
+	blocked := []string{
+		"https://127.0.0.1:443/api",
+		"https://10.10.1.50/metrics",
+		"https://172.16.5.4/admin",
+		"https://192.168.1.1/router",
+		"https://[::1]:8443/status",
+		"https://[::ffff:127.0.0.1]/status",
+	}
+
+	for _, target := range blocked {
+		t.Run(target, func(t *testing.T) {
+			if _, err := netguard.Validate(target, opts); err == nil {
+				t.Fatalf("expected %q to be blocked by BlockPrivateNetworks", target)
+			}
+		})
+	}
+}
+
+// FuzzNetGuardValidate tests netguard with arbitrary inputs to ensure it never panics.
+func FuzzNetGuardValidate(f *testing.F) {
+	f.Add("https://api.github.com/repos")
+	f.Add("http://127.0.0.1:8080/path")
+	f.Add("https://169.254.169.254/secret")
+	f.Add("http://[::1]:9000/")
+	f.Add("https://user:pass@example.com")
+	f.Add("")
+	f.Add("not a url at all ::::")
+	f.Add("https://example.com:9999999999/path")
+	f.Add(strings.Repeat("a", 5000))
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		// Calling Validate must return an error or a valid url.URL, but never panic
+		_, _ = netguard.Validate(raw, netguard.Options{
+			BlockPrivateNetworks: true,
+			AllowHTTPLoopback:    false,
+		})
+	})
+}
+
