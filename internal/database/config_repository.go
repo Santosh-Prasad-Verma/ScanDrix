@@ -839,7 +839,17 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 				(
 					EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'review_mode') AND active = true) OR
 					EXISTS(SELECT 1 FROM organization_parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'platform_configs', 'review_mode') AND is_active = true) OR
-					EXISTS(SELECT 1 FROM workspace_parameters WHERE workspace_id = $1)
+					EXISTS(SELECT 1 FROM workspace_parameters WHERE workspace_id = $1) OR
+					EXISTS(
+						SELECT 1 FROM tracked_repositories
+						WHERE workspace_id = $1
+						  AND is_tracked = true
+						  AND (
+							(review_settings IS NOT NULL AND review_settings::text NOT IN ('{}', 'null', '')) OR
+							(code_review_config IS NOT NULL AND code_review_config::text NOT IN ('{}', 'null', ''))
+						  )
+					) OR
+					EXISTS(SELECT 1 FROM drixy_rules WHERE organization_id = $1)
 				),
 				(
 					EXISTS(SELECT 1 FROM pull_request_reviews WHERE workspace_id = $1) OR
