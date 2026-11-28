@@ -60,7 +60,8 @@ services:
       - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-scandrix_redis_secret}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
-      - APP_BASE_URL=${APP_BASE_URL:-https://scandrix.dev}
+      - APP_BASE_URL=${APP_BASE_URL:-https://app.scandrix.dev}
+      - API_PUBLIC_URL=${API_PUBLIC_URL:-https://api.scandrix.dev}
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be provided in .env}
     ports:
       - "8080:8080"
