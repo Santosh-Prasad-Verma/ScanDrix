@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -48,6 +49,7 @@ func (c *WorkspaceController) Routes() chi.Router {
 	r.Get("/current", c.handleGetCurrentWorkspace)
 	r.Get("/cockpit", c.handleGetCockpitMetrics)
 	r.Get("/attestation-key", c.handleGetAttestationPublicKey)
+	r.Get("/checklist-status", c.HandleGetChecklistStatus)
 
 	return r
 }
@@ -193,5 +195,36 @@ func (c *WorkspaceController) handleGetAttestationPublicKey(w http.ResponseWrite
 		"key_id":       keyID,
 		"algorithm":    "Ed25519",
 		"public_key":   pemStr,
+	})
+}
+
+type checklistSummaryReader interface {
+	GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*database.ChecklistSummary, error)
+}
+
+// HandleGetChecklistStatus returns aggregated workspace setup progress in a single cached call.
+func (c *WorkspaceController) HandleGetChecklistStatus(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	if reader, ok := c.repo.(checklistSummaryReader); ok && reader != nil {
+		summary, err := reader.GetChecklistSummary(r.Context(), wsID)
+		if err != nil {
+			slog.Error("checklist status query failed", "workspace_id", wsID, "error", err)
+			http.Error(w, `{"error":"failed loading onboarding checklist"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(summary)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(database.ChecklistSummary{
+		WorkspaceCreated: true,
+		VcsProviders:     []string{},
 	})
 }

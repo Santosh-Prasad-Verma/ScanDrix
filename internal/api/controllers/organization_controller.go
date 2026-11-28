@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	orgusecases "github.com/scandrix/backend/internal/organization/application/usecases/organization"
 	orgdomain "github.com/scandrix/backend/internal/organization/domain/organization"
 	orgparamdomain "github.com/scandrix/backend/internal/organization/domain/organizationparameters"
@@ -27,14 +29,27 @@ type WorkspaceUpdater interface {
 	UpdateWorkspace(ctx context.Context, id uuid.UUID, name string) error
 }
 
+// WorkspaceDeleter optionally suspends/deletes a workspace if supported by repository.
+type WorkspaceDeleter interface {
+	DeleteWorkspace(ctx context.Context, id uuid.UUID, actorUserID uuid.UUID) error
+}
+
 // OrganizationController handles organization metadata, language preferences, and domain discovery via Clean Architecture use cases.
 type OrganizationController struct {
 	repo              OrganizationRepository
+	cache             *cache.Client
 	getNameUC         *orgusecases.GetOrganizationNameUseCase
 	getLanguageUC     *orgusecases.GetOrganizationLanguageUseCase
 	getDomainUC       *orgusecases.GetOrganizationsByDomainUseCase
 	getReleaseTrackUC *orgusecases.GetReleaseTrackUseCase
 	updateInfosUC     *orgusecases.UpdateInfosUseCase
+}
+
+// SetCacheClient attaches a Redis cache client for organization metadata invalidation.
+func (c *OrganizationController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
 }
 
 // orgRepoAdapter bridges OrganizationRepository into orgdomain.IOrganizationRepository.
@@ -122,8 +137,22 @@ func (a *orgRepoAdapter) Delete(ctx context.Context, id uuid.UUID) error {
 
 func (a *orgRepoAdapter) Update(ctx context.Context, filter orgdomain.OrganizationFilter, data *orgdomain.OrganizationEntity) (*orgdomain.OrganizationEntity, error) {
 	if a.repo != nil && filter.UUID != nil {
-		if updater, ok := a.repo.(WorkspaceUpdater); ok {
-			_ = updater.UpdateWorkspace(ctx, *filter.UUID, data.Name)
+		if updater, ok := a.repo.(WorkspaceUpdater); ok && updater != nil {
+			if err := updater.UpdateWorkspace(ctx, *filter.UUID, data.Name); err != nil {
+				return nil, err
+			}
+			if ws, err := a.repo.GetWorkspaceByID(ctx, *filter.UUID); err == nil && ws != nil {
+				return &orgdomain.OrganizationEntity{
+					UUID:         ws.ID,
+					Name:         ws.Name,
+					TenantName:   ws.Slug,
+					Status:       ws.Status == models.TenantStatusActive,
+					ReleaseTrack: orgdomain.ReleaseTrackStable,
+					CreatedAt:    ws.CreatedAt,
+					UpdatedAt:    ws.UpdatedAt,
+				}, nil
+			}
+			return data, nil
 		}
 	}
 	return a.mem.Update(ctx, filter, data)
@@ -194,6 +223,8 @@ func (c *OrganizationController) Routes() chi.Router {
 	r.Get("/release-track", c.handleGetReleaseTrack)
 	r.Post("/update-infos", c.handleUpdateInfos)
 	r.Patch("/update-infos", c.handleUpdateInfos)
+	r.Delete("/", auth.RoleGuard(models.RoleOwner, c.handleDeleteOrganization))
+	r.Post("/delete", auth.RoleGuard(models.RoleOwner, c.handleDeleteOrganization))
 
 	return r
 }
@@ -302,7 +333,14 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 	}
 
 	if c.updateInfosUC != nil && wsID != uuid.Nil && (newName != "" || phonePtr != nil) {
-		_ = c.updateInfosUC.ExecuteWithPhone(r.Context(), wsID, userID, newName, phonePtr)
+		if err := c.updateInfosUC.ExecuteWithPhone(r.Context(), wsID, userID, newName, phonePtr); err != nil {
+			http.Error(w, `{"error":"failed updating organization profile"}`, http.StatusInternalServerError)
+			return
+		}
+	}
+	if c.cache != nil && wsID != uuid.Nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -310,8 +348,60 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
 			"success": true,
+			"name":    newName,
 		},
 	})
+}
+
+func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	var req struct {
+		ConfirmName string `json:"confirmName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"confirmName is required"}`, http.StatusBadRequest)
+		return
+	}
+
+	ws, wsErr := c.repo.GetWorkspaceByID(r.Context(), wsID)
+	if wsErr != nil || ws == nil {
+		http.Error(w, `{"error":"workspace not found"}`, http.StatusNotFound)
+		return
+	}
+	if strings.TrimSpace(req.ConfirmName) == "" || strings.TrimSpace(req.ConfirmName) != strings.TrimSpace(ws.Name) {
+		http.Error(w, `{"error":"workspace confirmation name does not match"}`, http.StatusBadRequest)
+		return
+	}
+
+	deleter, ok := c.repo.(WorkspaceDeleter)
+	if !ok || deleter == nil {
+		http.Error(w, `{"error":"workspace deletion is unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	var actorID uuid.UUID
+	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
+		actorID = profile.ID
+	}
+	if err := deleter.DeleteWorkspace(r.Context(), wsID, actorID); err != nil {
+		http.Error(w, `{"error":"failed deleting workspace"}`, http.StatusInternalServerError)
+		return
+	}
+	if c.cache != nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+		if actorID != uuid.Nil {
+			_ = c.cache.Delete(r.Context(), "scandrix:v1:user:"+actorID.String()+":identity")
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "deleted": true})
 }
 
 func (c *OrganizationController) handleGetReleaseTrack(w http.ResponseWriter, r *http.Request) {

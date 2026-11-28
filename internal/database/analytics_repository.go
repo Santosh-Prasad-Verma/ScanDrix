@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -20,11 +21,20 @@ const activeReviewStatesSQL = "('QUEUED', 'PROCESSING', 'RECEIVED')"
 // than being filled with a constant.
 type PostgresAnalyticsRepository struct {
 	client *Client
+	cache  *cache.Client
 }
 
 // NewPostgresAnalyticsRepository builds the analytics repository.
 func NewPostgresAnalyticsRepository(client *Client) *PostgresAnalyticsRepository {
 	return &PostgresAnalyticsRepository{client: client}
+}
+
+// WithCache attaches a Redis cache client for cockpit analytics reads.
+func (r *PostgresAnalyticsRepository) WithCache(c *cache.Client) *PostgresAnalyticsRepository {
+	if r != nil {
+		r.cache = c
+	}
+	return r
 }
 
 // GetCockpitOverview computes the workspace activity summary.
@@ -36,6 +46,11 @@ func NewPostgresAnalyticsRepository(client *Client) *PostgresAnalyticsRepository
 func (r *PostgresAnalyticsRepository) GetCockpitOverview(ctx context.Context, wsID uuid.UUID) (*models.CockpitOverview, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("analytics repository unavailable")
+	}
+
+	cKey := wsCacheKey(wsID, "analytics:overview")
+	if cached, ok := cache.GetJSON[models.CockpitOverview](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	out := &models.CockpitOverview{
@@ -109,6 +124,7 @@ func (r *PostgresAnalyticsRepository) GetCockpitOverview(ctx context.Context, ws
 		},
 	)
 
+	cache.SetJSON(ctx, r.cache, wsCacheKey(wsID, "analytics:overview"), out, 30*time.Second)
 	return out, nil
 }
 
@@ -121,6 +137,11 @@ func (r *PostgresAnalyticsRepository) GetCockpitOverview(ctx context.Context, ws
 func (r *PostgresAnalyticsRepository) GetDoraMetrics(ctx context.Context, wsID uuid.UUID) (*models.DoraMetrics, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("analytics repository unavailable")
+	}
+
+	cKey := wsCacheKey(wsID, "analytics:dora")
+	if cached, ok := cache.GetJSON[models.DoraMetrics](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	deploymentSources := 0
@@ -152,7 +173,9 @@ func (r *PostgresAnalyticsRepository) GetDoraMetrics(ctx context.Context, wsID u
 		})
 	}
 
-	return &models.DoraMetrics{Unavailable: unavailable}, nil
+	outDora := &models.DoraMetrics{Unavailable: unavailable}
+	cache.SetJSON(ctx, r.cache, wsCacheKey(wsID, "analytics:dora"), outDora, 5*time.Minute)
+	return outDora, nil
 }
 
 // GetProductivityMetrics computes review throughput and turnaround.
@@ -163,6 +186,11 @@ func (r *PostgresAnalyticsRepository) GetDoraMetrics(ctx context.Context, wsID u
 func (r *PostgresAnalyticsRepository) GetProductivityMetrics(ctx context.Context, wsID uuid.UUID) (*models.ProductivityMetrics, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("analytics repository unavailable")
+	}
+
+	cKey := wsCacheKey(wsID, "analytics:productivity")
+	if cached, ok := cache.GetJSON[models.ProductivityMetrics](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	out := &models.ProductivityMetrics{
@@ -214,6 +242,7 @@ func (r *PostgresAnalyticsRepository) GetProductivityMetrics(ctx context.Context
 		})
 	}
 
+	cache.SetJSON(ctx, r.cache, wsCacheKey(wsID, "analytics:productivity"), out, 30*time.Second)
 	return out, nil
 }
 
@@ -225,6 +254,11 @@ func (r *PostgresAnalyticsRepository) GetProductivityMetrics(ctx context.Context
 func (r *PostgresAnalyticsRepository) GetCodeHealthMetrics(ctx context.Context, wsID uuid.UUID) (*models.CodeHealthMetrics, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("analytics repository unavailable")
+	}
+
+	cKey := wsCacheKey(wsID, "analytics:health")
+	if cached, ok := cache.GetJSON[models.CodeHealthMetrics](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	out := &models.CodeHealthMetrics{
@@ -276,6 +310,7 @@ func (r *PostgresAnalyticsRepository) GetCodeHealthMetrics(ctx context.Context, 
 		},
 	)
 
+	cache.SetJSON(ctx, r.cache, wsCacheKey(wsID, "analytics:health"), out, 30*time.Second)
 	return out, nil
 }
 
@@ -286,6 +321,11 @@ func (r *PostgresAnalyticsRepository) ListCodeHotspotFiles(ctx context.Context, 
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 20
+	}
+
+	cKey := wsCacheKey(wsID, fmt.Sprintf("analytics:hotspots:%d", limit))
+	if cached, ok := cache.GetJSON[[]models.CodeHotspotFile](ctx, r.cache, cKey); ok {
+		return cached, nil
 	}
 
 	files := make([]models.CodeHotspotFile, 0, limit)
@@ -318,5 +358,6 @@ func (r *PostgresAnalyticsRepository) ListCodeHotspotFiles(ctx context.Context, 
 		return nil, fmt.Errorf("failed querying code hotspot files: %w", err)
 	}
 
+	cache.SetJSON(ctx, r.cache, wsCacheKey(wsID, fmt.Sprintf("analytics:hotspots:%d", limit)), files, 30*time.Second)
 	return files, nil
 }

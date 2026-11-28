@@ -31,10 +31,33 @@ type mockLicenseRepo struct {
 	activatedE time.Time
 	activatedF []string
 	activatedO string
+	params     map[string]*models.OrganizationParameter
 }
 
 func (m *mockLicenseRepo) GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*models.OrganizationLicense, error) {
 	return m.license, nil
+}
+
+func (m *mockLicenseRepo) GetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error) {
+	if m.params == nil {
+		return nil, nil
+	}
+	return m.params[key], nil
+}
+
+func (m *mockLicenseRepo) SetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string, val []byte, desc string) error {
+	if m.params == nil {
+		m.params = make(map[string]*models.OrganizationParameter)
+	}
+	m.params[key] = &models.OrganizationParameter{
+		ID:          uuid.New(),
+		WorkspaceID: wsID,
+		ConfigKey:   key,
+		ConfigValue: val,
+		Description: desc,
+		IsActive:    true,
+	}
+	return nil
 }
 
 func (m *mockLicenseRepo) ActivateLicense(ctx context.Context, wsID uuid.UUID, licenseKey, orgName, planTier string, totalSeats int, expiresAt time.Time, features []string) error {
@@ -543,6 +566,44 @@ func TestPublicKeyFromBase64AcceptsPEMArmouredKey(t *testing.T) {
 	}
 	if !decoded.Equal(pub) {
 		t.Fatal("decoded key does not match the original")
+	}
+}
+
+func TestAssignLicensePersistsAndPrunesGitIDSeats(t *testing.T) {
+	wsID := uuid.New()
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	repo := &mockLicenseRepo{}
+	ctrl := controllers.NewLicenseController(repo).WithVerifier(license.NewLicenseManager(pub))
+
+	assignBody := `{"users":[{"gitId":"https://github.com/octocat","gitTool":"github","licenseStatus":"active"}]}`
+	rec := doLicenseRequest(t, ctrl, http.MethodPost, "/assign", assignBody, wsID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on assign, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	listRec := doLicenseRequest(t, ctrl, http.MethodGet, "/users", "", wsID)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /users, got %d", listRec.Code)
+	}
+	var assigned []struct {
+		ID      string `json:"id"`
+		GitID   string `json:"gitId"`
+		GitTool string `json:"gitTool"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &assigned); err != nil {
+		t.Fatalf("failed decoding assigned seats: %v", err)
+	}
+	if len(assigned) != 1 || assigned[0].GitID != "octocat" || assigned[0].GitTool != "github" {
+		t.Fatalf("expected normalized persisted seat [octocat/github], got %+v", assigned)
+	}
+
+	pruneRec := doLicenseRequest(t, ctrl, http.MethodPost, "/prune-seats", `{"gitIds":["octocat"]}`, wsID)
+	if pruneRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on prune, got %d (%s)", pruneRec.Code, pruneRec.Body.String())
+	}
+	afterPrune := doLicenseRequest(t, ctrl, http.MethodGet, "/users", "", wsID)
+	if strings.TrimSpace(afterPrune.Body.String()) != "[]" {
+		t.Fatalf("expected empty seat array after prune, got %s", afterPrune.Body.String())
 	}
 }
 

@@ -69,6 +69,7 @@ func (r *Repository) PatchRepositoryReviewSettings(ctx context.Context, wsID, re
 	if err != nil {
 		return models.RepositoryReviewSettings{}, err
 	}
+	r.InvalidateWorkspaceCache(ctx, wsID, "tracked_repos", "checklist")
 	return models.DecodeRepositoryReviewSettings(saved, active, savedConfig)
 }
 
@@ -76,11 +77,15 @@ func (r *Repository) UntrackRepository(ctx context.Context, wsID, repoID uuid.UU
 	if r == nil || r.client == nil {
 		return errors.New("database unavailable")
 	}
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		result, err := tx.Exec(ctx, `UPDATE tracked_repositories SET is_active=FALSE,is_tracked=FALSE,updated_at=now() WHERE workspace_id=$1 AND id=$2 AND is_tracked`, wsID, repoID)
 		if err == nil && result.RowsAffected() == 0 {
 			return pgx.ErrNoRows
 		}
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "tracked_repos", "repo_count", "checklist", "analytics:overview")
+	}
+	return err
 }

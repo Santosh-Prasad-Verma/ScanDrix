@@ -326,6 +326,9 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	)
 	var rulesRepos []controllers.RulesRepository
 	if cfg.Repo != nil {
+		if cfg.CacheClient != nil {
+			cfg.Repo.SetCacheClient(cfg.CacheClient)
+		}
 		authRepo = cfg.Repo
 		reviewRepo = cfg.Repo
 		workspaceRepo = cfg.Repo
@@ -466,7 +469,34 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				}
 
 				valCtx, valCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
-				user, err := authRepo.GetUserByID(valCtx, userID)
+				type accountIdentityReader interface {
+					GetAccountIdentity(ctx context.Context, userUUID uuid.UUID) (*database.AccountIdentity, error)
+				}
+				var userEmail, userRole, userStatus string
+				var userUUID uuid.UUID
+				var userOrgID *uuid.UUID
+				var err error
+				if ir, ok := authRepo.(accountIdentityReader); ok && ir != nil {
+					if ident, iErr := ir.GetAccountIdentity(valCtx, userID); iErr != nil {
+						err = iErr
+					} else if ident != nil {
+						userUUID = ident.UUID
+						userEmail = ident.Email
+						userRole = ident.Role
+						userStatus = ident.Status
+						userOrgID = ident.OrganizationID
+					}
+				} else {
+					uRec, uErr := authRepo.GetUserByID(valCtx, userID)
+					err = uErr
+					if uRec != nil {
+						userUUID = uRec.UUID
+						userEmail = uRec.Email
+						userRole = uRec.Role
+						userStatus = uRec.Status
+						userOrgID = uRec.OrganizationID
+					}
+				}
 				valCancel()
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
@@ -474,18 +504,18 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 					}
 					return nil, err
 				}
-				if user == nil {
+				if userUUID == uuid.Nil {
 					return nil, errors.New("user not found")
 				}
-				if user.Status != "active" {
+				if userStatus != "active" {
 					return nil, errors.New("user account is not active")
 				}
-				if user.OrganizationID == nil || *user.OrganizationID == uuid.Nil {
+				if userOrgID == nil || *userOrgID == uuid.Nil {
 					return nil, errors.New("user has no active workspace")
 				}
 
 				wsCtx, wsCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
-				ws, err := authRepo.GetWorkspaceByID(wsCtx, *user.OrganizationID)
+				ws, err := authRepo.GetWorkspaceByID(wsCtx, *userOrgID)
 				wsCancel()
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
@@ -500,10 +530,10 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 					return nil, errors.New("workspace is not active")
 				}
 				profile := &models.AccountProfile{
-					ID:          user.UUID,
-					WorkspaceID: *user.OrganizationID,
-					Email:       user.Email,
-					Role:        models.UserRole(user.Role),
+					ID:          userUUID,
+					WorkspaceID: *userOrgID,
+					Email:       userEmail,
+					Role:        models.UserRole(userRole),
 				}
 
 				identityMemCache.Store(memKey, cachedIdentity{
@@ -671,6 +701,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			orgModule.GetTeamMembersUC,
 			orgModule.TeamCliKeyService,
 		)
+	teamCtrl.SetCacheClient(cfg.CacheClient)
 	codeCtrl := controllers.NewCodeManagementController(codeRepo)
 	codeCtrl.SetOAuthService(cfg.OAuthService)
 	codeCtrl.SetTokenRotator(cfg.GitHubTokenRotator)
@@ -688,6 +719,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			orgModule.ParamGetDefaultConfigUC,
 		).
 		WithCentralizedConfig(centSvc, centPRSvc)
+	paramCtrl.SetCacheClient(cfg.CacheClient)
 	orgParamCtrl := controllers.NewOrganizationParametersController(orgParamRepo).WithUseCases(
 		orgModule.OrgParamFindByKeyUC,
 		orgModule.OrgParamCreateOrUpdateUC,
@@ -704,23 +736,38 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		orgModule.TestBYOKModelUC,
 	)
 	integCtrl := controllers.NewIntegrationController(integRepo)
+	integCtrl.SetCacheClient(cfg.CacheClient)
 	permCtrl := controllers.NewPermissionsController(cfg.Repo)
 	capsCtrl := controllers.NewCapabilitiesController(cfg.EntitlementResolver())
+	capsCtrl.SetCacheClient(cfg.CacheClient)
 	licCtrl := controllers.NewLicenseController(licRepo).
 		WithVerifier(cfg.LicenseManager).
 		WithResolver(cfg.EntitlementResolver())
+	licCtrl.SetCacheClient(cfg.CacheClient)
+	licCtrl.SetOnTierChanged(func(wsID uuid.UUID) {
+		if tierLimiter != nil {
+			tierLimiter.Invalidate(wsID)
+		}
+	})
 	healthCtrl := controllers.NewWebhookHealthController(healthRepo)
 	notifCtrl := controllers.NewNotificationController(notifRepo)
 	feedCtrl := controllers.NewFeedbackController(feedRepo)
 	issuesCtrl := controllers.NewIssuesController(issuesRepo)
 	automationCtrl := controllers.NewAutomationController(autoRepo)
 	billingCtrl := controllers.NewBillingController(cfg.BillingService, billingRepo, cfg.BudgetLimiter, cfg.BillingWebhookSecret)
+	billingCtrl.SetCacheClient(cfg.CacheClient)
+	billingCtrl.SetOnTierChanged(func(wsID uuid.UUID) {
+		if tierLimiter != nil {
+			tierLimiter.Invalidate(wsID)
+		}
+	})
 	pmWebhookCtrl := webhookControllers.NewPMWebhooksController(cfg.Repo, cfg.JiraWebhookSecret, cfg.LinearWebhookSecret)
 	botActionsCtrl := webhookControllers.NewBotActionsController(cfg.Repo, cfg.SlackSigningSecret, cfg.TeamsWebhookSecret)
 	finetuningCtrl := controllers.NewFineTuningController(cfg.Repo)
 	warehouseCtrl := controllers.NewWarehouseController(cfg.Repo)
 	auditCtrl := controllers.NewAuditController(auditRepo)
 	githubCtrl := controllers.NewGitHubController(ghRepo)
+	githubCtrl.SetCacheClient(cfg.CacheClient)
 	githubCtrl.SetAppIntegrationDeps(
 		cfg.OAuthService,
 		cfg.GitHubTokenRotator,
@@ -734,6 +781,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		orgModule.GetOrganizationsByDomainUC,
 		orgModule.GetReleaseTrackUC,
 	)
+	orgCtrl.SetCacheClient(cfg.CacheClient)
 
 	// PR Dashboard & Management Controllers
 	prCtrl := controllers.NewPullRequestController(cfg.Repo, cfg.StreamHub)
@@ -763,7 +811,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	cockpitCtrl := controllers.NewCockpitController(cfg.Repo).
 		// Analytics reads the same client as the rest of the data access layer, so
 		// every metric it returns is the workspace's own rows.
-		WithAnalytics(database.NewPostgresAnalyticsRepository(cfg.Repo.Client()))
+		WithAnalytics(database.NewPostgresAnalyticsRepository(cfg.Repo.Client()).WithCache(cfg.CacheClient))
 	spendLimitCtrl := controllers.NewSpendLimitController(cfg.Repo).WithSpendLimitServices(
 		spendLimitCfgSvc,
 		configureSpendLimitUC,
@@ -1054,6 +1102,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			authGroup.Mount("/health", healthCtrl.Routes())
 			authGroup.Mount("/findings", feedCtrl.Routes())
 			authGroup.Mount("/issues", issuesCtrl.Routes())
+			authGroup.Get("/onboarding/checklist-status", workspaceCtrl.HandleGetChecklistStatus)
 			authGroup.Mount("/integration", integCtrl.Routes())
 			authGroup.Mount("/integration-config", integCtrl.ConfigRoutes())
 			authGroup.Mount("/organization", orgCtrl.Routes())

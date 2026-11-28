@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -48,13 +49,131 @@ func (r *Repository) CreateTeam(ctx context.Context, wsID uuid.UUID, name, descr
 	if err != nil {
 		return nil, fmt.Errorf("failed creating team: %w", err)
 	}
+	r.InvalidateWorkspaceCache(ctx, wsID, "teams", "checklist")
 	return &res, nil
+}
+
+// UpdateTeam updates a team's name and description inside the workspace.
+func (r *Repository) UpdateTeam(ctx context.Context, wsID, teamID uuid.UUID, name, description string) (*models.Team, error) {
+	if r == nil || r.client == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	query := `
+		UPDATE teams
+		SET name = COALESCE(NULLIF($3, ''), name),
+		    description = $4,
+		    updated_at = now()
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING id, workspace_id, name, description, created_at, updated_at;
+	`
+	var res models.Team
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, teamID, wsID, name, description).
+			Scan(&res.ID, &res.WorkspaceID, &res.Name, &res.Description, &res.CreatedAt, &res.UpdatedAt)
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.InvalidateWorkspaceCache(ctx, wsID, "teams")
+	return &res, nil
+}
+
+// DeleteTeam deletes a team inside the workspace.
+func (r *Repository) DeleteTeam(ctx context.Context, wsID, teamID uuid.UUID) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM team_members WHERE team_id = $1`, teamID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM teams WHERE id = $1 AND workspace_id = $2`, teamID, wsID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return nil
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "teams", "seats", "checklist")
+	}
+	return err
+}
+
+// CountTeamMembersByWorkspace returns team member counts per team ID in a single query.
+func (r *Repository) CountTeamMembersByWorkspace(ctx context.Context, wsID uuid.UUID) (map[uuid.UUID]int, error) {
+	counts := make(map[uuid.UUID]int)
+	if r == nil || r.client == nil {
+		return counts, nil
+	}
+	query := `
+		SELECT tm.team_id, COUNT(*)::int
+		FROM team_members tm
+		JOIN teams t ON t.id = tm.team_id
+		WHERE t.workspace_id = $1
+		GROUP BY tm.team_id;
+	`
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tID uuid.UUID
+			var cnt int
+			if err := rows.Scan(&tID, &cnt); err != nil {
+				return err
+			}
+			counts[tID] = cnt
+		}
+		return rows.Err()
+	})
+	return counts, err
+}
+
+// UpdateTeamMemberRole updates a member's role within a team.
+func (r *Repository) UpdateTeamMemberRole(ctx context.Context, wsID, teamID, userID uuid.UUID, role string) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	query := `
+		UPDATE team_members tm
+		SET role = $1
+		FROM teams t
+		WHERE tm.team_id = t.id
+		  AND t.workspace_id = $2
+		  AND tm.team_id = $3
+		  AND (tm.user_id = $4 OR tm.id = $4);
+	`
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, query, role, wsID, teamID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return nil
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "teams")
+		r.InvalidateUserCache(ctx, userID, "identity")
+	}
+	return err
 }
 
 // ListTeams retrieves all teams belonging to the workspace.
 func (r *Repository) ListTeams(ctx context.Context, wsID uuid.UUID) ([]models.Team, error) {
 	if r == nil || r.client == nil {
 		return []models.Team{}, nil
+	}
+
+	cKey := wsCacheKey(wsID, "teams")
+	if cached, ok := cache.GetJSON[[]models.Team](ctx, r.cache, cKey); ok {
+		return cached, nil
 	}
 
 	query := `
@@ -84,6 +203,10 @@ func (r *Repository) ListTeams(ctx context.Context, wsID uuid.UUID) ([]models.Te
 	if err != nil {
 		return nil, fmt.Errorf("failed listing teams: %w", err)
 	}
+	if teams == nil {
+		teams = []models.Team{}
+	}
+	cache.SetJSON(ctx, r.cache, cKey, teams, 30*time.Second)
 	return teams, nil
 }
 
@@ -126,10 +249,14 @@ func (r *Repository) AddTeamMember(ctx context.Context, wsID, teamID, userID uui
 		SET role = EXCLUDED.role, email = EXCLUDED.email;
 	`
 	// Tenant-scoped: team_members has RLS.
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, execErr := tx.Exec(ctx, query, uuid.New(), teamID, userID, email, role, time.Now().UTC())
 		return execErr
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "teams", "seats", "checklist")
+	}
+	return err
 }
 
 // ListTeamMembers lists all members of a team.
@@ -181,6 +308,10 @@ func (r *Repository) RemoveTeamMember(ctx context.Context, wsID, teamID, userID 
 		_, execErr := tx.Exec(ctx, query, teamID, userID)
 		return execErr
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "teams", "seats", "checklist")
+		r.InvalidateUserCache(ctx, userID, "identity")
+	}
 	return err
 }
 

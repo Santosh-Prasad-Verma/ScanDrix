@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
@@ -34,9 +35,11 @@ type LicenseVerifier interface {
 
 // LicenseController manages enterprise seat allocations, subscriptions, and air-gapped license files.
 type LicenseController struct {
-	repo     LicenseRepository
-	verifier LicenseVerifier
-	resolver *license.Resolver
+	repo          LicenseRepository
+	verifier      LicenseVerifier
+	resolver      *license.Resolver
+	cache         *cache.Client
+	onTierChanged func(wsID uuid.UUID)
 }
 
 // NewLicenseController initializes the license controller with repository persistence.
@@ -45,6 +48,33 @@ func NewLicenseController(repo LicenseRepository) *LicenseController {
 		repo = nil
 	}
 	return &LicenseController{repo: repo}
+}
+
+// SetCacheClient attaches a Redis cache client for workspace license caches.
+func (c *LicenseController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
+}
+
+// SetOnTierChanged registers an invalidation hook invoked when license tiers change.
+func (c *LicenseController) SetOnTierChanged(fn func(wsID uuid.UUID)) {
+	if c != nil {
+		c.onTierChanged = fn
+	}
+}
+
+func (c *LicenseController) invalidateLicenseCache(ctx context.Context, wsID uuid.UUID) {
+	if wsID == uuid.Nil {
+		return
+	}
+	if c.cache != nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(ctx, prefix+"license", prefix+"plan_details", prefix+"capabilities", prefix+"licensed_users", prefix+"checklist")
+	}
+	if c.onTierChanged != nil {
+		c.onTierChanged(wsID)
+	}
 }
 
 // WithVerifier attaches the signed-license verifier used to validate activation keys.
@@ -112,8 +142,10 @@ func (c *LicenseController) Routes() chi.Router {
 	r.Get("/org-status", c.handleGetOrgStatus)
 	r.Get("/users", c.handleGetUsersWithLicense)
 	r.Post("/assign", auth.RoleGuard(models.RoleAdmin, c.handleAssignLicense))
+	r.Delete("/users/{id}", auth.RoleGuard(models.RoleAdmin, c.handleRevokeSeatAssignment))
 	r.Get("/removable-seats", c.handleGetRemovableSeats)
 	r.Post("/prune-seats", auth.RoleGuard(models.RoleAdmin, c.handlePruneSeats))
+	r.Post("/prune", auth.RoleGuard(models.RoleAdmin, c.handlePruneSeats))
 	r.Post("/trial-extension-request", auth.RoleGuard(models.RoleAdmin, c.handleTrialExtensionRequest))
 
 	return r
@@ -203,6 +235,7 @@ func (c *LicenseController) handleActivateLicense(w http.ResponseWriter, r *http
 		http.Error(w, `{"error":"failed activating license"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateLicenseCache(r.Context(), wsID)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -308,8 +341,18 @@ func (c *LicenseController) handleGetOrgStatus(w http.ResponseWriter, r *http.Re
 }
 
 func (c *LicenseController) handleGetUsersWithLicense(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	assigned, _ := c.loadAssignedSeats(r.Context(), wsID)
+	if assigned == nil {
+		assigned = []persistedSeatAssignment{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode([]any{})
+	_ = json.NewEncoder(w).Encode(assigned)
 }
 
 type assignUserItem struct {
@@ -324,8 +367,69 @@ type assignLicenseRequest struct {
 	UserName string           `json:"userName,omitempty"`
 }
 
+type licenseOrgParamStore interface {
+	GetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error)
+	SetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string, val []byte, desc string) error
+}
+
+type persistedSeatAssignment struct {
+	ID             string `json:"id"`
+	GitID          string `json:"gitId"`
+	GitTool        string `json:"gitTool"`
+	LicenseStatus  string `json:"licenseStatus"`
+	AutoRetain     bool   `json:"autoRetain"`
+	AssignedAt     string `json:"assignedAt"`
+	LastActivityAt string `json:"lastActivityAt,omitempty"`
+}
+
+func normalizeGitHandle(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	for _, host := range []string{"github.com/", "gitlab.com/", "bitbucket.org/"} {
+		if idx := strings.Index(strings.ToLower(s), host); idx >= 0 {
+			s = s[idx+len(host):]
+			break
+		}
+	}
+	s = strings.Trim(s, "/@")
+	if slash := strings.Index(s, "/"); slash > 0 {
+		s = s[:slash]
+	}
+	return strings.TrimSpace(s)
+}
+
+func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUID) ([]persistedSeatAssignment, error) {
+	store, ok := c.repo.(licenseOrgParamStore)
+	if !ok || store == nil {
+		return []persistedSeatAssignment{}, nil
+	}
+	param, err := store.GetOrganizationParameter(ctx, wsID, "license_assigned_git_ids")
+	if err != nil || param == nil || len(param.ConfigValue) == 0 {
+		return []persistedSeatAssignment{}, nil
+	}
+	var list []persistedSeatAssignment
+	if err := json.Unmarshal(param.ConfigValue, &list); err != nil {
+		return []persistedSeatAssignment{}, nil
+	}
+	return list, nil
+}
+
+func (c *LicenseController) saveAssignedSeats(ctx context.Context, wsID uuid.UUID, seats []persistedSeatAssignment) error {
+	store, ok := c.repo.(licenseOrgParamStore)
+	if !ok || store == nil {
+		return nil
+	}
+	raw, err := json.Marshal(seats)
+	if err != nil {
+		return err
+	}
+	return store.SetOrganizationParameter(ctx, wsID, "license_assigned_git_ids", raw, "Persisted Git author license seat assignments")
+}
+
 func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.Request) {
-	if _, err := auth.WorkspaceFromContext(r.Context()); err != nil {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
 		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
 		return
 	}
@@ -336,15 +440,80 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	existing, _ := c.loadAssignedSeats(r.Context(), wsID)
+	ent := c.resolveEntitlement(r.Context(), wsID)
+	seatLimit := -1
+	if ent != nil && ent.SeatLimit() > 0 {
+		seatLimit = ent.SeatLimit()
+	}
+
+	byKey := make(map[string]int, len(existing))
+	for idx, item := range existing {
+		byKey[strings.ToLower(item.GitTool+":"+item.GitID)] = idx
+	}
+
 	var successful []assignUserItem
 	var failed []assignUserItem
+	now := time.Now().UTC().Format(time.RFC3339)
 
 	for _, u := range req.Users {
-		if strings.TrimSpace(u.GitID) != "" {
-			successful = append(successful, u)
-		} else {
+		handle := normalizeGitHandle(u.GitID)
+		if handle == "" {
 			failed = append(failed, u)
+			continue
 		}
+		tool := strings.ToLower(strings.TrimSpace(u.GitTool))
+		if tool == "" {
+			tool = "github"
+		}
+		status := strings.ToLower(strings.TrimSpace(u.LicenseStatus))
+		if status == "" {
+			status = "active"
+		}
+		key := tool + ":" + strings.ToLower(handle)
+		if pos, exists := byKey[key]; exists {
+			existing[pos].LicenseStatus = status
+			if status == "inactive" {
+				existing[pos].LicenseStatus = "inactive"
+			}
+			successful = append(successful, assignUserItem{GitID: handle, GitTool: tool, LicenseStatus: status})
+			continue
+		}
+		activeCount := 0
+		for _, item := range existing {
+			if item.LicenseStatus != "inactive" {
+				activeCount++
+			}
+		}
+		if seatLimit > 0 && activeCount >= seatLimit {
+			failed = append(failed, assignUserItem{GitID: handle, GitTool: tool, LicenseStatus: "seat_limit_reached"})
+			continue
+		}
+		entry := persistedSeatAssignment{
+			ID:             uuid.New().String(),
+			GitID:          handle,
+			GitTool:        tool,
+			LicenseStatus:  status,
+			AutoRetain:     true,
+			AssignedAt:     now,
+			LastActivityAt: now,
+		}
+		byKey[key] = len(existing)
+		existing = append(existing, entry)
+		successful = append(successful, assignUserItem{GitID: handle, GitTool: tool, LicenseStatus: status})
+	}
+
+	if len(successful) > 0 {
+		if err := c.saveAssignedSeats(r.Context(), wsID, existing); err != nil {
+			http.Error(w, `{"error":"failed persisting seat assignments"}`, http.StatusInternalServerError)
+			return
+		}
+		c.invalidateLicenseCache(r.Context(), wsID)
+	}
+
+	if len(successful) == 0 && len(failed) > 0 && failed[0].LicenseStatus == "seat_limit_reached" {
+		http.Error(w, `{"error":"seat quota reached for your current plan"}`, http.StatusForbidden)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -352,6 +521,44 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 		"successful": successful,
 		"failed":     failed,
 	})
+}
+
+func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	target := strings.TrimSpace(chi.URLParam(r, "id"))
+	if target == "" {
+		http.Error(w, `{"error":"seat identifier is required"}`, http.StatusBadRequest)
+		return
+	}
+	existing, err := c.loadAssignedSeats(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed reading assigned seats"}`, http.StatusInternalServerError)
+		return
+	}
+	next := make([]persistedSeatAssignment, 0, len(existing))
+	removed := false
+	for _, s := range existing {
+		if s.ID == target || strings.EqualFold(s.GitID, target) {
+			removed = true
+			continue
+		}
+		next = append(next, s)
+	}
+	if !removed {
+		http.Error(w, `{"error":"assigned seat not found"}`, http.StatusNotFound)
+		return
+	}
+	if err := c.saveAssignedSeats(r.Context(), wsID, next); err != nil {
+		http.Error(w, `{"error":"failed removing seat assignment"}`, http.StatusInternalServerError)
+		return
+	}
+	c.invalidateLicenseCache(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "removed": target})
 }
 
 // handleGetRemovableSeats reports the real seat position for the workspace.
@@ -376,8 +583,16 @@ func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *ht
 	}
 
 	allocatedSeats := 0
+	assigned, _ := c.loadAssignedSeats(r.Context(), wsID)
+	if len(assigned) > 0 {
+		for _, a := range assigned {
+			if a.LicenseStatus != "inactive" {
+				allocatedSeats++
+			}
+		}
+	}
 	if c.repo != nil {
-		if lic, err := c.repo.GetActiveLicense(r.Context(), wsID); err == nil && lic != nil {
+		if lic, err := c.repo.GetActiveLicense(r.Context(), wsID); err == nil && lic != nil && lic.AllocatedSeats > allocatedSeats {
 			allocatedSeats = lic.AllocatedSeats
 		}
 	}
@@ -398,12 +613,13 @@ func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *ht
 		"available_seats":  availableSeats,
 		"seats_remaining":  c.resolver.SeatsRemaining(r.Context(), wsID),
 		"tier":             string(ent.Tier),
-		"candidates_ready": false,
+		"candidates_ready": len(assigned) > 0,
 	})
 }
 
 func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Request) {
-	if _, err := auth.WorkspaceFromContext(r.Context()); err != nil {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
 		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
 		return
 	}
@@ -414,9 +630,31 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
+	pruned := 0
+	if len(req.GitIDs) > 0 {
+		removeSet := make(map[string]bool, len(req.GitIDs))
+		for _, id := range req.GitIDs {
+			removeSet[strings.ToLower(normalizeGitHandle(id))] = true
+			removeSet[strings.ToLower(strings.TrimSpace(id))] = true
+		}
+		existing, _ := c.loadAssignedSeats(r.Context(), wsID)
+		next := make([]persistedSeatAssignment, 0, len(existing))
+		for _, s := range existing {
+			if removeSet[strings.ToLower(s.GitID)] || removeSet[strings.ToLower(s.ID)] {
+				pruned++
+				continue
+			}
+			next = append(next, s)
+		}
+		if pruned > 0 {
+			_ = c.saveAssignedSeats(r.Context(), wsID, next)
+			c.invalidateLicenseCache(r.Context(), wsID)
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"prunedCount": len(req.GitIDs),
+		"prunedCount": pruned,
 		"status":      "pruned",
 	})
 }

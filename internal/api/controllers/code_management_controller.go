@@ -207,7 +207,7 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 	}
 
 	if platform == "github" || platform == "" {
-		if token, isApp := c.resolveGitHubToken(r.Context(), wsID); token != "" {
+		if token, isApp, ghErr := c.resolveGitHubTokenWithStatus(r.Context(), wsID); token != "" {
 			ghRepos, status := c.executeFetchGitHub(r.Context(), token, isApp, wsID, trackedMap)
 			repos = append(repos, ghRepos...)
 			if status == http.StatusUnauthorized || status == http.StatusForbidden {
@@ -218,6 +218,9 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 					_ = pu.UpdateProviderIntegrationRepoCount(r.Context(), wsID, models.ProviderGitHub, len(ghRepos))
 				}
 			}
+		} else if ghErr != "" {
+			authFailureCount++
+			authFailureMsg = ghErr
 		}
 	}
 	if platform == "gitlab" || platform == "" {
@@ -256,26 +259,34 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 }
 
 func (c *CodeManagementController) resolveGitHubToken(ctx context.Context, wsID uuid.UUID) (string, bool) {
+	tok, isApp, _ := c.resolveGitHubTokenWithStatus(ctx, wsID)
+	return tok, isApp
+}
+
+func (c *CodeManagementController) resolveGitHubTokenWithStatus(ctx context.Context, wsID uuid.UUID) (string, bool, string) {
 	if c.repo == nil || wsID == uuid.Nil {
-		return "", false
+		return "", false, ""
 	}
 	ghConn, err := c.repo.GetIntegrationConnection(ctx, wsID, models.ProviderGitHub)
 	if err != nil || ghConn == nil || !ghConn.IsConnected {
-		return "", false
+		return "", false, ""
 	}
 	if ghConn.AuthType == "app" && ghConn.InstallationID > 0 {
 		if c.tokenRotator == nil {
 			slog.Warn("GitHub App connection exists but AppTokenRotator is not configured", "workspace_id", wsID)
-			return "", true
+			return "", true, "GitHub App authentication is unavailable on the API server. Please try reconnecting GitHub."
 		}
 		tok, err := c.tokenRotator.GetInstallationToken(ctx, ghConn.InstallationID)
 		if err != nil {
 			slog.Error("Failed minting GitHub App installation token", "workspace_id", wsID, "installation_id", ghConn.InstallationID, "error", err)
-			return "", true
+			return "", true, "Could not authenticate with your GitHub App installation. Please reinstall or reconnect ScanDrix on GitHub."
 		}
-		return tok, true
+		return tok, true, ""
 	}
-	return ghConn.AccessTokenEnc, false
+	if strings.TrimSpace(ghConn.AccessTokenEnc) == "" {
+		return "", false, "Your GitHub integration is missing a valid access token. Please install the ScanDrix GitHub App or add a PAT."
+	}
+	return ghConn.AccessTokenEnc, false, ""
 }
 
 func (c *CodeManagementController) listWorkspaceGitHubRepositories(ctx context.Context, wsID uuid.UUID, tracked map[string]bool) []WebRepositoryItem {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/pkg/crypto"
 	"github.com/scandrix/backend/pkg/models"
@@ -173,7 +174,7 @@ func (r *Repository) CreateAndSwitchWorkspaceForUser(ctx context.Context, ws *mo
 		return err
 	}
 
-	return r.client.ExecWithTenant(ctx, ws.ID, func(tx pgx.Tx) error {
+	err = r.client.ExecWithTenant(ctx, ws.ID, func(tx pgx.Tx) error {
 		if email != "" {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO account_profiles (id, workspace_id, email, display_name, role, last_active_at, created_at, updated_at)
@@ -206,12 +207,22 @@ func (r *Repository) CreateAndSwitchWorkspaceForUser(ctx context.Context, ws *mo
 		}
 		return nil
 	})
+	if err == nil {
+		r.InvalidateUserCache(ctx, userID, "identity")
+		r.InvalidateWorkspaceCache(ctx, ws.ID, "meta", "teams", "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
 }
 
 // GetWorkspaceByID retrieves a workspace by its unique identifier.
 func (r *Repository) GetWorkspaceByID(ctx context.Context, id uuid.UUID) (*models.Workspace, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("database unavailable")
+	}
+
+	cKey := wsCacheKey(id, "meta")
+	if cached, ok := cache.GetJSON[models.Workspace](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	query := `
@@ -230,6 +241,7 @@ func (r *Repository) GetWorkspaceByID(ctx context.Context, id uuid.UUID) (*model
 	if err != nil {
 		return nil, err
 	}
+	cache.SetJSON(ctx, r.cache, cKey, ws, 60*time.Second)
 	return &ws, nil
 }
 
@@ -240,10 +252,37 @@ func (r *Repository) UpdateWorkspace(ctx context.Context, id uuid.UUID, name str
 	}
 	query := `UPDATE workspaces SET name = $1, updated_at = now() WHERE id = $2`
 	// Self-scoped: the workspace id is the tenant id.
-	return r.client.ExecWithTenant(ctx, id, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, id, func(tx pgx.Tx) error {
 		_, execErr := tx.Exec(ctx, query, name, id)
 		return execErr
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, id, "meta", "plan_details", "capabilities", "checklist")
+	}
+	return err
+}
+
+// DeleteWorkspace suspends/archives a workspace and disconnects active users from it.
+func (r *Repository) DeleteWorkspace(ctx context.Context, id uuid.UUID, actorUserID uuid.UUID) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE workspaces SET status = 'SUSPENDED', updated_at = now() WHERE id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE users SET organization_id = NULL, "updatedAt" = now() WHERE organization_id = $1`, id); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, id, "meta", "plan_details", "license", "capabilities", "checklist", "teams", "integrations_view", "tracked_repos")
+		if actorUserID != uuid.Nil {
+			r.InvalidateUserCache(ctx, actorUserID, "identity")
+		}
+	}
+	return err
 }
 
 // CreateReview records a new incoming pull request review lifecycle job.

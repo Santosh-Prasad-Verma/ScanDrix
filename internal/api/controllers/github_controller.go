@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/oauth"
+	"github.com/scandrix/backend/internal/cache"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -28,12 +29,20 @@ type GitHubRepository interface {
 // GitHubController handles GitHub app integration callbacks and organization discovery.
 type GitHubController struct {
 	repo            GitHubRepository
+	cache           *cache.Client
 	httpClient      *http.Client
 	oauthService    *oauth.OAuthService
 	tokenRotator    *platformgithub.AppTokenRotator
 	appClientID     string
 	appClientSecret string
 	githubAPIBase   string
+}
+
+// SetCacheClient attaches a Redis cache client to invalidate integration caches after linking.
+func (c *GitHubController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
 }
 
 // NewGitHubController initializes the GitHub integration controller.
@@ -163,6 +172,10 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 	if err := c.repo.UpsertGitHubAppInstallation(r.Context(), wsID, accountName, installationID, repoCount); err != nil {
 		http.Error(w, `{"error":"failed saving GitHub App installation"}`, http.StatusInternalServerError)
 		return
+	}
+	if c.cache != nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(r.Context(), prefix+"integrations_view", prefix+"checklist")
 	}
 
 	w.Header().Set("Content-Type", "application/json")

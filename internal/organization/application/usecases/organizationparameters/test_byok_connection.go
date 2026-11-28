@@ -188,9 +188,13 @@ func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, prov
 		req.Header.Set("anthropic-version", "2023-06-01")
 		return req, nil
 
-	case "gemini", "google":
+	case "gemini", "google", "google_gemini", "google-gemini":
+		root := baseURL
+		if root == "" {
+			root = "https://generativelanguage.googleapis.com"
+		}
 		if model != "" {
-			url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
+			url := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", root, model, apiKey)
 			payload := map[string]any{
 				"contents": []map[string]any{
 					{"parts": []map[string]string{{"text": "ping"}}},
@@ -204,12 +208,27 @@ func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, prov
 			req.Header.Set("Content-Type", "application/json")
 			return req, nil
 		}
-		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models?key=%s", apiKey)
+		url := fmt.Sprintf("%s/v1beta/models?key=%s", root, apiKey)
 		return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 
-	case "azure":
+	case "azure", "azure_openai", "azure-openai":
 		if baseURL == "" {
 			return nil, errors.New("azure provider requires a baseUrl endpoint")
+		}
+		if model != "" {
+			url := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=2024-02-01", baseURL, model)
+			payload := map[string]any{
+				"max_tokens": 1,
+				"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+			}
+			body, _ := json.Marshal(payload)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("api-key", apiKey)
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
 		}
 		url := fmt.Sprintf("%s/models?api-version=2024-02-01", baseURL)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -219,7 +238,7 @@ func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, prov
 		req.Header.Set("api-key", apiKey)
 		return req, nil
 
-	default: // openai, openrouter, novita, openai_compatible, and other compatible providers
+	default: // openai, openrouter, groq, mistral, deepseek, xai, novita, openai_compatible, and other compatible providers
 		root := baseURL
 		if root == "" {
 			switch provider {
@@ -227,6 +246,18 @@ func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, prov
 				root = "https://openrouter.ai/api/v1"
 			case "novita":
 				root = "https://api.novita.ai/v3/openai"
+			case "groq":
+				root = "https://api.groq.com/openai/v1"
+			case "mistral":
+				root = "https://api.mistral.ai/v1"
+			case "deepseek":
+				root = "https://api.deepseek.com/v1"
+			case "xai":
+				root = "https://api.x.ai/v1"
+			case "together", "together_ai":
+				root = "https://api.together.xyz/v1"
+			case "fireworks":
+				root = "https://api.fireworks.ai/inference/v1"
 			default:
 				root = "https://api.openai.com/v1"
 			}

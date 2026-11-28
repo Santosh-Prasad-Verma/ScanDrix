@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/enterprise/license"
 )
 
@@ -23,6 +25,7 @@ type EntitlementResolver interface {
 // to render every gate, lock and upgrade prompt.
 type CapabilitiesController struct {
 	resolver EntitlementResolver
+	cache    *cache.Client
 }
 
 // NewCapabilitiesController initializes the capabilities controller.
@@ -31,6 +34,13 @@ func NewCapabilitiesController(resolver EntitlementResolver) *CapabilitiesContro
 		resolver = nil
 	}
 	return &CapabilitiesController{resolver: resolver}
+}
+
+// SetCacheClient attaches a Redis cache client for workspace capability payloads.
+func (c *CapabilitiesController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
 }
 
 // Routes mounts the capabilities endpoint.
@@ -59,10 +69,22 @@ func (c *CapabilitiesController) handleGetCapabilities(w http.ResponseWriter, r 
 		return
 	}
 
+	cKey := ""
+	if wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":capabilities"
+		if cached, ok := cache.GetJSON[license.Capabilities](r.Context(), c.cache, cKey); ok {
+			writeCapabilitiesJSON(w, &cached)
+			return
+		}
+	}
+
 	caps := c.resolver.BuildCapabilities(r.Context(), wsID)
 	if caps == nil {
 		writeCapabilitiesJSON(w, license.NewCommunityCapabilities())
 		return
+	}
+	if cKey != "" {
+		cache.SetJSON(r.Context(), c.cache, cKey, caps, 30*time.Second)
 	}
 
 	writeCapabilitiesJSON(w, caps)

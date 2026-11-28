@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/pkg/crypto"
 )
@@ -60,11 +61,69 @@ func init() {
 // Repository provides clean-room, parameterized database operations adhering to Master Rule 5.3.
 type Repository struct {
 	client *Client
+	cache  *cache.Client
 }
 
 // NewRepository initializes a new data access layer.
 func NewRepository(client *Client) *Repository {
 	return &Repository{client: client}
+}
+
+// SetCacheClient attaches a Redis cache client for hot read caching and invalidation.
+func (r *Repository) SetCacheClient(c *cache.Client) {
+	if r != nil {
+		r.cache = c
+	}
+}
+
+// CacheClient returns the configured Redis cache client if present.
+func (r *Repository) CacheClient() *cache.Client {
+	if r == nil {
+		return nil
+	}
+	return r.cache
+}
+
+func wsCacheKey(wsID uuid.UUID, suffix string) string {
+	if wsID == uuid.Nil {
+		return ""
+	}
+	return "scandrix:v1:ws:" + wsID.String() + ":" + suffix
+}
+
+func userCacheKey(userID uuid.UUID, suffix string) string {
+	if userID == uuid.Nil {
+		return ""
+	}
+	return "scandrix:v1:user:" + userID.String() + ":" + suffix
+}
+
+// InvalidateWorkspaceCache removes cached entries under a workspace namespace.
+func (r *Repository) InvalidateWorkspaceCache(ctx context.Context, wsID uuid.UUID, suffixes ...string) {
+	if r == nil || r.cache == nil || wsID == uuid.Nil || len(suffixes) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(suffixes))
+	for _, s := range suffixes {
+		if k := wsCacheKey(wsID, s); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	_ = r.cache.Delete(ctx, keys...)
+}
+
+// InvalidateUserCache removes cached entries under a user namespace.
+func (r *Repository) InvalidateUserCache(ctx context.Context, userID uuid.UUID, suffixes ...string) {
+	if r == nil || r.cache == nil || userID == uuid.Nil || len(suffixes) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(suffixes))
+	for _, s := range suffixes {
+		if k := userCacheKey(userID, s); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	_ = r.cache.Delete(ctx, keys...)
 }
 
 // Ping checks the underlying database connection pool health.

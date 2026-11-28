@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -30,10 +31,14 @@ func (r *Repository) RecordTokenUsage(ctx context.Context, wsID uuid.UUID, revie
 		INSERT INTO token_usage_records (id, workspace_id, review_id, prompt_tokens, completion_tokens, cost_usd, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, now());
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, reviewID, promptTokens, completionTokens, costUSD)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "plan_details")
+	}
+	return err
 }
 
 // GetWorkspaceUsage calculates aggregated token usage and cost for a given time window.
@@ -97,6 +102,11 @@ func (r *Repository) GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*mod
 		return nil, nil
 	}
 
+	cKey := wsCacheKey(wsID, "license")
+	if cached, ok := cache.GetJSON[models.OrganizationLicense](ctx, r.cache, cKey); ok {
+		return &cached, nil
+	}
+
 	query := `
 		SELECT id, workspace_id, license_key, organization_name, plan_tier, total_seats, allocated_seats, expires_at, is_air_gapped, features_enabled, activated_at, updated_at
 		FROM organization_licenses
@@ -120,6 +130,12 @@ func (r *Repository) GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*mod
 		return nil, err
 	}
 	_ = json.Unmarshal(featuresJSON, &lic.FeaturesEnabled)
+	if !lic.IsAirGapped && r.cache != nil {
+		// Never store raw signed license tokens in Redis for air-gapped licenses.
+		redacted := lic
+		redacted.LicenseKey = ""
+		cache.SetJSON(ctx, r.cache, cKey, redacted, 45*time.Second)
+	}
 	return &lic, nil
 }
 
@@ -136,11 +152,14 @@ func (r *Repository) ActivateLicense(ctx context.Context, wsID uuid.UUID, licens
 		ON CONFLICT (license_key) DO UPDATE
 		SET total_seats = EXCLUDED.total_seats, expires_at = EXCLUDED.expires_at, features_enabled = EXCLUDED.features_enabled, updated_at = now();
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, licenseKey, orgName, planTier, totalSeats, expiresAt, string(featuresJSON))
 		return err
 	})
-
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
 }
 
 // RecordBillingTransaction stores a checkout or webhook transaction in PostgreSQL.
@@ -220,12 +239,16 @@ func (r *Repository) UpgradeWorkspacePlan(ctx context.Context, wsID uuid.UUID, p
 			updated_at = now();
 	`
 
-	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 		if _, err := pgTx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, maxSeats, expiresAt, string(featuresJSON)); err != nil {
 			return err
 		}
 		return upsertBillingSeats(ctx, pgTx, wsID, planTier, maxSeats, expiresAt)
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
 }
 
 // UpgradeWorkspacePlanAtomic atomically marks a billing transaction captured and elevates the organization license and seat entitlements within a single tenant transaction.
@@ -260,7 +283,7 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 			updated_at = now();
 	`
 
-	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 		if orderID != "" {
 			tag, err := pgTx.Exec(ctx, queryTx, paymentID, signature, wsID, orderID)
 			if err != nil {
@@ -292,6 +315,10 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 
 		return nil
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
 }
 
 // Seat allocation is one row per workspace.
@@ -364,6 +391,17 @@ func (r *Repository) GetPlanConfiguration(ctx context.Context, tier string) (*mo
 	}
 
 	normTier := string(license.NormalizeTier(license.LicenseTier(tier)))
+	if cachedPlans, ok := cache.GetJSON[[]models.PlanConfiguration](ctx, r.cache, "scandrix:v1:global:billing:plans"); ok {
+		for i := range cachedPlans {
+			if cachedPlans[i].Tier == normTier {
+				copyPlan := cachedPlans[i]
+				return &copyPlan, nil
+			}
+		}
+	}
+	if cachedPlan, ok := cache.GetJSON[models.PlanConfiguration](ctx, r.cache, "scandrix:v1:global:billing:plan:"+normTier); ok {
+		return &cachedPlan, nil
+	}
 
 	query := `
 		SELECT tier, display_name, amount_inr, amount_usd, monthly_tokens,
@@ -390,6 +428,7 @@ func (r *Repository) GetPlanConfiguration(ctx context.Context, tier string) (*mo
 
 	_ = json.Unmarshal(modelsJSON, &plan.AllocatedModels)
 	_ = json.Unmarshal(featuresJSON, &plan.FeaturesEnabled)
+	cache.SetJSON(ctx, r.cache, "scandrix:v1:global:billing:plan:"+normTier, plan, 10*time.Minute)
 	return &plan, nil
 }
 
@@ -397,6 +436,10 @@ func (r *Repository) GetPlanConfiguration(ctx context.Context, tier string) (*mo
 func (r *Repository) ListPlanConfigurations(ctx context.Context) ([]models.PlanConfiguration, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, nil
+	}
+
+	if cached, ok := cache.GetJSON[[]models.PlanConfiguration](ctx, r.cache, "scandrix:v1:global:billing:plans"); ok && len(cached) > 0 {
+		return cached, nil
 	}
 
 	// Ordered by the explicit sort_order column (migration 030), not by
@@ -438,6 +481,9 @@ func (r *Repository) ListPlanConfigurations(ctx context.Context) ([]models.PlanC
 		_ = json.Unmarshal(featuresJSON, &plan.FeaturesEnabled)
 		plans = append(plans, plan)
 	}
+	if len(plans) > 0 {
+		cache.SetJSON(ctx, r.cache, "scandrix:v1:global:billing:plans", plans, 10*time.Minute)
+	}
 	return plans, nil
 }
 
@@ -445,6 +491,11 @@ func (r *Repository) ListPlanConfigurations(ctx context.Context) ([]models.PlanC
 func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID) (*models.WorkspacePlanDetails, error) {
 	if r == nil || r.client == nil {
 		return nil, nil
+	}
+
+	cKey := wsCacheKey(wsID, "plan_details")
+	if cached, ok := cache.GetJSON[models.WorkspacePlanDetails](ctx, r.cache, cKey); ok {
+		return &cached, nil
 	}
 
 	// 1. Fetch active license
@@ -515,14 +566,22 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 		}
 	}
 
-	// 3. Query real token consumption from PostgreSQL token_usage_records table
+	// 3. Query real token consumption from PostgreSQL token_usage_records table in one round-trip
 	startOfMonth := time.Date(time.Now().Year(), time.Now().Month(), 1, 0, 0, 0, 0, time.UTC)
 	startOfMinute := time.Now().Add(-1 * time.Minute)
 
-	promptMonth, compMonth, _, _ := r.GetWorkspaceUsage(ctx, wsID, startOfMonth)
-	promptMin, compMin, _, _ := r.GetWorkspaceUsage(ctx, wsID, startOfMinute)
+	var monthlyTokensUsed, burstTokensUsed int64
+	_ = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT
+				COALESCE(SUM(prompt_tokens + completion_tokens), 0),
+				COALESCE(SUM(prompt_tokens + completion_tokens) FILTER (WHERE created_at >= $3), 0)
+			FROM token_usage_records
+			WHERE workspace_id = $1 AND created_at >= $2;
+		`, wsID, startOfMonth, startOfMinute).Scan(&monthlyTokensUsed, &burstTokensUsed)
+	})
 
-	return &models.WorkspacePlanDetails{
+	details := &models.WorkspacePlanDetails{
 		WorkspaceID:          wsID,
 		PlanTier:             activeTier,
 		OrganizationName:     orgName,
@@ -530,9 +589,9 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 		AllocatedSeats:       allocatedSeats,
 		ExpiresAt:            expiresAt,
 		MonthlyTokenLimit:    monthlyLimit,
-		MonthlyTokensUsed:    promptMonth + compMonth,
+		MonthlyTokensUsed:    monthlyTokensUsed,
 		BurstLimitPerMin:     burstLimit,
-		BurstTokensUsed:      promptMin + compMin,
+		BurstTokensUsed:      burstTokensUsed,
 		AllocatedModels:      allocatedModels,
 		FeaturesEnabled:      features,
 		MaxConcurrentReviews: maxConcurrent,
@@ -542,7 +601,9 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 		BYOKAllowed:        byokAllowed,
 		SubscriptionStatus: subscriptionStatus,
 		IsExpired:          isExpired,
-	}, nil
+	}
+	cache.SetJSON(ctx, r.cache, cKey, details, 30*time.Second)
+	return details, nil
 }
 
 // PruneInactiveLicenseSeats downgrades inactive members to VIEWER to reclaim allocated seats.

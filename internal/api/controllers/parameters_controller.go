@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	centdomain "github.com/scandrix/backend/internal/centralizedconfig/domain"
 	paramusecases "github.com/scandrix/backend/internal/organization/application/usecases/parameters"
 	paramdomain "github.com/scandrix/backend/internal/organization/domain/parameters"
@@ -31,6 +32,7 @@ type ParametersRepository interface {
 // ParametersController handles review settings, model selections, and organizational thresholds.
 type ParametersController struct {
 	repo                   ParametersRepository
+	cache                  *cache.Client
 	findByKeyUC            *paramusecases.FindByKeyParametersUseCase
 	createOrUpdateUC       *paramusecases.CreateOrUpdateParametersUseCase
 	getDefaultConfigUC     *paramusecases.GetDefaultConfigUseCase
@@ -44,6 +46,13 @@ func NewParametersController(repo ParametersRepository) *ParametersController {
 		repo = nil
 	}
 	return &ParametersController{repo: repo}
+}
+
+// SetCacheClient attaches a Redis cache client for parameter & checklist invalidation.
+func (c *ParametersController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
 }
 
 // WithUseCases injects Clean Architecture parameter use cases.
@@ -236,6 +245,9 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 		}
 		if c.findByKeyUC != nil {
 			c.findByKeyUC.Invalidate(wsID, teamUUID, paramdomain.ParameterKey(req.Key))
+		}
+		if c.cache != nil && wsID != uuid.Nil {
+			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":checklist")
 		}
 		if entity != nil {
 			w.Header().Set("Content-Type", "application/json")

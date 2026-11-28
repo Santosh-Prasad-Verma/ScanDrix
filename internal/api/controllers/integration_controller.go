@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/integrations/pm"
 	"github.com/scandrix/backend/pkg/models"
@@ -35,6 +36,7 @@ type IntegrationRepository interface {
 type IntegrationController struct {
 	repo         IntegrationRepository
 	pmDispatcher *pm.PMDispatcher
+	cache        *cache.Client
 }
 
 // NewIntegrationController initializes the integration controller with repository persistence.
@@ -46,6 +48,21 @@ func NewIntegrationController(repo IntegrationRepository) *IntegrationController
 		repo:         repo,
 		pmDispatcher: pm.NewPMDispatcher(),
 	}
+}
+
+// SetCacheClient attaches a Redis cache client for sanitized integration connection listings.
+func (c *IntegrationController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
+}
+
+func (c *IntegrationController) invalidateIntegrationCache(ctx context.Context, wsID uuid.UUID) {
+	if c == nil || c.cache == nil || wsID == uuid.Nil {
+		return
+	}
+	prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+	_ = c.cache.Delete(ctx, prefix+"integrations_view", prefix+"checklist")
 }
 
 // Routes mounts integration endpoints.
@@ -199,6 +216,7 @@ func (c *IntegrationController) handleConnectPM(w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
+	c.invalidateIntegrationCache(r.Context(), wsID)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"platform": platformLower,
 		"status":   "CONNECTED",
@@ -440,6 +458,14 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 	}
 
 	results := make([]ConnectionDTO, 0)
+	cKey := "scandrix:v1:ws:" + wsID.String() + ":integrations_view"
+	if cached, ok := cache.GetJSON[[]ConnectionDTO](r.Context(), c.cache, cKey); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": cached,
+		})
+		return
+	}
 	if c.repo != nil {
 		conns, err := c.repo.ListIntegrationConnections(r.Context(), wsID)
 		if err != nil {
@@ -475,6 +501,7 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 				Config:           cfg,
 			})
 		}
+		cache.SetJSON(r.Context(), c.cache, cKey, results, 30*time.Second)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

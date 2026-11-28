@@ -473,6 +473,13 @@ func (t *TierAwareRateLimiter) Stop() {
 	}
 }
 
+// Invalidate clears the cached tier for a workspace so upgrades/downgrades apply immediately.
+func (t *TierAwareRateLimiter) Invalidate(wsID uuid.UUID) {
+	if t != nil {
+		t.tierCache.Delete(wsID)
+	}
+}
+
 // TierRateLimit throttles authenticated tenant requests according to workspace plan tier.
 func TierRateLimit(tl *TierAwareRateLimiter, resolver TierPlanResolver) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -496,18 +503,24 @@ func TierRateLimit(tl *TierAwareRateLimiter, resolver TierPlanResolver) func(htt
 				return
 			}
 
-			// Resolve plan tier with short-lived memory cache (60 seconds)
+			// Resolve plan tier with short-lived memory cache (60 seconds).
+			// Track cacheHit explicitly so COMMUNITY workspaces also use the cache
+			// instead of querying the database on every single request.
 			tier := "COMMUNITY"
+			cacheHit := false
 			now := time.Now()
 			if val, ok := tl.tierCache.Load(wsID); ok {
 				if c, ok := val.(cachedTier); ok && now.Before(c.expiresAt) {
 					tier = c.tier
+					cacheHit = true
 				}
 			}
 
-			if tier == "COMMUNITY" && resolver != nil {
+			if !cacheHit && resolver != nil {
 				if planDetails, err := resolver.GetWorkspacePlanDetails(r.Context(), wsID); err == nil && planDetails != nil {
-					tier = planDetails.PlanTier
+					if strings.TrimSpace(planDetails.PlanTier) != "" {
+						tier = planDetails.PlanTier
+					}
 					tl.tierCache.Store(wsID, cachedTier{tier: tier, expiresAt: now.Add(60 * time.Second)})
 				}
 			}

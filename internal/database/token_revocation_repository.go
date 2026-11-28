@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,6 +71,10 @@ func (r *Repository) RevokeAccessTokensUpTo(ctx context.Context, userID uuid.UUI
 			SET expires_at = GREATEST(revoked_access_tokens.expires_at, EXCLUDED.expires_at);
 	`
 	_, err := r.execSystem(ctx, query, userID, cutoffIssuedAt, expiresAt)
+	if err == nil && r.cache != nil {
+		// Propagate revocation cutoff immediately in shared Redis across all API pods.
+		_ = r.cache.Set(ctx, userCacheKey(userID, "revoked_cutoff"), strconv.FormatInt(cutoffIssuedAt, 10), accessTokenRevocationRetention)
+	}
 	return err
 }
 
@@ -87,23 +92,40 @@ func (r *Repository) IsAccessTokenRevoked(ctx context.Context, userID uuid.UUID,
 		return false, errors.New("user id and issued-at are required")
 	}
 
+	cacheKey := userCacheKey(userID, "revoked_cutoff")
+	if r.cache != nil {
+		if raw, cacheErr := r.cache.Get(ctx, cacheKey); cacheErr == nil && raw != "" {
+			if cutoff, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil {
+				return cutoff >= issuedAt, nil
+			}
+		}
+	}
+
+	var maxCutoff int64
 	query := `
-		SELECT EXISTS (
-			SELECT 1
-			FROM revoked_access_tokens
-			WHERE user_id = $1
-			  AND issued_at >= $2
-			  AND expires_at > now()
-		);
+		SELECT COALESCE(MAX(issued_at), 0)
+		FROM revoked_access_tokens
+		WHERE user_id = $1
+		  AND expires_at > now();
 	`
-	var revoked bool
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, query, userID, issuedAt).Scan(&revoked)
+		return tx.QueryRow(ctx, query, userID).Scan(&maxCutoff)
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+			return false, err
+		}
 		return false, err
 	}
-	return revoked, nil
+	if r.cache != nil {
+		ttl := 60 * time.Second
+		if maxCutoff > 0 {
+			ttl = accessTokenRevocationRetention
+		}
+		_ = r.cache.Set(ctx, cacheKey, strconv.FormatInt(maxCutoff, 10), ttl)
+	}
+	return maxCutoff >= issuedAt, nil
 }
 
 // PurgeExpiredAccessTokenRevocations drops rows whose covered tokens have all

@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/scandrix/backend/internal/auth/cliauth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -82,6 +83,43 @@ func (r *Repository) GetUserByEmail(ctx context.Context, email string) (*UserRec
 	if err != nil {
 		return nil, err
 	}
+	return &u, nil
+}
+
+// AccountIdentity holds non-secret account validation metadata safe to cache in Redis.
+type AccountIdentity struct {
+	UUID           uuid.UUID  `json:"uuid"`
+	Email          string     `json:"email"`
+	Role           string     `json:"role"`
+	Status         string     `json:"status"`
+	OrganizationID *uuid.UUID `json:"organization_id"`
+}
+
+// GetAccountIdentity fetches lightweight user status/role/workspace with short Redis TTL and no password hash.
+func (r *Repository) GetAccountIdentity(ctx context.Context, userUUID uuid.UUID) (*AccountIdentity, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	cKey := userCacheKey(userUUID, "identity")
+	if cached, ok := cache.GetJSON[AccountIdentity](ctx, r.cache, cKey); ok {
+		return &cached, nil
+	}
+	query := `
+		SELECT uuid, email, role, status, organization_id
+		FROM users
+		WHERE uuid = $1
+		LIMIT 1;
+	`
+	var u AccountIdentity
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, userUUID).Scan(
+			&u.UUID, &u.Email, &u.Role, &u.Status, &u.OrganizationID,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	cache.SetJSON(ctx, r.cache, cKey, u, 30*time.Second)
 	return &u, nil
 }
 
@@ -437,6 +475,10 @@ func (r *Repository) CountSeats(ctx context.Context, workspaceID uuid.UUID) (int
 		return 0, nil
 	}
 
+	cKey := wsCacheKey(workspaceID, "seats")
+	if cached, ok := cache.GetJSON[int](ctx, r.cache, cKey); ok {
+		return cached, nil
+	}
 	query := `
 		SELECT COUNT(*)
 		FROM users
@@ -449,6 +491,9 @@ func (r *Repository) CountSeats(ctx context.Context, workspaceID uuid.UUID) (int
 	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, query, workspaceID).Scan(&count)
 	})
+	if err == nil {
+		cache.SetJSON(ctx, r.cache, cKey, count, 30*time.Second)
+	}
 	return count, err
 }
 
@@ -461,6 +506,10 @@ func (r *Repository) CountRepositories(ctx context.Context, workspaceID uuid.UUI
 		return 0, nil
 	}
 
+	cKey := wsCacheKey(workspaceID, "repo_count")
+	if cached, ok := cache.GetJSON[int](ctx, r.cache, cKey); ok {
+		return cached, nil
+	}
 	query := `
 		SELECT COUNT(*)
 		FROM tracked_repositories
@@ -472,6 +521,9 @@ func (r *Repository) CountRepositories(ctx context.Context, workspaceID uuid.UUI
 	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, query, workspaceID).Scan(&count)
 	})
+	if err == nil {
+		cache.SetJSON(ctx, r.cache, cKey, count, 30*time.Second)
+	}
 	return count, err
 }
 

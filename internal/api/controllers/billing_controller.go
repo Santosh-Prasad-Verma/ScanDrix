@@ -20,6 +20,7 @@ import (
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/billing/razorpay"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/pkg/models"
@@ -69,8 +70,37 @@ type BillingController struct {
 	billingSvc           *razorpay.BillingService
 	repo                 BillingRepository
 	limiter              *llm.TokenBudgetLimiter
+	cache                *cache.Client
+	onTierChanged        func(wsID uuid.UUID)
 	sem                  chan struct{}
 	billingWebhookSecret string
+}
+
+// SetCacheClient attaches a Redis cache client to invalidate workspace plan & entitlement caches on billing changes.
+func (c *BillingController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
+	}
+}
+
+// SetOnTierChanged registers a hook called when a workspace plan tier changes.
+func (c *BillingController) SetOnTierChanged(fn func(wsID uuid.UUID)) {
+	if c != nil {
+		c.onTierChanged = fn
+	}
+}
+
+func (c *BillingController) invalidateWorkspaceBillingCache(ctx context.Context, wsID uuid.UUID) {
+	if wsID == uuid.Nil {
+		return
+	}
+	if c.cache != nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(ctx, prefix+"plan_details", prefix+"license", prefix+"capabilities", prefix+"checklist")
+	}
+	if c.onTierChanged != nil {
+		c.onTierChanged(wsID)
+	}
 }
 
 // NewBillingController initializes the controller with billing services.
@@ -252,6 +282,8 @@ func (c *BillingController) handleVerifyPayment(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":     true,
@@ -422,6 +454,8 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 				defer cancel()
 				if err := c.billingSvc.ProcessVerifiedWebhook(asyncCtx, payload); err != nil {
 					slog.Error("Asynchronous Razorpay webhook processing failed", "error", err)
+				} else if wsID != uuid.Nil {
+					c.invalidateWorkspaceBillingCache(asyncCtx, wsID)
 				}
 			}
 		}(body)
@@ -842,6 +876,7 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 		http.Error(w, `{"error":"failed executing plan downgrade"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 
 	maxRules := 5
 	if targetTier == "DEVELOPER" {

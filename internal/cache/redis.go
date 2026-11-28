@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -232,4 +233,41 @@ func (c *Client) RawClient() *redis.Client {
 		return nil
 	}
 	return c.rdb
+}
+
+// Delete removes one or more cache keys. No-op when cache client is nil.
+func (c *Client) Delete(ctx context.Context, keys ...string) error {
+	if c == nil || c.rdb == nil || len(keys) == 0 {
+		return nil
+	}
+	return c.rdb.Del(ctx, keys...).Err()
+}
+
+// GetJSON reads and unmarshals a cached JSON entry into dest. Returns false on miss or nil client.
+func GetJSON[T any](ctx context.Context, c *Client, key string) (T, bool) {
+	var zero T
+	if c == nil || c.rdb == nil || key == "" {
+		return zero, false
+	}
+	raw, err := c.rdb.Get(ctx, key).Result()
+	if err != nil || raw == "" {
+		return zero, false
+	}
+	var out T
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return zero, false
+	}
+	return out, true
+}
+
+// SetJSON marshals value as JSON and writes it to Redis with ttl. Best-effort no-op on nil client.
+func SetJSON(ctx context.Context, c *Client, key string, value any, ttl time.Duration) {
+	if c == nil || c.rdb == nil || key == "" || ttl <= 0 {
+		return
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	_ = c.rdb.Set(ctx, key, raw, ttl).Err()
 }

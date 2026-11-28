@@ -461,3 +461,45 @@ func TestRequestBodyLimitMiddleware(t *testing.T) {
 	}
 }
 
+type countingTierResolver struct {
+	calls int
+}
+
+func (c *countingTierResolver) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID) (*models.WorkspacePlanDetails, error) {
+	c.calls++
+	return &models.WorkspacePlanDetails{PlanTier: "COMMUNITY"}, nil
+}
+
+func TestTierRateLimitCachesCommunityTier(t *testing.T) {
+	limiter := middleware.NewTierAwareRateLimiter()
+	defer limiter.Stop()
+
+	resolver := &countingTierResolver{}
+	wsID := uuid.New()
+	handler := middleware.TierRateLimit(limiter, resolver)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/capabilities", nil)
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on request %d, got %d", i+1, rec.Code)
+		}
+	}
+
+	if resolver.calls != 1 {
+		t.Fatalf("expected COMMUNITY tier to be cached after 1 resolver lookup, got %d lookups", resolver.calls)
+	}
+
+	limiter.Invalidate(wsID)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/capabilities", nil)
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if resolver.calls != 2 {
+		t.Fatalf("expected resolver to refresh once after Invalidate, got %d lookups", resolver.calls)
+	}
+}
+

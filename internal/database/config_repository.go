@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/crypto"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -83,6 +84,11 @@ func (r *Repository) ListTrackedRepositories(ctx context.Context, wsID uuid.UUID
 		return []models.TrackedRepository{}, nil
 	}
 
+	cKey := wsCacheKey(wsID, "tracked_repos")
+	if cached, ok := cache.GetJSON[[]models.TrackedRepository](ctx, r.cache, cKey); ok {
+		return cached, nil
+	}
+
 	// is_active is filtered so this agrees with
 	// PostgresTrackedRepositoryReader.ListTrackedRepositories. Untracking a
 	// repository (UntrackRepository) clears is_active, and without this filter a
@@ -119,6 +125,10 @@ func (r *Repository) ListTrackedRepositories(ctx context.Context, wsID uuid.UUID
 	if err != nil {
 		return nil, fmt.Errorf("failed listing tracked repositories: %w", err)
 	}
+	if repos == nil {
+		repos = []models.TrackedRepository{}
+	}
+	cache.SetJSON(ctx, r.cache, cKey, repos, 30*time.Second)
 	return repos, nil
 }
 
@@ -161,6 +171,7 @@ func (r *Repository) TrackRepository(ctx context.Context, wsID uuid.UUID, provid
 	if err != nil {
 		return nil, fmt.Errorf("failed tracking repository: %w", err)
 	}
+	r.InvalidateWorkspaceCache(ctx, wsID, "tracked_repos", "repo_count", "integrations_view", "checklist", "analytics:overview")
 	return &res, nil
 }
 
@@ -444,10 +455,14 @@ func (r *Repository) DeleteIntegrationConnection(ctx context.Context, wsID uuid.
 	}
 
 	query := `DELETE FROM integration_connections WHERE workspace_id = $1 AND provider = $2;`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, wsID, string(provider))
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "integrations_view", "checklist")
+	}
+	return err
 }
 
 // UntrackAllRepositories removes tracked repositories for a provider in a workspace.
@@ -457,10 +472,14 @@ func (r *Repository) UntrackAllRepositories(ctx context.Context, wsID uuid.UUID,
 	}
 
 	query := `DELETE FROM tracked_repositories WHERE workspace_id = $1 AND provider = $2;`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, wsID, string(provider))
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "tracked_repos", "repo_count", "checklist", "analytics:overview")
+	}
+	return err
 }
 
 // UpdateIntegrationRepoCount updates the tracked repository count on active integrations.
@@ -470,10 +489,14 @@ func (r *Repository) UpdateIntegrationRepoCount(ctx context.Context, wsID uuid.U
 	}
 
 	query := `UPDATE integration_connections SET repo_count = $1, last_synced_at = NOW(), updated_at = NOW() WHERE workspace_id = $2;`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, count, wsID)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "integrations_view")
+	}
+	return err
 }
 
 // UpdateProviderIntegrationRepoCount updates the repository count for a single SCM provider in the workspace.
@@ -483,10 +506,14 @@ func (r *Repository) UpdateProviderIntegrationRepoCount(ctx context.Context, wsI
 	}
 
 	query := `UPDATE integration_connections SET repo_count = $1, last_synced_at = NOW(), updated_at = NOW() WHERE workspace_id = $2 AND provider = $3;`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, count, wsID, string(provider))
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "integrations_view")
+	}
+	return err
 }
 
 // UpsertIntegrationConnection stores or updates an SCM connection with encrypted credentials.
@@ -550,10 +577,14 @@ func (r *Repository) UpsertIntegrationConnectionWithSecret(ctx context.Context, 
 		    last_synced_at = now(),
 		    updated_at = now();
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, string(provider), accountName, isConnected, tokenEnc, secretEnc, repoCount)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "integrations_view", "checklist")
+	}
+	return err
 }
 
 // UpsertGitHubAppInstallation binds a verified GitHub App installation_id to a workspace.
@@ -578,10 +609,14 @@ func (r *Repository) UpsertGitHubAppInstallation(ctx context.Context, wsID uuid.
 		    last_synced_at = now(),
 		    updated_at = now();
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, accountName, installationID, repoCount)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "integrations_view", "checklist")
+	}
+	return err
 }
 
 // SetGitHubInstallationActiveStatus updates connection status when GitHub emits
@@ -686,10 +721,14 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		    is_active = true,
 		    updated_at = now();
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, key, val, desc)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")
+	}
+	return err
 }
 
 // DeleteOrganizationParameter soft or hard deletes an organization parameter for a workspace.
@@ -699,10 +738,14 @@ func (r *Repository) DeleteOrganizationParameter(ctx context.Context, wsID uuid.
 	}
 
 	query := `DELETE FROM organization_parameters WHERE workspace_id = $1 AND config_key = $2;`
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, wsID, key)
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")
+	}
+	return err
 }
 
 // ListOrganizationParameters retrieves all active organization parameters for a workspace.
@@ -742,6 +785,99 @@ func (r *Repository) ListOrganizationParameters(ctx context.Context, wsID uuid.U
 		return nil, fmt.Errorf("failed listing organization parameters: %w", err)
 	}
 	return params, nil
+}
+
+// ChecklistSummary summarizes workspace setup progress using a single cached database read.
+type ChecklistSummary struct {
+	WorkspaceCreated     bool     `json:"workspaceCreated"`
+	VcsConnected         bool     `json:"vcsConnected"`
+	VcsProviders         []string `json:"vcsProviders"`
+	TrackedRepoCount     int      `json:"trackedRepoCount"`
+	RepositoriesSelected bool     `json:"repositoriesSelected"`
+	ReviewModeConfigured bool     `json:"reviewModeConfigured"`
+	FirstReviewTriggered bool     `json:"firstReviewTriggered"`
+	TeamInvited          bool     `json:"teamInvited"`
+	CliInstalled         bool     `json:"cliInstalled"`
+}
+
+// GetChecklistSummary loads all onboarding progress indicators for the workspace with Redis caching.
+func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*ChecklistSummary, error) {
+	if r == nil || r.client == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	cKey := wsCacheKey(wsID, "checklist")
+	if cached, ok := cache.GetJSON[ChecklistSummary](ctx, r.cache, cKey); ok {
+		return &cached, nil
+	}
+
+	out := &ChecklistSummary{
+		WorkspaceCreated: true,
+		VcsProviders:     []string{},
+	}
+
+	var teamMembersCount int
+	var hasCLIKeys bool
+	var reviewParamsRaw []byte
+	var providers []string
+
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT
+				COALESCE((SELECT ARRAY_AGG(provider) FROM integration_connections WHERE workspace_id = $1 AND is_connected = true), ARRAY[]::text[]),
+				COALESCE((SELECT COUNT(*) FROM tracked_repositories WHERE workspace_id = $1 AND is_active = true), 0)::int,
+				COALESCE((SELECT MAX(cnt) FROM (SELECT COUNT(*)::int AS cnt FROM team_members tm JOIN teams t ON t.id = tm.team_id WHERE t.workspace_id = $1 GROUP BY tm.team_id) sub), 0)::int,
+				EXISTS(SELECT 1 FROM team_cli_key WHERE workspace_id = $1 AND active = true),
+				COALESCE((SELECT review_parameters::text FROM workspaces WHERE id = $1), '')
+		`, wsID).Scan(&providers, &out.TrackedRepoCount, &teamMembersCount, &hasCLIKeys, &reviewParamsRaw)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed loading checklist summary: %w", err)
+	}
+
+	for _, p := range providers {
+		if trimmed := string(p); trimmed != "" {
+			out.VcsProviders = append(out.VcsProviders, trimmed)
+		}
+	}
+	out.VcsConnected = len(out.VcsProviders) > 0 || out.TrackedRepoCount > 0
+	out.RepositoriesSelected = out.TrackedRepoCount > 0
+	out.TeamInvited = teamMembersCount > 1
+	out.CliInstalled = hasCLIKeys
+	if len(reviewParamsRaw) > 2 {
+		out.ReviewModeConfigured = true
+	}
+
+	// Also check Clean Architecture parameters table best-effort in one query.
+	_ = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var hasReviewCfg, hasFinishOnboard bool
+		qErr := tx.QueryRow(ctx, `
+			SELECT
+				EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key = 'code_review_config' AND active = true),
+				EXISTS(SELECT 1 FROM parameters WHERE workspace_id = $1 AND config_key = 'platform_configs' AND active = true AND COALESCE((config_value->>'finishOnboard')::boolean, false))
+		`, wsID).Scan(&hasReviewCfg, &hasFinishOnboard)
+		if qErr == nil {
+			if hasReviewCfg {
+				out.ReviewModeConfigured = true
+			}
+			if hasFinishOnboard {
+				out.FirstReviewTriggered = true
+			}
+		}
+		return nil
+	})
+
+	if !out.FirstReviewTriggered {
+		_ = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+			var hasReview bool
+			if qErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pull_request_reviews WHERE workspace_id = $1)`, wsID).Scan(&hasReview); qErr == nil && hasReview {
+				out.FirstReviewTriggered = true
+			}
+			return nil
+		})
+	}
+
+	cache.SetJSON(ctx, r.cache, cKey, out, 20*time.Second)
+	return out, nil
 }
 
 // GetGlobalParameter loads a system-wide parameter JSON payload by key.
