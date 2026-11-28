@@ -6,19 +6,37 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	"image/png"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/database"
 	onboardingusecases "github.com/scandrix/backend/internal/organization/application/usecases/onboarding"
 	"github.com/scandrix/backend/pkg/models"
+)
+
+const (
+	maxAvatarUploadBytes = 512 * 1024 // 512 KB strict server ceiling
+	maxAvatarSrcDim      = 2048       // Decompression-bomb guard
+	targetAvatarSize     = 256        // Normalized square PNG output dimension
+	maxReferralsPerHour  = 10         // Anti-abuse ceiling per user/hour
 )
 
 // UserRepository defines the persistence contract for user profile management.
@@ -29,11 +47,13 @@ type UserRepository interface {
 	UpdateUserPassword(ctx context.Context, email, passwordHash string) error
 }
 
-// UserController manages user profile inspections, invitations, and organizational joins.
+// UserController manages user profile inspections, invitations, avatars, referrals, and organizational joins.
 type UserController struct {
-	authCtrl  *AuthController
-	repo      UserRepository
-	joinOrgUC *onboardingusecases.JoinOrganizationUseCase
+	authCtrl   *AuthController
+	repo       UserRepository
+	joinOrgUC  *onboardingusecases.JoinOrganizationUseCase
+	mailer     mailer.EmailSender
+	appBaseURL string
 }
 
 // NewUserController constructs the user controller.
@@ -53,41 +73,33 @@ func (c *UserController) WithJoinOrganizationUseCase(uc *onboardingusecases.Join
 	return c
 }
 
+// WithMailer attaches transactional email delivery for user referral invitations.
+func (c *UserController) WithMailer(sender mailer.EmailSender, appBaseURL string) *UserController {
+	c.mailer = sender
+	c.appBaseURL = strings.TrimRight(strings.TrimSpace(appBaseURL), "/")
+	return c
+}
+
 // Routes mounts /user endpoints.
 func (c *UserController) Routes() chi.Router {
 	r := chi.NewRouter()
 
-	// Public endpoints.
-	//
-	// GET /email must stay reachable without a session: the signup form checks
-	// email availability before an account exists. It is an account-existence
-	// oracle by construction and is accepted as that trade-off, mitigated by
-	// the shared public rate limiter. If the signup UI is ever changed to rely
-	// on the 409 that POST /auth/register already returns for a taken address,
-	// this route should be deleted outright.
-	//
-	// These were previously rate limited by a duplicate registration in the
-	// public block of router.go, which shadowed this controller entirely. The
-	// limiter now lives here so it cannot drift away from the route again.
-	//
-	// GET /invite used to sit here too. It was moved to the authenticated
-	// group because it discloses real account status (AUDIT_REMEDIATION.md
-	// F-49), and it now reports only the caller's own account.
 	r.Group(func(pub chi.Router) {
 		pub.Use(c.publicRateLimitMiddleware())
 		pub.Get("/email", c.handleCheckEmail)
+		pub.Get("/avatar/{userId}", c.handleGetAvatar)
 	})
 
-	// Everything below mutates or discloses account state and requires a valid
-	// session. This group previously carried a "Protected endpoints" comment and
-	// no middleware, which left POST /join-organization reachable by anonymous
-	// callers (AUDIT_REMEDIATION.md F-02).
 	r.Group(func(pr chi.Router) {
 		pr.Use(c.authMiddleware())
 		pr.Get("/info", c.handleGetUserInfo)
 		pr.Get("/invite", c.handleGetInvite)
 		pr.Post("/join-organization", c.handleJoinOrganization)
 		pr.Patch("/marketing-survey", c.handleSaveMarketingSurvey)
+		pr.Post("/avatar", c.handleUploadAvatar)
+		pr.Delete("/avatar", c.handleDeleteAvatar)
+		pr.Get("/referral", c.handleGetReferral)
+		pr.Post("/referral/invite", c.handleSendReferralInvite)
 		pr.Patch("/{targetUserId}", c.handleUpdateTargetUser)
 	})
 
@@ -355,4 +367,308 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 		`{"error":"profile updates are not implemented on this endpoint","persisted":false}`,
 		http.StatusNotImplemented,
 	)
+}
+
+type userAvatarStore interface {
+	SaveUserAvatar(ctx context.Context, userID uuid.UUID, contentType string, data []byte) (string, error)
+	GetUserAvatar(ctx context.Context, userID uuid.UUID) (*database.UserAvatarRecord, error)
+	DeleteUserAvatar(ctx context.Context, userID uuid.UUID) error
+}
+
+type userReferralStore interface {
+	RecordReferralInvite(ctx context.Context, referrerID uuid.UUID, wsID *uuid.UUID, code, inviteeEmail string) (*database.ReferralInviteRecord, error)
+	ListUserReferrals(ctx context.Context, referrerID uuid.UUID) ([]database.ReferralInviteRecord, error)
+	CountRecentReferrals(ctx context.Context, referrerID uuid.UUID, window time.Duration) (int, error)
+}
+
+func referralCodeForUser(userID uuid.UUID) string {
+	sum := sha256.Sum256([]byte("scandrix-ref:" + userID.String()))
+	return "SDX-" + strings.ToUpper(hex.EncodeToString(sum[:5]))
+}
+
+// SanitizeAvatarImage validates magic bytes (PNG/JPEG only, never SVG), decodes
+// pixel bounds, center-crops & scales to <=256x256, and re-encodes as clean PNG
+// so all EXIF, metadata chunks, or appended polyglot bytes are stripped.
+func SanitizeAvatarImage(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty image payload")
+	}
+	if len(raw) > maxAvatarUploadBytes {
+		return nil, fmt.Errorf("avatar exceeds 512 KB maximum size")
+	}
+	detected := http.DetectContentType(raw)
+	if detected != "image/png" && detected != "image/jpeg" {
+		return nil, fmt.Errorf("unsupported image format (%s): only PNG and JPEG images are permitted", detected)
+	}
+
+	var cfg image.Config
+	var cfgErr error
+	if detected == "image/png" {
+		cfg, cfgErr = png.DecodeConfig(bytes.NewReader(raw))
+	} else {
+		cfg, cfgErr = jpeg.DecodeConfig(bytes.NewReader(raw))
+	}
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("corrupt or unreadable image header")
+	}
+	if cfg.Width > maxAvatarSrcDim || cfg.Height > maxAvatarSrcDim {
+		return nil, fmt.Errorf("image dimensions exceed %dx%d limit", maxAvatarSrcDim, maxAvatarSrcDim)
+	}
+
+	var decoded image.Image
+	var decErr error
+	if detected == "image/png" {
+		decoded, decErr = png.Decode(bytes.NewReader(raw))
+	} else {
+		decoded, decErr = jpeg.Decode(bytes.NewReader(raw))
+	}
+	if decErr != nil || decoded == nil {
+		return nil, fmt.Errorf("failed decoding image pixels")
+	}
+
+	srcB := decoded.Bounds()
+	srcW := srcB.Dx()
+	srcH := srcB.Dy()
+	side := srcW
+	if srcH < side {
+		side = srcH
+	}
+	offX := srcB.Min.X + (srcW-side)/2
+	offY := srcB.Min.Y + (srcH-side)/2
+
+	outSize := side
+	if outSize > targetAvatarSize {
+		outSize = targetAvatarSize
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, outSize, outSize))
+	if outSize == side {
+		draw.Draw(dst, dst.Bounds(), decoded, image.Pt(offX, offY), draw.Src)
+	} else {
+		for y := 0; y < outSize; y++ {
+			sy := offY + (y*side)/outSize
+			for x := 0; x < outSize; x++ {
+				sx := offX + (x*side)/outSize
+				dst.Set(x, y, decoded.At(sx, sy))
+			}
+		}
+	}
+
+	var out bytes.Buffer
+	if err := png.Encode(&out, dst); err != nil {
+		return nil, fmt.Errorf("failed encoding sanitized PNG")
+	}
+	if out.Len() > maxAvatarUploadBytes {
+		return nil, fmt.Errorf("encoded avatar exceeds size limit")
+	}
+	return out.Bytes(), nil
+}
+
+func (c *UserController) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	store, ok := c.repo.(userAvatarStore)
+	if !ok || store == nil {
+		http.Error(w, `{"error":"avatar storage unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBytes+16*1024)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	var raw []byte
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxAvatarUploadBytes + 16*1024); err != nil {
+			http.Error(w, `{"error":"avatar upload too large (max 512 KB)"}`, http.StatusRequestEntityTooLarge)
+			return
+		}
+		file, _, err := r.FormFile("avatar")
+		if err != nil {
+			http.Error(w, `{"error":"multipart field 'avatar' is required"}`, http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		var readErr error
+		raw, readErr = io.ReadAll(io.LimitReader(file, maxAvatarUploadBytes+1))
+		if readErr != nil {
+			http.Error(w, `{"error":"failed reading uploaded image"}`, http.StatusBadRequest)
+			return
+		}
+	} else {
+		var readErr error
+		raw, readErr = io.ReadAll(io.LimitReader(r.Body, maxAvatarUploadBytes+1))
+		if readErr != nil {
+			http.Error(w, `{"error":"failed reading request payload"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	cleanPNG, err := SanitizeAvatarImage(raw)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		return
+	}
+
+	avatarURL, err := store.SaveUserAvatar(r.Context(), profile.ID, "image/png", cleanPNG)
+	if err != nil {
+		slog.Error("Avatar persistence failed", "user_id", profile.ID, "error", err)
+		http.Error(w, `{"error":"failed persisting profile avatar"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"avatarUrl": avatarURL,
+		"sizeBytes": len(cleanPNG),
+	})
+}
+
+func (c *UserController) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(chi.URLParam(r, "userId"))
+	uid, err := uuid.Parse(rawID)
+	if err != nil || uid == uuid.Nil {
+		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		return
+	}
+	store, ok := c.repo.(userAvatarStore)
+	if !ok || store == nil {
+		http.Error(w, `{"error":"avatar service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	rec, err := store.GetUserAvatar(r.Context(), uid)
+	if err != nil || rec == nil || len(rec.ImageData) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Content-Disposition", `inline; filename="avatar.png"`)
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(rec.ImageData)
+}
+
+func (c *UserController) handleDeleteAvatar(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	store, ok := c.repo.(userAvatarStore)
+	if !ok || store == nil {
+		http.Error(w, `{"error":"avatar storage unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if err := store.DeleteUserAvatar(r.Context(), profile.ID); err != nil {
+		slog.Error("Avatar delete failed", "user_id", profile.ID, "error", err)
+		http.Error(w, `{"error":"failed removing profile avatar"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"removed": true})
+}
+
+func (c *UserController) handleGetReferral(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	code := referralCodeForUser(profile.ID)
+	baseURL := c.appBaseURL
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+	referralURL := fmt.Sprintf("%s/sign-up?ref=%s", baseURL, code)
+
+	invites := []database.ReferralInviteRecord{}
+	if store, ok := c.repo.(userReferralStore); ok && store != nil {
+		if rows, err := store.ListUserReferrals(r.Context(), profile.ID); err == nil {
+			invites = rows
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"referralCode": code,
+		"referralUrl":  referralURL,
+		"inviteCount":  len(invites),
+		"invites":      invites,
+	})
+}
+
+func (c *UserController) handleSendReferralInvite(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		return
+	}
+	rawEmail := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Email, "\r", ""), "\n", ""))
+	parsed, err := mail.ParseAddress(rawEmail)
+	if err != nil || parsed == nil || !strings.Contains(parsed.Address, "@") {
+		http.Error(w, `{"error":"valid recipient email address is required"}`, http.StatusBadRequest)
+		return
+	}
+	recipient := strings.ToLower(strings.TrimSpace(parsed.Address))
+	if profile.Email != "" && strings.EqualFold(recipient, strings.TrimSpace(profile.Email)) {
+		http.Error(w, `{"error":"you cannot refer your own email address"}`, http.StatusBadRequest)
+		return
+	}
+
+	store, hasStore := c.repo.(userReferralStore)
+	if hasStore && store != nil {
+		if recent, err := store.CountRecentReferrals(r.Context(), profile.ID, time.Hour); err == nil && recent >= maxReferralsPerHour {
+			http.Error(w, `{"error":"hourly referral invite limit reached; please try again later"}`, http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	if c.mailer == nil {
+		http.Error(w, `{"error":"email delivery is not configured on this deployment"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	code := referralCodeForUser(profile.ID)
+	baseURL := c.appBaseURL
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+	referralURL := fmt.Sprintf("%s/sign-up?ref=%s", baseURL, code)
+	referrerName := profile.DisplayName
+	if referrerName == "" {
+		referrerName = profile.Email
+	}
+
+	if err := c.mailer.SendReferralInviteEmail(r.Context(), recipient, referrerName, profile.Email, referralURL); err != nil {
+		slog.Warn("Referral invite email dispatch failed", "user_id", profile.ID, "recipient", recipient, "error", err)
+		http.Error(w, `{"error":"failed sending referral invitation email"}`, http.StatusBadGateway)
+		return
+	}
+
+	var rec *database.ReferralInviteRecord
+	if hasStore && store != nil {
+		var wsPtr *uuid.UUID
+		if profile.WorkspaceID != uuid.Nil {
+			wsCopy := profile.WorkspaceID
+			wsPtr = &wsCopy
+		}
+		if saved, saveErr := store.RecordReferralInvite(r.Context(), profile.ID, wsPtr, code, recipient); saveErr == nil {
+			rec = saved
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"sent":        true,
+		"email":       recipient,
+		"referralUrl": referralURL,
+		"invite":      rec,
+	})
 }

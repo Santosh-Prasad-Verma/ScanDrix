@@ -8,9 +8,11 @@ package services
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	memberdomain "github.com/scandrix/backend/internal/organization/domain/teammembers"
 )
 
@@ -19,10 +21,16 @@ type UserOrganizationChecker interface {
 	CheckUserInOtherOrganization(ctx context.Context, email string, wsID uuid.UUID) (bool, *uuid.UUID, error)
 }
 
+// WorkspaceNameLookup resolves a workspace display name for email templates.
+type WorkspaceNameLookup func(ctx context.Context, wsID uuid.UUID) string
+
 // TeamMembersService implements memberdomain.ITeamMembersService for enterprise team member management.
 type TeamMembersService struct {
-	repo        memberdomain.ITeamMembersRepository
-	userChecker UserOrganizationChecker
+	repo            memberdomain.ITeamMembersRepository
+	userChecker     UserOrganizationChecker
+	emailSender     mailer.EmailSender
+	appBaseURL      string
+	workspaceLookup WorkspaceNameLookup
 }
 
 // NewTeamMembersService creates a new TeamMembersService.
@@ -33,6 +41,14 @@ func NewTeamMembersService(repo memberdomain.ITeamMembersRepository) *TeamMember
 // WithUserChecker attaches cross-organization conflict validation.
 func (s *TeamMembersService) WithUserChecker(checker UserOrganizationChecker) *TeamMembersService {
 	s.userChecker = checker
+	return s
+}
+
+// WithMailer configures invitation email delivery when adding new team members.
+func (s *TeamMembersService) WithMailer(sender mailer.EmailSender, appBaseURL string, wsLookup WorkspaceNameLookup) *TeamMembersService {
+	s.emailSender = sender
+	s.appBaseURL = strings.TrimRight(strings.TrimSpace(appBaseURL), "/")
+	s.workspaceLookup = wsLookup
 	return s
 }
 
@@ -290,11 +306,33 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 					Message: err.Error(),
 				})
 			} else {
+				msg := "Invite sent successfully"
+				if s.emailSender != nil {
+					orgName := "your ScanDrix workspace"
+					if s.workspaceLookup != nil {
+						if looked := strings.TrimSpace(s.workspaceLookup(ctx, wsID)); looked != "" {
+							orgName = looked
+						}
+					}
+					inviter := strings.TrimSpace(inviterEmail)
+					if inviter == "" {
+						inviter = "A workspace administrator"
+					}
+					baseURL := s.appBaseURL
+					if baseURL == "" {
+						baseURL = "https://app.scandrix.dev"
+					}
+					inviteURL := baseURL + "/invite/" + created.UUID.String()
+					if mailErr := s.emailSender.SendTeamInviteEmail(ctx, email, inviter, orgName, string(teamRole), inviteURL); mailErr != nil {
+						slog.Warn("Team member added but invitation email delivery failed", "recipient", email, "workspace_id", wsID, "error", mailErr)
+						msg = "Member added to team, but invitation email failed to send — check mailer configuration"
+					}
+				}
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusInviteSent,
 					UUID:    &created.UUID,
-					Message: "Invite sent successfully",
+					Message: msg,
 				})
 			}
 		}

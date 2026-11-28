@@ -79,14 +79,10 @@ func NewSupabasePool(ctx context.Context, poolerURL string) (*pgxpool.Pool, erro
 	// CRITICAL for Supabase Supavisor Transaction Mode (Port 6543):
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 
-	// Pool limits optimized for serverless & containerized worker concurrency
-	cfg.MaxConns = 25
-	if val := os.Getenv("DATABASE_MAX_CONNS"); val != "" {
-		if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed > 0 && parsed <= 1000 {
-			cfg.MaxConns = int32(parsed)
-		}
-	}
-	cfg.MinConns = 2
+	// Pool limits: honor DATABASE_MAX_CONNS / DB_MAX_CONNS and stay within Supabase session-mode
+	// pooler limits (pool_size: 15 shared across api + worker + webhooks) on port 5432.
+	cfg.MaxConns = resolveDefaultMaxConns(poolerURL, cfg.ConnConfig.Host, cfg.ConnConfig.Port)
+	cfg.MinConns = 1
 	if val := os.Getenv("DATABASE_MIN_CONNS"); val != "" {
 		if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed >= 0 && parsed <= 1000 {
 			cfg.MinConns = int32(parsed)

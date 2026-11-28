@@ -1,15 +1,21 @@
 package mailer
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/mail"
 	"net/smtp"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/scandrix/backend/internal/notifications/templates"
 )
@@ -24,6 +30,7 @@ type EmailSender interface {
 	SendPaymentFailedEmail(ctx context.Context, recipientEmail, subscriberName, orgName, planTier, orderID, failureReason, retryURL string) error
 	SendSpendLimitAlertEmail(ctx context.Context, recipientEmail, subscriberName, orgName string, percent int, usedTokens, limitTokens int64, upgradeURL string) error
 	SendTeamInviteEmail(ctx context.Context, recipientEmail, inviterName, orgName, role, inviteURL string) error
+	SendReferralInviteEmail(ctx context.Context, recipientEmail, referrerName, referrerEmail, referralURL string) error
 }
 
 // SMTPConfig holds credentials and server connection details for SMTP.
@@ -94,6 +101,14 @@ func (s *SMTPSender) sendHTML(ctx context.Context, recipientEmail, subject, html
 
 	if toAddr == "" || !strings.Contains(toAddr, "@") {
 		return fmt.Errorf("invalid recipient email address: %q", recipientEmail)
+	}
+
+	if s.shouldUseResendHTTP() {
+		if err := s.sendViaResendHTTP(ctx, fromName, fromAddr, toAddr, cleanSubj, htmlBody); err == nil {
+			return nil
+		} else {
+			slog.Warn("Resend HTTP dispatch failed; falling back to SMTP", "recipient", toAddr, "error", err)
+		}
 	}
 
 	subjectHeader := fmt.Sprintf("Subject: %s\r\n", cleanSubj)
@@ -226,6 +241,69 @@ func (s *SMTPSender) SendTeamInviteEmail(ctx context.Context, recipientEmail, in
 	return s.sendHTML(ctx, recipientEmail, subj, body)
 }
 
+// SendReferralInviteEmail sends a referral invitation from a ScanDrix user to a peer.
+func (s *SMTPSender) SendReferralInviteEmail(ctx context.Context, recipientEmail, referrerName, referrerEmail, referralURL string) error {
+	subj, body := templates.RenderReferralInvite(referrerName, referrerEmail, referralURL)
+	return s.sendHTML(ctx, recipientEmail, subj, body)
+}
+
+func (s *SMTPSender) resendAPIKey() string {
+	if strings.HasPrefix(strings.TrimSpace(s.cfg.Password), "re_") {
+		return strings.TrimSpace(s.cfg.Password)
+	}
+	if strings.EqualFold(strings.TrimSpace(s.cfg.Host), "smtp.resend.com") {
+		if k := strings.TrimSpace(os.Getenv("RESEND_API_KEY")); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+func (s *SMTPSender) shouldUseResendHTTP() bool {
+	return s.resendAPIKey() != "" && (strings.EqualFold(strings.TrimSpace(s.cfg.Host), "smtp.resend.com") || strings.TrimSpace(os.Getenv("RESEND_API_KEY")) != "")
+}
+
+func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, toAddr, subject, htmlBody string) error {
+	apiKey := s.resendAPIKey()
+	if apiKey == "" {
+		return errors.New("resend API key unavailable")
+	}
+	fromFormatted := fromAddr
+	if fromName != "" {
+		fromFormatted = fmt.Sprintf("%s <%s>", sanitizeHeader(fromName), fromAddr)
+	}
+	payload := map[string]any{
+		"from":    fromFormatted,
+		"to":      []string{toAddr},
+		"subject": subject,
+		"html":    htmlBody,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.resend.com/emails", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("resend HTTP request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("resend API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	slog.Info("Email dispatched via Resend HTTPS API", "recipient", toAddr, "subject", subject)
+	return nil
+}
+
 // NoopSender is a fallback that logs dispatch events without network requests (for testing/dev).
 // ErrSMTPNotConfigured is returned by every send method when no SMTP host is
 // configured. Callers must surface it rather than treating delivery as
@@ -274,6 +352,10 @@ func (UnconfiguredSender) SendSpendLimitAlertEmail(context.Context, string, stri
 }
 
 func (UnconfiguredSender) SendTeamInviteEmail(context.Context, string, string, string, string, string) error {
+	return ErrSMTPNotConfigured
+}
+
+func (UnconfiguredSender) SendReferralInviteEmail(context.Context, string, string, string, string) error {
 	return ErrSMTPNotConfigured
 }
 
@@ -351,6 +433,13 @@ func (n *NoopSender) SendTeamInviteEmail(_ context.Context, recipientEmail, invi
 	n.LastRecipient = recipientEmail
 	n.LastSubject = fmt.Sprintf("Invitation to join %s", orgName)
 	slog.Info("Mock email dispatch", "recipient", recipientEmail, "action", "team_invite", "org", orgName)
+	return nil
+}
+
+func (n *NoopSender) SendReferralInviteEmail(_ context.Context, recipientEmail, referrerName, referrerEmail, referralURL string) error {
+	n.LastRecipient = recipientEmail
+	n.LastSubject = fmt.Sprintf("%s invited you to try ScanDrix AI code reviews", referrerName)
+	slog.Info("Mock email dispatch", "recipient", recipientEmail, "action", "referral_invite", "referrer", referrerEmail)
 	return nil
 }
 

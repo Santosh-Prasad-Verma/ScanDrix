@@ -5,12 +5,30 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func resolveDefaultMaxConns(dsn, host string, port uint16) int32 {
+	for _, key := range []string{"DATABASE_MAX_CONNS", "DB_MAX_CONNS"} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed > 0 && parsed <= 1000 {
+				return int32(parsed)
+			}
+		}
+	}
+	lower := strings.ToLower(dsn + " " + host)
+	// Supabase Supavisor Session Mode (port 5432) caps concurrent clients at 15 across
+	// all services (api, webhooks, worker), so keep each service's default pool small.
+	if strings.Contains(lower, "pooler.supabase.com") && port == 5432 {
+		return 4
+	}
+	return 12
+}
 
 // ═══════════════════════════════════════════════════════════════
 // 1. POSTGRESQL CLIENT WRAPPER (Thread-safe pgx connection pool)
@@ -96,12 +114,12 @@ func NewClientWithOptions(ctx context.Context, databaseURL string, opts PoolOpti
 	if opts.MaxConns > 0 {
 		config.MaxConns = opts.MaxConns
 	} else {
-		config.MaxConns = 25
+		config.MaxConns = resolveDefaultMaxConns(databaseURL, config.ConnConfig.Host, config.ConnConfig.Port)
 	}
 	if opts.MinConns >= 0 {
 		config.MinConns = opts.MinConns
 	} else {
-		config.MinConns = 2
+		config.MinConns = 1
 	}
 	if opts.MaxConnLifetime > 0 {
 		config.MaxConnLifetime = opts.MaxConnLifetime

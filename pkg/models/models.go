@@ -45,6 +45,7 @@ type AccountProfile struct {
 	WorkspaceID uuid.UUID `json:"workspace_id" db:"workspace_id"`
 	Email       string    `json:"email" db:"email"`
 	DisplayName string    `json:"display_name" db:"display_name"`
+	AvatarURL   string    `json:"avatarUrl,omitempty" db:"avatar_url"`
 	Role        UserRole  `json:"role" db:"role"`
 	CreatedAt   time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`

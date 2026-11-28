@@ -242,7 +242,19 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	r.Use(scandrixMiddleware.CSRFProtection(corsCfg.AllowedOrigins))
 	r.Use(telemetry.MeasureHTTP)
 	r.Use(middleware.Logger)
-	r.Use(middleware.Timeout(60 * time.Second))
+	// Skip the 60s request timeout on Server-Sent Events (SSE) streams so live
+	// execution telemetry connections remain open cleanly.
+	timeoutMiddleware := middleware.Timeout(60 * time.Second)
+	r.Use(func(next http.Handler) http.Handler {
+		wrapped := timeoutMiddleware(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasSuffix(req.URL.Path, "/executions/events") {
+				next.ServeHTTP(w, req)
+				return
+			}
+			wrapped.ServeHTTP(w, req)
+		})
+	})
 
 	// ═══════════════════════════════════════════════════════════════
 	// 4. OBSERVABILITY & SYSTEM PROBES (Health checks, livez & Prometheus metrics)
@@ -640,7 +652,10 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	if cfg.Repo != nil && cfg.Repo.Client() != nil {
 		pool = cfg.Repo.Client().Pool
 	}
-	orgModule := organization.NewOrganizationModule(pool, nil, organization.ModuleConfig{})
+	orgModule := organization.NewOrganizationModule(pool, nil, organization.ModuleConfig{
+		EmailSender: cfg.Mailer,
+		AppBaseURL:  cfg.AppBaseURL,
+	})
 
 	// Token Analytics & Pricing Engine
 	pricingCatalog := pricing.NewTokenPricingCatalog()
@@ -785,6 +800,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 
 	// PR Dashboard & Management Controllers
 	prCtrl := controllers.NewPullRequestController(cfg.Repo, cfg.StreamHub)
+	prCtrl.SetCacheClient(cfg.CacheClient)
 
 	// Live diff reads. Without this the /files endpoint reports only the paths a
 	// review touched and names every diff field unavailable, rather than
@@ -820,7 +836,9 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	systemCtrl := controllers.NewSystemController(cfg.Repo)
 	skillsCtrl := controllers.NewSkillsController()
 	userLogCtrl := controllers.NewUserLogController(cfg.Repo)
-	userCtrl := controllers.NewUserController(authCtrl, authRepo).WithJoinOrganizationUseCase(orgModule.JoinOrganizationUC)
+	userCtrl := controllers.NewUserController(authCtrl, authRepo).
+		WithJoinOrganizationUseCase(orgModule.JoinOrganizationUC).
+		WithMailer(cfg.Mailer, cfg.AppBaseURL)
 	workflowQueueCtrl := controllers.NewWorkflowQueueController(cfg.Repo)
 	ssoConfigCtrl := controllers.NewSSOConfigController(authCtrl, cfg.Repo)
 
@@ -1085,8 +1103,11 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				}
 			})
 			authGroup.Mount("/cockpit", cockpitCtrl.Routes())
-			authGroup.Mount("/code-health", cockpitCtrl.CodeHealthRoutes())
-			authGroup.Mount("/productivity", cockpitCtrl.ProductivityRoutes())
+			authGroup.Group(func(doraGroup chi.Router) {
+				doraGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureDORAMetrics))
+				doraGroup.Mount("/code-health", cockpitCtrl.CodeHealthRoutes())
+				doraGroup.Mount("/productivity", cockpitCtrl.ProductivityRoutes())
+			})
 			authGroup.Mount("/pull-request-messages", prMessagesCtrl.Routes())
 			authGroup.Mount("/repos", codeCtrl.Routes())
 			authGroup.Mount("/code-management", codeCtrl.Routes())
@@ -1103,14 +1124,30 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			authGroup.Mount("/findings", feedCtrl.Routes())
 			authGroup.Mount("/issues", issuesCtrl.Routes())
 			authGroup.Get("/onboarding/checklist-status", workspaceCtrl.HandleGetChecklistStatus)
+			authGroup.Post("/onboarding/checklist-dismiss", workspaceCtrl.HandleDismissChecklist)
 			authGroup.Mount("/integration", integCtrl.Routes())
 			authGroup.Mount("/integration-config", integCtrl.ConfigRoutes())
 			authGroup.Mount("/organization", orgCtrl.Routes())
-			authGroup.Mount("/team-members", teamCtrl.TeamMembersRoutes())
+			authGroup.Group(func(tmGroup chi.Router) {
+				tmGroup.Use(func(next http.Handler) http.Handler {
+					guarded := rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceMembers)(next)
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodGet || r.Method == http.MethodHead {
+							next.ServeHTTP(w, r)
+							return
+						}
+						guarded.ServeHTTP(w, r)
+					})
+				})
+				tmGroup.Mount("/team-members", teamCtrl.TeamMembersRoutes())
+			})
 			authGroup.Mount("/agent", agentCtrl.Routes())
 			authGroup.Mount("/workflow-queue", workflowQueueCtrl.Routes())
 			authGroup.Route("/finetuning", finetuningCtrl.RegisterRoutes)
-			authGroup.Route("/analytics/warehouse", warehouseCtrl.RegisterRoutes)
+			authGroup.Group(func(warehouseGroup chi.Router) {
+				warehouseGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureAuditWarehouse))
+				warehouseGroup.Route("/analytics/warehouse", warehouseCtrl.RegisterRoutes)
+			})
 
 			// RBAC-protected routes: teams / members require member management policy
 			authGroup.Group(func(teamGroup chi.Router) {
@@ -1149,9 +1186,23 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			})
 			authGroup.Mount("/notifications", notifCtrl.Routes())
 
-			// RBAC-protected routes: rules & automations require rule management policy
+			// RBAC-protected routes: rules & automations require rule management policy;
+			// mutating custom rules/AI rule synthesis/automations requires FeatureCustomRules.
 			authGroup.Group(func(rulesGroup chi.Router) {
 				rulesGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceRules))
+				customRulesGate := scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureCustomRules)
+				rulesGroup.Use(func(next http.Handler) http.Handler {
+					gated := customRulesGate(next)
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodGet || r.Method == http.MethodHead ||
+							strings.HasSuffix(r.URL.Path, "/rules/test") ||
+							strings.HasSuffix(r.URL.Path, "/rules/test/batch") {
+							next.ServeHTTP(w, r)
+							return
+						}
+						gated.ServeHTTP(w, r)
+					})
+				})
 				rulesGroup.Mount("/rules", rulesCtrl.Routes())
 				rulesGroup.Mount("/drixy-rules", drixyRulesCtrl.Routes())
 				rulesGroup.Mount("/automations", automationCtrl.Routes())
@@ -1173,10 +1224,14 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				integGroup.Mount("/integrations", integCtrl.Routes())
 			})
 
-			// RBAC-protected routes: license/billing requires billing access
+			// RBAC-protected routes: license seat allocation allows Owner & Admin
+			// (matching RoleGuard and UI delegation), while billing mutations remain Owner-only.
+			authGroup.Group(func(seatGroup chi.Router) {
+				seatGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceMembers))
+				seatGroup.Mount("/license", licCtrl.Routes())
+			})
 			authGroup.Group(func(billingGroup chi.Router) {
 				billingGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceBilling))
-				billingGroup.Mount("/license", licCtrl.Routes())
 				billingGroup.Mount("/billing", billingCtrl.ProtectedRoutes())
 			})
 		})

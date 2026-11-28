@@ -798,6 +798,7 @@ type ChecklistSummary struct {
 	FirstReviewTriggered bool     `json:"firstReviewTriggered"`
 	TeamInvited          bool     `json:"teamInvited"`
 	CliInstalled         bool     `json:"cliInstalled"`
+	IsDismissed          bool     `json:"isDismissed"`
 }
 
 // GetChecklistSummary loads all onboarding progress indicators for the workspace with Redis caching.
@@ -817,6 +818,7 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 
 	var teamMembersCount int
 	var hasCLIKeys bool
+	var isDismissed bool
 	var reviewParamsRaw []byte
 	var providers []string
 
@@ -827,12 +829,15 @@ func (r *Repository) GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*
 				COALESCE((SELECT COUNT(*) FROM tracked_repositories WHERE workspace_id = $1 AND is_active = true), 0)::int,
 				COALESCE((SELECT MAX(cnt) FROM (SELECT COUNT(*)::int AS cnt FROM team_members tm JOIN teams t ON t.id = tm.team_id WHERE t.workspace_id = $1 GROUP BY tm.team_id) sub), 0)::int,
 				EXISTS(SELECT 1 FROM team_cli_key WHERE workspace_id = $1 AND active = true),
-				COALESCE((SELECT review_parameters::text FROM workspaces WHERE id = $1), '')
-		`, wsID).Scan(&providers, &out.TrackedRepoCount, &teamMembersCount, &hasCLIKeys, &reviewParamsRaw)
+				COALESCE((SELECT config_value::text FROM organization_parameters WHERE workspace_id = $1 AND config_key IN ('code_review_config', 'platform_configs') AND is_active = true ORDER BY updated_at DESC LIMIT 1), ''),
+				COALESCE((SELECT (config_value->>'dismissed')::boolean FROM organization_parameters WHERE workspace_id = $1 AND config_key = 'checklist_dismissed' AND is_active = true LIMIT 1), false)
+		`, wsID).Scan(&providers, &out.TrackedRepoCount, &teamMembersCount, &hasCLIKeys, &reviewParamsRaw, &isDismissed)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed loading checklist summary: %w", err)
 	}
+
+	out.IsDismissed = isDismissed
 
 	for _, p := range providers {
 		if trimmed := string(p); trimmed != "" {

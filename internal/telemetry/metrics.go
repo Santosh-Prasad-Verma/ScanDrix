@@ -133,3 +133,15 @@ func (d *responseWriterDelegator) WriteHeader(code int) {
 	d.statusCode = code
 	d.ResponseWriter.WriteHeader(code)
 }
+
+// Flush forwards streaming flushes (needed for SSE endpoints).
+func (d *responseWriterDelegator) Flush() {
+	if flusher, ok := d.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Unwrap exposes the underlying ResponseWriter for http.ResponseController.
+func (d *responseWriterDelegator) Unwrap() http.ResponseWriter {
+	return d.ResponseWriter
+}

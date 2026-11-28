@@ -1,0 +1,169 @@
+package controllers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/pkg/models"
+)
+
+type fakeAvatarReferralRepo struct {
+	avatar      *database.UserAvatarRecord
+	avatarSaved int
+	referrals   []database.ReferralInviteRecord
+	recentCount int
+}
+
+func (f *fakeAvatarReferralRepo) GetUserByID(context.Context, uuid.UUID) (*database.UserRecord, error) {
+	return nil, nil
+}
+func (f *fakeAvatarReferralRepo) GetUserByEmail(context.Context, string) (*database.UserRecord, error) {
+	return nil, nil
+}
+func (f *fakeAvatarReferralRepo) UpdateUserStatus(context.Context, uuid.UUID, string) error {
+	return nil
+}
+func (f *fakeAvatarReferralRepo) UpdateUserPassword(context.Context, string, string) error {
+	return nil
+}
+func (f *fakeAvatarReferralRepo) SaveUserAvatar(_ context.Context, userID uuid.UUID, contentType string, data []byte) (string, error) {
+	f.avatarSaved++
+	f.avatar = &database.UserAvatarRecord{
+		UserID:      userID,
+		ContentType: contentType,
+		ImageData:   data,
+	}
+	return "/api/v1/user/avatar/" + userID.String() + "?v=abc123", nil
+}
+func (f *fakeAvatarReferralRepo) GetUserAvatar(_ context.Context, userID uuid.UUID) (*database.UserAvatarRecord, error) {
+	if f.avatar == nil || f.avatar.UserID != userID {
+		return nil, http.ErrNoLocation
+	}
+	return f.avatar, nil
+}
+func (f *fakeAvatarReferralRepo) DeleteUserAvatar(_ context.Context, userID uuid.UUID) error {
+	if f.avatar != nil && f.avatar.UserID == userID {
+		f.avatar = nil
+	}
+	return nil
+}
+func (f *fakeAvatarReferralRepo) RecordReferralInvite(_ context.Context, _ uuid.UUID, _ *uuid.UUID, code, email string) (*database.ReferralInviteRecord, error) {
+	rec := database.ReferralInviteRecord{
+		ID:           uuid.New(),
+		ReferralCode: code,
+		InviteeEmail: email,
+		Status:       "sent",
+		CreatedAt:    time.Now().UTC(),
+	}
+	f.referrals = append(f.referrals, rec)
+	return &rec, nil
+}
+func (f *fakeAvatarReferralRepo) ListUserReferrals(context.Context, uuid.UUID) ([]database.ReferralInviteRecord, error) {
+	return f.referrals, nil
+}
+func (f *fakeAvatarReferralRepo) CountRecentReferrals(context.Context, uuid.UUID, time.Duration) (int, error) {
+	return f.recentCount, nil
+}
+
+func makeValidPNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	img.Set(0, 0, color.RGBA{R: 255, G: 100, B: 50, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestSanitizeAvatarImage_RejectsSVGAndScripts(t *testing.T) {
+	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>`)
+	if _, err := SanitizeAvatarImage(svgPayload); err == nil {
+		t.Fatal("expected SVG upload to be rejected")
+	}
+	if _, err := SanitizeAvatarImage([]byte("<html><script>alert(1)</script></html>")); err == nil {
+		t.Fatal("expected HTML payload to be rejected")
+	}
+}
+
+func TestSanitizeAvatarImage_ReencodesAndStripsMetadata(t *testing.T) {
+	rawPNG := makeValidPNG(320, 320)
+	// Append malicious trailing HTML payload (polyglot attempt)
+	polyglot := append(append([]byte{}, rawPNG...), []byte(`<script>alert(1)</script>`)...)
+	clean, err := SanitizeAvatarImage(polyglot)
+	if err != nil {
+		t.Fatalf("expected valid PNG to sanitize cleanly, got error: %v", err)
+	}
+	if bytes.Contains(clean, []byte("<script>")) {
+		t.Fatal("expected trailing script payload to be stripped during re-encoding")
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(clean))
+	if err != nil {
+		t.Fatalf("re-encoded avatar is not valid PNG: %v", err)
+	}
+	if cfg.Width != targetAvatarSize || cfg.Height != targetAvatarSize {
+		t.Fatalf("expected %dx%d resized avatar, got %dx%d", targetAvatarSize, targetAvatarSize, cfg.Width, cfg.Height)
+	}
+}
+
+func TestUserReferralInvite_ValidationRateLimitAndMailDispatch(t *testing.T) {
+	repo := &fakeAvatarReferralRepo{}
+	noop := mailer.NewNoopSender()
+	ctrl := NewUserController(nil, repo).WithMailer(noop, "https://app.scandrix.dev")
+
+	userID := uuid.New()
+	wsID := uuid.New()
+	ctxWithProfile := func(r *http.Request) *http.Request {
+		ctx := auth.WithAccountContext(r.Context(), &models.AccountProfile{
+			ID:          userID,
+			WorkspaceID: wsID,
+			Email:       "sender@scandrix.dev",
+			DisplayName: "Alice Dev",
+			Role:        models.RoleAdmin,
+		})
+		return r.WithContext(ctx)
+	}
+
+	// Self referral blocked
+	selfReq := ctxWithProfile(httptest.NewRequest(http.MethodPost, "/referral/invite", strings.NewReader(`{"email":"sender@scandrix.dev"}`)))
+	wSelf := httptest.NewRecorder()
+	ctrl.handleSendReferralInvite(wSelf, selfReq)
+	if wSelf.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self referral, got %d", wSelf.Code)
+	}
+
+	// Valid referral succeeds & dispatches email
+	okReq := ctxWithProfile(httptest.NewRequest(http.MethodPost, "/referral/invite", strings.NewReader(`{"email":"friend@acme.dev"}`)))
+	wOK := httptest.NewRecorder()
+	ctrl.handleSendReferralInvite(wOK, okReq)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid referral invite, got %d: %s", wOK.Code, wOK.Body.String())
+	}
+	if noop.LastRecipient != "friend@acme.dev" {
+		t.Fatalf("expected mailer recipient friend@acme.dev, got %q", noop.LastRecipient)
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(wOK.Body.Bytes(), &resp); err != nil || resp["sent"] != true {
+		t.Fatalf("unexpected response payload: %s", wOK.Body.String())
+	}
+
+	// Rate-limited user rejected with 429
+	repo.recentCount = maxReferralsPerHour
+	rateReq := ctxWithProfile(httptest.NewRequest(http.MethodPost, "/referral/invite", strings.NewReader(`{"email":"other@acme.dev"}`)))
+	wRate := httptest.NewRecorder()
+	ctrl.handleSendReferralInvite(wRate, rateReq)
+	if wRate.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on hourly referral cap, got %d", wRate.Code)
+	}
+}

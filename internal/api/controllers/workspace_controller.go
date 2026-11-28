@@ -50,6 +50,7 @@ func (c *WorkspaceController) Routes() chi.Router {
 	r.Get("/cockpit", c.handleGetCockpitMetrics)
 	r.Get("/attestation-key", c.handleGetAttestationPublicKey)
 	r.Get("/checklist-status", c.HandleGetChecklistStatus)
+	r.Post("/checklist-dismiss", c.HandleDismissChecklist)
 
 	return r
 }
@@ -200,6 +201,35 @@ func (c *WorkspaceController) handleGetAttestationPublicKey(w http.ResponseWrite
 
 type checklistSummaryReader interface {
 	GetChecklistSummary(ctx context.Context, wsID uuid.UUID) (*database.ChecklistSummary, error)
+}
+
+type checklistDismissWriter interface {
+	SetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string, val []byte, desc string) error
+}
+
+// HandleDismissChecklist persists workspace onboarding checklist dismissal.
+func (c *WorkspaceController) HandleDismissChecklist(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	writer, ok := c.repo.(checklistDismissWriter)
+	if !ok || writer == nil {
+		http.Error(w, `{"error":"checklist dismissal unavailable: no persistence backend"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]bool{"dismissed": true})
+	if err := writer.SetOrganizationParameter(r.Context(), wsID, "checklist_dismissed", payload, "Onboarding checklist dismissed by workspace operator"); err != nil {
+		slog.Error("checklist dismiss persistence failed", "workspace_id", wsID, "error", err)
+		http.Error(w, `{"error":"failed saving checklist dismissal"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"dismissed": true})
 }
 
 // HandleGetChecklistStatus returns aggregated workspace setup progress in a single cached call.

@@ -35,7 +35,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: scandrix-migrate
     restart: "no"
     entrypoint: ["/app/bin/scandrix-migrate", "/app/migrations"]
     environment:

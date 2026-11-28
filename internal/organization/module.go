@@ -1,7 +1,11 @@
 package organization
 
 import (
+	"context"
+
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	onboardingusecases "github.com/scandrix/backend/internal/organization/application/usecases/onboarding"
 	orgusecases "github.com/scandrix/backend/internal/organization/application/usecases/organization"
 	orgparamusecases "github.com/scandrix/backend/internal/organization/application/usecases/organizationparameters"
@@ -87,6 +91,8 @@ type OrganizationModule struct {
 // ModuleConfig configures options for the organization module.
 type ModuleConfig struct {
 	EncryptionKey string // AES-256 key for BYOK credentials encryption
+	EmailSender   mailer.EmailSender
+	AppBaseURL    string
 }
 
 // NewOrganizationModule initializes all organization repositories, services, and use cases.
@@ -113,6 +119,14 @@ func NewOrganizationModule(pool *pgxpool.Pool, userRepo onboardingusecases.IUser
 	teamMembersService := services.NewTeamMembersService(teamMembersRepo)
 	if checker, ok := userRepo.(services.UserOrganizationChecker); ok {
 		teamMembersService.WithUserChecker(checker)
+	}
+	if cfg.EmailSender != nil {
+		teamMembersService.WithMailer(cfg.EmailSender, cfg.AppBaseURL, func(ctx context.Context, wsID uuid.UUID) string {
+			if org, err := orgRepo.FindByID(ctx, wsID); err == nil && org != nil && org.Name != "" {
+				return org.Name
+			}
+			return "your ScanDrix workspace"
+		})
 	}
 	teamCliKeyService := services.NewTeamCliKeyService(teamCliKeyRepo)
 	cliDeviceService := services.NewCliDeviceService(cliDeviceRepo)

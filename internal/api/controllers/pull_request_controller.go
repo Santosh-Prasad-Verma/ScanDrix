@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	domainTypes "github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/internal/platformdata/application/usecases"
 	"github.com/scandrix/backend/internal/review"
@@ -44,6 +45,7 @@ type PullRequestFileFetcher interface {
 type PullRequestController struct {
 	repo       PullRequestRepository
 	streamHub  *review.StreamHub
+	cache      *cache.Client
 	backfillUC *usecases.BackfillHistoricalPRsUseCase
 	fileFetch  PullRequestFileFetcher
 }
@@ -56,6 +58,13 @@ func NewPullRequestController(repo PullRequestRepository, streamHub *review.Stre
 	return &PullRequestController{
 		repo:      repo,
 		streamHub: streamHub,
+	}
+}
+
+// SetCacheClient attaches a Redis cache client for hot PR digest and awaiting queries.
+func (c *PullRequestController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
 	}
 }
 
@@ -209,12 +218,20 @@ func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *h
 		return
 	}
 
+	digestCacheKey := fmt.Sprintf("scandrix:v1:ws:%s:pr_digest:%s", wsID.String(), uuidPtrKey(teamID))
+	if cached, ok := cache.GetJSON[models.PullRequestsDailyDigest](r.Context(), c.cache, digestCacheKey); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&cached)
+		return
+	}
+
 	digest, err := c.repo.GetPullRequestDailyDigest(r.Context(), wsID, teamID)
 	if err != nil {
 		slog.Error("Failed querying daily digest", "workspace_id", wsID, "error", err)
 		http.Error(w, `{"error":"failed querying daily digest"}`, http.StatusInternalServerError)
 		return
 	}
+	cache.SetJSON(r.Context(), c.cache, digestCacheKey, digest, 20*time.Second)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(digest)
@@ -275,15 +292,30 @@ func (c *PullRequestController) handleGetAwaiting(w http.ResponseWriter, r *http
 		return
 	}
 
+	awaitCacheKey := fmt.Sprintf("scandrix:v1:ws:%s:pr_awaiting:%s", wsID.String(), uuidPtrKey(teamID))
+	if cached, ok := cache.GetJSON[[]models.AwaitingPullRequest](r.Context(), c.cache, awaitCacheKey); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cached)
+		return
+	}
+
 	awaiting, err := c.repo.GetAwaitingPullRequests(r.Context(), wsID, teamID)
 	if err != nil {
 		slog.Error("Failed querying awaiting pull requests", "workspace_id", wsID, "error", err)
 		http.Error(w, `{"error":"failed querying awaiting pull requests"}`, http.StatusInternalServerError)
 		return
 	}
+	cache.SetJSON(r.Context(), c.cache, awaitCacheKey, awaiting, 20*time.Second)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(awaiting)
+}
+
+func uuidPtrKey(id *uuid.UUID) string {
+	if id == nil || *id == uuid.Nil {
+		return "all"
+	}
+	return id.String()
 }
 
 func (c *PullRequestController) handleGetAuthors(w http.ResponseWriter, r *http.Request) {

@@ -925,13 +925,22 @@ func (c *AuthController) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if profile.Email == "" && c.repo != nil {
-		if user, err := c.repo.GetUserByID(r.Context(), profile.ID); err == nil && user != nil {
-			profile.Email = user.Email
-			profile.DisplayName = user.Email
-			profile.Role = models.UserRole(user.Role)
-			profile.CreatedAt = user.CreatedAt
-			profile.UpdatedAt = user.UpdatedAt
+	if c.repo != nil {
+		if profile.Email == "" {
+			if user, err := c.repo.GetUserByID(r.Context(), profile.ID); err == nil && user != nil {
+				profile.Email = user.Email
+				profile.DisplayName = user.Email
+				profile.Role = models.UserRole(user.Role)
+				profile.CreatedAt = user.CreatedAt
+				profile.UpdatedAt = user.UpdatedAt
+			}
+		}
+		if avatarLookup, ok := c.repo.(interface {
+			GetUserAvatarURL(ctx context.Context, userID uuid.UUID) string
+		}); ok {
+			if avatarURL := avatarLookup.GetUserAvatarURL(r.Context(), profile.ID); avatarURL != "" {
+				profile.AvatarURL = avatarURL
+			}
 		}
 	}
 	profile.WorkspaceID = wsID
