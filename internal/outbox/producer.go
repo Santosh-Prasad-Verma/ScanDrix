@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,9 +27,11 @@ type EventInput struct {
 }
 
 type Producer struct {
-	pool           *pgxpool.Pool
-	rdb            redis.UniversalClient
-	lastWakeupNano atomic.Int64
+	pool            *pgxpool.Pool
+	rdb             redis.UniversalClient
+	wakeupMu        sync.Mutex
+	lastWakeup      time.Time
+	trailingPending bool
 }
 
 func NewProducer(pool *pgxpool.Pool, rdb redis.UniversalClient) *Producer {
@@ -69,24 +71,46 @@ func (p *Producer) Enqueue(ctx context.Context, in EventInput) (inserted bool, e
 	return inserted, nil
 }
 
+const wakeupThrottleWindow = 25 * time.Millisecond
+
 // notifyWorkersNonBlocking coalesces wake-up signals so a 5,000 req/s webhook burst
-// emits at most one Redis PUBLISH every 25ms per webhook node.
+// emits at most one Redis PUBLISH every 25ms per webhook node, while scheduling a
+// trailing wakeup whenever events arrive inside the cooldown so tail events are never stranded.
 func (p *Producer) notifyWorkersNonBlocking() {
 	if p.rdb == nil {
 		return
 	}
-	now := time.Now().UnixNano()
-	last := p.lastWakeupNano.Load()
-	if now-last < int64(25*time.Millisecond) {
-		return
-	}
-	if !p.lastWakeupNano.CompareAndSwap(last, now) {
-		return
-	}
 
-	go func() {
-		pubCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		defer cancel()
-		_ = p.rdb.Publish(pubCtx, WakeupChannel, "1").Err()
-	}()
+	p.wakeupMu.Lock()
+	elapsed := time.Since(p.lastWakeup)
+	if elapsed >= wakeupThrottleWindow {
+		p.lastWakeup = time.Now()
+		p.trailingPending = false
+		p.wakeupMu.Unlock()
+		go p.publishWakeupSync()
+		return
+	}
+	if !p.trailingPending {
+		p.trailingPending = true
+		delay := wakeupThrottleWindow - elapsed
+		if delay < time.Millisecond {
+			delay = time.Millisecond
+		}
+		p.wakeupMu.Unlock()
+		time.AfterFunc(delay, func() {
+			p.wakeupMu.Lock()
+			p.lastWakeup = time.Now()
+			p.trailingPending = false
+			p.wakeupMu.Unlock()
+			p.publishWakeupSync()
+		})
+		return
+	}
+	p.wakeupMu.Unlock()
+}
+
+func (p *Producer) publishWakeupSync() {
+	pubCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	_ = p.rdb.Publish(pubCtx, WakeupChannel, "1").Err()
 }

@@ -171,18 +171,31 @@ type mcpTaskLookupResult struct {
 }
 
 func (c *BusinessLogicController) fetchMCPHeadersFromManager(ctx context.Context, authHeader, integrationID, kind string) (string, map[string]string, error) {
-	mgrURL := strings.TrimRight(strings.TrimSpace(os.Getenv("SCANDRIX_MCP_MANAGER_URL")), "/")
-	if mgrURL == "" {
-		mgrURL = strings.TrimRight(strings.TrimSpace(os.Getenv("MCP_MANAGER_URL")), "/")
+	mgrRaw := strings.TrimRight(strings.TrimSpace(os.Getenv("SCANDRIX_MCP_MANAGER_URL")), "/")
+	if mgrRaw == "" {
+		mgrRaw = strings.TrimRight(strings.TrimSpace(os.Getenv("MCP_MANAGER_URL")), "/")
 	}
-	if mgrURL == "" {
+	if mgrRaw == "" {
 		return "", nil, fmt.Errorf("SCANDRIX_MCP_MANAGER_URL is not configured")
 	}
-	subPath := fmt.Sprintf("/mcp/integration/scandrixmcp/%s/connection-config", url.PathEscape(integrationID))
-	if kind == "custom" {
-		subPath = fmt.Sprintf("/mcp/integration/custom/%s/connection-config", url.PathEscape(integrationID))
+	parsedBase, err := url.Parse(mgrRaw)
+	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
+		return "", nil, fmt.Errorf("invalid SCANDRIX_MCP_MANAGER_URL scheme or host")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mgrURL+subPath, nil)
+	cleanID := strings.TrimSpace(integrationID)
+	if cleanID == "" || strings.ContainsAny(cleanID, "/\\") || strings.Contains(cleanID, "..") {
+		return "", nil, fmt.Errorf("invalid integration identifier")
+	}
+	subPath := fmt.Sprintf("/mcp/integration/scandrixmcp/%s/connection-config", url.PathEscape(cleanID))
+	if kind == "custom" {
+		subPath = fmt.Sprintf("/mcp/integration/custom/%s/connection-config", url.PathEscape(cleanID))
+	}
+	target := &url.URL{
+		Scheme: parsedBase.Scheme,
+		Host:   parsedBase.Host,
+		Path:   strings.TrimRight(parsedBase.Path, "/") + subPath,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil) // #nosec G704 -- destination host comes exclusively from server env SCANDRIX_MCP_MANAGER_URL validated for http(s) scheme+host and integrationID is path-escaped without separators
 	if err != nil {
 		return "", nil, err
 	}
@@ -190,7 +203,7 @@ func (c *BusinessLogicController) fetchMCPHeadersFromManager(ctx context.Context
 		req.Header.Set("Authorization", authHeader)
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- internal service-to-service lookup against operator-configured SCANDRIX_MCP_MANAGER_URL
 	if err != nil {
 		return "", nil, err
 	}

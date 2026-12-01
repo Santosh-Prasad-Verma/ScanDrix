@@ -94,38 +94,5 @@ jobs:
         run: |
           make build
 
-  dashboard-gate:
-    name: "Next.js Dashboard: Typecheck, Vitest, Build & Audit"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: 'scandrix-dashboard/package-lock.json'
-
-      - name: Install Dependencies
-        working-directory: scandrix-dashboard
-        run: npm ci
-
-      - name: TypeScript Typecheck
-        working-directory: scandrix-dashboard
-        run: npm run typecheck
-
-      - name: Run Dashboard Security & Unit Tests
-        working-directory: scandrix-dashboard
-        run: npm test
-
-      - name: Verify Production Build
-        working-directory: scandrix-dashboard
-        env:
-          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3001
-        run: npm run build
-
-      - name: Audit Production Dependencies
-        working-directory: scandrix-dashboard
-        run: npm audit --omit=dev --audit-level=high
+  # The Next.js dashboard lives in its own repository (Santosh-Prasad-Verma/ScanDrix-Dashboard)
+  # with dedicated CI and is gitignored from this repository.

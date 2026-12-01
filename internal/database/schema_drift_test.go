@@ -20,9 +20,9 @@ import (
 // AUDIT_REMEDIATION.md F-34, plus the live finding_id bug that motivated it.
 
 var (
-	// Matches a bare table reference in a query string, capturing the
-	// optionally-quoted identifier immediately after FROM / INTO / UPDATE.
-	sqlTableRefRe = regexp.MustCompile(`(?i)\b(?:FROM|INTO|UPDATE)\s+"?([a-z_][a-z0-9_]*)"?`)
+	// Matches a table reference in a query string, capturing optional schema and
+	// the optionally-quoted identifier immediately after FROM / INTO / UPDATE.
+	sqlTableRefRe = regexp.MustCompile(`(?i)\b(?:FROM|INTO|UPDATE)\s+(?:"?([a-z_][a-z0-9_-]*)"?\.)?"?([a-z_][a-z0-9_]*)"?`)
 
 	// A CTE alias ("WITH daily_stats AS (", ", day_reviews AS (") is
 	// indistinguishable from a table reference by pattern alone, so the
@@ -37,12 +37,13 @@ var (
 		"open_with_unresolved": true, "all": true, "each": true,
 	}
 
-	// Matches a column list in an INSERT: INSERT INTO t (a, b, c) VALUES (...).
-	sqlInsertColsRe = regexp.MustCompile(`(?is)INSERT\s+INTO\s+"?([a-z_][a-z0-9_]*)"?\s*\(([^)]*)\)`)
+	// Matches a column list in an INSERT: INSERT INTO [schema.]t (a, b, c) VALUES (...).
+	sqlInsertColsRe = regexp.MustCompile(`(?is)INSERT\s+INTO\s+(?:"?([a-z_][a-z0-9_-]*)"?\.)?"?([a-z_][a-z0-9_]*)"?\s*\(([^)]*)\)`)
 )
 
 // catalogTables are queried deliberately and are not application tables.
 var catalogTables = map[string]bool{
+	"pg_catalog":         true,
 	"information_schema": true,
 	"pg_class":           true,
 	"pg_roles":           true,
@@ -80,20 +81,24 @@ func loadSchema(t *testing.T, client *Client) (map[string]bool, map[string]map[s
 
 	tables := map[string]bool{}
 	rows, err := client.Pool.Query(ctx, `
-		SELECT c.relname
+		SELECT n.nspname, c.relname
 		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
-		WHERE c.relkind IN ('r', 'p')`)
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+		  AND c.relkind IN ('r', 'p')`)
 	if err != nil {
 		t.Fatalf("list tables: %v", err)
 	}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
 			rows.Close()
 			t.Fatalf("scan table: %v", err)
 		}
-		tables[name] = true
+		tables[schema+"."+name] = true
+		if schema == "public" {
+			tables[name] = true
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -102,22 +107,29 @@ func loadSchema(t *testing.T, client *Client) (map[string]bool, map[string]map[s
 
 	columns := map[string]map[string]bool{}
 	rows, err = client.Pool.Query(ctx, `
-		SELECT table_name, column_name
+		SELECT table_schema, table_name, column_name
 		FROM information_schema.columns
-		WHERE table_schema = 'public'`)
+		WHERE table_schema NOT IN ('pg_catalog', 'information_schema')`)
 	if err != nil {
 		t.Fatalf("list columns: %v", err)
 	}
 	for rows.Next() {
-		var tbl, col string
-		if err := rows.Scan(&tbl, &col); err != nil {
+		var schema, tbl, col string
+		if err := rows.Scan(&schema, &tbl, &col); err != nil {
 			rows.Close()
 			t.Fatalf("scan column: %v", err)
 		}
-		if columns[tbl] == nil {
-			columns[tbl] = map[string]bool{}
+		qualified := schema + "." + tbl
+		if columns[qualified] == nil {
+			columns[qualified] = map[string]bool{}
 		}
-		columns[tbl][col] = true
+		columns[qualified][col] = true
+		if schema == "public" {
+			if columns[tbl] == nil {
+				columns[tbl] = map[string]bool{}
+			}
+			columns[tbl][col] = true
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -215,11 +227,23 @@ func TestSQLReferencesExistingTables(t *testing.T) {
 	for _, f := range files {
 		for _, lit := range rawSQLLiterals(readSource(t, f)) {
 			for _, m := range sqlTableRefRe.FindAllStringSubmatch(lit, -1) {
-				name := strings.ToLower(m[1])
-				if catalogTables[name] || tables[name] || ctes[name] || nonTableWords[name] {
+				schema := strings.ToLower(m[1])
+				tbl := strings.ToLower(m[2])
+				if schema != "" {
+					if catalogTables[schema] {
+						continue
+					}
+					key := schema + "." + tbl
+					if tables[key] {
+						continue
+					}
+					missing[key] = append(missing[key], f)
 					continue
 				}
-				missing[name] = append(missing[name], f)
+				if catalogTables[tbl] || tables[tbl] || ctes[tbl] || nonTableWords[tbl] {
+					continue
+				}
+				missing[tbl] = append(missing[tbl], f)
 			}
 		}
 	}
@@ -250,12 +274,17 @@ func TestSQLInsertColumnsExist(t *testing.T) {
 	for _, f := range goSQLFiles(t) {
 		for _, lit := range rawSQLLiterals(readSource(t, f)) {
 			for _, m := range sqlInsertColsRe.FindAllStringSubmatch(lit, -1) {
-				tbl := strings.ToLower(m[1])
-				if !tables[tbl] {
+				schema := strings.ToLower(m[1])
+				tbl := strings.ToLower(m[2])
+				key := tbl
+				if schema != "" {
+					key = schema + "." + tbl
+				}
+				if !tables[key] {
 					continue // reported by TestSQLReferencesExistingTables
 				}
-				known := columns[tbl]
-				for _, raw := range strings.Split(m[2], ",") {
+				known := columns[key]
+				for _, raw := range strings.Split(m[3], ",") {
 					col := strings.TrimSpace(raw)
 					col = strings.Trim(col, `"`)
 					if col == "" {
@@ -264,7 +293,7 @@ func TestSQLInsertColumnsExist(t *testing.T) {
 					// Case is folded because Postgres folds unquoted identifiers.
 					if !known[strings.ToLower(col)] && !known[col] {
 						problems = append(problems,
-							"INSERT INTO "+tbl+" names column \""+col+"\" which does not exist ("+f+")")
+							"INSERT INTO "+key+" names column \""+col+"\" which does not exist ("+f+")")
 					}
 				}
 			}

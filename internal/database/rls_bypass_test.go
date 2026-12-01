@@ -27,6 +27,7 @@ var RLS_TABLES = map[string]bool{
 	"workspace_notification_routing_rules": true,
 	"revoked_access_tokens":           true,
 	"cli_review_runs":                 true, "cli_session_captures": true, "cli_session_events": true,
+	"email_dead_letters":              true,
 	"finding_feedback":                true, "finding_tickets": true, "inbox_records": true, "integration_connections": true,
 	"interaction_executions":          true, "onboarding_surveys": true,
 	"license_seat_assignments":        true,
@@ -46,7 +47,7 @@ var RLS_TABLES = map[string]bool{
 	"tracked_issues":              true, "tracked_repositories": true, "users": true,
 	"warehouse_domain_events": true, "workflow_automations": true,
 	"user_avatars": true, "user_referrals": true,
-	"workspace_parameters": true, "workspace_spend_limits": true, "workspace_trials": true, "workspaces": true,
+	"workspace_parameters": true, "workspace_spend_limits": true, "workspace_trial_review_consumptions": true, "workspace_trials": true, "workspaces": true,
 	"billing_coupons": true, "billing_coupon_redemptions": true, "billing_credit_auto_topup": true, "billing_credit_checkout_orders": true,
 	"warehouse_configs": true, "warehouse_ingestion_runs": true,
 }
@@ -173,7 +174,7 @@ func TestRLSTableInventoryIsCurrent(t *testing.T) {
 		SELECT c.relname
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
-		WHERE c.relrowsecurity AND c.relkind = 'r'
+		WHERE c.relrowsecurity AND c.relkind IN ('r', 'p')
 		ORDER BY c.relname`)
 	if err != nil {
 		t.Fatalf("list RLS tables: %v", err)
