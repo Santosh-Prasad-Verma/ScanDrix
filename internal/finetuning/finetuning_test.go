@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Fine-Tuning Subsystem Tests
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package finetuning_test
@@ -266,7 +267,7 @@ func TestSuggestionEmbeddedService(t *testing.T) {
 		assert.InDelta(t, 1.0, math.Sqrt(norm), 0.0001)
 	})
 
-	t.Run("BulkCreateFromMongoData with feedback counting", func(t *testing.T) {
+	t.Run("BulkCreateFromSuggestions with feedback counting", func(t *testing.T) {
 		toEmbed := []finetuning.SuggestionToEmbed{
 			{
 				ID:                 uuid.New().String(),
@@ -311,7 +312,7 @@ func TestSuggestionEmbeddedService(t *testing.T) {
 			toEmbed[i].PullRequest.Repository.FullName = "scandrix/demo"
 		}
 
-		created, err := svc.BulkCreateFromMongoData(ctx, toEmbed)
+		created, err := svc.BulkCreateFromSuggestions(ctx, toEmbed)
 		require.NoError(t, err)
 		assert.Len(t, created, 3)
 

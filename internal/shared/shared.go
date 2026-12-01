@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Shared Domain Module
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 // Package shared provides common interfaces, blueprint execution runners,
@@ -23,7 +24,6 @@ type (
 	BlueprintResult[T any]      = blueprint.BlueprintResult[T]
 	StepMetric                  = blueprint.StepMetric
 	SharedPostgresOptions       = database.SharedPostgresOptions
-	SharedMongoOptions          = database.SharedMongoOptions
 	SharedDatabaseManager       = database.SharedDatabaseManager
 	SharedConfig                = infrastructure.SharedConfig
 	LoggerWrapperService        = infrastructure.LoggerWrapperService

@@ -53,9 +53,10 @@ RUN apk add --no-cache ca-certificates tzdata git wget && \
 
 WORKDIR /app
 
-# Copy compiled binaries and migrations from builder
+# Copy compiled binaries, migrations, and license notices from builder
 COPY --from=builder /build/bin/ /app/bin/
 COPY --from=builder /build/migrations/ /app/migrations/
+COPY --from=builder /build/LICENSE /app/LICENSE
 
 # Create runtime directories with non-root ownership
 RUN mkdir -p /app/data /app/sandboxes /app/logs && \

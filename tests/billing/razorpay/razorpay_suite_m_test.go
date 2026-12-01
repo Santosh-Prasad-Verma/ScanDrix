@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/cron"
 	"github.com/scandrix/backend/internal/llm"
@@ -97,14 +98,14 @@ func TestCryptographicSignatureAndRawBodyIntegrity(t *testing.T) {
 			WorkspaceID: wsID,
 			Provider:    "razorpay",
 			OrderID:     orderID,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "created",
 		}))
 
 		// Webhook payload with extra formatting, newlines, and spaces
-		formattedJSON := []byte("{\n  \"event\": \"payment.captured\",\n  \"payload\": {\n    \"payment\": {\n      \"entity\": {\n        \"id\": \"" + paymentID + "\",\n        \"order_id\": \"" + orderID + "\",\n        \"amount\": 149900,\n        \"currency\": \"INR\",\n        \"status\": \"captured\"\n      }\n    }\n  }\n}\n")
+		formattedJSON := []byte("{\n  \"event\": \"payment.captured\",\n  \"payload\": {\n    \"payment\": {\n      \"entity\": {\n        \"id\": \"" + paymentID + "\",\n        \"order_id\": \"" + orderID + "\",\n        \"amount\": 85000,\n        \"currency\": \"INR\",\n        \"status\": \"captured\"\n      }\n    }\n  }\n}\n")
 
 		validRawSig := signPayload(webhookSecret, formattedJSON)
 
@@ -168,8 +169,8 @@ func TestPriceCurrencyAndCrossTenantOrderBinding(t *testing.T) {
 		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var ordReq razorpay.OrderRequest
 			_ = json.NewDecoder(r.Body).Decode(&ordReq)
-			// Order amount must be 149900 (Team plan price), not client-provided 100
-			assert.Equal(t, int64(149900), ordReq.Amount)
+			// Order amount must be 85000 (Team plan price), not client-provided 100
+			assert.Equal(t, int64(85000), ordReq.Amount)
 			assert.Equal(t, "INR", ordReq.Currency)
 
 			w.Header().Set("Content-Type", "application/json")
@@ -191,7 +192,7 @@ func TestPriceCurrencyAndCrossTenantOrderBinding(t *testing.T) {
 
 		ctrl := controllers.NewBillingController(svc, repo, nil, webhookSecret)
 
-		// Client attempts to pass amount: 100 (₹1) and price: 100 for TEAM plan (₹1,499)
+		// Client attempts to pass amount: 100 (₹1) and price: 100 for TEAM plan (₹850)
 		tamperedPayload := []byte(`{
 			"plan": "TEAM",
 			"currency": "INR",
@@ -210,13 +211,13 @@ func TestPriceCurrencyAndCrossTenantOrderBinding(t *testing.T) {
 
 		var resp razorpay.CreateOrderResponse
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
-		assert.Equal(t, int64(149900), resp.Amount, "server must ignore client amount and enforce server-defined price (149900)")
+		assert.Equal(t, int64(85000), resp.Amount, "server must ignore client amount and enforce server-defined price (85000)")
 
 		// Verify database stored the genuine server-side amount
 		stored, err := repo.GetBillingTransaction(context.Background(), wsID, resp.OrderID)
 		require.NoError(t, err)
 		require.NotNil(t, stored)
-		assert.Equal(t, int64(149900), stored.Amount)
+		assert.Equal(t, int64(85000), stored.Amount)
 	})
 
 	t.Run("CrossTenantOrderSwapRejectedWith403And0StateChanges", func(t *testing.T) {
@@ -232,7 +233,7 @@ func TestPriceCurrencyAndCrossTenantOrderBinding(t *testing.T) {
 			WorkspaceID: wsTenantA,
 			Provider:    "razorpay",
 			OrderID:     orderA,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "created",
@@ -245,7 +246,7 @@ func TestPriceCurrencyAndCrossTenantOrderBinding(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{
 				ID:       payA,
 				OrderID:  orderA,
-				Amount:   149900,
+				Amount:   85000,
 				Currency: "INR",
 				Status:   "captured",
 			})
@@ -373,7 +374,7 @@ func TestConcurrencyAndRaceCondition_VerifyVsWebhookCollision(t *testing.T) {
 		WorkspaceID:     wsID,
 		Provider:        "razorpay",
 		OrderID:         orderID,
-		Amount:          149900,
+		Amount:          85000,
 		Currency:        "INR",
 		PlanTier:        "TEAM",
 		BillingInterval: "monthly",
@@ -386,7 +387,7 @@ func TestConcurrencyAndRaceCondition_VerifyVsWebhookCollision(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{
 			ID:       payID,
 			OrderID:  orderID,
-			Amount:   149900,
+			Amount:   85000,
 			Currency: "INR",
 			Status:   "captured",
 		})
@@ -404,7 +405,7 @@ func TestConcurrencyAndRaceCondition_VerifyVsWebhookCollision(t *testing.T) {
 	verifySig := signCheckout(keySecret, orderID, payID)
 	verifyBody := []byte(fmt.Sprintf(`{"razorpay_order_id":"%s","razorpay_payment_id":"%s","razorpay_signature":"%s","plan_tier":"TEAM"}`, orderID, payID, verifySig))
 
-	whPayload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","amount":149900,"currency":"INR","status":"captured"}}}}`, payID, orderID))
+	whPayload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","amount":85000,"currency":"INR","status":"captured"}}}}`, payID, orderID))
 	whSig := signPayload(webhookSecret, whPayload)
 
 	const totalRequests = 20
@@ -503,7 +504,7 @@ func TestOutOfOrderWebhookAndMonotonicStateMachine(t *testing.T) {
 			WorkspaceID: wsID,
 			Provider:    "razorpay",
 			OrderID:     orderID,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "created",
@@ -513,7 +514,7 @@ func TestOutOfOrderWebhookAndMonotonicStateMachine(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{
 				ID:       paySuccess,
 				OrderID:  orderID,
-				Amount:   149900,
+				Amount:   85000,
 				Currency: "INR",
 				Status:   "captured",
 			})
@@ -526,7 +527,7 @@ func TestOutOfOrderWebhookAndMonotonicStateMachine(t *testing.T) {
 		svc.SetClient(rzpClient)
 
 		// 1. Deliver payment.captured (Attempt #2) FIRST
-		capPayload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","amount":149900,"currency":"INR","status":"captured"}}}}`, paySuccess, orderID))
+		capPayload := []byte(fmt.Sprintf(`{"event":"payment.captured","payload":{"payment":{"entity":{"id":"%s","order_id":"%s","amount":85000,"currency":"INR","status":"captured"}}}}`, paySuccess, orderID))
 		require.NoError(t, svc.ProcessVerifiedWebhook(context.Background(), capPayload))
 
 		stored, err := repo.GetBillingTransaction(context.Background(), wsID, orderID)
@@ -558,7 +559,7 @@ func TestOutOfOrderWebhookAndMonotonicStateMachine(t *testing.T) {
 			WorkspaceID: wsID,
 			Provider:    "razorpay",
 			OrderID:     orderID,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "created",
@@ -647,7 +648,8 @@ func TestSubscriptionLifecycleAndSeatEnforcement(t *testing.T) {
 	t.Run("FullSubscriptionLifecycle_FromMandateToGracePeriodAndDowngrade", func(t *testing.T) {
 		wsID := createTestWorkspace(t, client, "sub-life")
 		subID := "sub_lifecycle_" + wsID.String()[:8]
-		svc := razorpay.NewBillingService(repo, nil, nil, "", testenv.RazorpayKeyID(), keySecret, webhookSecret)
+		noopMailer := mailer.NewNoopSender()
+		svc := razorpay.NewBillingService(repo, nil, noopMailer, "https://app.scandrix.dev", testenv.RazorpayKeyID(), keySecret, webhookSecret)
 
 		// Step 1: subscription.authenticated (mandate registered)
 		authEvt := []byte(fmt.Sprintf(`{"event":"subscription.authenticated","payload":{"subscription":{"entity":{"id":"%s","notes":{"workspace_id":"%s"}}}}}`, subID, wsID))
@@ -662,8 +664,12 @@ func TestSubscriptionLifecycleAndSeatEnforcement(t *testing.T) {
 		assert.Equal(t, "TEAM", lic.PlanTier)
 
 		// Step 3: subscription.charged (Month 2 auto-debit)
-		chargeEvt := []byte(fmt.Sprintf(`{"event":"subscription.charged","payload":{"subscription":{"entity":{"id":"%s","quantity":10,"notes":{"workspace_id":"%s"}}},"payment":{"entity":{"id":"pay_charge_m2"}}}}`, subID, wsID))
+		noopMailer.LastInvoice = nil
+		chargeEvt := []byte(fmt.Sprintf(`{"event":"subscription.charged","payload":{"subscription":{"entity":{"id":"%s","quantity":10,"notes":{"workspace_id":"%s"}}},"payment":{"entity":{"id":"pay_charge_m2","amount":850000,"currency":"INR"}}}}`, subID, wsID))
 		require.NoError(t, svc.ProcessVerifiedWebhook(context.Background(), chargeEvt))
+		require.NotNil(t, noopMailer.LastInvoice, "subscription.charged must dispatch itemized renewal invoice receipt email")
+		assert.Equal(t, "pay_charge_m2", noopMailer.LastInvoice.PaymentID)
+		assert.Equal(t, 10, noopMailer.LastInvoice.Quantity)
 
 		// Step 4: subscription.pending (RBI pre-debit window / retry): grants grace period without revoking reviews
 		pendingEvt := []byte(fmt.Sprintf(`{"event":"subscription.pending","payload":{"subscription":{"entity":{"id":"%s","notes":{"workspace_id":"%s"}}}}}`, subID, wsID))
@@ -674,14 +680,14 @@ func TestSubscriptionLifecycleAndSeatEnforcement(t *testing.T) {
 		assert.Equal(t, "TEAM", licGrace.PlanTier, "license tier must not be revoked during grace period")
 		assert.True(t, licGrace.ExpiresAt.After(time.Now().UTC().Add(48*time.Hour)), "expires_at must be extended for 3-day grace period")
 
-		// Step 5: subscription.halted (retries exhausted): clean downgrade to FREE
+		// Step 5: subscription.halted (retries exhausted): clean downgrade to COMMUNITY
 		haltedEvt := []byte(fmt.Sprintf(`{"event":"subscription.halted","payload":{"subscription":{"entity":{"id":"%s","notes":{"workspace_id":"%s"}}}}}`, subID, wsID))
 		require.NoError(t, svc.ProcessVerifiedWebhook(context.Background(), haltedEvt))
 		licHalted, err := repo.GetActiveLicense(context.Background(), wsID)
 		require.NoError(t, err)
 		require.NotNil(t, licHalted)
-		assert.Equal(t, "FREE", licHalted.PlanTier, "halted subscription must downgrade cleanly to FREE")
-		assert.Equal(t, 1, licHalted.TotalSeats)
+		assert.Equal(t, "COMMUNITY", licHalted.PlanTier, "halted subscription must downgrade cleanly to COMMUNITY")
+		assert.Equal(t, 0, licHalted.TotalSeats)
 
 		// Step 6: subscription.cancelled
 		cancelEvt := []byte(fmt.Sprintf(`{"event":"subscription.cancelled","payload":{"subscription":{"entity":{"id":"%s","notes":{"workspace_id":"%s"}}}}}`, subID, wsID))
@@ -745,7 +751,7 @@ func TestRefundsDisputesAndChargebackKillSwitch(t *testing.T) {
 			Provider:    "razorpay",
 			OrderID:     orderID,
 			PaymentID:   payID,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "captured",
@@ -778,19 +784,19 @@ func TestRefundsDisputesAndChargebackKillSwitch(t *testing.T) {
 		}
 		assert.True(t, hasClawback, "double-entry ledger must record partial refund clawback")
 
-		// 2. Full refund of ₹1,499 -> downgrades plan to FREE
+		// 2. Full refund of ₹850 -> downgrades plan to COMMUNITY
 		fullRefundPayload := []byte(fmt.Sprintf(`{
 			"event": "refund.processed",
 			"payload": {
 				"payment": {"entity": {"id": "%s", "order_id": "%s"}},
-				"refund": {"entity": {"id": "rfnd_full_01", "payment_id": "%s", "amount": 149900}}
+				"refund": {"entity": {"id": "rfnd_full_01", "payment_id": "%s", "amount": 85000}}
 			}
 		}`, payID, orderID, payID))
 		require.NoError(t, svc.ProcessVerifiedWebhook(context.Background(), fullRefundPayload))
 
 		lic, err := repo.GetActiveLicense(context.Background(), wsID)
 		require.NoError(t, err)
-		assert.Equal(t, "FREE", lic.PlanTier, "full refund must downgrade tenant to FREE tier")
+		assert.Equal(t, "COMMUNITY", lic.PlanTier, "full refund must downgrade tenant to COMMUNITY tier")
 	})
 
 	t.Run("DisputeCreated_ChargebackKillSwitchHaltsRunawayLLMReviewJobs", func(t *testing.T) {
@@ -804,7 +810,7 @@ func TestRefundsDisputesAndChargebackKillSwitch(t *testing.T) {
 			Provider:    "razorpay",
 			OrderID:     orderID,
 			PaymentID:   payID,
-			Amount:      149900,
+			Amount:      85000,
 			Currency:    "INR",
 			PlanTier:    "TEAM",
 			Status:      "captured",
@@ -831,7 +837,7 @@ func TestRefundsDisputesAndChargebackKillSwitch(t *testing.T) {
 					"entity": {
 						"id": "disp_001",
 						"payment_id": "%s",
-						"amount": 149900,
+						"amount": 85000,
 						"reason_code": "fraudulent"
 					}
 				},
@@ -853,10 +859,10 @@ func TestRefundsDisputesAndChargebackKillSwitch(t *testing.T) {
 		}
 		assert.True(t, disputeClawback, "dispute chargeback must be recorded in ledger")
 
-		// Assert license downgraded to FREE
+		// Assert license downgraded to COMMUNITY
 		lic, err := repo.GetActiveLicense(context.Background(), wsID)
 		require.NoError(t, err)
-		assert.Equal(t, "FREE", lic.PlanTier)
+		assert.Equal(t, "COMMUNITY", lic.PlanTier)
 
 		// FinOps Kill-Switch Assertion: active token budget must be frozen to 0 immediately
 		_, monthlyLimit, _, burstLimit, exists := limiter.GetUsage(wsID)
@@ -885,7 +891,7 @@ func TestReconciliationWorker_MissedWebhookRecovery(t *testing.T) {
 			INSERT INTO billing_transactions (
 				id, workspace_id, provider, order_id, payment_id, amount, currency,
 				plan_tier, billing_interval, status, receipt, created_at, updated_at
-			) VALUES ($1, $2, 'razorpay', $3, '', 149900, 'INR', 'TEAM', 'monthly', 'created', 'rcpt_recon_01', $4, $4);
+			) VALUES ($1, $2, 'razorpay', $3, '', 85000, 'INR', 'TEAM', 'monthly', 'created', 'rcpt_recon_01', $4, $4);
 		`, uuid.New(), wsID, orderID, staleCreatedAt)
 		return err
 	}))
@@ -911,7 +917,7 @@ func TestReconciliationWorker_MissedWebhookRecovery(t *testing.T) {
 					{
 						ID:       payID,
 						OrderID:  orderID,
-						Amount:   149900,
+						Amount:   85000,
 						Currency: "INR",
 						Status:   "captured",
 					},
@@ -923,7 +929,7 @@ func TestReconciliationWorker_MissedWebhookRecovery(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(razorpay.OrderResponse{
 				ID:     orderID,
 				Status: "paid",
-				Amount: 149900,
+				Amount: 85000,
 			})
 			return
 		}

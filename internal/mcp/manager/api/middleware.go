@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package api
@@ -116,7 +117,7 @@ func DocsBasicAuth(user, pass string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if user == "" || pass == "" {
-				next.ServeHTTP(w, r)
+				writeError(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 

@@ -86,7 +86,46 @@ jobs:
       - name: Run Test Suite with Race Detector & Coverage
         run: |
           gotestsum --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out ./...
+          total_pct=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
+          echo "Total Go statement coverage: ${total_pct}%"
+          awk -v pct="$total_pct" 'BEGIN { if (pct + 0 < 40.0) { printf "Coverage %.2f%% is below minimum 40.0%% gate\n", pct; exit 1 } }'
 
       - name: Compile All 10 ScanDrix Binaries
         run: |
           make build
+
+  dashboard-gate:
+    name: "Next.js Dashboard: Typecheck, Vitest, Build & Audit"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'scandrix-dashboard/package-lock.json'
+
+      - name: Install Dependencies
+        working-directory: scandrix-dashboard
+        run: npm ci
+
+      - name: TypeScript Typecheck
+        working-directory: scandrix-dashboard
+        run: npm run typecheck
+
+      - name: Run Dashboard Security & Unit Tests
+        working-directory: scandrix-dashboard
+        run: npm test
+
+      - name: Verify Production Build
+        working-directory: scandrix-dashboard
+        env:
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3001
+        run: npm run build
+
+      - name: Audit Production Dependencies
+        working-directory: scandrix-dashboard
+        run: npm audit --omit=dev --audit-level=high

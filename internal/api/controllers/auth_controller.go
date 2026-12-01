@@ -94,6 +94,10 @@ type AuthController struct {
 	deviceQuota         *auth.DeviceManager
 	domainVerifier      *sso.DomainVerifierService
 	testWorkbench       *sso.SSOTestSessionWorkbench
+	samlReplayLock        sync.Mutex
+	samlReplayCache       map[string]time.Time
+	samlRequirementChecker func(ctx context.Context, email string, wsID uuid.UUID) (bool, error)
+	trialStarter           AuthTrialStarter
 
 	// Registration anti-abuse & security controls
 	requireEmailVerification bool
@@ -154,19 +158,64 @@ func NewAuthController(authService *auth.Authenticator, repo AuthRepository) *Au
 	})
 	saml := sso.NewSAMLHandler()
 	return &AuthController{
-		authService:         authService,
-		rateLimiter:         tb,
-		registerRateLimiter: regLimiter,
-		accountLimiter:      acctLimiter,
-		failedLogins:        make(map[string]*failedLoginEntry),
-		repo:                repo,
-		samlHandler:         saml,
-		domainVerifier:      sso.NewDomainVerifierService(nil, domainVerificationCloudMode()),
-		testWorkbench:       sso.NewSSOTestSessionWorkbench(saml, nil),
-		appBaseURL:          defaultAppBaseURL(),
-		loopbackMgr:         cliauth.NewLoopbackManager(defaultAppBaseURL()),
-		deviceQuota:         auth.NewDeviceManager(nil, 10),
+		authService:              authService,
+		rateLimiter:              tb,
+		registerRateLimiter:      regLimiter,
+		accountLimiter:           acctLimiter,
+		failedLogins:             make(map[string]*failedLoginEntry),
+		repo:                     repo,
+		samlHandler:              saml,
+		domainVerifier:           sso.NewDomainVerifierService(nil, domainVerificationCloudMode()),
+		testWorkbench:            sso.NewSSOTestSessionWorkbench(saml, nil),
+		appBaseURL:               defaultAppBaseURL(),
+		loopbackMgr:              cliauth.NewLoopbackManager(defaultAppBaseURL()),
+		deviceQuota:              auth.NewDeviceManager(nil, 10),
+		requireEmailVerification: isProductionEnv(),
 	}
+}
+
+// SetSAMLRequirementChecker overrides SSO domain/workspace enforcement lookups (primarily for tests).
+func (c *AuthController) SetSAMLRequirementChecker(fn func(ctx context.Context, email string, wsID uuid.UUID) (bool, error)) {
+	c.samlRequirementChecker = fn
+}
+
+// isSAMLRequired checks if an email domain or workspace mandates active SAML SSO.
+func (c *AuthController) isSAMLRequired(ctx context.Context, email string, wsID uuid.UUID) bool {
+	if c == nil {
+		return false
+	}
+	if c.samlRequirementChecker != nil {
+		req, err := c.samlRequirementChecker(ctx, email, wsID)
+		return err == nil && req
+	}
+	if c.repo == nil {
+		return false
+	}
+	if checker, ok := c.repo.(interface {
+		IsSAMLRequired(ctx context.Context, email string, wsID uuid.UUID) (bool, error)
+	}); ok {
+		req, err := checker.IsSAMLRequired(ctx, email, wsID)
+		return err == nil && req
+	}
+	if at := strings.LastIndex(strings.TrimSpace(email), "@"); at != -1 && at+1 < len(email) {
+		domain := strings.ToLower(strings.TrimSpace(email[at+1:]))
+		if ssoLookup, ok := c.repo.(interface {
+			FindWorkspaceIDBySSODomain(ctx context.Context, domain string) (uuid.UUID, bool, error)
+		}); ok {
+			_, req, err := ssoLookup.FindWorkspaceIDBySSODomain(ctx, domain)
+			return err == nil && req
+		}
+	}
+	return false
+}
+
+func writeSAMLRequiredError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": "SAML SSO is required for this organization. Please sign in through your enterprise identity provider.",
+		"code":  "SAML_REQUIRED",
+	})
 }
 
 func defaultAppBaseURL() string {
@@ -187,6 +236,68 @@ func defaultAppBaseURL() string {
 func domainVerificationCloudMode() bool {
 	return strings.EqualFold(os.Getenv("SCANDRIX_CLOUD_MODE"), "true") ||
 		strings.EqualFold(os.Getenv("API_CLOUD_MODE"), "true")
+}
+
+// AuthTrialStarter initializes complimentary workspace trials and idempotent start notifications upon account activation.
+type AuthTrialStarter interface {
+	HasWorkspaceVerifiedBYOK(ctx context.Context, wsID uuid.UUID) (bool, error)
+	StartWorkspaceTrial(ctx context.Context, wsID uuid.UUID, planTier string, trialDays int, baseCredits float64, byok bool) (*database.WorkspaceTrialState, error)
+	MarkWorkspaceTrialStartedEmailSent(ctx context.Context, wsID uuid.UUID) (bool, error)
+}
+
+// SetTrialStarter attaches optional trial lifecycle provisioning on registration/activation.
+func (c *AuthController) SetTrialStarter(starter AuthTrialStarter) {
+	if c != nil {
+		c.trialStarter = starter
+	}
+}
+
+func (c *AuthController) initializeWorkspaceTrialOnActivation(ctx context.Context, wsID uuid.UUID, recipientEmail, recipientName, orgName string) {
+	if c == nil || c.trialStarter == nil || wsID == uuid.Nil {
+		return
+	}
+	days, credits := resolveTrialConfigDefaults()
+	hasBYOK, bErr := c.trialStarter.HasWorkspaceVerifiedBYOK(ctx, wsID)
+	if bErr != nil {
+		hasBYOK = false
+	}
+	state, err := c.trialStarter.StartWorkspaceTrial(ctx, wsID, "teams_managed", days, credits, hasBYOK)
+	if err != nil || state == nil {
+		slog.Warn("auth.trial.auto_start_failed", "workspace_id", wsID, "error", err)
+		return
+	}
+	if c.mailer == nil || strings.TrimSpace(recipientEmail) == "" {
+		return
+	}
+	claimed, claimErr := c.trialStarter.MarkWorkspaceTrialStartedEmailSent(ctx, wsID)
+	if claimErr != nil || !claimed {
+		return
+	}
+	if strings.TrimSpace(recipientName) == "" {
+		recipientName = emailLocalPart(recipientEmail)
+	}
+	if strings.TrimSpace(orgName) == "" {
+		orgName = "Your Workspace"
+	}
+	var endDate time.Time
+	if strings.TrimSpace(state.TrialEnd) != "" {
+		if parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(state.TrialEnd)); pErr == nil {
+			endDate = parsed
+		}
+	}
+	dashURL := normalizeMailBaseURL(c.appBaseURL) + "/cockpit"
+	if mailErr := c.mailer.SendTrialStartedEmail(ctx, recipientEmail, templates.TrialStartedDetails{
+		RecipientName:      recipientName,
+		OrgName:            orgName,
+		PlanTier:           "Teams Plan",
+		TrialDays:          days,
+		TrialEndDate:       endDate,
+		IncludedCreditsUSD: credits,
+		BYOK:               hasBYOK,
+		DashboardURL:       dashURL,
+	}); mailErr != nil {
+		slog.Warn("auth.email.trial_started_failed", "workspace_id", wsID, "error", mailErr)
+	}
 }
 
 // SetSAMLHandler configures the SAML 2.0 Identity Provider handler.
@@ -343,19 +454,12 @@ func (c *AuthController) Routes() chi.Router {
 	r.Get("/cli/login-info", c.HandleCLILoginInfo)
 
 	// SSO check
-	r.Get("/sso/check", c.HandleSSOCheck)
-	r.Get("/auth/sso/check", c.HandleSSOCheck)
+	r.With(c.RateLimitMiddleware()).Get("/sso/check", c.HandleSSOCheck)
+	r.With(c.RateLimitMiddleware()).Get("/auth/sso/check", c.HandleSSOCheck)
 	r.Get("/sso/login/{organizationId}", c.HandleSAMLLogin)
 	r.Post("/sso/saml/callback/{organizationId}", c.HandleSAMLACS)
 
-	// SSO Domain Verification & Connection Test Workbench
-	//
-	// /sso/domains/verify-dns and /confirm-token used to be registered on the
-	// unauthenticated block and trusted a workspace id taken from the request
-	// body, so an anonymous caller could drive the verification state machine
-	// for a workspace it did not belong to (AUDIT_REMEDIATION.md F-11). They
-	// are now mounted with the rest of the domain workbench, behind a session.
-	r.Get("/sso/test-connection/result", c.HandleGetSSOConnectionTestResult)
+	// SSO Connection Test IdP Callback (public because external IdPs POST directly here)
 	r.Post("/sso/test-connection/callback", c.HandleSSOConnectionTestCallback)
 
 	// RFC 8628 CLI Device Authorization (public polling)
@@ -375,6 +479,8 @@ func (c *AuthController) Routes() chi.Router {
 	r.Group(func(public chi.Router) {
 		public.Use(c.rateLimitMiddleware)
 		public.Post("/login", c.handleLogin)
+		public.Post("/mfa/challenge", c.handleMFAChallenge)
+		public.Post("/mfa/verify", c.handleMFAChallenge)
 		public.Post("/refresh", c.handleRefreshToken)
 		public.Post("/logout", c.handleLogout)
 
@@ -423,6 +529,12 @@ func (c *AuthController) Routes() chi.Router {
 	r.Group(func(pr chi.Router) {
 		pr.Use(c.authService.Middleware)
 		pr.Get("/me", c.handleMe)
+		pr.Get("/mfa/status", c.handleMFAStatus)
+		pr.Post("/mfa/enroll", c.handleMFAEnroll)
+		pr.Post("/mfa/setup", c.handleMFAEnroll)
+		pr.Post("/mfa/verify-setup", c.handleMFAVerifySetup)
+		pr.Post("/mfa/disable", c.handleMFADisable)
+		pr.Post("/mfa/backup-codes", c.handleMFARegenerateBackupCodes)
 		pr.Get("/cli-keys", c.handleListCLIKeys)
 		pr.Post("/cli-keys", c.handleCreateCLIKey)
 		pr.Delete("/cli-keys/{keyId}", c.handleRevokeCLIKey)
@@ -445,6 +557,7 @@ func (c *AuthController) Routes() chi.Router {
 		pr.Post("/sso/domains/verify-dns", c.HandleVerifyDomainDNS)
 		pr.Post("/sso/domains/confirm-token", c.HandleConfirmDomainToken)
 		pr.Post("/sso/test-connection/start", c.HandleStartSSOConnectionTest)
+		pr.Get("/sso/test-connection/result", c.HandleGetSSOConnectionTestResult)
 	})
 
 	return r
@@ -485,6 +598,38 @@ func (c *AuthController) handleLogin(w http.ResponseWriter, r *http.Request) {
 	wsID := *user.OrganizationID
 	userRole := models.UserRole(user.Role)
 	displayName := req.Email
+
+	if c.isSAMLRequired(r.Context(), user.Email, wsID) {
+		writeSAMLRequiredError(w)
+		return
+	}
+
+	if mfaEnabled, mfaErr := c.userHasMFAEnabled(r.Context(), userID); mfaErr != nil {
+		http.Error(w, `{"error":"failed checking account security policy"}`, http.StatusInternalServerError)
+		return
+	} else if mfaEnabled {
+		challengeTok, chErr := c.authService.GenerateMFAChallengeToken(userID, wsID, userRole, user.Email)
+		if chErr != nil {
+			http.Error(w, `{"error":"failed generating MFA challenge"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode":          http.StatusOK,
+			"mfaRequired":         true,
+			"mfa_required":        true,
+			"mfaChallengeToken":   challengeTok,
+			"mfa_challenge_token": challengeTok,
+			"user": models.AccountProfile{
+				ID:          userID,
+				WorkspaceID: wsID,
+				Email:       user.Email,
+				DisplayName: displayName,
+				Role:        userRole,
+			},
+		})
+		return
+	}
 
 	// Update last_active_at activity timestamp
 	if err := c.repo.TouchAccountActivity(r.Context(), wsID, user.Email); err != nil {
@@ -646,10 +791,26 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		displayName = req.Email
 	}
 
+	if c.isSAMLRequired(r.Context(), req.Email, uuid.Nil) {
+		writeSAMLRequiredError(w)
+		return
+	}
+
 	user, err := c.repo.CreateWorkspaceWithUser(r.Context(), ws, req.Email, pwHash, "owner", displayName)
 	if err != nil {
-		slog.Error("User registration failed", "email", req.Email, "error", err)
-		http.Error(w, `{"error":"user registration failed: an account with this email may already exist or parameters are invalid"}`, http.StatusConflict)
+		slog.Warn("User registration failed", "email_hash", hashEmailKey(req.Email), "error", err)
+		if c.requireEmailVerification {
+			// Constant neutral response prevents unauthenticated account enumeration via signup.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"statusCode":                http.StatusCreated,
+				"message":                   "Please check your inbox for verification instructions to continue.",
+				"requiresEmailVerification": true,
+			})
+			return
+		}
+		http.Error(w, `{"error":"Unable to complete registration. Please check your details or sign in."}`, http.StatusBadRequest)
 		return
 	}
 	userID := user.UUID
@@ -714,6 +875,7 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 			)
 		}
 	}
+	c.initializeWorkspaceTrialOnActivation(r.Context(), wsID, req.Email, displayName, wsName)
 
 	expiresIn := int64(900)
 	if c.authService != nil {
@@ -788,6 +950,11 @@ func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Reque
 
 	userID := user.UUID
 	wsID := *user.OrganizationID
+
+	if c.isSAMLRequired(r.Context(), user.Email, wsID) {
+		writeSAMLRequiredError(w)
+		return
+	}
 	userRole := models.UserRole(user.Role)
 
 	// Update last_active_at
@@ -956,22 +1123,26 @@ func (c *AuthController) handleMe(w http.ResponseWriter, r *http.Request) {
 
 func (c *AuthController) resolveFrontendURL(r *http.Request) string {
 	if origin := r.Header.Get("Origin"); origin != "" {
-		if u, err := url.Parse(origin); err == nil && u.Scheme != "" && u.Host != "" {
-			return strings.TrimRight(origin, "/")
+		if allowed := c.resolveAllowedFrontendOrigin(origin); allowed != "" {
+			return allowed
 		}
 	}
 	if referer := r.Header.Get("Referer"); referer != "" {
 		if u, err := url.Parse(referer); err == nil && u.Scheme != "" && u.Host != "" {
-			return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+			if allowed := c.resolveAllowedFrontendOrigin(fmt.Sprintf("%s://%s", u.Scheme, u.Host)); allowed != "" {
+				return allowed
+			}
 		}
 	}
 	if fe := r.Header.Get("X-Frontend-URL"); fe != "" {
+		if allowed := c.resolveAllowedFrontendOrigin(fe); allowed != "" {
+			return allowed
+		}
+	}
+	if fe := strings.TrimSpace(os.Getenv("FRONTEND_URL")); fe != "" {
 		return strings.TrimRight(fe, "/")
 	}
-	if fe := os.Getenv("FRONTEND_URL"); fe != "" {
-		return strings.TrimRight(fe, "/")
-	}
-	if fe := os.Getenv("NEXT_PUBLIC_APP_URL"); fe != "" {
+	if fe := strings.TrimSpace(os.Getenv("NEXT_PUBLIC_APP_URL")); fe != "" {
 		return strings.TrimRight(fe, "/")
 	}
 	if c.appBaseURL != "" {
@@ -979,6 +1150,10 @@ func (c *AuthController) resolveFrontendURL(r *http.Request) string {
 			return strings.Replace(c.appBaseURL, ":8080", ":3000", 1)
 		}
 		return strings.TrimRight(c.appBaseURL, "/")
+	}
+	env := strings.ToLower(strings.TrimSpace(firstNonEmptyOAuthEnv("APP_ENV", "API_NODE_ENV", "ENV")))
+	if env == "production" {
+		return "https://app.scandrix.dev"
 	}
 	return "http://localhost:3000"
 }
@@ -1198,29 +1373,16 @@ func (c *AuthController) handleResetPassword(w http.ResponseWriter, r *http.Requ
 	_, _ = w.Write([]byte(`{"status":"password reset successful"}`))
 }
 
-// HandleCheckEmail checks if an email address is already registered in the system.
+// HandleCheckEmail returns a constant non-enumerating response so unauthenticated callers
+// cannot harvest registered email addresses.
 func (c *AuthController) HandleCheckEmail(w http.ResponseWriter, r *http.Request) {
-	email := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("email")))
-	exists := false
-	if c.repo != nil && email != "" {
-		if _, err := c.repo.GetUserByEmail(r.Context(), email); err == nil {
-			exists = true
-		}
-	}
+	_ = r
 	w.Header().Set("Content-Type", "application/json")
-	if exists {
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"statusCode": http.StatusConflict,
-			"message":    "An user with this e-mail already exists.",
-			"code":       "DUPLICATE_USER_EMAIL",
-			"error":      "Duplicate Record",
-			"error_key":  "DUPLICATE_USER_EMAIL",
-			"data":       true,
-		})
-		return
-	}
-	_ = json.NewEncoder(w).Encode(false)
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"available": true,
+		"message":   "If this email is eligible, you can proceed to sign up or sign in.",
+	})
 }
 
 // handleConfirmEmail verifies an email confirmation token and marks the account active.
@@ -1248,7 +1410,7 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 	if c.repo != nil {
 		user, err := c.repo.GetUserByEmail(r.Context(), claims.Email)
 		if err != nil || user == nil {
-			http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
+			http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
 			return
 		}
 		if user.Status == "active" {
@@ -1270,6 +1432,13 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 				)
 			}
 		}
+		if user.OrganizationID != nil && *user.OrganizationID != uuid.Nil {
+			orgName := "Your Workspace"
+			if wsRec, wsErr := c.repo.GetWorkspaceByID(r.Context(), *user.OrganizationID); wsErr == nil && wsRec != nil && strings.TrimSpace(wsRec.Name) != "" {
+				orgName = wsRec.Name
+			}
+			c.initializeWorkspaceTrialOnActivation(r.Context(), *user.OrganizationID, user.Email, emailLocalPart(user.Email), orgName)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1290,7 +1459,7 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 
 	if c.repo != nil {
 		user, err := c.repo.GetUserByEmail(r.Context(), email)
-		if err != nil || user == nil {
+		if err != nil || user == nil || user.Status == "active" {
 			// Fail closed with constant message to prevent account enumeration
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Verification email sent"})

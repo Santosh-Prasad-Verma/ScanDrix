@@ -336,7 +336,7 @@ func (s *DrixyIssuesManagementService) AgeCalculation(createdAt time.Time) strin
 	return fmt.Sprintf("%d days ago", diffDays)
 }
 
-// BuildFilter converts query DTOs into structured MongoDB/in-memory query maps.
+// BuildFilter converts query DTOs into structured PostgreSQL/in-memory query maps.
 func (s *DrixyIssuesManagementService) BuildFilter(ctx context.Context, filters domain.GetIssuesFilter) (map[string]any, error) {
 	filter := make(map[string]any)
 

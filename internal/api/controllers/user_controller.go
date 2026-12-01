@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - User Management REST API Controller
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package controllers
@@ -90,11 +91,15 @@ func (c *UserController) Routes() chi.Router {
 		pub.Use(c.publicRateLimitMiddleware())
 		pub.Get("/email", c.handleCheckEmail)
 		pub.Get("/avatar/{userId}", c.handleGetAvatar)
+		pub.Get("/unsubscribe", c.HandlePublicUnsubscribe)
+		pub.Post("/unsubscribe", c.HandlePublicUnsubscribe)
 	})
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(c.authMiddleware())
 		pr.Get("/info", c.handleGetUserInfo)
+		pr.Get("/email-preferences", c.handleGetEmailPreferences)
+		pr.Put("/email-preferences", c.handleUpdateEmailPreferences)
 		pr.Get("/invite", c.handleGetInvite)
 		pr.Post("/join-organization", c.handleJoinOrganization)
 		pr.Patch("/marketing-survey", c.handleSaveMarketingSurvey)
@@ -102,6 +107,7 @@ func (c *UserController) Routes() chi.Router {
 		pr.Delete("/avatar", c.handleDeleteAvatar)
 		pr.Get("/referral", c.handleGetReferral)
 		pr.Post("/referral/invite", c.handleSendReferralInvite)
+		pr.Get("/{targetUserId}/invitation-token", c.handleGetInvitationToken)
 		pr.Patch("/{targetUserId}", c.handleUpdateTargetUser)
 	})
 
@@ -760,5 +766,146 @@ func (c *UserController) handleSendReferralInvite(w http.ResponseWriter, r *http
 		"email":       recipient,
 		"referralUrl": referralURL,
 		"invite":      rec,
+	})
+}
+
+func (c *UserController) handleGetInvitationToken(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	if profile.Role != models.RoleOwner && profile.Role != models.RoleAdmin {
+		http.Error(w, `{"error":"forbidden: owner or admin permission required to access invitation tokens"}`, http.StatusForbidden)
+		return
+	}
+	targetID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "targetUserId")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid targetUserId"}`, http.StatusBadRequest)
+		return
+	}
+	tokenStore, ok := c.repo.(interface {
+		GetOrCreateInvitationTokenForUser(ctx context.Context, wsID, targetUserID uuid.UUID, inviterEmail string) (string, error)
+	})
+	if !ok || tokenStore == nil {
+		http.Error(w, `{"error":"invitation token store unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	token, err := tokenStore.GetOrCreateInvitationTokenForUser(r.Context(), profile.WorkspaceID, targetID, profile.Email)
+	if err != nil || token == "" {
+		http.Error(w, `{"error":"pending workspace member not found"}`, http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"token": token,
+		},
+	})
+}
+
+// HandlePublicUnsubscribe verifies an HMAC-SHA256 one-click unsubscribe token
+// (query param or JSON body per RFC 8058) and persists opt-out category for the user.
+func (c *UserController) HandlePublicUnsubscribe(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if token == "" && r.Method == http.MethodPost {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil {
+			token = strings.TrimSpace(body.Token)
+		}
+	}
+	if token == "" {
+		http.Error(w, `{"error":"unsubscribe token is required"}`, http.StatusBadRequest)
+		return
+	}
+
+	secret := ""
+	if c.authCtrl != nil {
+		secret = c.authCtrl.jwtSecret
+	}
+	email, category, err := mailer.VerifyUnsubscribeToken(token, secret)
+	if err != nil {
+		http.Error(w, `{"error":"invalid or expired unsubscribe token"}`, http.StatusUnauthorized)
+		return
+	}
+
+	store, ok := c.repo.(interface {
+		UnsubscribeEmailCategory(ctx context.Context, email, category string) error
+	})
+	if !ok || store == nil {
+		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if err := store.UnsubscribeEmailCategory(r.Context(), email, category); err != nil {
+		http.Error(w, `{"error":"failed saving unsubscribe preference"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"unsubscribed": true,
+		"category":     category,
+		"message":      "You have been unsubscribed from this notification category.",
+	})
+}
+
+func (c *UserController) handleGetEmailPreferences(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	store, ok := c.repo.(interface {
+		GetUserEmailPreferences(ctx context.Context, userID uuid.UUID) ([]string, error)
+	})
+	if !ok || store == nil {
+		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	unsub, err := store.GetUserEmailPreferences(r.Context(), profile.ID)
+	if err != nil {
+		http.Error(w, `{"error":"failed loading email preferences"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"unsubscribedCategories": unsub,
+		"availableCategories":    mailer.NonEssentialCategories(),
+	})
+}
+
+func (c *UserController) handleUpdateEmailPreferences(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		UnsubscribedCategories []string `json:"unsubscribedCategories"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+	for _, cat := range req.UnsubscribedCategories {
+		if !mailer.IsValidUnsubscribeCategory(cat) {
+			http.Error(w, fmt.Sprintf(`{"error":"unsupported email preference category %q"}`, cat), http.StatusBadRequest)
+			return
+		}
+	}
+	store, ok := c.repo.(interface {
+		SetUserEmailPreferences(ctx context.Context, userID uuid.UUID, categories []string) error
+	})
+	if !ok || store == nil {
+		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if err := store.SetUserEmailPreferences(r.Context(), profile.ID, req.UnsubscribedCategories); err != nil {
+		http.Error(w, `{"error":"failed updating email preferences"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"unsubscribedCategories": req.UnsubscribedCategories,
 	})
 }

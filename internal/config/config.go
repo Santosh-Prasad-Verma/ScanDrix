@@ -312,6 +312,16 @@ func Load() (*Config, error) {
 		rmqURL = "amqp://guest:guest@localhost:5672/"
 	}
 
+	requireEmailVerification := appEnv == EnvProduction
+	if rawReqVerify := strings.TrimSpace(os.Getenv("REQUIRE_EMAIL_VERIFICATION")); rawReqVerify != "" {
+		if appEnv == EnvProduction {
+			// Fail closed in production so env misconfiguration cannot bypass email verification.
+			requireEmailVerification = true
+		} else {
+			requireEmailVerification = strings.EqualFold(rawReqVerify, "true") || rawReqVerify == "1"
+		}
+	}
+
 	cfg := &Config{
 		Environment:                appEnv,
 		APIPort:                    apiPort,
@@ -382,7 +392,7 @@ func Load() (*Config, error) {
 		BrevoSMTPUsername:          brevoUser,
 		BrevoSMTPPassword:          brevoPass,
 		BrevoSMTPFrom:              brevoFrom,
-		RequireEmailVerification:   os.Getenv("REQUIRE_EMAIL_VERIFICATION") == "true",
+		RequireEmailVerification:   requireEmailVerification,
 		BlockedEmailDomains:        parseCommaSeparated(os.Getenv("BLOCKED_EMAIL_DOMAINS")),
 		TurnstileSecretKey:         os.Getenv("TURNSTILE_SECRET_KEY"),
 		AnthropicAPIKey:            getEnvOrDefault("ANTHROPIC_API_KEY", os.Getenv("API_ANTHROPIC_API_KEY")),

@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/oauth"
 	"github.com/scandrix/backend/internal/auth/sso"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -55,11 +58,74 @@ func (c *AuthController) HandleSAMLLogin(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// HandleSAMLACS processes the Assertion Consumer Service (ACS) HTTP-POST callback with IdP signature verification.
+// SAMLConfigAndUserResolver provides per-workspace encrypted SAML IdP lookup
+// and JIT provisioning inside an existing verified workspace.
+type SAMLConfigAndUserResolver interface {
+	GetSSOConfig(ctx context.Context, wsID uuid.UUID) (*models.SSOConfig, error)
+	CreateUser(ctx context.Context, email, passwordHash, role string, orgID *uuid.UUID) (*database.UserRecord, error)
+}
+
+func (c *AuthController) consumeSAMLAssertionID(ctx context.Context, wsID uuid.UUID, assertionID string, notOnOrAfter time.Time) bool {
+	if c == nil || strings.TrimSpace(assertionID) == "" {
+		return false
+	}
+	now := time.Now().UTC()
+	ttl := 15 * time.Minute
+	if !notOnOrAfter.IsZero() {
+		if remaining := notOnOrAfter.Add(5 * time.Minute).Sub(now); remaining > ttl {
+			ttl = remaining
+		}
+	}
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
+	}
+
+	replayKey := fmt.Sprintf("sso:saml:replay:%s:%s", wsID.String(), strings.TrimSpace(assertionID))
+	if c.cacheClient != nil && c.cacheClient.Raw() != nil {
+		ok, err := c.cacheClient.Raw().SetNX(ctx, replayKey, "1", ttl).Result()
+		if err != nil {
+			slog.Error("Failed checking distributed SAML replay cache", "workspace_id", wsID, "error", err)
+			return false
+		}
+		return ok
+	}
+
+	c.samlReplayLock.Lock()
+	defer c.samlReplayLock.Unlock()
+	if c.samlReplayCache == nil {
+		c.samlReplayCache = make(map[string]time.Time)
+	}
+	for k, exp := range c.samlReplayCache {
+		if now.After(exp) {
+			delete(c.samlReplayCache, k)
+		}
+	}
+	if exp, seen := c.samlReplayCache[replayKey]; seen && now.Before(exp) {
+		return false
+	}
+	c.samlReplayCache[replayKey] = now.Add(ttl)
+	return true
+}
+
+func emailDomainMatchesSSODomains(email string, allowedDomains []string) bool {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(email)), "@")
+	if len(parts) != 2 || parts[1] == "" {
+		return false
+	}
+	domain := parts[1]
+	for _, d := range allowedDomains {
+		if strings.ToLower(strings.TrimSpace(d)) == domain {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleSAMLACS processes the Assertion Consumer Service (ACS) HTTP-POST callback with per-workspace IdP verification.
 func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	var samlResponseRaw string
 
-	if r.Header.Get("Content-Type") == "application/json" {
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
 		var req struct {
 			SAMLResponse string `json:"saml_response"`
 		}
@@ -82,64 +148,110 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	expectedAudience := fmt.Sprintf("%s/api/v1/auth/saml/metadata", c.appBaseURL)
-	fedIdentity, err := c.samlHandler.ParseAndVerifyAssertion(xmlBytes, expectedAudience, time.Now().UTC())
-	if err != nil {
-		// Fail closed in production; only permit audience bypass in test suite
-		if os.Getenv("APP_ENV") == "test" {
-			fedIdentity, err = c.samlHandler.ParseAndVerifyAssertion(xmlBytes, "", time.Now().UTC())
-		}
-		if err != nil {
-			slog.Warn("SAML assertion verification rejected", "error", err)
-			http.Error(w, `{"error":"SAML authentication failed"}`, http.StatusUnauthorized)
-			return
-		}
-	}
-
-	var userID uuid.UUID
-	var wsID uuid.UUID
-	var userRole models.UserRole
-
-	if c.repo != nil {
-		user, err := c.repo.GetUserByEmail(r.Context(), fedIdentity.Email)
-		if err != nil || user == nil {
-			// JIT User Provisioning (Master Rule 5.1 & Enterprise SSO)
-			wsName := strings.Split(fedIdentity.Email, "@")[0] + "-workspace"
-			ws := models.Workspace{
-				ID:        uuid.New(),
-				Name:      wsName,
-				Status:    models.TenantStatusActive,
-				CreatedAt: time.Now().UTC(),
-				UpdatedAt: time.Now().UTC(),
-			}
-
-			placeholderHash, _ := auth.HashPassword(uuid.New().String())
-			displayName := fmt.Sprintf("%s %s", fedIdentity.FirstName, fedIdentity.LastName)
-			if strings.TrimSpace(displayName) == "" {
-				displayName = fedIdentity.Email
-			}
-
-			user, err = c.repo.CreateWorkspaceWithUser(r.Context(), &ws, fedIdentity.Email, placeholderHash, "member", strings.TrimSpace(displayName))
-			if err != nil {
-				slog.Error("Failed JIT provisioning SAML user", "error", err, "email", fedIdentity.Email)
-				http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
-				return
-			}
-		}
-
-		userID = user.UUID
-		if user.OrganizationID != nil && *user.OrganizationID != uuid.Nil {
-			wsID = *user.OrganizationID
-		} else {
-			http.Error(w, `{"error":"user is not assigned to an active workspace"}`, http.StatusForbidden)
-			return
-		}
-		userRole = models.UserRole(user.Role)
-		_ = c.repo.TouchAccountActivity(r.Context(), wsID, user.Email)
-	} else {
+	if c.repo == nil {
 		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
+
+	// 1. Resolve target workspace strictly from URL path {organizationId}, or via verified domain routing on legacy ACS path.
+	var targetWSID uuid.UUID
+	if rawOrgID := strings.TrimSpace(chi.URLParam(r, "organizationId")); rawOrgID != "" {
+		parsedOrgID, pErr := uuid.Parse(rawOrgID)
+		if pErr != nil || parsedOrgID == uuid.Nil {
+			http.Error(w, `{"error":"invalid organizationId"}`, http.StatusBadRequest)
+			return
+		}
+		targetWSID = parsedOrgID
+	} else if resolver, ok := c.repo.(SSODomainResolver); ok && !isNilInterface(resolver) {
+		if emailDomain := c.samlHandler.PeekUnverifiedEmailDomain(xmlBytes); emailDomain != "" {
+			if wsID, _, err := resolver.FindWorkspaceIDBySSODomain(r.Context(), emailDomain); err == nil && wsID != uuid.Nil {
+				targetWSID = wsID
+			}
+		}
+	}
+
+	// 2. Load per-workspace SAML configuration and verify signature against THAT workspace's IdP certificate.
+	ssoStore, hasSSOStore := c.repo.(SAMLConfigAndUserResolver)
+	if !hasSSOStore || isNilInterface(ssoStore) || targetWSID == uuid.Nil {
+		http.Error(w, `{"error":"workspace SAML SSO configuration not found"}`, http.StatusUnauthorized)
+		return
+	}
+
+	ssoCfg, err := ssoStore.GetSSOConfig(r.Context(), targetWSID)
+	if err != nil || ssoCfg == nil || !ssoCfg.Active || !strings.EqualFold(string(ssoCfg.Protocol), string(models.SSOProtocolSAML)) || strings.TrimSpace(ssoCfg.Provider.IdPCert) == "" {
+		slog.Warn("SAML authentication attempted without active workspace SAML config", "workspace_id", targetWSID, "error", err)
+		http.Error(w, `{"error":"SAML SSO is not active or certificate missing for organization"}`, http.StatusUnauthorized)
+		return
+	}
+
+	baseURL := strings.TrimRight(c.appBaseURL, "/")
+	allowedAudiences := []string{
+		fmt.Sprintf("%s/api/v1/auth/saml/metadata", baseURL),
+		fmt.Sprintf("%s/api/v1/auth/saml/metadata/%s", baseURL, targetWSID.String()),
+	}
+
+	fedIdentity, err := c.samlHandler.ParseAndVerifyAssertionWithCertPEM(xmlBytes, allowedAudiences, ssoCfg.Provider.IdPCert, time.Now().UTC())
+	if err != nil {
+		slog.Warn("SAML assertion verification rejected", "workspace_id", targetWSID, "error", err)
+		http.Error(w, `{"error":"SAML authentication failed"}`, http.StatusUnauthorized)
+		return
+	}
+
+	// Verify Assertion Issuer matches configured EntityID/Issuer when both are present.
+	expectedEntity := strings.TrimSpace(ssoCfg.Provider.IssuerID)
+	if expectedEntity == "" {
+		expectedEntity = strings.TrimSpace(ssoCfg.Provider.Issuer)
+	}
+	if expectedEntity != "" && strings.TrimSpace(fedIdentity.Issuer) != "" && !strings.EqualFold(expectedEntity, strings.TrimSpace(fedIdentity.Issuer)) {
+		slog.Warn("SAML issuer mismatch", "workspace_id", targetWSID, "expected", expectedEntity, "got", fedIdentity.Issuer)
+		http.Error(w, `{"error":"SAML issuer mismatch"}`, http.StatusUnauthorized)
+		return
+	}
+
+	// Verify user's email domain belongs to this workspace's verified SSO domains.
+	if len(ssoCfg.Domains) == 0 || !emailDomainMatchesSSODomains(fedIdentity.Email, ssoCfg.Domains) {
+		slog.Warn("SAML email domain rejected for workspace", "workspace_id", targetWSID, "email", fedIdentity.Email)
+		http.Error(w, `{"error":"email domain is not authorized for this organization SAML configuration"}`, http.StatusForbidden)
+		return
+	}
+
+	// 3. Enforce single-use Assertion ID replay prevention.
+	if !c.consumeSAMLAssertionID(r.Context(), targetWSID, fedIdentity.AssertionID, fedIdentity.NotOnOrAfter) {
+		slog.Warn("SAML assertion replay or missing Assertion ID rejected", "workspace_id", targetWSID, "assertion_id", fedIdentity.AssertionID)
+		http.Error(w, `{"error":"SAML assertion already used or missing assertion ID"}`, http.StatusUnauthorized)
+		return
+	}
+
+	// 4. Resolve or JIT-provision user strictly inside the verified target workspace (never mint an orphan workspace).
+	user, err := c.repo.GetUserByEmail(r.Context(), fedIdentity.Email)
+	if err != nil || user == nil {
+		placeholderHash, hashErr := auth.HashPassword(uuid.New().String() + uuid.New().String())
+		if hashErr != nil {
+			http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
+			return
+		}
+		user, err = ssoStore.CreateUser(r.Context(), fedIdentity.Email, placeholderHash, string(models.RoleMember), &targetWSID)
+		if err != nil || user == nil {
+			slog.Error("Failed JIT provisioning SAML user inside workspace", "error", err, "workspace_id", targetWSID, "email", fedIdentity.Email)
+			http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
+			return
+		}
+	} else {
+		if user.Status == "suspended" || user.Status == "disabled" {
+			http.Error(w, `{"error":"account has been disabled"}`, http.StatusForbidden)
+			return
+		}
+		if user.OrganizationID == nil || *user.OrganizationID != targetWSID {
+			slog.Warn("Cross-tenant SAML user mismatch denied", "user_id", user.UUID, "target_ws", targetWSID, "user_ws", user.OrganizationID)
+			http.Error(w, `{"error":"user is not a member of the target SSO workspace"}`, http.StatusForbidden)
+			return
+		}
+	}
+
+	userID := user.UUID
+	wsID := targetWSID
+	userRole := models.UserRole(user.Role)
+	_ = c.repo.TouchAccountActivity(r.Context(), wsID, user.Email)
 
 	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, fedIdentity.Email)
 	if err != nil {
@@ -147,8 +259,32 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if c.repo != nil {
-		_ = c.repo.CreateRefreshToken(r.Context(), userID, refreshToken, time.Now().Add(30*24*time.Hour))
+	_ = c.repo.CreateRefreshToken(r.Context(), userID, refreshToken, time.Now().Add(30*24*time.Hour))
+
+	displayName := strings.TrimSpace(fmt.Sprintf("%s %s", fedIdentity.FirstName, fedIdentity.LastName))
+	if displayName == "" {
+		displayName = fedIdentity.Email
+	}
+
+	// If this is a browser form POST from an IdP accepting HTML and a one-time handoff store is wired,
+	// redirect safely to /api/auth/oauth/complete?code=... rather than exposing tokens in browser viewport.
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") && c.oauthStateStore != nil {
+		targetOrigin := c.resolveAllowedFrontendOrigin(c.resolveFrontendURL(r))
+		if targetOrigin != "" {
+			if handoffCode, hErr := c.oauthStateStore.StoreHandoffSession(oauth.OAuthHandoffSession{
+				AccessToken:  accessToken,
+				RefreshToken: refreshToken,
+				UserID:       userID.String(),
+				WorkspaceID:  wsID.String(),
+				Email:        fedIdentity.Email,
+				DisplayName:  displayName,
+				Role:         string(userRole),
+				RedirectPath: "/cockpit",
+			}); hErr == nil && handoffCode != "" {
+				http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
+				return
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -161,7 +297,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 			ID:          userID,
 			WorkspaceID: wsID,
 			Email:       fedIdentity.Email,
-			DisplayName: fmt.Sprintf("%s %s", fedIdentity.FirstName, fedIdentity.LastName),
+			DisplayName: displayName,
 			Role:        userRole,
 			CreatedAt:   time.Now().UTC(),
 			UpdatedAt:   time.Now().UTC(),
@@ -220,14 +356,10 @@ func (c *AuthController) HandleSSOCheck(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// Fallback: an organization or admin user already registered for the domain.
+	// Fallback: verified organization domain mapping (never guess via admin@<domain> account lookup).
 	if !active && c.repo != nil {
 		if resolvedOrgID, err := c.repo.GetOrganizationByEmailDomain(r.Context(), domain); err == nil && resolvedOrgID != nil {
 			idStr := resolvedOrgID.String()
-			orgID = &idStr
-			active = true
-		} else if user, err := c.repo.GetUserByEmail(r.Context(), "admin@"+domain); err == nil && user != nil && user.OrganizationID != nil {
-			idStr := user.OrganizationID.String()
 			orgID = &idStr
 			active = true
 		}
@@ -472,14 +604,26 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 
 // HandleGetSSOConnectionTestResult polls diagnostics for a test session.
 func (c *AuthController) HandleGetSSOConnectionTestResult(w http.ResponseWriter, r *http.Request) {
-	sessionID := r.URL.Query().Get("session_id")
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"unauthorized: missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	}
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(chi.URLParam(r, "sessionId"))
+	}
 	if sessionID == "" {
 		http.Error(w, `{"error":"session_id query parameter is required"}`, http.StatusBadRequest)
 		return
 	}
 
 	session, err := c.testWorkbench.GetSession(r.Context(), sessionID)
-	if err != nil {
+	if err != nil || session == nil || session.WorkspaceID != wsID {
 		http.Error(w, `{"error":"test session not found or expired"}`, http.StatusNotFound)
 		return
 	}

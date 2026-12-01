@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/billing/razorpay"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/llm"
 )
@@ -75,7 +76,7 @@ func TestBillingServiceOrderCreationAndUpgrade(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"id": "pay_test_captured_001",
 				"entity": "payment",
-				"amount": 149900,
+				"amount": 85000,
 				"currency": "INR",
 				"status": "captured",
 				"order_id": "order_test_rzp_999"
@@ -85,8 +86,8 @@ func TestBillingServiceOrderCreationAndUpgrade(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"id": "order_test_rzp_999",
 			"entity": "order",
-			"amount": 149900,
-			"amount_due": 149900,
+			"amount": 85000,
+			"amount_due": 85000,
 			"currency": "INR",
 			"receipt": "rcpt_test_001",
 			"status": "created",
@@ -109,8 +110,8 @@ func TestBillingServiceOrderCreationAndUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed creating order: %v", err)
 	}
-	if orderResp.Amount != 149900 {
-		t.Fatalf("expected 149900 paise for Pro INR, got %d", orderResp.Amount)
+	if orderResp.Amount != 85000 {
+		t.Fatalf("expected 85000 paise for Teams INR monthly per dev, got %d", orderResp.Amount)
 	}
 	if orderResp.Currency != "INR" {
 		t.Fatalf("expected INR, got %s", orderResp.Currency)
@@ -136,20 +137,20 @@ func TestBillingServiceOrderCreationAndUpgrade(t *testing.T) {
 	if lic.PlanTier != "TEAM" {
 		t.Fatalf("expected upgraded plan TEAM, got %s", lic.PlanTier)
 	}
-	if lic.TotalSeats != 25 {
-		t.Fatalf("expected 25 seats for Team/Pro tier, got %d", lic.TotalSeats)
+	if lic.TotalSeats != 1 {
+		t.Fatalf("expected 1 base seat for single-seat Team purchase, got %d", lic.TotalSeats)
 	}
 
-	// 4. Verify token budget limiter upgraded to 10M tokens
+	// 4. Verify token budget limiter initialized cleanly (0 = BYOK / ScanDrix Credits wallet)
 	usedMonth, maxMonth, _, maxMin, exists := limiter.GetUsage(wsID)
 	if !exists {
 		t.Fatalf("expected workspace budget to exist in limiter")
 	}
-	if maxMonth != 14_000_000 {
-		t.Fatalf("expected 14M monthly limit, got %d", maxMonth)
+	if maxMonth != 0 {
+		t.Fatalf("expected 0 monthly token cap for BYOK/Credits Teams plan, got %d", maxMonth)
 	}
-	if maxMin != 700_000 {
-		t.Fatalf("expected 700K burst limit, got %d", maxMin)
+	if maxMin != 0 {
+		t.Fatalf("expected 0 burst limit, got %d", maxMin)
 	}
 	if usedMonth != 0 {
 		t.Fatalf("expected 0 used tokens initially")
@@ -207,7 +208,7 @@ func TestProcessWebhookRefundEvents(t *testing.T) {
 	}
 }
 
-func TestBillingServiceDeveloperOrderAndUpgrade(t *testing.T) {
+func TestBillingServiceMultiSeatAndSelfServeGuards(t *testing.T) {
 	ctx := context.Background()
 	wsID := uuid.New()
 	secret := "test_rzp_secret_dev"
@@ -218,25 +219,25 @@ func TestBillingServiceDeveloperOrderAndUpgrade(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		if strings.HasPrefix(r.URL.Path, "/payments/") {
 			_, _ = w.Write([]byte(`{
-				"id": "pay_test_captured_dev",
+				"id": "pay_test_captured_team5",
 				"entity": "payment",
-				"amount": 79900,
-				"currency": "INR",
+				"amount": 5000,
+				"currency": "USD",
 				"status": "captured",
-				"order_id": "order_test_rzp_dev"
+				"order_id": "order_test_rzp_team5"
 			}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{
-			"id": "order_test_rzp_dev",
+			"id": "order_test_rzp_team5",
 			"entity": "order",
-			"amount": 79900,
-			"amount_due": 79900,
-			"currency": "INR",
-			"receipt": "rcpt_test_dev",
+			"amount": 5000,
+			"amount_due": 5000,
+			"currency": "USD",
+			"receipt": "rcpt_test_team5",
 			"status": "created",
 			"attempts": 0,
-			"notes": {"plan_tier": "DEVELOPER"},
+			"notes": {"plan_tier": "TEAM", "quantity": "5"},
 			"created_at": 1725000000
 		}`))
 	}))
@@ -249,15 +250,27 @@ func TestBillingServiceDeveloperOrderAndUpgrade(t *testing.T) {
 	svc := razorpay.NewBillingService(nil, limiter, noopMailer, "https://app.scandrix.dev", "rzp_test_key", secret, "wh_sec_123")
 	svc.SetClient(client)
 
-	orderResp, err := svc.CreateSubscriptionOrder(ctx, wsID, license.TierDeveloper, "INR", "monthly")
-	if err != nil {
-		t.Fatalf("failed creating order: %v", err)
+	// Community and Enterprise must be rejected from self-serve checkout
+	if _, err := svc.CreateSubscriptionOrder(ctx, wsID, license.TierCommunity, "USD", "monthly"); err == nil {
+		t.Fatalf("expected free community plan checkout to fail")
 	}
-	if orderResp.Amount != 79900 {
-		t.Fatalf("expected 79900 paise for Developer INR, got %d", orderResp.Amount)
+	if _, err := svc.CreateSubscriptionOrder(ctx, wsID, license.TierEnterprise, "USD", "monthly"); err == nil {
+		t.Fatalf("expected enterprise quote-only checkout to fail")
 	}
 
-	paymentID := "pay_test_captured_dev"
+	// Legacy DEVELOPER alias normalizes onto TEAM ($10/dev/mo * 5 seats = $50.00 = 5000 cents)
+	orderResp, err := svc.CreateSubscriptionOrder(ctx, wsID, license.TierDeveloper, "USD", "monthly", 5)
+	if err != nil {
+		t.Fatalf("failed creating multi-seat order: %v", err)
+	}
+	if orderResp.PlanTier != string(license.TierTeam) {
+		t.Fatalf("expected normalized plan TEAM, got %s", orderResp.PlanTier)
+	}
+	if orderResp.UnitAmount != 1000 || orderResp.Quantity != 5 || orderResp.Amount != 5000 {
+		t.Fatalf("expected 5 * 1000 = 5000 cents USD, got qty=%d unit=%d amount=%d", orderResp.Quantity, orderResp.UnitAmount, orderResp.Amount)
+	}
+
+	paymentID := "pay_test_captured_team5"
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(orderResp.OrderID + "|" + paymentID))
 	validSig := hex.EncodeToString(mac.Sum(nil))
@@ -266,28 +279,74 @@ func TestBillingServiceDeveloperOrderAndUpgrade(t *testing.T) {
 		OrderID:   orderResp.OrderID,
 		PaymentID: paymentID,
 		Signature: validSig,
-		PlanTier:  "DEVELOPER",
+		PlanTier:  "TEAM",
+		Quantity:  5,
 	})
 	if err != nil {
 		t.Fatalf("failed verifying payment and upgrading: %v", err)
 	}
 
-	if lic.PlanTier != "DEVELOPER" {
-		t.Fatalf("expected upgraded plan DEVELOPER, got %s", lic.PlanTier)
+	if lic.PlanTier != "TEAM" {
+		t.Fatalf("expected upgraded plan TEAM, got %s", lic.PlanTier)
 	}
-	if lic.TotalSeats != 10 {
-		t.Fatalf("expected 10 seats for Developer tier, got %d", lic.TotalSeats)
+}
+
+type mockCouponStore struct {
+	discount int64
+	coupon   *database.BillingCoupon
+	err      error
+	redeemed []string
+}
+
+func (m *mockCouponStore) ValidateAndComputeCouponDiscount(_ context.Context, _ uuid.UUID, _, _, _ string, _ int64) (int64, *database.BillingCoupon, error) {
+	if m.err != nil {
+		return 0, nil, m.err
+	}
+	return m.discount, m.coupon, nil
+}
+
+func (m *mockCouponStore) RedeemCoupon(_ context.Context, _ uuid.UUID, code, orderID string, _ int64, _ string) error {
+	m.redeemed = append(m.redeemed, code+":"+orderID)
+	return nil
+}
+
+func TestBillingServiceCouponDiscountAndValidation(t *testing.T) {
+	ctx := context.Background()
+	wsID := uuid.New()
+	limiter := llm.NewTokenBudgetLimiter()
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"order_coupon_1","entity":"order","amount":4000,"currency":"USD","status":"created"}`))
+	}))
+	defer mockServer.Close()
+
+	client := razorpay.NewRazorpayClient("rzp_test_key", "sec_key")
+	client.SetBaseURL(mockServer.URL)
+
+	svc := razorpay.NewBillingService(nil, limiter, nil, "https://app.scandrix.dev", "rzp_test_key", "sec_key", "wh")
+	svc.SetClient(client)
+	store := &mockCouponStore{
+		discount: 1000,
+		coupon:   &database.BillingCoupon{Code: "SAVE20", DiscountType: "percent", DiscountValue: 20},
+	}
+	svc.SetCouponStore(store)
+
+	// 5 seats * $10 = 5000 cents - 1000 cents coupon = 4000 cents
+	orderResp, err := svc.CreateSubscriptionOrderWithCoupon(ctx, wsID, license.TierTeam, "USD", "monthly", 5, "SAVE20")
+	if err != nil {
+		t.Fatalf("expected coupon order to succeed: %v", err)
+	}
+	if orderResp.OriginalAmount != 5000 || orderResp.DiscountAmount != 1000 || orderResp.Amount != 4000 || orderResp.CouponCode != "SAVE20" {
+		t.Fatalf("unexpected coupon breakdown: %+v", orderResp)
+	}
+	if len(store.redeemed) != 1 || store.redeemed[0] != "SAVE20:order_coupon_1" {
+		t.Fatalf("expected redemption recorded for order_coupon_1, got %+v", store.redeemed)
 	}
 
-	// Verify token budget limiter upgraded to 6M tokens
-	_, maxMonth, _, maxMin, exists := limiter.GetUsage(wsID)
-	if !exists {
-		t.Fatalf("expected workspace budget to exist in limiter")
-	}
-	if maxMonth != 6_000_000 {
-		t.Fatalf("expected 6M monthly limit for Developer, got %d", maxMonth)
-	}
-	if maxMin != 300_000 {
-		t.Fatalf("expected 300K burst limit for Developer, got %d", maxMin)
+	// Excessively discounted order leaving < $1.00 must be rejected cleanly
+	store.discount = 4950
+	if _, err := svc.CreateSubscriptionOrderWithCoupon(ctx, wsID, license.TierTeam, "USD", "monthly", 5, "SAVE20"); err == nil {
+		t.Fatal("expected coupon leaving < 100 minor units to be rejected")
 	}
 }

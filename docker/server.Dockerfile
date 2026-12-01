@@ -13,6 +13,7 @@ RUN apk add --no-cache ca-certificates tzdata git && \
     adduser -u 10001 -S scandrix -G scandrix -h /home/scandrix
 WORKDIR /app
 COPY --from=builder /build/bin/scandrix-server /app/bin/scandrix-server
+COPY --from=builder /build/LICENSE /app/LICENSE
 RUN mkdir -p /app/data /app/sandboxes /app/logs && \
     chown -R scandrix:scandrix /app
 USER scandrix:scandrix

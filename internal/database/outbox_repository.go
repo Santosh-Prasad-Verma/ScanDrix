@@ -122,7 +122,7 @@ func (r *Repository) FetchPendingInProcessOutboxEvents(ctx context.Context, limi
 	return r.fetchPendingOutboxEventsWhere(
 		ctx,
 		limit,
-		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
+		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'billing.%' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
 	)
 }
 

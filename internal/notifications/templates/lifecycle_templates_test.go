@@ -168,6 +168,47 @@ func TestAllTwelveLifecycleTemplatesRenderSafelyAndEscapeXSS(t *testing.T) {
 				})
 			},
 		},
+		{
+			"trial_started",
+			func() (string, string) {
+				return templates.RenderTrialStarted(templates.TrialStartedDetails{
+					RecipientName:      xss,
+					OrgName:            xss,
+					PlanTier:           "Team Plan",
+					TrialDays:          14,
+					TrialEndDate:       time.Now().UTC().Add(14 * 24 * time.Hour),
+					IncludedCreditsUSD: 25,
+					DashboardURL:       "https://app.scandrix.dev/cockpit",
+				})
+			},
+		},
+		{
+			"trial_ended",
+			func() (string, string) {
+				return templates.RenderTrialEnded(templates.TrialEndedDetails{
+					RecipientName: xss,
+					OrgName:       xss,
+					EndedAt:       time.Now().UTC(),
+					PRsScanned:    12,
+					IssuesBlocked: 3,
+					UpgradeURL:    "https://app.scandrix.dev/settings/subscription",
+				})
+			},
+		},
+		{
+			"credits_purchased",
+			func() (string, string) {
+				return templates.RenderCreditsPurchased(templates.CreditsPurchasedDetails{
+					RecipientName:   xss,
+					OrgName:         xss,
+					CreditAmountUSD: 25,
+					ChargeAmountUSD: 25,
+					OrderID:         xss,
+					PaymentID:       xss,
+					WalletURL:       "https://app.scandrix.dev/byok#scandrix",
+				})
+			},
+		},
 	}
 
 	for _, tc := range cases {

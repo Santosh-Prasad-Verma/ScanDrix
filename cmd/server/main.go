@@ -19,6 +19,7 @@ import (
 	gitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	bitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	"github.com/scandrix/backend/internal/api"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/cliauth"
 	"github.com/scandrix/backend/internal/auth/clitokens"
@@ -189,8 +190,19 @@ func main() {
 		Password: cfg.SMTPPassword,
 		From:     cfg.SMTPFrom,
 	})
+	if smtpSender, ok := emailSender.(*mailer.SMTPSender); ok {
+		pubURL := cfg.APIPublicURL
+		if pubURL == "" {
+			pubURL = cfg.AppBaseURL
+		}
+		smtpSender.ConfigureUnsubscribe(repo, cfg.JWTSecret, pubURL)
+		smtpSender.ConfigureDeadLetter(repo)
+	}
 
 	budgetLimiter := llm.NewTokenBudgetLimiter()
+	if cacheClient != nil {
+		budgetLimiter.SetRedisClient(cacheClient.RawClient(), cfg.Environment == config.EnvProduction)
+	}
 	billingService := razorpay.NewBillingService(repo, budgetLimiter, emailSender, cfg.AppBaseURL, cfg.RazorpayKeyID, cfg.RazorpayKeySecret, cfg.RazorpayWebhookSecret)
 
 	loopbackManager := cliauth.NewLoopbackManager(cfg.AppBaseURL)
@@ -321,6 +333,7 @@ func main() {
 	cronScheduler := cron.NewScheduler()
 	cronScheduler.Register(cron.NewStaleReviewWatchdog(repo, 15*time.Minute, 30))
 	cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30).WithMailer(emailSender, cfg.AppBaseURL))
+	cronScheduler.Register(cron.NewTrialLifecycleCron(repo, 1*time.Hour).WithMailer(emailSender, cfg.AppBaseURL))
 	cronScheduler.Register(cron.NewSSOSessionCleanup(repo, 1*time.Hour))
 	cronScheduler.Register(cron.NewDORAAggregatorCron(repo, 6*time.Hour))
 	cronScheduler.Register(cron.NewCheckPRApprovalCron(repo, 5*time.Minute, 25))
@@ -329,6 +342,10 @@ func main() {
 	cronScheduler.Register(cron.NewClassifyOrphanedSessionsCron(repo, 15*time.Minute, 30, 25))
 	cronScheduler.Register(cron.NewSpendLimitAlertCron(repo, 1*time.Hour))
 	cronScheduler.Register(cron.NewRepoReportCron(repo, 24*time.Hour, 15))
+	scmResolverForCron := apiservices.NewSCMContextResolver(repo, scmProviders, ghTokenRotator)
+	cronScheduler.Register(cron.NewSecurityScanScheduler(repo, 5*time.Minute, func(sCtx context.Context, wsID, repoID, scanID uuid.UUID, mode string, modelID *string, maxUsd *float64, maxTokens *int64) {
+		apiservices.ExecuteDeepSecurityScan(sCtx, repo, scmResolverForCron, orchestrator.LLMGateway(), wsID, repoID, scanID, mode, modelID, maxUsd, maxTokens)
+	}))
 	// Background sandbox lease sweeper & idle-kill daemons
 	cronScheduler.Register(lease.NewReaperCronJob(sandboxReaper))
 	cronScheduler.Register(lease.NewIdleKillCronJob(sandboxReaper))

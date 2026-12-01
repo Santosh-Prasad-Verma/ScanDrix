@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/llm"
 )
 
@@ -67,5 +68,37 @@ func TestAssertPromptFitsContext(t *testing.T) {
 	// 3. Zero or negative contextWindow skips check
 	if err := llm.AssertPromptFitsContext(largePrompt, 0); err != nil {
 		t.Fatalf("expected 0 context window to skip check, got %v", err)
+	}
+}
+
+func TestTokenBudgetLimiter_FailClosedWhenRedisUnreachable(t *testing.T) {
+	limiter := llm.NewTokenBudgetLimiter()
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        "127.0.0.1:1",
+		DialTimeout: 50 * time.Millisecond,
+		ReadTimeout: 50 * time.Millisecond,
+		MaxRetries:  0,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	limiter.SetRedisClient(rdb, true)
+
+	wsID := uuid.New()
+	limiter.SetBudget(llm.WorkspaceTokenBudget{
+		WorkspaceID:       wsID,
+		BYOKEnabled:       false,
+		MonthlyTokenLimit: 100_000,
+		BurstLimitPerMin:  10_000,
+		LastMinuteWindow:  time.Now().UTC(),
+		LastMonthWindow:   time.Now().UTC(),
+	})
+
+	// Non-BYOK must fail closed when distributed Redis quota backend is unreachable.
+	if err := limiter.ConsumeTokens(wsID, 100); err == nil {
+		t.Fatal("expected fail-closed error when Redis quota backend is unreachable")
+	}
+
+	// BYOK calls bypass distributed platform token quota checks cleanly.
+	if err := limiter.ConsumeTokensWithBYOK(wsID, 100, true); err != nil {
+		t.Fatalf("expected BYOK call to bypass unreachable Redis quota error, got %v", err)
 	}
 }

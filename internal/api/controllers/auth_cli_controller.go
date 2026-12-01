@@ -1132,6 +1132,21 @@ func (c *AuthController) HandleCLIAuthorizeApprove(w http.ResponseWriter, r *htt
 			userEmail = user.Email
 			wsID = *user.OrganizationID
 			userRole = models.UserRole(user.Role)
+
+			if c.isSAMLRequired(r.Context(), userEmail, wsID) {
+				writeSAMLRequiredError(w)
+				return
+			}
+			if mfaEnabled, mfaErr := c.userHasMFAEnabled(r.Context(), userID); mfaErr != nil {
+				http.Error(w, `{"error":"failed checking account security policy"}`, http.StatusInternalServerError)
+				return
+			} else if mfaEnabled {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"two-factor authentication is enabled on this account; please authenticate through browser login","code":"MFA_REQUIRED"}`))
+				return
+			}
+
 			_ = c.repo.TouchAccountActivity(r.Context(), wsID, user.Email)
 		} else if action == "register" {
 			// Public self-registration is CLOSED by default.

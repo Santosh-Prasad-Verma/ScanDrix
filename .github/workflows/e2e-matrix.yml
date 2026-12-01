@@ -76,3 +76,35 @@ jobs:
           RABBITMQ_URL: "amqp://guest:guest@localhost:5672/"
         run: |
           go test -v -race -timeout 300s ./test/integration/...
+
+  playwright-e2e:
+    name: "Next.js Dashboard Playwright E2E"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'scandrix-dashboard/package-lock.json'
+
+      - name: Install Dashboard Dependencies & Chromium
+        working-directory: scandrix-dashboard
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build Dashboard for E2E
+        working-directory: scandrix-dashboard
+        env:
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3001
+        run: npm run build
+
+      - name: Run Playwright Browser E2E Suite
+        working-directory: scandrix-dashboard
+        env:
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3001
+        run: npm run test:e2e

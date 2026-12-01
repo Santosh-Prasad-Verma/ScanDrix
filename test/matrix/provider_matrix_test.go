@@ -220,8 +220,11 @@ func TestProviderAndPlanQualityMatrix(t *testing.T) {
 
 				switch tier {
 				case license.TierCommunity:
-					if quota.MonthlyTokens <= 0 {
-						t.Errorf("expected positive monthly tokens quota for community tier")
+					if !quota.BYOKAllowed || quota.MaxConcurrentReviews <= 0 {
+						t.Errorf("expected BYOK-enabled concurrency quota for community tier")
+					}
+					if license.MaxCustomRulesForPlan(tier, false) != license.FreeRuleLimit {
+						t.Errorf("expected community custom rules limit=%d, got %d", license.FreeRuleLimit, license.MaxCustomRulesForPlan(tier, false))
 					}
 					// Verify BYOK access control
 					canAccessCustom, _ := license.CanAccessModel(tier, "custom-model", false)
@@ -234,8 +237,8 @@ func TestProviderAndPlanQualityMatrix(t *testing.T) {
 					}
 
 				case license.TierDeveloper, license.TierTeam, license.TierEnterprise:
-					if quota.MaxSeats <= 5 && quota.MaxSeats != 0 {
-						t.Errorf("developer, team, and enterprise tiers must support expanded seats")
+					if !quota.PriorityQueueing || !quota.AdvancedRulesAllowed || quota.MaxConcurrentReviews <= license.QuotaCommunity.MaxConcurrentReviews {
+						t.Errorf("paid team/enterprise tiers must unlock priority queue, advanced rules, and higher review concurrency")
 					}
 					canAccessManaged, _ := license.CanAccessModel(tier, "gemini-3.7-flash", false)
 					if !canAccessManaged {

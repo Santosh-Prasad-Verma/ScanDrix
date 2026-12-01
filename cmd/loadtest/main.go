@@ -210,7 +210,7 @@ func main() {
 		MCPBaseURL:      getEnvDefault("MCP_BASE_URL", "http://localhost:3101"),
 		S3Endpoint:      getEnvDefault("AWS_S3_ENDPOINT", "http://localhost:4566"),
 		S3Bucket:        getEnvDefault("AWS_S3_BUCKET", getEnvDefault("S3_BUCKET", "scandrix-test-bucket")),
-		DatabaseURL:     getEnvDefault("DATABASE_URL", "postgresql://scandrix_app:ChangeMePostgres123!@localhost:5433/scandrix?sslmode=disable"),
+		DatabaseURL:     os.Getenv("DATABASE_URL"),
 		ReportPath:      "tests/load/results/loadtest_report.md",
 		ErrorLogPath:    "tests/load/results/loadtest_errors.log",
 		DryRun:          *dryRunFlag,
@@ -245,7 +245,7 @@ func main() {
 		Timeout:   8 * time.Second,
 	}
 
-	// Connect to local PostgreSQL (port 5433)
+	// Connect to PostgreSQL if DIRECT_URL or DATABASE_URL is configured
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -253,16 +253,21 @@ func main() {
 	if pgURL == "" {
 		pgURL = cfg.DatabaseURL
 	}
-	dbPool, err := pgxpool.New(ctx, pgURL)
-	if err != nil {
-		fmt.Printf("Notice: Direct PGVector DB connection uninitialized (%v); falling back to API vector endpoints\n", err)
-	} else if err := dbPool.Ping(ctx); err != nil {
-		fmt.Printf("Notice: DB Ping uninitialized (%v); continuing with API endpoints\n", err)
-		dbPool.Close()
-		dbPool = nil
+	var dbPool *pgxpool.Pool
+	if pgURL == "" {
+		fmt.Println("Notice: DIRECT_URL/DATABASE_URL not set; continuing with API endpoints only")
 	} else {
-		defer dbPool.Close()
-		fmt.Println("✔ Connected to PostgreSQL pgvector cluster on localhost:5433 (HNSW Vector Ready)")
+		pool, err := pgxpool.New(ctx, pgURL)
+		if err != nil {
+			fmt.Printf("Notice: Direct PGVector DB connection uninitialized (%v); continuing with API endpoints\n", err)
+		} else if err := pool.Ping(ctx); err != nil {
+			fmt.Printf("Notice: DB Ping uninitialized (%v); continuing with API endpoints\n", err)
+			pool.Close()
+		} else {
+			dbPool = pool
+			defer dbPool.Close()
+			fmt.Println("✔ Connected to PostgreSQL pgvector database (HNSW Vector Ready)")
+		}
 	}
 
 	tester := &LoadTester{
@@ -274,10 +279,10 @@ func main() {
 		rzpSecret: os.Getenv("RAZORPAY_WEBHOOK_SECRET"),
 	}
 	if tester.ghSecret == "" {
-		tester.ghSecret = "scandrix_dev_webhook_secret_local"
+		fmt.Println("Notice: GITHUB_WEBHOOK_SECRET not set; GitHub webhook scenarios will fail closed")
 	}
 	if tester.rzpSecret == "" {
-		tester.rzpSecret = "scandrix_billing_webhook_secret_local"
+		fmt.Println("Notice: RAZORPAY_WEBHOOK_SECRET not set; billing webhook scenarios will fail closed")
 	}
 
 	// Warmup: Seed at least 3 authenticated bearer sessions
@@ -633,6 +638,9 @@ func (lt *LoadTester) scenarioPayment() (int, error) {
 				}
 			}
 		}`, time.Now().UnixNano(), rand.Intn(10000))
+		if lt.rzpSecret == "" {
+			return 0, fmt.Errorf("RAZORPAY_WEBHOOK_SECRET is required for billing webhook load scenario")
+		}
 		sig := hmacSha256([]byte(lt.rzpSecret), []byte(body))
 
 		req, _ := http.NewRequest("POST", lt.cfg.APIBaseURL+"/api/v1/webhooks/billing/webhook", strings.NewReader(body))
@@ -648,7 +656,7 @@ func (lt *LoadTester) scenarioPayment() (int, error) {
 	default:
 		// Create Billing Order (authenticated)
 		token := lt.getValidToken()
-		orderBody := `{"plan_tier":"DEVELOPER","billing_interval":"monthly"}`
+		orderBody := `{"plan_tier":"TEAM","billing_interval":"monthly","quantity":1}`
 		req, _ := http.NewRequest("POST", lt.cfg.APIBaseURL+"/api/v1/billing/order", strings.NewReader(orderBody))
 		req.Header.Set("Content-Type", "application/json")
 		if token != "" {
@@ -683,6 +691,9 @@ func (lt *LoadTester) scenarioWebhooks() (int, error) {
 		}
 	}`, prNum, prNum, prNum, prNum, prNum)
 
+	if lt.ghSecret == "" {
+		return 0, fmt.Errorf("GITHUB_WEBHOOK_SECRET is required for GitHub webhook load scenario")
+	}
 	sig := "sha256=" + hmacSha256([]byte(lt.ghSecret), []byte(body))
 
 	req, _ := http.NewRequest("POST", lt.cfg.WebhooksBaseURL+"/webhooks/github", strings.NewReader(body))
@@ -884,7 +895,7 @@ func (lt *LoadTester) generateReport(startTime time.Time) {
 	sb.WriteString(fmt.Sprintf("- **5xx Server Errors:** %d\n", total5xx))
 	sb.WriteString(fmt.Sprintf("- **4xx Client/Throttled Errors:** %d\n", total4xx))
 	sb.WriteString(fmt.Sprintf("- **Network / Timeout Failures:** %d\n", totalNet))
-	sb.WriteString("- Detailed error trace log available at: [`tests/load/results/loadtest_errors.log`](file:///home/tarun/Videos/kodus-ai/ScanDrix/tests/load/results/loadtest_errors.log)\n")
+	sb.WriteString("- Detailed error trace log available at: `tests/load/results/loadtest_errors.log`\n")
 
 	_ = os.WriteFile(lt.cfg.ReportPath, []byte(sb.String()), 0644)
 

@@ -17,34 +17,28 @@ type PlanQuota struct {
 	AdvancedRulesAllowed bool  `json:"advanced_rules_allowed"`
 }
 
-// PlanQuota presets matching enterprise standards.
+// PlanQuota presets aligned with ScanDrix's 3-tier BYOK + per-developer model:
+//   - COMMUNITY (Free): unlimited BYOK reviews, unlimited members & repos,
+//     up to 10 custom rules, up to 3 plugins, 2,000 reviewable files cap.
+//   - TEAM (Teams): per-developer seat pricing ($10/mo monthly, $8/mo annual),
+//     BYOK or ScanDrix Credits, unlimited rules/plugins/repos, advanced AI modes.
+//   - ENTERPRISE: custom quoted, adds SAML SSO, SCIM provisioning, Audit Logs, Self-Hosted.
 var (
 	QuotaCommunity = PlanQuota{
-		MonthlyTokens:        1_000_000, // 1M tokens / month (Free tier)
-		BurstLimitPerMin:     100_000,   // 100K tokens / minute
-		MaxSeats:             5,
-		MaxRepositories:      5,
-		MaxConcurrentReviews: 1,
-		BYOKAllowed:          true, // Allowed when workspace supplies their own key
+		MonthlyTokens:        0, // Unlimited reviews via BYOK; zero ScanDrix token bundle
+		BurstLimitPerMin:     0,
+		MaxSeats:             0, // Unlimited free workspace members (no paid license seats)
+		MaxRepositories:      0, // Unlimited repositories
+		MaxConcurrentReviews: 3,
+		BYOKAllowed:          true,
 		PriorityQueueing:     false,
 		AdvancedRulesAllowed: false,
 	}
 
-	QuotaDeveloper = PlanQuota{
-		MonthlyTokens:        6_000_000, // 6M tokens / month (Developer tier)
-		BurstLimitPerMin:     300_000,   // 300K tokens / minute
-		MaxSeats:             10,
-		MaxRepositories:      0, // 0 = unlimited
-		MaxConcurrentReviews: 5,
-		BYOKAllowed:          true,
-		PriorityQueueing:     false,
-		AdvancedRulesAllowed: true,
-	}
-
 	QuotaTeam = PlanQuota{
-		MonthlyTokens:        14_000_000, // 14M tokens / month (Team tier)
-		BurstLimitPerMin:     700_000,    // 700K tokens / minute
-		MaxSeats:             25,
+		MonthlyTokens:        0, // BYOK or ScanDrix Credits wallet
+		BurstLimitPerMin:     0,
+		MaxSeats:             1, // Base 1 developer license unit; multiplied by checkout quantity
 		MaxRepositories:      0, // 0 = unlimited
 		MaxConcurrentReviews: 15,
 		BYOKAllowed:          true,
@@ -52,38 +46,27 @@ var (
 		AdvancedRulesAllowed: true,
 	}
 
-	QuotaScale = PlanQuota{
-		MonthlyTokens:        40_000_000, // 40M tokens / month (Scale tier)
-		BurstLimitPerMin:     1_200_000,  // 1.2M tokens / minute
-		MaxSeats:             100,
-		MaxRepositories:      0, // 0 = unlimited
-		MaxConcurrentReviews: 30,
-		BYOKAllowed:          true,
-		PriorityQueueing:     true,
-		AdvancedRulesAllowed: true,
-	}
-
 	QuotaEnterprise = PlanQuota{
-		MonthlyTokens:        100_000_000, // 100M tokens / month (custom SLA)
-		BurstLimitPerMin:     2_000_000,   // 2M tokens / minute
-		MaxSeats:             0,           // unlimited
-		MaxRepositories:      0,           // unlimited
+		MonthlyTokens:        0, // BYOK or custom managed LLM agreement
+		BurstLimitPerMin:     0,
+		MaxSeats:             0, // unlimited / contract-specified
+		MaxRepositories:      0, // unlimited
 		MaxConcurrentReviews: 50,
 		BYOKAllowed:          true,
 		PriorityQueueing:     true,
 		AdvancedRulesAllowed: true,
 	}
+
+	// Deprecated aliases kept for backwards-compatible struct references.
+	QuotaDeveloper = QuotaTeam
+	QuotaScale     = QuotaEnterprise
 )
 
-// GetPlanQuota returns the resource quota assigned to a license tier.
+// GetPlanQuota returns the resource quota assigned to a normalized license tier.
 func GetPlanQuota(tier LicenseTier) PlanQuota {
 	switch NormalizeTier(tier) {
-	case TierDeveloper:
-		return QuotaDeveloper
 	case TierTeam:
 		return QuotaTeam
-	case TierScale:
-		return QuotaScale
 	case TierEnterprise:
 		return QuotaEnterprise
 	default:
@@ -91,20 +74,41 @@ func GetPlanQuota(tier LicenseTier) PlanQuota {
 	}
 }
 
-// NormalizeTier standardizes tier string representations (e.g. "PRO" -> "TEAM", "DEV" -> "DEVELOPER").
+// NormalizeTier standardizes tier string representations onto the canonical
+// 3-tier catalog: COMMUNITY, TEAM, ENTERPRISE.
 func NormalizeTier(tier LicenseTier) LicenseTier {
 	upper := strings.ToUpper(strings.TrimSpace(string(tier)))
 	switch upper {
-	case "DEVELOPER", "DEV", "STARTER", "PLUS", "SPRINT":
-		return TierDeveloper
-	case "PRO", "TEAM", "TEAMS", "VELOCITY":
+	case "TEAM", "TEAMS", "PRO", "VELOCITY", "DEVELOPER", "DEV", "STARTER", "PLUS", "SPRINT":
 		return TierTeam
-	case "SCALE":
-		return TierScale
-	case "ENTERPRISE", "ENT":
+	case "ENTERPRISE", "ENT", "SCALE":
 		return TierEnterprise
 	default:
 		return TierCommunity
+	}
+}
+
+// TierRank returns the monotonic commercial ordering of normalized tiers:
+// COMMUNITY (0) < TEAM (1) < ENTERPRISE (2).
+func TierRank(tier LicenseTier) int {
+	switch NormalizeTier(tier) {
+	case TierEnterprise:
+		return 2
+	case TierTeam:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// IsRecognizedTier reports whether raw matches any canonical or supported legacy tier name.
+func IsRecognizedTier(raw string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	switch upper {
+	case "COMMUNITY", "FREE", "TEAM", "TEAMS", "PRO", "VELOCITY", "DEVELOPER", "DEV", "STARTER", "PLUS", "SPRINT", "ENTERPRISE", "ENT", "SCALE":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -163,52 +167,29 @@ func CanAccessModel(tier LicenseTier, modelID string, hasBYOK bool) (bool, strin
 
 	normTier := NormalizeTier(tier)
 
-	// 2. Community tier
+	// 2. Community (Free) tier
 	if normTier == TierCommunity {
 		if communityAllowedModels[cleanModel] || strings.HasPrefix(cleanModel, "free/") {
 			return true, ""
 		}
 		return false, fmt.Sprintf(
-			"model '%s' is not available on the Free Community plan. Upgrade to Developer or Team to access advanced models, or configure a BYOK API key in workspace settings.",
+			"model '%s' is not available on the Free plan without a BYOK key or Teams upgrade. Configure a BYOK API key or upgrade to Teams.",
 			modelID,
 		)
 	}
 
-	// 3. Developer tier
-	if normTier == TierDeveloper {
-		if teamOnlyModels[cleanModel] || enterpriseOnlyModels[cleanModel] {
-			return false, fmt.Sprintf(
-				"model '%s' requires a Team or Enterprise subscription (or custom BYOK credentials). Current plan: Developer.",
-				modelID,
-			)
-		}
-		return true, ""
-	}
-
-	// 4. Team tier
+	// 3. Teams tier
 	if normTier == TierTeam {
-		// Block ultra-expensive models on standard managed Team subscription
 		if enterpriseOnlyModels[cleanModel] {
 			return false, fmt.Sprintf(
-				"model '%s' requires an Enterprise subscription or custom BYOK credentials. Current plan: Team.",
+				"model '%s' requires an Enterprise subscription or custom BYOK credentials. Current plan: Teams.",
 				modelID,
 			)
 		}
 		return true, ""
 	}
 
-	// 5. Scale tier
-	if normTier == TierScale {
-		if cleanModel == "claude-opus-5" || cleanModel == "claude-fable-5" || cleanModel == "gpt-5.6-sol" {
-			return false, fmt.Sprintf(
-				"model '%s' requires an Enterprise subscription or custom BYOK credentials. Current plan: Scale.",
-				modelID,
-			)
-		}
-		return true, ""
-	}
-
-	// 6. Enterprise tier: all models allowed
+	// 4. Enterprise tier: all models allowed
 	return true, ""
 }
 
@@ -224,27 +205,12 @@ func GetAllocatedModelsList(tier LicenseTier) []string {
 			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-3",
 			"gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
 		}
-	case TierScale:
-		return []string{
-			"claude-sonnet-5", "gpt-5.6-terra", "gpt-5.6-luna",
-			"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-pro",
-			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-3",
-			"gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
-		}
 	case TierTeam:
 		return []string{
 			"claude-sonnet-5", "gpt-5.6-terra", "gpt-5.6-luna",
 			"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-pro",
 			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-3",
 			"gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
-		}
-	case TierDeveloper:
-		return []string{
-			"gpt-5.6-luna",
-			"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
-			"qwen3.8-max", "kimi-k3", "deepseek-chat", "mistral-large-3",
-			"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
-			"glm-5.3-flash", "minimax/minimax-m3:free",
 		}
 	default:
 		return []string{

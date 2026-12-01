@@ -161,6 +161,39 @@ func isCSRFExemptCLIStartPath(path string) bool {
 	}
 }
 
+func isAllowedCSRFOrigin(origin string, r *http.Request, allowedMap map[string]bool) bool {
+	originNorm := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
+	if originNorm == "" {
+		return false
+	}
+	if r.Host != "" && (originNorm == "http://"+strings.ToLower(r.Host) || originNorm == "https://"+strings.ToLower(r.Host)) {
+		return true
+	}
+	if allowedMap[originNorm] {
+		return true
+	}
+	return originNorm == "https://scandrix.dev" ||
+		(strings.HasPrefix(originNorm, "https://") && strings.HasSuffix(originNorm, ".scandrix.dev"))
+}
+
+func extractOriginPrefix(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	schemeIdx := strings.Index(rawURL, "://")
+	if schemeIdx <= 0 {
+		return ""
+	}
+	rest := rawURL[schemeIdx+3:]
+	if slashIdx := strings.IndexByte(rest, '/'); slashIdx != -1 {
+		rest = rest[:slashIdx]
+	}
+	if rest == "" {
+		return ""
+	}
+	return strings.ToLower(rawURL[:schemeIdx] + "://" + rest)
+}
+
 func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 	allowedMap := make(map[string]bool)
 	for _, o := range allowedOrigins {
@@ -205,7 +238,7 @@ func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 			}
 
 			// For browser requests with ambient credentials, inspect Sec-Fetch-Site and Origin
-			secFetchSite := r.Header.Get("Sec-Fetch-Site")
+			secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 			if secFetchSite == "cross-site" {
 				http.Error(w, `{"error":"forbidden: cross-site request blocked by CSRF policy"}`, http.StatusForbidden)
 				return
@@ -213,19 +246,26 @@ func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 
 			origin := r.Header.Get("Origin")
 			if origin != "" {
-				originNorm := strings.TrimRight(strings.ToLower(origin), "/")
-				// Allow if in explicit allowedOrigins list or matches same-origin host
-				if originNorm == "http://"+r.Host || originNorm == "https://"+r.Host || allowedMap[originNorm] {
-					next.ServeHTTP(w, r)
-					return
-				}
-				// Allow official HTTPS *.scandrix.dev origins explicitly
-				if originNorm == "https://scandrix.dev" ||
-					(strings.HasPrefix(originNorm, "https://") && strings.HasSuffix(originNorm, ".scandrix.dev")) {
+				if isAllowedCSRFOrigin(origin, r, allowedMap) {
 					next.ServeHTTP(w, r)
 					return
 				}
 				http.Error(w, `{"error":"forbidden: invalid request origin for state-changing request"}`, http.StatusForbidden)
+				return
+			}
+
+			// When ambient cookies are present and Origin is omitted, fail closed unless
+			// Sec-Fetch-Site is strictly "same-origin" or Referer resolves to an allowed origin.
+			if r.Header.Get("Cookie") != "" {
+				if secFetchSite == "same-origin" {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if refOrigin := extractOriginPrefix(r.Header.Get("Referer")); isAllowedCSRFOrigin(refOrigin, r, allowedMap) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				http.Error(w, `{"error":"forbidden: missing origin or csrf context on cookie-authenticated request"}`, http.StatusForbidden)
 				return
 			}
 

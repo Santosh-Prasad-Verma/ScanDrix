@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,10 +23,17 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+// CouponStore validates and records commercial promo coupon redemptions.
+type CouponStore interface {
+	ValidateAndComputeCouponDiscount(ctx context.Context, wsID uuid.UUID, code, tier, currency string, subtotalMinor int64) (int64, *database.BillingCoupon, error)
+	RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCode, orderID string, discountAmount int64, currency string) error
+}
+
 // BillingService coordinates order creation, checkout verification, and quota upgrades.
 type BillingService struct {
 	client        *RazorpayClient
 	repo          *database.Repository
+	couponStore   CouponStore
 	budgetLimiter *llm.TokenBudgetLimiter
 	mailer        mailer.EmailSender
 	appBaseURL    string
@@ -32,6 +41,13 @@ type BillingService struct {
 	keySecret     string
 	webhookSecret string
 	upgradeMu     sync.Mutex
+}
+
+// SetCouponStore overrides the coupon persistence store (used primarily for unit tests).
+func (s *BillingService) SetCouponStore(store CouponStore) {
+	if s != nil {
+		s.couponStore = store
+	}
 }
 
 // NewBillingService initializes the billing orchestration service.
@@ -69,17 +85,183 @@ func (s *BillingService) SetClient(client *RazorpayClient) {
 	s.client = client
 }
 
+// Mailer returns the configured email sender for billing notifications.
+func (s *BillingService) Mailer() mailer.EmailSender {
+	if s == nil {
+		return nil
+	}
+	return s.mailer
+}
+
+// AppBaseURL returns the public dashboard URL configured for billing notifications.
+func (s *BillingService) AppBaseURL() string {
+	if s == nil {
+		return ""
+	}
+	return s.appBaseURL
+}
+
+func (s *BillingService) sendPaymentInvoiceToOwner(
+	ctx context.Context,
+	wsID uuid.UUID,
+	planTier license.LicenseTier,
+	orderID, paymentID string,
+	chargedTx *models.BillingTransaction,
+	purchasedQty int,
+	expiresAt time.Time,
+	recipientEmailParam, recipientNameParam string,
+) (string, string, string) {
+	if s == nil || s.mailer == nil || wsID == uuid.Nil {
+		return "", "", ""
+	}
+	if purchasedQty < 1 {
+		purchasedQty = 1
+	}
+	recipientEmail := ""
+	recipientName := "Subscriber"
+	orgName := string(planTier) + " Workspace"
+
+	if s.repo != nil {
+		email, name, _ := s.repo.GetWorkspaceOwner(ctx, wsID)
+		if email != "" {
+			recipientEmail = email
+		}
+		if name != "" {
+			recipientName = name
+		}
+		lic, _ := s.repo.GetActiveLicense(ctx, wsID)
+		if lic != nil && lic.OrganizationName != "" {
+			orgName = lic.OrganizationName
+		}
+	}
+	if recipientEmail == "" && recipientEmailParam != "" {
+		recipientEmail = recipientEmailParam
+	}
+	if recipientNameParam != "" {
+		recipientName = recipientNameParam
+	}
+	if recipientEmail == "" {
+		recipientEmail = "billing@" + wsID.String()[:8] + ".scandrix.internal"
+	}
+
+	dashboardURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	if dashboardURL == "" {
+		dashboardURL = "https://app.scandrix.dev"
+	}
+	billingPortalURL := dashboardURL + "/settings/subscription?invoice=" + url.QueryEscape(orderID)
+
+	curr := "INR"
+	billingInterval := "monthly"
+	majorAmount := 850.00 * float64(purchasedQty)
+	if chargedTx != nil && strings.TrimSpace(chargedTx.BillingInterval) != "" {
+		billingInterval = strings.ToLower(strings.TrimSpace(chargedTx.BillingInterval))
+	}
+	if strings.EqualFold(billingInterval, "annual") || strings.EqualFold(billingInterval, "yearly") {
+		majorAmount = 8160.00 * float64(purchasedQty)
+	}
+	if chargedTx != nil && chargedTx.Amount > 0 {
+		if strings.EqualFold(chargedTx.Currency, "USD") {
+			curr = "USD"
+		}
+		majorAmount = math.Round(float64(chargedTx.Amount)) / 100.0
+	}
+
+	taxRate := 0.0
+	taxAmount := 0.0
+	if curr == "INR" {
+		taxRate = 18.0
+		taxAmount = math.Round((majorAmount-(majorAmount/1.18))*100) / 100
+	}
+	subtotalAmount := math.Round((majorAmount-taxAmount)*100) / 100
+	unitSubtotal := math.Round((subtotalAmount/float64(purchasedQty))*100) / 100
+
+	inv := templates.InvoiceDetails{
+		InvoiceNumber:      templates.GenerateInvoiceNumber(orderID),
+		RecipientName:      recipientName,
+		RecipientEmail:     recipientEmail,
+		OrganizationName:   orgName,
+		PlanTier:           string(planTier),
+		BillingInterval:    billingInterval,
+		Quantity:           purchasedQty,
+		ItemDescription:    fmt.Sprintf("ScanDrix %s Plan (%s)", strings.ToUpper(string(planTier)), billingInterval),
+		UnitPriceFormatted: templates.FormatCurrencyDisplay(unitSubtotal, curr),
+		AmountFormatted:    templates.FormatCurrencyDisplay(majorAmount, curr),
+		AmountSubtotal:     templates.FormatCurrencyDisplay(subtotalAmount, curr),
+		TaxAmount:          templates.FormatCurrencyDisplay(taxAmount, curr),
+		TaxRatePercent:     taxRate,
+		OrderID:            orderID,
+		PaymentID:          paymentID,
+		PaymentProvider:    "Razorpay",
+		PaymentMethod:      "UPI / NetBanking / Cards",
+		BillingDate:        time.Now().UTC(),
+		NextBillingDate:    expiresAt,
+		BillingPortalURL:   billingPortalURL,
+	}
+	if mailErr := s.mailer.SendPaymentInvoiceEmail(ctx, recipientEmail, inv); mailErr != nil {
+		slog.Error("billing.email.payment_invoice_failed", "recipient", recipientEmail, "error", mailErr)
+	}
+	return recipientEmail, recipientName, orgName
+}
+
+func (s *BillingService) sendSubscriptionWelcomeToOwner(ctx context.Context, wsID uuid.UUID, planTier license.LicenseTier) {
+	if s == nil || s.mailer == nil || s.repo == nil || wsID == uuid.Nil {
+		return
+	}
+	notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, WebhookEvent{}, s.appBaseURL)
+	recipientEmail := notice.RecipientEmail
+	if recipientEmail == "" {
+		return
+	}
+	dashURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	if dashURL == "" {
+		dashURL = "https://app.scandrix.dev"
+	}
+	quota := license.GetPlanQuota(planTier)
+	models := license.GetAllocatedModelsList(planTier)
+	if err := s.mailer.SendSubscriptionWelcomeEmail(ctx, recipientEmail, notice.RecipientName, notice.OrgName, string(planTier), quota.MonthlyTokens, models, dashURL); err != nil {
+		slog.Error("billing.email.subscription_welcome_failed", "recipient", recipientEmail, "error", err)
+	}
+}
+
+func (s *BillingService) sendCreditsPurchasedToOwner(ctx context.Context, wsID uuid.UUID, creditUSD float64, orderID, paymentID string, isAutoTopUp bool) {
+	if s == nil || s.mailer == nil || s.repo == nil || wsID == uuid.Nil || creditUSD <= 0 {
+		return
+	}
+	notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, WebhookEvent{}, s.appBaseURL)
+	if notice.RecipientEmail == "" {
+		return
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+	if err := s.mailer.SendCreditsPurchasedEmail(ctx, notice.RecipientEmail, templates.CreditsPurchasedDetails{
+		RecipientName:   notice.RecipientName,
+		OrgName:         notice.OrgName,
+		CreditAmountUSD: creditUSD,
+		ChargeAmountUSD: creditUSD,
+		OrderID:         orderID,
+		PaymentID:       paymentID,
+		IsAutoTopUp:     isAutoTopUp,
+		WalletURL:       baseURL + "/byok#scandrix",
+	}); err != nil {
+		slog.Warn("billing.email.credits_purchased_failed", "recipient", notice.RecipientEmail, "error", err)
+	}
+}
+
 // CreateOrderResponse returns checkout parameters needed by the frontend Razorpay SDK.
 type CreateOrderResponse struct {
-	OrderID  string `json:"order_id"`
-	Amount   int64  `json:"amount"`
-	Currency string `json:"currency"`
-	KeyID    string `json:"key_id"`
-	Receipt  string `json:"receipt"`
-	PlanTier string `json:"plan_tier"`
-	// BillingInterval is the term this amount was priced for. The client validates
-	// it, so an order that was silently priced monthly cannot be presented as
-	// annual.
+	OrderID         string `json:"order_id"`
+	Amount          int64  `json:"amount"`
+	OriginalAmount  int64  `json:"original_amount,omitempty"`
+	DiscountAmount  int64  `json:"discount_amount,omitempty"`
+	CouponCode      string `json:"coupon_code,omitempty"`
+	UnitAmount      int64  `json:"unit_amount"`
+	Quantity        int    `json:"quantity"`
+	Currency        string `json:"currency"`
+	KeyID           string `json:"key_id"`
+	Receipt         string `json:"receipt"`
+	PlanTier        string `json:"plan_tier"`
 	BillingInterval string `json:"billing_interval"`
 }
 
@@ -90,22 +272,23 @@ type VerifyPaymentRequest struct {
 	Signature       string `json:"razorpay_signature"`
 	PlanTier        string `json:"plan_tier"`
 	BillingInterval string `json:"billing_interval,omitempty"`
+	Quantity        int    `json:"quantity,omitempty"`
 	RecipientEmail  string `json:"recipient_email,omitempty"`
 	RecipientName   string `json:"recipient_name,omitempty"`
 }
 
-// SubscriptionAmount computes the total charged amount based on base amount and billing interval.
-// Annual subscriptions apply a 10x multiplier (2 months free discount).
+// SubscriptionAmount computes the total charged unit amount based on monthly price and billing interval.
+// Annual subscriptions apply a 20% discount across 12 months (e.g. $10/mo -> $8/mo = $96/yr, ₹850/mo -> ₹680/mo = ₹8,160/yr).
 func SubscriptionAmount(baseAmount int64, interval string) (int64, error) {
 	if baseAmount < 0 {
 		return 0, errors.New("negative base amount")
 	}
 	switch strings.ToLower(strings.TrimSpace(interval)) {
 	case "annual", "yearly":
-		if baseAmount > math.MaxInt64/10 {
+		if baseAmount > math.MaxInt64/12 {
 			return 0, errors.New("subscription amount overflow")
 		}
-		return baseAmount * 10, nil
+		return (baseAmount * 12 * 80) / 100, nil
 	case "monthly", "":
 		return baseAmount, nil
 	default:
@@ -115,39 +298,66 @@ func SubscriptionAmount(baseAmount int64, interval string) (int64, error) {
 
 // CreateSubscriptionOrder generates a Razorpay order and saves a pending transaction record.
 //
-// billingInterval is "monthly" or "annual". Annual prefers the tier's own stored
-// annual price and otherwise applies the documented 10x multiplier to the monthly
-// price. This previously took no term at all, so an annual selection was charged
-// the monthly amount with nothing reporting the mismatch.
-func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.UUID, plan license.LicenseTier, currency, billingInterval string) (*CreateOrderResponse, error) {
-	normTier := license.NormalizeTier(plan)
-	curr := strings.ToUpper(strings.TrimSpace(currency))
+// Only self-serve paid plans (TEAM) may be purchased through checkout. Annual billing
+// prefers the tier's stored annual price ($96/dev/yr USD, ₹8,160/dev/yr INR) and falls back
+// to 20% off 12 months. Optional quantity (>= 1) multiplies per-developer license seats.
+// CreateSubscriptionOrder creates a Razorpay checkout order for a paid self-serve subscription.
+func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.UUID, plan license.LicenseTier, currency, billingInterval string, quantity ...int) (*CreateOrderResponse, error) {
+	qty := 1
+	if len(quantity) > 0 {
+		if quantity[0] < 0 || quantity[0] > 10000 {
+			return nil, fmt.Errorf("invalid seat quantity: %d", quantity[0])
+		}
+		if quantity[0] > 0 {
+			qty = quantity[0]
+		}
+	}
+	return s.CreateSubscriptionOrderWithCoupon(ctx, wsID, plan, currency, billingInterval, qty, "")
+}
+
+// ResolvePlanSubtotal computes the normalized plan unit amount and total subtotal in minor units
+// strictly from database pricing configuration (with canonical self-serve defaults when DB is empty).
+func (s *BillingService) ResolvePlanSubtotal(ctx context.Context, plan license.LicenseTier, currency, billingInterval string, qty int) (normTier license.LicenseTier, curr, interval string, unitAmount, subtotal int64, err error) {
+	normTier = license.NormalizeTier(plan)
+	if normTier == license.TierCommunity {
+		return normTier, "", "", 0, 0, errors.New("free community plan does not require paid checkout")
+	}
+	if normTier == license.TierEnterprise {
+		return normTier, "", "", 0, 0, errors.New("enterprise plan is custom quoted and not available for self-serve checkout")
+	}
+	if qty <= 0 {
+		qty = 1
+	}
+	if qty > 10000 {
+		return normTier, "", "", 0, 0, fmt.Errorf("invalid seat quantity: %d", qty)
+	}
+
+	curr = strings.ToUpper(strings.TrimSpace(currency))
 	if curr == "" {
 		curr = "INR"
 	}
-	interval := strings.ToLower(strings.TrimSpace(billingInterval))
+	interval = strings.ToLower(strings.TrimSpace(billingInterval))
 	if interval == "" {
 		interval = "monthly"
 	}
 	if interval != "monthly" && interval != "annual" {
-		return nil, fmt.Errorf("unsupported billing interval: %s", billingInterval)
+		return normTier, curr, interval, 0, 0, fmt.Errorf("unsupported billing interval: %s", billingInterval)
 	}
 
-	var amount int64
 	if s.repo != nil {
-		dbPlan, err := s.repo.GetPlanConfiguration(ctx, string(normTier))
-		if err != nil {
-			return nil, fmt.Errorf("could not read plan pricing: %w", err)
+		dbPlan, dbErr := s.repo.GetPlanConfiguration(ctx, string(normTier))
+		if dbErr != nil {
+			return normTier, curr, interval, 0, 0, fmt.Errorf("could not read plan pricing: %w", dbErr)
 		}
 		if dbPlan != nil {
-			if curr == "USD" {
-				amount = dbPlan.AmountUSD
-			} else {
-				amount = dbPlan.AmountINR
+			if !dbPlan.SelfServe {
+				return normTier, curr, interval, 0, 0, fmt.Errorf("plan %s is not available for self-serve checkout", normTier)
 			}
-			// Prefer the tier's own annual price. Falling back to a multiplier is
-			// a pricing policy, not a measurement, so it is only used when the
-			// tier has no stored annual price.
+			if curr == "USD" {
+				unitAmount = dbPlan.AmountUSD
+			} else {
+				unitAmount = dbPlan.AmountINR
+			}
 			if interval == "annual" {
 				var annual *int64
 				if curr == "USD" {
@@ -156,54 +366,75 @@ func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.
 					annual = dbPlan.AnnualAmountINR
 				}
 				if annual != nil {
-					amount = *annual
+					unitAmount = *annual
 				} else {
-					scaled, err := SubscriptionAmount(amount, interval)
-					if err != nil {
-						return nil, err
+					scaled, sErr := SubscriptionAmount(unitAmount, interval)
+					if sErr != nil {
+						return normTier, curr, interval, 0, 0, sErr
 					}
-					amount = scaled
+					unitAmount = scaled
 				}
 			}
 		}
 	}
 
 	// Fallback only if database record not found
-	if amount == 0 {
-		switch normTier {
-		case license.TierEnterprise:
-			if curr == "USD" {
-				amount = 12900 // $129.00
-			} else {
-				amount = 999900 // ₹9,999.00
-			}
-		case license.TierScale:
-			if curr == "USD" {
-				amount = 29900 // $299.00
-			} else {
-				amount = 2499000 // ₹24,990.00
-			}
-		case license.TierDeveloper:
-			if curr == "USD" {
-				amount = 999 // $9.99
-			} else {
-				amount = 79900 // ₹799.00
-			}
-		default: // TierTeam / Pro
-			normTier = license.TierTeam
-			if curr == "USD" {
-				amount = 1900 // $19.00
-			} else {
-				amount = 149900 // ₹1,499.00
-			}
+	if unitAmount == 0 {
+		normTier = license.TierTeam
+		if curr == "USD" {
+			unitAmount = 1000 // $10.00 / dev / month
+		} else {
+			unitAmount = 85000 // ₹850.00 / dev / month
 		}
 		if interval == "annual" {
-			scaled, err := SubscriptionAmount(amount, interval)
-			if err != nil {
-				return nil, err
+			scaled, sErr := SubscriptionAmount(unitAmount, interval)
+			if sErr != nil {
+				return normTier, curr, interval, 0, 0, sErr
 			}
-			amount = scaled
+			unitAmount = scaled
 		}
+	}
+
+	if unitAmount > math.MaxInt64/int64(qty) {
+		return normTier, curr, interval, 0, 0, errors.New("subscription total amount overflow")
+	}
+	subtotal = unitAmount * int64(qty)
+	return normTier, curr, interval, unitAmount, subtotal, nil
+}
+
+// CreateSubscriptionOrderWithCoupon creates a Razorpay order after validating and applying any server-side coupon.
+func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, wsID uuid.UUID, plan license.LicenseTier, currency, billingInterval string, qty int, couponCode string) (*CreateOrderResponse, error) {
+	normTier, curr, interval, unitAmount, originalAmount, err := s.ResolvePlanSubtotal(ctx, plan, currency, billingInterval, qty)
+	if err != nil {
+		return nil, err
+	}
+	if qty <= 0 {
+		qty = 1
+	}
+
+	amount := originalAmount
+	var discountAmount int64
+	appliedCoupon := ""
+	cStore := s.couponStore
+	if cStore == nil && s.repo != nil {
+		cStore = s.repo
+	}
+
+	trimmedCoupon := strings.ToUpper(strings.TrimSpace(couponCode))
+	if trimmedCoupon != "" {
+		if cStore == nil {
+			return nil, errors.New("coupon validation store unavailable")
+		}
+		discountMinor, validatedCoupon, cErr := cStore.ValidateAndComputeCouponDiscount(ctx, wsID, trimmedCoupon, string(normTier), curr, originalAmount)
+		if cErr != nil {
+			return nil, fmt.Errorf("invalid coupon: %w", cErr)
+		}
+		if originalAmount-discountMinor < 100 {
+			return nil, errors.New("discounted order amount must be at least 1.00 currency unit for checkout")
+		}
+		discountAmount = discountMinor
+		amount = originalAmount - discountMinor
+		appliedCoupon = validatedCoupon.Code
 	}
 
 	receipt := fmt.Sprintf("rcpt_%s_%d", wsID.String()[:8], time.Now().Unix())
@@ -212,14 +443,21 @@ func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.
 		return nil, errors.New("razorpay credentials not configured: RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be set")
 	}
 
+	notes := map[string]string{
+		"workspace_id": wsID.String(),
+		"plan_tier":    string(normTier),
+		"quantity":     strconv.Itoa(qty),
+	}
+	if appliedCoupon != "" {
+		notes["coupon_code"] = appliedCoupon
+		notes["discount_amount"] = strconv.FormatInt(discountAmount, 10)
+	}
+
 	req := OrderRequest{
 		Amount:   amount,
 		Currency: curr,
 		Receipt:  receipt,
-		Notes: map[string]string{
-			"workspace_id": wsID.String(),
-			"plan_tier":    string(normTier),
-		},
+		Notes:    notes,
 	}
 	orderResp, err := s.client.CreateOrder(ctx, req)
 	if err != nil {
@@ -227,19 +465,23 @@ func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.
 	}
 	orderID := orderResp.ID
 
+	if appliedCoupon != "" && cStore != nil {
+		if rErr := cStore.RedeemCoupon(ctx, wsID, appliedCoupon, orderID, discountAmount, curr); rErr != nil {
+			return nil, fmt.Errorf("failed claiming coupon redemption: %w", rErr)
+		}
+	}
+
 	// Persist pending transaction
 	tx := &models.BillingTransaction{
-		ID:          uuid.New(),
-		WorkspaceID: wsID,
-		Provider:    "razorpay",
-		OrderID:     orderID,
-		Amount:      amount,
-		Currency:    curr,
-		PlanTier:    string(normTier),
-		// Persisted so the webhook and verification paths know which term was
-		// actually charged. Without this an annual purchase reads back as monthly
-		// and the entitlement is provisioned for the wrong term.
+		ID:              uuid.New(),
+		WorkspaceID:     wsID,
+		Provider:        "razorpay",
+		OrderID:         orderID,
+		Amount:          amount,
+		Currency:        curr,
+		PlanTier:        string(normTier),
 		BillingInterval: interval,
+		Quantity:        qty,
 		Status:          "created",
 		Receipt:         receipt,
 		CreatedAt:       time.Now().UTC(),
@@ -253,6 +495,11 @@ func (s *BillingService) CreateSubscriptionOrder(ctx context.Context, wsID uuid.
 	return &CreateOrderResponse{
 		OrderID:         orderID,
 		Amount:          amount,
+		OriginalAmount:  originalAmount,
+		DiscountAmount:  discountAmount,
+		CouponCode:      appliedCoupon,
+		UnitAmount:      unitAmount,
+		Quantity:        qty,
 		Currency:        curr,
 		KeyID:           s.keyID,
 		Receipt:         receipt,
@@ -364,7 +611,12 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 		}
 	}
 
-	// Expiry: default 30 days, or 1 year if annual
+	purchasedQty := 1
+	if chargedTx != nil && chargedTx.Quantity > 0 {
+		purchasedQty = chargedTx.Quantity
+	}
+
+	// Expiry: default 1 month, or 1 year if annual
 	expiresAt := time.Now().UTC().AddDate(0, 1, 0)
 	if chargedTx != nil {
 		if strings.EqualFold(chargedTx.BillingInterval, "annual") || strings.EqualFold(chargedTx.BillingInterval, "yearly") {
@@ -373,12 +625,18 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 	}
 	maxSeats := quota.MaxSeats
 	features := []string{
-		"saml_sso", "scim_provisioning", "custom_rules", "priority_ai_router",
-		"audit_log_cef", "unlimited_repos", "dora_metrics", "byok_encryption",
+		"automated_reviews", "custom_rules", "global_rule_sources", "plugins_unlimited",
+		"unlimited_repos", "unlimited_users", "byok_encryption", "scandrix_credits",
+		"conditional_approval", "risk_assessment", "custom_agents", "business_logic_validation",
+		"heavy_mode", "ultra_review", "linked_repositories", "fixed_egress_ip",
+		"cockpit", "dora_metrics", "code_hotspots", "priority_ai_router",
+	}
+	if planTier == license.TierEnterprise {
+		features = append(features, "saml_sso", "scim_provisioning", "rbac_guards", "audit_log_cef", "data_warehouse_exports", "soc2_controls", "air_gapped", "self_hosted", "dedicated_sla", "managed_llm_agreement")
 	}
 
 	if s.repo != nil {
-		// Read dynamic entitlements and seats from DB Single Source of Truth
+		// Read dynamic entitlements and quotas from DB Single Source of Truth
 		dbPlan, _ := s.repo.GetPlanConfiguration(ctx, string(planTier))
 		if dbPlan != nil {
 			maxSeats = dbPlan.MaxSeats
@@ -392,6 +650,16 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 				features = dbPlan.FeaturesEnabled
 			}
 		}
+	}
+	if planTier == license.TierTeam {
+		if maxSeats <= 0 {
+			maxSeats = purchasedQty
+		} else {
+			maxSeats = maxSeats * purchasedQty
+		}
+	}
+
+	if s.repo != nil {
 
 		// Claim the order before writing the audit side effect. Concurrent
 		// deliveries all read status "created" before any of them commits, so
@@ -408,6 +676,9 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 		err := s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, orderID, paymentID, signature, string(planTier), maxSeats, expiresAt, features)
 		if err != nil {
 			return nil, fmt.Errorf("failed atomically upgrading workspace plan in database: %w", err)
+		}
+		if planTier != license.TierCommunity {
+			_ = s.repo.MarkWorkspaceTrialConverted(ctx, wsID)
 		}
 		if claimed {
 			_ = s.repo.InsertAuditLog(ctx, wsID, "system:billing", "", "", "workspace.plan_upgrade", "workspace", wsID.String(), fmt.Appendf(nil, `{"plan":"%s","order_id":"%s","payment_id":"%s"}`, planTier, orderID, paymentID))
@@ -426,77 +697,15 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 	}
 
 	// 5. Automatic Email Triggers: Itemized Tax Invoice & Subscription Welcome
-	if s.mailer != nil {
-		recipientEmail := ""
-		recipientName := "Subscriber"
-		orgName := string(planTier) + " Workspace"
-
-		if s.repo != nil {
-			email, name, _ := s.repo.GetWorkspaceOwner(ctx, wsID)
-			if email != "" {
-				recipientEmail = email
-			}
-			if name != "" {
-				recipientName = name
-			}
-			lic, _ := s.repo.GetActiveLicense(ctx, wsID)
-			if lic != nil && lic.OrganizationName != "" {
-				orgName = lic.OrganizationName
-			}
+	recipientEmail, recipientName, orgName := s.sendPaymentInvoiceToOwner(ctx, wsID, planTier, orderID, paymentID, chargedTx, purchasedQty, expiresAt, recipientEmailParam, recipientNameParam)
+	if s.mailer != nil && recipientEmail != "" {
+		dashURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+		if dashURL == "" {
+			dashURL = "https://app.scandrix.dev"
 		}
-		if recipientEmail == "" && recipientEmailParam != "" {
-			recipientEmail = recipientEmailParam
-		}
-		if recipientNameParam != "" {
-			recipientName = recipientNameParam
-		}
-		if recipientEmail == "" {
-			recipientEmail = "billing@" + wsID.String()[:8] + ".scandrix.internal"
-		}
-
-		if recipientEmail != "" {
-			dashboardURL := s.appBaseURL
-			if dashboardURL == "" {
-				dashboardURL = "https://app.scandrix.dev"
-			}
-			billingPortalURL := dashboardURL + "/billing"
-
-			amountFormatted := "₹1,499.00 INR"
-			if chargedTx != nil && chargedTx.Amount > 0 {
-				if chargedTx.Currency == "USD" {
-					amountFormatted = fmt.Sprintf("$%.2f USD", float64(chargedTx.Amount)/100.0)
-				} else {
-					amountFormatted = fmt.Sprintf("₹%.2f %s", float64(chargedTx.Amount)/100.0, chargedTx.Currency)
-				}
-			} else if planTier == license.TierEnterprise {
-				amountFormatted = "₹9,999.00 INR"
-			}
-
-			// 5a. Send Itemized Tax Invoice & Payment Receipt Email
-			inv := templates.InvoiceDetails{
-				InvoiceNumber:    templates.GenerateInvoiceNumber(orderID),
-				RecipientName:    recipientName,
-				RecipientEmail:   recipientEmail,
-				OrganizationName: orgName,
-				PlanTier:         string(planTier),
-				AmountFormatted:  amountFormatted,
-				OrderID:          orderID,
-				PaymentID:        paymentID,
-				PaymentProvider:  "Razorpay",
-				PaymentMethod:    "UPI / NetBanking / Cards",
-				BillingDate:      time.Now().UTC(),
-				NextBillingDate:  expiresAt,
-				BillingPortalURL: billingPortalURL,
-			}
-			if mailErr := s.mailer.SendPaymentInvoiceEmail(ctx, recipientEmail, inv); mailErr != nil {
-				slog.Error("billing.email.payment_invoice_failed", "recipient", recipientEmail, "error", mailErr)
-			}
-
-			// 5b. Send Subscription Welcome Email with unlocked frontier models
-			allocatedModels := license.GetAllocatedModelsList(planTier)
-			if mailErr := s.mailer.SendSubscriptionWelcomeEmail(ctx, recipientEmail, recipientName, orgName, string(planTier), quota.MonthlyTokens, allocatedModels, dashboardURL); mailErr != nil {
-				slog.Error("billing.email.subscription_welcome_failed", "recipient", recipientEmail, "error", mailErr)
-			}
+		allocatedModels := license.GetAllocatedModelsList(planTier)
+		if mailErr := s.mailer.SendSubscriptionWelcomeEmail(ctx, recipientEmail, recipientName, orgName, string(planTier), quota.MonthlyTokens, allocatedModels, dashURL); mailErr != nil {
+			slog.Error("billing.email.subscription_welcome_failed", "recipient", recipientEmail, "error", mailErr)
 		}
 	}
 
@@ -508,7 +717,7 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 		LicenseKey:       fmt.Sprintf("SUB-%s-%s", planTier, wsID.String()),
 		OrganizationName: fmt.Sprintf("%s Plan", planTier),
 		PlanTier:         string(planTier),
-		TotalSeats:       quota.MaxSeats,
+		TotalSeats:       maxSeats,
 		AllocatedSeats:   1,
 		ExpiresAt:        expiresAt,
 		FeaturesEnabled:  features,
@@ -530,6 +739,7 @@ type WebhookEvent struct {
 				Amount           int64             `json:"amount"`
 				Currency         string            `json:"currency"`
 				Status           string            `json:"status"`
+				Method           string            `json:"method"`
 				ErrorDescription string            `json:"error_description"`
 				ErrorReason      string            `json:"error_reason"`
 				Notes            map[string]string `json:"notes"`
@@ -570,6 +780,18 @@ type WebhookEvent struct {
 				Status    string `json:"status"`
 			} `json:"entity"`
 		} `json:"refund"`
+		PaymentLink struct {
+			Entity struct {
+				ID          string            `json:"id"`
+				OrderID     string            `json:"order_id"`
+				Amount      int64             `json:"amount"`
+				AmountPaid  int64             `json:"amount_paid"`
+				Currency    string            `json:"currency"`
+				ReferenceID string            `json:"reference_id"`
+				Status      string            `json:"status"`
+				Notes       map[string]string `json:"notes"`
+			} `json:"entity"`
+		} `json:"payment_link"`
 	} `json:"payload"`
 	CreatedAt int64 `json:"created_at"`
 }
@@ -644,12 +866,71 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 	}
 
 	switch event.Event {
+	case "payment_link.paid":
+		pl := event.Payload.PaymentLink.Entity
+		notes := pl.Notes
+		wsIDStr := notes["workspace_id"]
+		if wsIDStr == "" {
+			wsIDStr = event.Payload.Payment.Entity.Notes["workspace_id"]
+		}
+		wsID, _ := uuid.Parse(wsIDStr)
+		paymentID := event.Payload.Payment.Entity.ID
+		if paymentID == "" {
+			paymentID = "plink_" + pl.ID
+		}
+		orderRef := pl.ReferenceID
+		if orderRef == "" {
+			orderRef = pl.OrderID
+		}
+		if orderRef == "" {
+			orderRef = pl.ID
+		}
+		if wsID != uuid.Nil && s.repo != nil {
+			switch notes["kind"] {
+			case "credit_topup":
+				credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderRef, paymentID)
+				if err != nil {
+					return fmt.Errorf("failed completing credit top-up payment link: %w", err)
+				}
+				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderRef, paymentID, false)
+				return nil
+			case "card_setup":
+				label := "Razorpay Card"
+				if event.Payload.Payment.Entity.Method != "" {
+					label = "Razorpay " + strings.ToUpper(event.Payload.Payment.Entity.Method)
+				}
+				_ = s.repo.SaveCreditPaymentMethod(ctx, wsID, paymentID, pl.ID, label)
+				return nil
+			}
+		}
+
 	case "order.paid", "payment.captured":
+		notes := event.Payload.Payment.Entity.Notes
+		if len(notes) == 0 {
+			notes = event.Payload.Order.Entity.Notes
+		}
 		orderID := event.Payload.Payment.Entity.OrderID
 		if orderID == "" {
 			orderID = event.Payload.Order.Entity.ID
 		}
 		paymentID := event.Payload.Payment.Entity.ID
+
+		if notes["kind"] == "credit_topup" {
+			if wsID, err := uuid.Parse(notes["workspace_id"]); err == nil && wsID != uuid.Nil && s.repo != nil {
+				credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderID, paymentID)
+				if err != nil {
+					return fmt.Errorf("failed completing credit checkout order: %w", err)
+				}
+				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
+				return nil
+			}
+		}
+		if notes["kind"] == "card_setup" {
+			if wsID, err := uuid.Parse(notes["workspace_id"]); err == nil && wsID != uuid.Nil && s.repo != nil {
+				_ = s.repo.SaveCreditPaymentMethod(ctx, wsID, paymentID, orderID, "Saved Card")
+				return nil
+			}
+		}
 
 		if orderID == "" || paymentID == "" {
 			return errors.New("missing order_id or payment_id in webhook")
@@ -762,9 +1043,15 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				failedTx = tx
 			}
 		}
+		if wsID == uuid.Nil {
+			if parsed, err := uuid.Parse(event.Payload.Payment.Entity.Notes["workspace_id"]); err == nil {
+				wsID = parsed
+			}
+		}
 		if wsID != uuid.Nil {
 			if s.repo != nil {
 				_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "failed")
+				_, _, _ = s.repo.RecordWorkspacePaymentFailureDunning(ctx, wsID, 7)
 			}
 			if s.mailer != nil {
 				var reader paymentFailureMetadataReader
@@ -813,7 +1100,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if wsID != uuid.Nil && s.repo != nil {
 			refundAmount := event.Payload.Refund.Entity.Amount
 			reason := "PARTIAL_REFUND"
-			if refundAmount <= 0 || refundAmount >= 149900 {
+			if refundAmount <= 0 || (matchedTx != nil && matchedTx.Amount > 0 && refundAmount >= matchedTx.Amount) || (matchedTx == nil && refundAmount >= 85000) {
 				reason = "FULL_REFUND"
 			}
 			_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, reason, 1000)
@@ -885,10 +1172,28 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if wsID != uuid.Nil && s.repo != nil {
 			seats := event.Payload.Subscription.Entity.Quantity
 			if seats <= 0 {
-				seats = 5
+				seats = 1
 			}
 			expiresAt := time.Now().UTC().AddDate(0, 1, 0)
-			_ = s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, "sub_order_"+subID, "sub_pay_"+subID, "", "TEAM", seats, expiresAt, []string{"saml_sso", "dora_metrics"})
+			if ce := event.Payload.Subscription.Entity.CurrentEnd; ce > 0 {
+				if parsedEnd := time.Unix(ce, 0).UTC(); parsedEnd.After(time.Now().UTC()) {
+					expiresAt = parsedEnd
+				}
+			}
+			features := []string{
+				"automated_reviews", "custom_rules", "global_rule_sources", "plugins_unlimited",
+				"unlimited_repos", "unlimited_users", "byok_encryption", "scandrix_credits",
+				"conditional_approval", "risk_assessment", "custom_agents", "business_logic_validation",
+				"heavy_mode", "ultra_review", "linked_repositories", "fixed_egress_ip",
+				"cockpit", "dora_metrics", "code_hotspots", "priority_ai_router",
+			}
+			if dbPlan, pErr := s.repo.GetPlanConfiguration(ctx, "TEAM"); pErr == nil && dbPlan != nil && len(dbPlan.FeaturesEnabled) > 0 {
+				features = dbPlan.FeaturesEnabled
+			}
+			if err := s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, "sub_order_"+subID, "sub_pay_"+subID, "", "TEAM", seats, expiresAt, features); err == nil {
+				_ = s.repo.MarkWorkspaceTrialConverted(ctx, wsID)
+				s.sendSubscriptionWelcomeToOwner(ctx, wsID, license.TierTeam)
+			}
 			slog.Info("Subscription activated", "subscription_id", subID, "workspace_id", wsID, "seats", seats)
 		}
 
@@ -903,11 +1208,51 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if wsID != uuid.Nil && s.repo != nil {
 			seats := event.Payload.Subscription.Entity.Quantity
 			if seats <= 0 {
-				seats = 5
+				seats = 1
 			}
 			// Reconciles cleanly into ACTIVE subscription even if charged arrives before activated
 			expiresAt := time.Now().UTC().AddDate(0, 1, 0)
-			_ = s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, "sub_order_"+subID, paymentID, "", "TEAM", seats, expiresAt, []string{"saml_sso", "dora_metrics"})
+			if ce := event.Payload.Subscription.Entity.CurrentEnd; ce > 0 {
+				if parsedEnd := time.Unix(ce, 0).UTC(); parsedEnd.After(time.Now().UTC()) {
+					expiresAt = parsedEnd
+				}
+			}
+			features := []string{
+				"automated_reviews", "custom_rules", "global_rule_sources", "plugins_unlimited",
+				"unlimited_repos", "unlimited_users", "byok_encryption", "scandrix_credits",
+				"conditional_approval", "risk_assessment", "custom_agents", "business_logic_validation",
+				"heavy_mode", "ultra_review", "linked_repositories", "fixed_egress_ip",
+				"cockpit", "dora_metrics", "code_hotspots", "priority_ai_router",
+			}
+			if dbPlan, pErr := s.repo.GetPlanConfiguration(ctx, "TEAM"); pErr == nil && dbPlan != nil && len(dbPlan.FeaturesEnabled) > 0 {
+				features = dbPlan.FeaturesEnabled
+			}
+			orderID := "sub_order_" + subID
+			var chargedTx *models.BillingTransaction
+			if amt := event.Payload.Payment.Entity.Amount; amt > 0 {
+				curr := strings.ToUpper(strings.TrimSpace(event.Payload.Payment.Entity.Currency))
+				if curr == "" {
+					curr = "INR"
+				}
+				chargedTx = &models.BillingTransaction{
+					OrderID:   orderID,
+					PaymentID: paymentID,
+					Amount:    amt,
+					Currency:  curr,
+					PlanTier:  "TEAM",
+					Quantity:  seats,
+				}
+			}
+			if chargedTx == nil {
+				if existingTx, txErr := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); txErr == nil && existingTx != nil {
+					chargedTx = existingTx
+				} else if existingTx, txErr := s.repo.LookupBillingTransactionByPaymentID(ctx, paymentID); txErr == nil && existingTx != nil {
+					chargedTx = existingTx
+				}
+			}
+			if upgErr := s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, orderID, paymentID, "", "TEAM", seats, expiresAt, features); upgErr == nil {
+				_, _, _ = s.sendPaymentInvoiceToOwner(ctx, wsID, license.TierTeam, orderID, paymentID, chargedTx, seats, expiresAt, "", "")
+			}
 			slog.Info("Subscription charged and extended", "subscription_id", subID, "workspace_id", wsID, "payment_id", paymentID)
 		}
 
@@ -919,27 +1264,29 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if wsID != uuid.Nil && s.repo != nil {
 			graceExpiry := time.Now().UTC().Add(3 * 24 * time.Hour)
 			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET expires_at = $2, updated_at = NOW() WHERE workspace_id = $1`, wsID, graceExpiry)
+				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET expires_at = GREATEST(expires_at, $2), dunning_state = 'past_due', dunning_grace_end = $2, updated_at = NOW() WHERE workspace_id = $1`, wsID, graceExpiry)
 				return err
 			})
+			s.repo.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
 			slog.Warn("Subscription pending: grace period enabled", "subscription_id", subID, "workspace_id", wsID, "grace_until", graceExpiry)
 		}
 
 	case "subscription.halted":
-		// Retries exhausted: clean downgrade to FREE tier without deleting historical review data
+		// Retries exhausted: clean downgrade to COMMUNITY tier without deleting historical review data
 		subID := event.Payload.Subscription.Entity.ID
 		notes := event.Payload.Subscription.Entity.Notes
 		wsID, _ := uuid.Parse(notes["workspace_id"])
 		if wsID != uuid.Nil && s.repo != nil {
 			notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, event, s.appBaseURL)
 			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
+				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'COMMUNITY', total_seats = 0, dunning_state = 'grace_expired', updated_at = NOW() WHERE workspace_id = $1`, wsID)
 				if err != nil {
 					return err
 				}
-				_, err = pgTx.Exec(ctx, `UPDATE organization_billing_seats SET tier = 'FREE', max_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
+				_, err = pgTx.Exec(ctx, `UPDATE organization_billing_seats SET tier = 'COMMUNITY', max_seats = 0, updated_at = NOW() WHERE workspace_id = $1`, wsID)
 				return err
 			})
+			s.repo.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
 			if s.mailer != nil && notice.RecipientEmail != "" {
 				if mailErr := s.mailer.SendSubscriptionCancelledEmail(ctx, notice.RecipientEmail, templates.SubscriptionCancelledDetails{
 					SubscriberName: notice.RecipientName,
@@ -952,7 +1299,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 					slog.Error("billing.email.subscription_halted_failed", "recipient", notice.RecipientEmail, "error", mailErr)
 				}
 			}
-			slog.Warn("Subscription halted: workspace downgraded cleanly to FREE", "subscription_id", subID, "workspace_id", wsID)
+			slog.Warn("Subscription halted: workspace downgraded cleanly to COMMUNITY", "subscription_id", subID, "workspace_id", wsID)
 		}
 
 	case "subscription.cancelled":
@@ -961,23 +1308,25 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		wsID, _ := uuid.Parse(notes["workspace_id"])
 		if wsID != uuid.Nil && s.repo != nil {
 			notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, event, s.appBaseURL)
-			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
-				return err
-			})
+			var periodEnd *time.Time
+			if ce := event.Payload.Subscription.Entity.CurrentEnd; ce > 0 {
+				t := time.Unix(ce, 0).UTC()
+				periodEnd = &t
+			}
+			effectiveAt, _ := s.repo.MarkWorkspaceSubscriptionCancelled(ctx, wsID, periodEnd)
 			if s.mailer != nil && notice.RecipientEmail != "" {
 				if mailErr := s.mailer.SendSubscriptionCancelledEmail(ctx, notice.RecipientEmail, templates.SubscriptionCancelledDetails{
 					SubscriberName: notice.RecipientName,
 					OrgName:        notice.OrgName,
 					PlanTier:       notice.PlanTier,
-					EffectiveDate:  time.Now().UTC(),
-					Reason:         "Subscription cancelled",
+					EffectiveDate:  effectiveAt,
+					Reason:         "Subscription cancelled (access continues through paid period end)",
 					BillingURL:     notice.RetryURL,
 				}); mailErr != nil {
 					slog.Error("billing.email.subscription_cancelled_failed", "recipient", notice.RecipientEmail, "error", mailErr)
 				}
 			}
-			slog.Info("Subscription cancelled", "subscription_id", subID, "workspace_id", wsID)
+			slog.Info("Subscription cancelled", "subscription_id", subID, "workspace_id", wsID, "effective_at", effectiveAt)
 		}
 
 	case "subscription.updated":
@@ -1004,6 +1353,139 @@ func (s *BillingService) ProcessWebhook(ctx context.Context, payload []byte, sig
 		return errors.New("unauthorized webhook: invalid razorpay signature or secret unconfigured")
 	}
 	return s.ProcessVerifiedWebhook(ctx, payload)
+}
+
+// CreditCheckoutResult contains the hosted payment link URL and fee breakdown.
+type CreditCheckoutResult struct {
+	URL           string  `json:"url"`
+	CreditUsd     float64 `json:"creditUsd"`
+	ChargeUsd     float64 `json:"chargeUsd"`
+	MarkupPct     float64 `json:"markupPct"`
+	OrderID       string  `json:"orderId,omitempty"`
+	PaymentLinkID string  `json:"paymentLinkId,omitempty"`
+	Currency      string  `json:"currency"`
+}
+
+// CreateCreditCheckout creates a hosted Razorpay payment link to purchase prepaid AI wallet credits.
+func (s *BillingService) CreateCreditCheckout(
+	ctx context.Context,
+	wsID uuid.UUID,
+	creditUsd float64,
+	customerEmail string,
+) (*CreditCheckoutResult, error) {
+	if creditUsd < 5 || creditUsd > 500 {
+		return nil, errors.New("creditUsd must be between 5 and 500")
+	}
+	if s.keyID == "" || s.keySecret == "" || s.client == nil {
+		return nil, errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET required)")
+	}
+	chargeUsd := math.Round(creditUsd*100) / 100
+	amountMinor := int64(math.Round(chargeUsd * 100))
+	orderRef := fmt.Sprintf("cred_%s_%d", wsID.String()[:8], time.Now().UnixNano())
+	base := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	callbackURL := ""
+	if base != "" {
+		callbackURL = base + "/byok?credits=success#scandrix"
+	}
+	var cust *PaymentLinkCustomer
+	if strings.TrimSpace(customerEmail) != "" {
+		cust = &PaymentLinkCustomer{Email: strings.TrimSpace(customerEmail)}
+	}
+	pl, err := s.client.CreatePaymentLink(ctx, PaymentLinkRequest{
+		Amount:         amountMinor,
+		Currency:       "USD",
+		Description:    fmt.Sprintf("ScanDrix AI Prepaid Credits ($%.2f)", creditUsd),
+		ReferenceID:    orderRef,
+		CallbackURL:    callbackURL,
+		CallbackMethod: "get",
+		Customer:       cust,
+		Notes: map[string]string{
+			"workspace_id": wsID.String(),
+			"kind":         "credit_topup",
+			"credit_usd":   fmt.Sprintf("%.2f", creditUsd),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	linkOrderID := pl.OrderID
+	if linkOrderID == "" {
+		linkOrderID = orderRef
+	}
+	if s.repo != nil {
+		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, creditUsd, chargeUsd, 0, "USD", pl.ID, pl.ShortURL)
+	}
+	return &CreditCheckoutResult{
+		URL:           pl.ShortURL,
+		CreditUsd:     creditUsd,
+		ChargeUsd:     chargeUsd,
+		MarkupPct:     0,
+		OrderID:       linkOrderID,
+		PaymentLinkID: pl.ID,
+		Currency:      "USD",
+	}, nil
+}
+
+// CreateCreditPaymentMethodCheckout initializes a $1 card verification link via Razorpay.
+func (s *BillingService) CreateCreditPaymentMethodCheckout(ctx context.Context, wsID uuid.UUID, customerEmail string) (string, error) {
+	if s.keyID == "" || s.keySecret == "" || s.client == nil {
+		return "", errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET required)")
+	}
+	refID := fmt.Sprintf("card_%s_%d", wsID.String()[:8], time.Now().UnixNano())
+	base := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	callbackURL := ""
+	if base != "" {
+		callbackURL = base + "/byok?credits=card_saved#scandrix"
+	}
+	var cust *PaymentLinkCustomer
+	if strings.TrimSpace(customerEmail) != "" {
+		cust = &PaymentLinkCustomer{Email: strings.TrimSpace(customerEmail)}
+	}
+	pl, err := s.client.CreatePaymentLink(ctx, PaymentLinkRequest{
+		Amount:         100, // $1.00 authorization verification
+		Currency:       "USD",
+		Description:    "ScanDrix Auto Top-Up Card Verification",
+		ReferenceID:    refID,
+		CallbackURL:    callbackURL,
+		CallbackMethod: "get",
+		Customer:       cust,
+		Notes: map[string]string{
+			"workspace_id": wsID.String(),
+			"kind":         "card_setup",
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return pl.ShortURL, nil
+}
+
+// VerifyCreditPayment verifies a completed Razorpay credit checkout and credits org_credit_ledger once.
+func (s *BillingService) VerifyCreditPayment(ctx context.Context, wsID uuid.UUID, orderID, paymentID, signature string) (float64, error) {
+	if s.keySecret == "" {
+		return 0, errors.New("unauthorized: razorpay key secret is not configured")
+	}
+	if !VerifyPaymentSignature(orderID, paymentID, signature, s.keySecret) {
+		return 0, errors.New("cryptographic signature mismatch: payment verification failed")
+	}
+	if s.client != nil {
+		p, err := s.client.FetchPayment(ctx, paymentID)
+		if err != nil {
+			return 0, fmt.Errorf("failed fetching payment from razorpay API: %w", err)
+		}
+		if p.Status != "captured" {
+			return 0, fmt.Errorf("payment is not captured (status=%s)", p.Status)
+		}
+	}
+	if s.repo == nil {
+		return 0, errors.New("database unavailable")
+	}
+	credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderID, paymentID)
+	if err != nil {
+		return 0, err
+	}
+	s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
+	return credited, nil
 }
 
 type paymentFailureMetadataReader interface {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +19,24 @@ type SQLUserRepository struct {
 	db *sql.DB
 }
 
+var (
+	allowedUserFilterColumns = map[string]bool{
+		"id":              true,
+		"email":           true,
+		"organization_id": true,
+		"team_id":         true,
+		"status":          true,
+		"is_admin":        true,
+	}
+
+	allowedUserUpdateColumns = map[string]bool{
+		"name":       true,
+		"team_id":    true,
+		"avatar_url": true,
+		"status":     true,
+	}
+)
+
 // NewSQLUserRepository creates a new SQLUserRepository.
 func NewSQLUserRepository(db *sql.DB) *SQLUserRepository {
 	return &SQLUserRepository{db: db}
@@ -28,9 +47,17 @@ func (r *SQLUserRepository) Find(ctx context.Context, filter map[string]any) ([]
 	var args []any
 	idx := 1
 
-	for k, v := range filter {
+	keys := make([]string, 0, len(filter))
+	for k := range filter {
+		if !allowedUserFilterColumns[k] {
+			return nil, fmt.Errorf("disallowed user filter column %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		query += fmt.Sprintf(" AND %s = $%d", k, idx)
-		args = append(args, v)
+		args = append(args, filter[k])
 		idx++
 	}
 	query += " ORDER BY created_at DESC"
@@ -144,13 +171,22 @@ func (r *SQLUserRepository) Update(ctx context.Context, id uuid.UUID, updates ma
 		return r.FindByUUID(ctx, id)
 	}
 
+	keys := make([]string, 0, len(updates))
+	for k := range updates {
+		if !allowedUserUpdateColumns[k] {
+			return nil, fmt.Errorf("disallowed user update column %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	setClauses := []string{"updated_at = NOW()"}
 	var args []any
 	idx := 1
 
-	for k, v := range updates {
+	for _, k := range keys {
 		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", k, idx))
-		args = append(args, v)
+		args = append(args, updates[k])
 		idx++
 	}
 
@@ -175,9 +211,17 @@ func (r *SQLUserRepository) Count(ctx context.Context, filter map[string]any) (i
 	var args []any
 	idx := 1
 
-	for k, v := range filter {
+	keys := make([]string, 0, len(filter))
+	for k := range filter {
+		if !allowedUserFilterColumns[k] {
+			return 0, fmt.Errorf("disallowed user filter column %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		query += fmt.Sprintf(" AND %s = $%d", k, idx)
-		args = append(args, v)
+		args = append(args, filter[k])
 		idx++
 	}
 

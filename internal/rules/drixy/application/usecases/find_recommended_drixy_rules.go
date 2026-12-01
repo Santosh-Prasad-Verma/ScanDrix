@@ -54,18 +54,18 @@ func (uc *FindRecommendedDrixyRulesUseCase) Execute(
 	var selectedRepos []RepositoryInfo
 	if uc.repositoryProvider != nil {
 		repos, err := uc.repositoryProvider.GetRepositories(ctx, organizationID, teamID)
-		if err == nil {
-			for _, r := range repos {
-				if r.Selected {
-					selectedRepos = append(selectedRepos, r)
-				}
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range repos {
+			if r.Selected {
+				selectedRepos = append(selectedRepos, r)
 			}
 		}
 	}
 
-	// Fallback to sample query if no repos provider configured
 	if len(selectedRepos) == 0 {
-		selectedRepos = []RepositoryInfo{{ID: "default", Selected: true}}
+		return []contracts.LibraryDrixyRule{}, nil
 	}
 
 	uniqueMap := make(map[string]contracts.LibraryDrixyRule)

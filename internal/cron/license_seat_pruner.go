@@ -71,34 +71,58 @@ func (p *LicenseSeatPruner) Run(ctx context.Context) error {
 	if len(reclaimed) > 0 {
 		slog.Info("Inactive license seats pruned and reclaimed", "pruned_count", len(reclaimed), "inactivity_days", p.inactivityDays)
 		if p.mailer != nil {
+			notified := make(map[string]bool)
 			for _, rec := range reclaimed {
-				if strings.TrimSpace(rec.Email) == "" {
+				email := strings.ToLower(strings.TrimSpace(rec.Email))
+				if email == "" || notified[email] {
 					continue
 				}
-				_ = p.mailer.SendSeatReclaimedEmail(ctx, rec.Email, templates.SeatReclaimedDetails{
+				notified[email] = true
+				if mailErr := p.mailer.SendSeatReclaimedEmail(ctx, rec.Email, templates.SeatReclaimedDetails{
 					RecipientName:  rec.DisplayName,
 					OrgName:        rec.WorkspaceName,
 					InactivityDays: p.inactivityDays,
 					SeatsURL:       baseURL + "/settings/subscription",
-				})
+				}); mailErr != nil {
+					slog.Warn("LicenseSeatPruner: failed sending seat reclaimed email",
+						"workspace_name", rec.WorkspaceName,
+						"recipient", rec.Email,
+						"error", mailErr,
+					)
+				}
 			}
 		}
 	}
 
 	if p.mailer != nil {
-		if expiring, expErr := p.repo.ListExpiringLicenses(ctx, 7); expErr == nil {
+		expiring, expErr := p.repo.ListExpiringLicenses(ctx, 7)
+		if expErr != nil {
+			slog.Warn("LicenseSeatPruner: failed listing expiring licenses", "error", expErr)
+		} else {
 			for _, notice := range expiring {
 				if strings.TrimSpace(notice.OwnerEmail) == "" {
 					continue
 				}
-				_ = p.mailer.SendLicenseExpiringEmail(ctx, notice.OwnerEmail, templates.LicenseExpiringDetails{
+				if mailErr := p.mailer.SendLicenseExpiringEmail(ctx, notice.OwnerEmail, templates.LicenseExpiringDetails{
 					RecipientName: notice.OwnerName,
 					OrgName:       notice.WorkspaceName,
 					PlanTier:      notice.PlanTier,
 					DaysRemaining: notice.DaysRemaining,
 					ExpiresAt:     notice.ExpiresAt,
 					RenewalURL:    baseURL + "/settings/subscription",
-				})
+				}); mailErr != nil {
+					slog.Warn("LicenseSeatPruner: failed sending license expiring email",
+						"workspace_id", notice.WorkspaceID,
+						"error", mailErr,
+					)
+					continue
+				}
+				if _, markErr := p.repo.MarkLicenseExpiringEmailSent(ctx, notice.WorkspaceID); markErr != nil {
+					slog.Warn("LicenseSeatPruner: failed marking expiring email sent",
+						"workspace_id", notice.WorkspaceID,
+						"error", markErr,
+					)
+				}
 			}
 		}
 	}

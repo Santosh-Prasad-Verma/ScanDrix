@@ -87,3 +87,39 @@ func TestWebhookController_ScanDrixSignature(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"status":"received"`)
 }
+
+func TestWebhookController_DeterministicIdempotencyAndSizeLimit(t *testing.T) {
+	rzpSecret := "rzp_sec_test_deterministic_999"
+	cfg := WebhookConfig{RazorpayWebhookSecret: rzpSecret}
+	idemp := NewMemoryIdempotencyStore()
+	dispatcher := NewHooksDispatcher(idemp, nil, DefaultHooksDispatcherConfig())
+	defer dispatcher.Stop()
+
+	controller := NewWebhookController(dispatcher, cfg)
+	r := chi.NewRouter()
+	controller.RegisterRoutes(r)
+
+	payload := []byte(`{"event":"payment.captured","payload":{"payment":{"entity":{"notes":{"workspace_id":"00000000-0000-0000-0000-000000000009"}}}}}`)
+	sig := computeHMACSignature(payload, rzpSecret)
+
+	req1, _ := http.NewRequest(http.MethodPost, "/razorpay", bytes.NewReader(payload))
+	req1.Header.Set("X-Razorpay-Signature", sig)
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusOK, rec1.Code)
+
+	req2, _ := http.NewRequest(http.MethodPost, "/razorpay", bytes.NewReader(payload))
+	req2.Header.Set("X-Razorpay-Signature", sig)
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusOK, rec2.Code)
+	assert.Equal(t, rec1.Body.String(), rec2.Body.String(), "duplicate payload without header ID must yield identical deterministic idempotency ID")
+
+	// Oversized payload > 1MB must fail with 400
+	oversized := bytes.Repeat([]byte("a"), 1500*1024)
+	reqBig, _ := http.NewRequest(http.MethodPost, "/razorpay", bytes.NewReader(oversized))
+	reqBig.Header.Set("X-Razorpay-Signature", "sig")
+	recBig := httptest.NewRecorder()
+	r.ServeHTTP(recBig, reqBig)
+	assert.Equal(t, http.StatusBadRequest, recBig.Code)
+}

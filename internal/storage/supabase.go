@@ -111,8 +111,10 @@ func (s *SupabaseStorageDriver) UploadArtifact(ctx context.Context, bucketID, fi
 			return cleanFileID, nil
 		}
 
-		// If bucket was missing, try creating it and retry
-		if resp.StatusCode == http.StatusNotFound && strings.Contains(string(respBody), "Bucket not found") {
+		// If bucket was missing, try creating it and retry. Supabase Storage returns
+		// HTTP 400 (with code NoSuchBucket / "Bucket not found") or 404 depending on edge/proxy version.
+		if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) &&
+			(strings.Contains(string(respBody), "Bucket not found") || strings.Contains(string(respBody), "NoSuchBucket")) {
 			if bErr := s.EnsureBucket(ctx, bucketID); bErr == nil {
 				continue
 			}

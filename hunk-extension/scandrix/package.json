@@ -1,6 +1,7 @@
 {
     "name": "scandrix-hunk-extension",
     "private": true,
+    "license": "AGPL-3.0-only",
     "description": "ScanDrix findings sidebar for the Hunk terminal diff viewer",
     "hunk": {
         "extensions": [

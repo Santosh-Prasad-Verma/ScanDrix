@@ -47,17 +47,16 @@ build/
 /worker
 /api
 
-# Sibling repositories. ScanDrix-Dashboard and ScanDrix-website are separate
-# GitHub repositories with their own remotes and their own release cadence.
-# They are checked out alongside this repo for local development only, and
-# listing them here keeps `git add -A` from ever staging a nested repo.
-# NOTE: the old `/scandrix-*` pattern matched `scandrix-dashboard/` by accident
-# but NOT `ScanDrix-website/` (Git patterns are case-sensitive on Linux), so
-# the website checkout sat in `git status` as untracked. Both are now explicit.
+# Sibling repositories & external reference clones. ScanDrix-Dashboard and
+# ScanDrix-website are separate GitHub repositories with their own remotes
+# and release cadence, and kodus-ai/ is a local external upstream reference.
+# Listing them here keeps `git add -A` from ever staging nested checkouts.
 /scandrix-dashboard/
 /ScanDrix-website/
+/kodus-ai/
 
 # 2. Test Coverage, CI Outputs & Go Profiling Artifacts
+coverage/
 *.out
 *.prof
 *.pprof
@@ -72,7 +71,10 @@ trace.out
 *-summary.md
 /test-results/
 /playwright-report/
+playwright/.cache/
 tests/load/results/
+.turbo/
+.eslintcache
 
 # Logs & Debugging
 *.log

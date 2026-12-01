@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Shared Database Module
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package database
@@ -23,35 +24,15 @@ func TestDefaultSharedPostgresOptions(t *testing.T) {
 	assert.Equal(t, 30*time.Minute, opts.MaxConnIdleTime)
 }
 
-func TestSharedMongoManager_RedactedURIAndValidation(t *testing.T) {
-	opts := SharedMongoOptions{
-		URI:      "mongodb://admin:supersecret@cluster0.mongodb.net:27017/scandrix?authSource=admin",
-		Database: "scandrix",
-	}
-	mgr := NewSharedMongoManager(opts, nil)
-	require.NotNil(t, mgr)
-
-	assert.Equal(t, "mongodb://admin:*****@cluster0.mongodb.net:27017/scandrix?authSource=admin", mgr.RedactedURI())
-	assert.NoError(t, mgr.Validate())
-
-	emptyMgr := NewSharedMongoManager(SharedMongoOptions{}, nil)
-	assert.Error(t, emptyMgr.Validate())
-}
-
 func TestSharedDatabaseManager_CheckHealth(t *testing.T) {
 	ctx := context.Background()
 
-	mongoMgr := NewSharedMongoManager(SharedMongoOptions{
-		URI:      "mongodb://localhost:27017/scandrix",
-		Database: "scandrix",
-	}, nil)
-
-	dbMgr := NewSharedDatabaseManager(nil, mongoMgr, nil)
+	dbMgr := NewSharedDatabaseManager(nil, nil)
 	require.NotNil(t, dbMgr)
 
 	health := dbMgr.CheckHealth(ctx)
 	assert.False(t, health.PostgresHealthy) // Not configured
-	assert.True(t, health.MongoHealthy)     // Validated configuration
+	assert.Equal(t, "postgres pool not configured", health.PostgresError)
 
 	dbMgr.Close()
 }

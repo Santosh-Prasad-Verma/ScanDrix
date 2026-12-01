@@ -1,0 +1,323 @@
+package controllers
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/api/controllers"
+	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/cliauth"
+	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/pkg/models"
+	"github.com/stretchr/testify/require"
+)
+
+type spyMFAAuthRepo struct {
+	*enumTestAuthRepo
+	mu  sync.Mutex
+	mfa map[uuid.UUID]*database.UserMFAState
+}
+
+func newSpyMFAAuthRepo() *spyMFAAuthRepo {
+	return &spyMFAAuthRepo{
+		enumTestAuthRepo: newEnumTestAuthRepo(),
+		mfa:              make(map[uuid.UUID]*database.UserMFAState),
+	}
+}
+
+func (s *spyMFAAuthRepo) GetUserMFAState(_ context.Context, userID uuid.UUID) (*database.UserMFAState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.mfa[userID]
+	if !ok {
+		return &database.UserMFAState{}, nil
+	}
+	cp := *st
+	cp.BackupCodeHashes = append([]string(nil), st.BackupCodeHashes...)
+	return &cp, nil
+}
+
+func (s *spyMFAAuthRepo) SetPendingMFASetup(_ context.Context, userID uuid.UUID, plainSecret string, backupHashes []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mfa[userID] = &database.UserMFAState{
+		Enabled:          false,
+		Secret:           plainSecret,
+		BackupCodeHashes: append([]string(nil), backupHashes...),
+	}
+	return nil
+}
+
+func (s *spyMFAAuthRepo) EnableUserMFA(_ context.Context, userID uuid.UUID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.mfa[userID]
+	if st == nil || st.Secret == "" {
+		return http.ErrMissingFile
+	}
+	now := time.Now().UTC()
+	st.Enabled = true
+	st.EnrolledAt = &now
+	return nil
+}
+
+func (s *spyMFAAuthRepo) UpdateMFABackupCodes(_ context.Context, userID uuid.UUID, hashes []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.mfa[userID]
+	if st == nil {
+		return nil
+	}
+	st.BackupCodeHashes = append([]string(nil), hashes...)
+	return nil
+}
+
+func (s *spyMFAAuthRepo) DisableUserMFA(_ context.Context, userID uuid.UUID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.mfa, userID)
+	return nil
+}
+
+func TestAuthController_TOTP_MFA_FullLifecycleAndAntiBypass(t *testing.T) {
+	const secret = "test-mfa-controller-jwt-secret-32b"
+	const userPassword = "Strong!Password2026"
+	authSvc := auth.NewAuthenticator(secret)
+	repo := newSpyMFAAuthRepo()
+
+	wsID := uuid.New()
+	userID := uuid.New()
+	pwHash, err := auth.HashPassword(userPassword)
+	require.NoError(t, err)
+	u := &database.UserRecord{
+		UUID:           userID,
+		Email:          "mfa-user@acme.dev",
+		Password:       pwHash,
+		Role:           string(models.RoleOwner),
+		Status:         "active",
+		OrganizationID: &wsID,
+		CreatedAt:      time.Now().UTC(),
+		UpdatedAt:      time.Now().UTC(),
+	}
+	repo.usersByID[userID] = u
+	repo.usersByEmail[u.Email] = u
+
+	ctrl := controllers.NewAuthController(authSvc, repo)
+	ctrl.SetJWTSecret(secret)
+	ctrl.SetDeviceFlowManager(cliauth.NewDeviceFlowManager(cliauth.NewInMemorySessionStore(), "https://app.scandrix.dev"))
+
+	r := chi.NewRouter()
+	r.Mount("/auth", ctrl.Routes())
+	r.Post("/auth/cli/authorize/approve", ctrl.HandleCLIAuthorizeApprove)
+
+	// 1. Unauthenticated MFA status fails closed
+	recUnauth := httptest.NewRecorder()
+	r.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/auth/mfa/status", nil))
+	require.Equal(t, http.StatusUnauthorized, recUnauth.Code)
+
+	bearer := mintTestUserBearer(t, authSvc, userID, wsID, models.RoleOwner, u.Email)
+
+	// 2. Enroll TOTP -> returns secret, otpauthUrl, and 8 backup codes, still disabled until verified
+	recEnroll := httptest.NewRecorder()
+	reqEnroll := httptest.NewRequest(http.MethodPost, "/auth/mfa/enroll", nil)
+	reqEnroll.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recEnroll, reqEnroll)
+	require.Equal(t, http.StatusOK, recEnroll.Code, recEnroll.Body.String())
+
+	var enrollResp struct {
+		Secret      string   `json:"secret"`
+		OtpauthURL  string   `json:"otpauthUrl"`
+		BackupCodes []string `json:"backupCodes"`
+		Enabled     bool     `json:"enabled"`
+	}
+	require.NoError(t, json.Unmarshal(recEnroll.Body.Bytes(), &enrollResp))
+	require.False(t, enrollResp.Enabled)
+	require.NotEmpty(t, enrollResp.Secret)
+	require.Contains(t, enrollResp.OtpauthURL, "otpauth://totp/")
+	require.Len(t, enrollResp.BackupCodes, 8)
+
+	// Verify wrong setup code is rejected
+	recBadSetup := httptest.NewRecorder()
+	reqBadSetup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify-setup", strings.NewReader(`{"code":"000000"}`))
+	reqBadSetup.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recBadSetup, reqBadSetup)
+	require.Equal(t, http.StatusUnauthorized, recBadSetup.Code)
+
+	// 3. Verify valid setup TOTP activates MFA
+	validCode, err := auth.GenerateTOTPCode(enrollResp.Secret, time.Now().UTC())
+	require.NoError(t, err)
+	recVerifySetup := httptest.NewRecorder()
+	reqVerifySetup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify-setup", strings.NewReader(`{"code":"`+validCode+`"}`))
+	reqVerifySetup.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recVerifySetup, reqVerifySetup)
+	require.Equal(t, http.StatusOK, recVerifySetup.Code, recVerifySetup.Body.String())
+
+	// Re-enroll while active is rejected with 409 Conflict
+	recReenroll := httptest.NewRecorder()
+	reqReenroll := httptest.NewRequest(http.MethodPost, "/auth/mfa/enroll", nil)
+	reqReenroll.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recReenroll, reqReenroll)
+	require.Equal(t, http.StatusConflict, recReenroll.Code)
+
+	// 4. Password login returns mfaRequired + mfaChallengeToken and NO session tokens
+	recLogin := httptest.NewRecorder()
+	reqLogin := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"mfa-user@acme.dev","password":"`+userPassword+`"}`))
+	reqLogin.Header.Set("X-Forwarded-For", "198.51.100.11")
+	r.ServeHTTP(recLogin, reqLogin)
+	require.Equal(t, http.StatusOK, recLogin.Code, recLogin.Body.String())
+	require.Empty(t, recLogin.Result().Cookies(), "login before MFA must not set scandrix_token cookie")
+
+	var loginResp struct {
+		MFARequired       bool   `json:"mfaRequired"`
+		MFAChallengeToken string `json:"mfaChallengeToken"`
+		AccessToken       string `json:"accessToken"`
+		RefreshToken      string `json:"refreshToken"`
+	}
+	require.NoError(t, json.Unmarshal(recLogin.Body.Bytes(), &loginResp))
+	require.True(t, loginResp.MFARequired)
+	require.NotEmpty(t, loginResp.MFAChallengeToken)
+	require.Empty(t, loginResp.AccessToken)
+	require.Empty(t, loginResp.RefreshToken)
+
+	// Challenge token MUST NOT authenticate /auth/me directly
+	recMeWithChallenge := httptest.NewRecorder()
+	reqMeWithChallenge := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	reqMeWithChallenge.Header.Set("Authorization", "Bearer "+loginResp.MFAChallengeToken)
+	r.ServeHTTP(recMeWithChallenge, reqMeWithChallenge)
+	require.Equal(t, http.StatusUnauthorized, recMeWithChallenge.Code)
+
+	// CLI password login MUST NOT bypass MFA
+	recCLI := httptest.NewRecorder()
+	reqCLI := httptest.NewRequest(http.MethodPost, "/auth/cli/authorize/approve", strings.NewReader(`{"user_code":"TEST-1234","action":"login","email":"mfa-user@acme.dev","password":"`+userPassword+`"}`))
+	reqCLI.Header.Set("X-Forwarded-For", "198.51.100.12")
+	r.ServeHTTP(recCLI, reqCLI)
+	require.Equal(t, http.StatusForbidden, recCLI.Code, recCLI.Body.String())
+	require.Contains(t, recCLI.Body.String(), "MFA_REQUIRED")
+
+	// Brute-forcing invalid TOTP codes 5 times triggers lockout (checked before resetting with valid code)
+	for i := 0; i < 4; i++ {
+		recFail := httptest.NewRecorder()
+		reqFail := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"999999"}`))
+		reqFail.RemoteAddr = "198.51.100.14:12345"
+		r.ServeHTTP(recFail, reqFail)
+		require.Equal(t, http.StatusUnauthorized, recFail.Code)
+	}
+	recLock := httptest.NewRecorder()
+	reqLock := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"999999"}`))
+	reqLock.RemoteAddr = "198.51.100.14:12345"
+	r.ServeHTTP(recLock, reqLock)
+	require.Equal(t, http.StatusTooManyRequests, recLock.Code)
+
+	// Valid TOTP must be rejected while account is locked
+	recDuringLock := httptest.NewRecorder()
+	reqDuringLock := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+validCode+`"}`))
+	reqDuringLock.RemoteAddr = "198.51.100.15:12345"
+	r.ServeHTTP(recDuringLock, reqDuringLock)
+	require.Equal(t, http.StatusTooManyRequests, recDuringLock.Code)
+	ctrl.ClearFailedLogins(t.Context(), u.Email)
+
+	// 5. Complete step-2 MFA challenge with valid TOTP -> receives full session tokens + cookie
+	recChalOK := httptest.NewRecorder()
+	reqChalOK := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+validCode+`"}`))
+	reqChalOK.RemoteAddr = "198.51.100.16:12345"
+	r.ServeHTTP(recChalOK, reqChalOK)
+	require.Equal(t, http.StatusOK, recChalOK.Code, recChalOK.Body.String())
+
+	var chalOKResp struct {
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+	}
+	require.NoError(t, json.Unmarshal(recChalOK.Body.Bytes(), &chalOKResp))
+	require.NotEmpty(t, chalOKResp.AccessToken)
+	require.NotEmpty(t, chalOKResp.RefreshToken)
+
+	// 6. Complete challenge with single-use backup code -> succeeds once, replay fails
+	recBackupOK := httptest.NewRecorder()
+	reqBackupOK := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
+	reqBackupOK.RemoteAddr = "198.51.100.17:12345"
+	r.ServeHTTP(recBackupOK, reqBackupOK)
+	require.Equal(t, http.StatusOK, recBackupOK.Code, recBackupOK.Body.String())
+
+	recBackupReplay := httptest.NewRecorder()
+	reqBackupReplay := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
+	reqBackupReplay.RemoteAddr = "198.51.100.18:12345"
+	r.ServeHTTP(recBackupReplay, reqBackupReplay)
+	require.Equal(t, http.StatusUnauthorized, recBackupReplay.Code)
+
+	// Remaining backup codes decremented from 8 -> 7
+	recStatus := httptest.NewRecorder()
+	reqStatus := httptest.NewRequest(http.MethodGet, "/auth/mfa/status", nil)
+	reqStatus.Header.Set("Authorization", "Bearer "+chalOKResp.AccessToken)
+	r.ServeHTTP(recStatus, reqStatus)
+	require.Equal(t, http.StatusOK, recStatus.Code)
+	var stResp struct {
+		Enabled              bool `json:"enabled"`
+		BackupCodesRemaining int  `json:"backupCodesRemaining"`
+	}
+	require.NoError(t, json.Unmarshal(recStatus.Body.Bytes(), &stResp))
+	require.True(t, stResp.Enabled)
+	require.Equal(t, 7, stResp.BackupCodesRemaining)
+
+	// Regenerate single-use backup codes requires password + valid TOTP and invalidates prior codes
+	recRegen := httptest.NewRecorder()
+	reqRegen := httptest.NewRequest(http.MethodPost, "/auth/mfa/backup-codes", strings.NewReader(`{"password":"`+userPassword+`","code":"`+validCode+`"}`))
+	reqRegen.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recRegen, reqRegen)
+	require.Equal(t, http.StatusOK, recRegen.Code, recRegen.Body.String())
+
+	var regenResp struct {
+		BackupCodes          []string `json:"backupCodes"`
+		BackupCodesRemaining int      `json:"backupCodesRemaining"`
+	}
+	require.NoError(t, json.Unmarshal(recRegen.Body.Bytes(), &regenResp))
+	require.Len(t, regenResp.BackupCodes, 8)
+	require.Equal(t, 8, regenResp.BackupCodesRemaining)
+
+	// Old unconsumed backup code[1] must no longer work, while /auth/mfa/verify alias accepts new code[0]
+	recOldBackup := httptest.NewRecorder()
+	reqOldBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[1]+`"}`))
+	reqOldBackup.RemoteAddr = "198.51.100.20:12345"
+	r.ServeHTTP(recOldBackup, reqOldBackup)
+	require.Equal(t, http.StatusUnauthorized, recOldBackup.Code)
+
+	recNewBackup := httptest.NewRecorder()
+	reqNewBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+regenResp.BackupCodes[0]+`"}`))
+	reqNewBackup.RemoteAddr = "198.51.100.21:12345"
+	r.ServeHTTP(recNewBackup, reqNewBackup)
+	require.Equal(t, http.StatusOK, recNewBackup.Code, recNewBackup.Body.String())
+
+	// 7. Disabling MFA requires both current password and valid TOTP/backup code
+	recDisableWrongPw := httptest.NewRecorder()
+	reqDisableWrongPw := httptest.NewRequest(http.MethodPost, "/auth/mfa/disable", strings.NewReader(`{"password":"wrong-pw","code":"`+validCode+`"}`))
+	reqDisableWrongPw.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recDisableWrongPw, reqDisableWrongPw)
+	require.Equal(t, http.StatusUnauthorized, recDisableWrongPw.Code)
+
+	recDisableOK := httptest.NewRecorder()
+	reqDisableOK := httptest.NewRequest(http.MethodPost, "/auth/mfa/disable", strings.NewReader(`{"password":"`+userPassword+`","code":"`+validCode+`"}`))
+	reqDisableOK.Header.Set("Authorization", bearer)
+	r.ServeHTTP(recDisableOK, reqDisableOK)
+	require.Equal(t, http.StatusOK, recDisableOK.Code, recDisableOK.Body.String())
+
+	// Subsequent login issues direct session tokens without MFA prompt
+	recPostDisableLogin := httptest.NewRecorder()
+	reqPostDisableLogin := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"mfa-user@acme.dev","password":"`+userPassword+`"}`))
+	reqPostDisableLogin.RemoteAddr = "198.51.100.19:12345"
+	r.ServeHTTP(recPostDisableLogin, reqPostDisableLogin)
+	require.Equal(t, http.StatusOK, recPostDisableLogin.Code)
+	var postDisableResp struct {
+		MFARequired bool   `json:"mfaRequired"`
+		AccessToken string `json:"accessToken"`
+	}
+	require.NoError(t, json.Unmarshal(recPostDisableLogin.Body.Bytes(), &postDisableResp))
+	require.False(t, postDisableResp.MFARequired)
+	require.NotEmpty(t, postDisableResp.AccessToken)
+}

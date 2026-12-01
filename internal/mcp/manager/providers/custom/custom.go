@@ -1,8 +1,3 @@
-// ═══════════════════════════════════════════════════════════════
-// ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
-// ═══════════════════════════════════════════════════════════════
-
 package custom
 
 import (
@@ -19,6 +14,7 @@ import (
 	"github.com/scandrix/backend/internal/mcp/manager/providers"
 	"github.com/scandrix/backend/internal/mcp/manager/providers/services"
 	"github.com/scandrix/backend/internal/mcp/manager/repository"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // CustomProvider manages user-registered MCP servers.
@@ -114,6 +110,12 @@ func (p *CustomProvider) BuildClient(ctx context.Context, orgID, integrationID s
 	if entity == nil {
 		return nil, fmt.Errorf("custom integration '%s' not found", integrationID)
 	}
+	if entity.Protocol == models.ProtocolStdio {
+		return nil, errors.New("stdio protocol is disabled for custom integrations")
+	}
+	if _, err := netguard.ValidateExternalHTTPSURL(entity.BaseURL); err != nil {
+		return nil, fmt.Errorf("custom integration URL blocked by SSRF guard: %w", err)
+	}
 
 	headers := make(map[string]string)
 
@@ -202,6 +204,12 @@ func (p *CustomProvider) InitiateConnection(ctx context.Context, orgID string, d
 	}
 	if entity == nil {
 		return nil, fmt.Errorf("custom integration '%s' not found", dto.IntegrationID)
+	}
+	if entity.Protocol == models.ProtocolStdio {
+		return nil, errors.New("stdio protocol is disabled for custom integrations")
+	}
+	if _, err := netguard.ValidateExternalHTTPSURL(entity.BaseURL); err != nil {
+		return nil, fmt.Errorf("custom integration URL blocked by SSRF guard: %w", err)
 	}
 
 	tools, _ := p.GetIntegrationTools(ctx, dto.IntegrationID, orgID)

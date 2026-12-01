@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func TestBillingRejectsUnverifiedPayments(t *testing.T) {
 			ctx := context.Background()
 			orderID := fmt.Sprintf("order_rej_%s", uuid.NewString()[:8])
 			payID := fmt.Sprintf("pay_rej_%s", uuid.NewString()[:8])
-			transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+			transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 85000, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Quantity: 1, Status: "created"}
 			require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 			payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 			request := razorpay.VerifyPaymentRequest{OrderID: transaction.OrderID, PaymentID: payment.ID, Signature: paymentProof(transaction.OrderID, payment.ID)}
@@ -109,13 +110,19 @@ func TestBillingRejectsUnverifiedPayments(t *testing.T) {
 func TestBillingUsesStoredQuotasAndIsIdempotentAcrossServices(t *testing.T) {
 	repo, workspace := billingTestRepository(t)
 	ctx := context.Background()
+	t.Cleanup(func() {
+		_ = repo.Client().ExecWithTenant(ctx, workspace, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE plan_configurations SET max_seats=1,monthly_tokens=0,burst_limit_per_min=0,byok_allowed=true,allocated_models='["claude-sonnet-5"]'::jsonb,features_enabled='["automated_reviews"]'::jsonb WHERE tier='TEAM'`)
+			return err
+		})
+	})
 	require.NoError(t, repo.Client().ExecWithTenant(ctx, workspace, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE plan_configurations SET max_seats=7,monthly_tokens=12345,burst_limit_per_min=678,byok_allowed=false,allocated_models='["configured-model"]',features_enabled='["automated_reviews"]' WHERE tier='DEVELOPER'`)
+		_, err := tx.Exec(ctx, `UPDATE plan_configurations SET max_seats=7,monthly_tokens=12345,burst_limit_per_min=678,byok_allowed=false,allocated_models='["configured-model"]',features_enabled='["automated_reviews"]' WHERE tier='TEAM'`)
 		return err
 	}))
 	orderID := fmt.Sprintf("order_quota_%s", uuid.NewString()[:8])
 	payID := fmt.Sprintf("pay_quota_%s", uuid.NewString()[:8])
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 85000, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Quantity: 1, Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 	payment := razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: transaction.Currency, Status: "captured"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(payment) }))
@@ -146,7 +153,7 @@ func TestBillingUsesStoredQuotasAndIsIdempotentAcrossServices(t *testing.T) {
 	}
 	license, err := repo.GetActiveLicense(ctx, workspace)
 	require.NoError(t, err)
-	require.Equal(t, "DEVELOPER", license.PlanTier)
+	require.Equal(t, "TEAM", license.PlanTier)
 	require.Equal(t, 7, license.TotalSeats)
 	require.Contains(t, license.LicenseKey, workspace.String())
 	require.Less(t, time.Until(license.ExpiresAt), 32*24*time.Hour, "client annual claims cannot alter the stored monthly term")
@@ -203,7 +210,7 @@ func TestBillingWebhookUsesStoredTenantAndProviderStatus(t *testing.T) {
 	ctx := context.Background()
 	orderID := fmt.Sprintf("order_hook_%s", uuid.NewString()[:8])
 	payID := fmt.Sprintf("pay_hook_%s", uuid.NewString()[:8])
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 85000, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Quantity: 1, Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 	status := "authorized"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,14 +238,17 @@ func TestBillingWebhookUsesStoredTenantAndProviderStatus(t *testing.T) {
 	require.Equal(t, "captured", stored.Status, "out-of-order failure cannot reverse capture")
 	license, err := repo.GetActiveLicense(ctx, workspace)
 	require.NoError(t, err)
-	require.Equal(t, "DEVELOPER", license.PlanTier)
+	require.Equal(t, "TEAM", license.PlanTier)
 }
 
 func TestBillingAnnualPriceRange(t *testing.T) {
-	amount, err := razorpay.SubscriptionAmount(79900, "annual")
+	amount, err := razorpay.SubscriptionAmount(85000, "annual")
 	require.NoError(t, err)
-	require.EqualValues(t, 799000, amount)
-	_, err = razorpay.SubscriptionAmount(math.MaxInt64/10+1, "annual")
+	require.EqualValues(t, 816000, amount)
+	usdAnnual, err := razorpay.SubscriptionAmount(1000, "annual")
+	require.NoError(t, err)
+	require.EqualValues(t, 9600, usdAnnual)
+	_, err = razorpay.SubscriptionAmount(math.MaxInt64/12+1, "annual")
 	require.Error(t, err)
 	_, err = razorpay.SubscriptionAmount(-1, "monthly")
 	require.Error(t, err)
@@ -393,7 +403,7 @@ func TestBillingWebhookRequiresDurableStorageAndDeduplicates(t *testing.T) {
 	ctx := context.Background()
 	orderID := fmt.Sprintf("order_dur_%s", uuid.NewString()[:8])
 	payID := fmt.Sprintf("pay_dur_%s", uuid.NewString()[:8])
-	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 79900, Currency: "INR", PlanTier: "DEVELOPER", BillingInterval: "monthly", Status: "created"}
+	transaction := &models.BillingTransaction{ID: uuid.New(), WorkspaceID: workspace, Provider: "razorpay", OrderID: orderID, Amount: 85000, Currency: "INR", PlanTier: "TEAM", BillingInterval: "monthly", Quantity: 1, Status: "created"}
 	require.NoError(t, repo.RecordBillingTransaction(ctx, transaction))
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{ID: payID, OrderID: transaction.OrderID, Amount: transaction.Amount, Currency: "INR", Status: "captured"})
@@ -435,4 +445,65 @@ func TestBillingWebhookRequiresDurableStorageAndDeduplicates(t *testing.T) {
 		require.False(t, sensitive)
 		return nil
 	}))
+}
+
+func TestBillingMultiSeatTeamPurchaseStoresQuantityAndSeats(t *testing.T) {
+	repo, workspace := billingTestRepository(t)
+	ctx := context.Background()
+
+	orderID := fmt.Sprintf("order_seat_%s", uuid.NewString()[:8])
+	payID := fmt.Sprintf("pay_seat_%s", uuid.NewString()[:8])
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/payments/") {
+			_ = json.NewEncoder(w).Encode(razorpay.PaymentResponse{
+				ID:       payID,
+				OrderID:  orderID,
+				Amount:   38400, // 4 * $96 annual = $384.00
+				Currency: "USD",
+				Status:   "captured",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(razorpay.OrderResponse{
+			ID:        orderID,
+			Amount:    38400,
+			Currency:  "USD",
+			Status:    "created",
+			CreatedAt: time.Now().Unix(),
+		})
+	}))
+	defer server.Close()
+
+	service := razorpay.NewBillingService(repo, nil, nil, "", "rzp_test_fixture", fixturePaymentSecret, "")
+	client := razorpay.NewRazorpayClient("rzp_test_fixture", fixturePaymentSecret)
+	client.SetBaseURL(server.URL)
+	service.SetClient(client)
+
+	order, err := service.CreateSubscriptionOrder(ctx, workspace, "TEAM", "USD", "annual", 4)
+	require.NoError(t, err)
+	require.Equal(t, 4, order.Quantity)
+	require.EqualValues(t, 9600, order.UnitAmount)
+	require.EqualValues(t, 38400, order.Amount)
+
+	stored, err := repo.GetBillingTransaction(ctx, workspace, order.OrderID)
+	require.NoError(t, err)
+	require.Equal(t, 4, stored.Quantity)
+	require.EqualValues(t, 38400, stored.Amount)
+
+	lic, err := service.VerifyAndUpgrade(ctx, workspace, razorpay.VerifyPaymentRequest{
+		OrderID:   order.OrderID,
+		PaymentID: payID,
+		Signature: paymentProof(order.OrderID, payID),
+		PlanTier:  "TEAM",
+		Quantity:  4,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 4, lic.TotalSeats)
+
+	dbLic, err := repo.GetActiveLicense(ctx, workspace)
+	require.NoError(t, err)
+	require.Equal(t, "TEAM", dbLic.PlanTier)
+	require.Equal(t, 4, dbLic.TotalSeats)
+	require.Equal(t, "annual", stored.BillingInterval)
 }

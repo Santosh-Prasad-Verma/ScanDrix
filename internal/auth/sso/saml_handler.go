@@ -28,8 +28,7 @@ func NewSAMLHandler() *SAMLHandler {
 	return &SAMLHandler{}
 }
 
-// SetIdPCertificate loads an Identity Provider X.509 certificate for signature verification.
-func (h *SAMLHandler) SetIdPCertificate(certPEM string) error {
+func parseCertificatePEM(certPEM string) (*x509.Certificate, error) {
 	block, _ := pem.Decode([]byte(certPEM))
 	if block == nil {
 		// Try raw base64 DER
@@ -39,19 +38,27 @@ func (h *SAMLHandler) SetIdPCertificate(certPEM string) error {
 		clean = strings.ReplaceAll(clean, "\r", "")
 		der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(clean))
 		if err != nil {
-			return fmt.Errorf("invalid PEM or DER certificate: %w", err)
+			return nil, fmt.Errorf("invalid PEM or DER certificate: %w", err)
 		}
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
-			return fmt.Errorf("failed parsing x509 certificate: %w", err)
+			return nil, fmt.Errorf("failed parsing x509 certificate: %w", err)
 		}
-		h.idpCert = cert
-		return nil
+		return cert, nil
 	}
 
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return fmt.Errorf("failed parsing x509 certificate from PEM: %w", err)
+		return nil, fmt.Errorf("failed parsing x509 certificate from PEM: %w", err)
+	}
+	return cert, nil
+}
+
+// SetIdPCertificate loads an Identity Provider X.509 certificate for signature verification.
+func (h *SAMLHandler) SetIdPCertificate(certPEM string) error {
+	cert, err := parseCertificatePEM(certPEM)
+	if err != nil {
+		return err
 	}
 	h.idpCert = cert
 	return nil
@@ -271,8 +278,61 @@ func (h *SAMLHandler) HasIdPCertificate() bool {
 	return h.idpCert != nil
 }
 
+func parseSAMLTimestamp(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339Nano, trimmed)
+}
+
+func extractEmailFromSAMLAssertion(assertion rawSAMLAssertion) (email, firstName, lastName string, groups []string, attrs map[string]string) {
+	attrs = make(map[string]string)
+	email = strings.TrimSpace(assertion.Subject.NameID)
+
+	for _, a := range assertion.AttributeStatement.Attributes {
+		lowerName := strings.ToLower(a.Name)
+		if len(a.Values) > 0 {
+			attrs[lowerName] = a.Values[0]
+			if strings.Contains(lowerName, "email") || strings.Contains(lowerName, "mail") {
+				email = strings.TrimSpace(a.Values[0])
+			} else if strings.Contains(lowerName, "firstname") || strings.Contains(lowerName, "givenname") {
+				firstName = a.Values[0]
+			} else if strings.Contains(lowerName, "lastname") || strings.Contains(lowerName, "surname") {
+				lastName = a.Values[0]
+			} else if strings.Contains(lowerName, "group") || strings.Contains(lowerName, "role") {
+				groups = append(groups, a.Values...)
+			}
+		}
+	}
+	return email, firstName, lastName, groups, attrs
+}
+
+// PeekUnverifiedEmailDomain reads only the asserted email domain before cryptographic signature
+// verification so legacy org-less ACS endpoints can locate the candidate workspace's IdP certificate.
+func (h *SAMLHandler) PeekUnverifiedEmailDomain(xmlData []byte) string {
+	var resp rawSAMLResponse
+	if err := xml.NewDecoder(bytes.NewReader(xmlData)).Decode(&resp); err != nil {
+		return ""
+	}
+	email, _, _, _, _ := extractEmailFromSAMLAssertion(resp.Assertion)
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(email)), "@")
+	if len(parts) != 2 {
+		return ""
+	}
+	return parts[1]
+}
+
 // ParseAssertionWithoutSignature parses SAML claims, audience, and temporal validity without cryptographic signature verification (used for sandbox diagnostic claim inspection).
 func (h *SAMLHandler) ParseAssertionWithoutSignature(xmlData []byte, expectedAudience string, now time.Time) (*FederatedIdentity, error) {
+	var expected []string
+	if strings.TrimSpace(expectedAudience) != "" {
+		expected = []string{strings.TrimSpace(expectedAudience)}
+	}
+	return h.parseAssertionWithoutSignatureWithAudiences(xmlData, expected, now)
+}
+
+func (h *SAMLHandler) parseAssertionWithoutSignatureWithAudiences(xmlData []byte, allowedAudiences []string, now time.Time) (*FederatedIdentity, error) {
 	var resp rawSAMLResponse
 	decoder := xml.NewDecoder(bytes.NewReader(xmlData))
 	if err := decoder.Decode(&resp); err != nil {
@@ -284,58 +344,63 @@ func (h *SAMLHandler) ParseAssertionWithoutSignature(xmlData []byte, expectedAud
 		return nil, fmt.Errorf("SAML assertion missing NameID")
 	}
 
-	// 1. Validate Audience
-	if expectedAudience != "" && assertion.Conditions.AudienceRestriction.Audience != expectedAudience {
-		return nil, fmt.Errorf("audience mismatch: expected '%s', got '%s'", expectedAudience, assertion.Conditions.AudienceRestriction.Audience)
+	// 1. Validate Audience against strict allowlist
+	if len(allowedAudiences) > 0 {
+		matched := false
+		gotAud := strings.TrimSpace(assertion.Conditions.AudienceRestriction.Audience)
+		for _, allowed := range allowedAudiences {
+			if gotAud != "" && gotAud == strings.TrimSpace(allowed) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("audience mismatch: got '%s'", assertion.Conditions.AudienceRestriction.Audience)
+		}
 	}
 
-	// 2. Validate Timestamps (with 5-minute clock skew tolerance)
+	// 2. Validate Timestamps (fail closed on malformed RFC3339 timestamps, 5-minute clock skew)
 	const clockSkew = 5 * time.Minute
-	if assertion.Conditions.NotBefore != "" {
-		nb, err := time.Parse(time.RFC3339, assertion.Conditions.NotBefore)
-		if err == nil && now.Add(clockSkew).Before(nb) {
+	if strings.TrimSpace(assertion.Conditions.NotBefore) != "" {
+		nb, err := parseSAMLTimestamp(assertion.Conditions.NotBefore)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SAML NotBefore timestamp '%s': %w", assertion.Conditions.NotBefore, err)
+		}
+		if now.Add(clockSkew).Before(nb) {
 			return nil, fmt.Errorf("assertion is not yet valid (NotBefore: %s)", assertion.Conditions.NotBefore)
 		}
 	}
-	if assertion.Conditions.NotOnOrAfter != "" {
-		noa, err := time.Parse(time.RFC3339, assertion.Conditions.NotOnOrAfter)
-		if err == nil && now.Add(-clockSkew).After(noa) {
+	var notOnOrAfter time.Time
+	if strings.TrimSpace(assertion.Conditions.NotOnOrAfter) != "" {
+		noa, err := parseSAMLTimestamp(assertion.Conditions.NotOnOrAfter)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SAML NotOnOrAfter timestamp '%s': %w", assertion.Conditions.NotOnOrAfter, err)
+		}
+		if now.Add(-clockSkew).After(noa) {
 			return nil, fmt.Errorf("assertion has expired (NotOnOrAfter: %s)", assertion.Conditions.NotOnOrAfter)
 		}
+		notOnOrAfter = noa
 	}
 
 	// 3. Extract attributes
-	attrs := make(map[string]string)
-	var groups []string
-	firstName := ""
-	lastName := ""
-	email := assertion.Subject.NameID
-
-	for _, a := range assertion.AttributeStatement.Attributes {
-		lowerName := strings.ToLower(a.Name)
-		if len(a.Values) > 0 {
-			attrs[lowerName] = a.Values[0]
-			if strings.Contains(lowerName, "email") || strings.Contains(lowerName, "mail") {
-				email = a.Values[0]
-			} else if strings.Contains(lowerName, "firstname") || strings.Contains(lowerName, "givenname") {
-				firstName = a.Values[0]
-			} else if strings.Contains(lowerName, "lastname") || strings.Contains(lowerName, "surname") {
-				lastName = a.Values[0]
-			} else if strings.Contains(lowerName, "group") || strings.Contains(lowerName, "role") {
-				groups = append(groups, a.Values...)
-			}
-		}
+	email, firstName, lastName, groups, attrs := extractEmailFromSAMLAssertion(assertion)
+	assertionID := strings.TrimSpace(assertion.ID)
+	if assertionID == "" {
+		assertionID = strings.TrimSpace(resp.ID)
 	}
 
 	return &FederatedIdentity{
-		ExternalID: assertion.Subject.NameID,
-		Email:      email,
-		FirstName:  firstName,
-		LastName:   lastName,
-		Groups:     groups,
-		MappedRole: models.RoleMember,
-		Provider:   ProviderTypeSAML2,
-		RawClaims:  attrs,
+		AssertionID:  assertionID,
+		Issuer:       strings.TrimSpace(assertion.Issuer),
+		NotOnOrAfter: notOnOrAfter,
+		ExternalID:   assertion.Subject.NameID,
+		Email:        email,
+		FirstName:    firstName,
+		LastName:     lastName,
+		Groups:       groups,
+		MappedRole:   models.RoleMember,
+		Provider:     ProviderTypeSAML2,
+		RawClaims:    attrs,
 	}, nil
 }
 
@@ -354,6 +419,23 @@ func (h *SAMLHandler) ParseAndVerifyAssertion(xmlData []byte, expectedAudience s
 		return nil, err
 	}
 
+	return identity, nil
+}
+
+// ParseAndVerifyAssertionWithCertPEM verifies a SAML response strictly against the caller-provided
+// workspace IdP certificate without mutating shared handler state across concurrent tenants.
+func (h *SAMLHandler) ParseAndVerifyAssertionWithCertPEM(xmlData []byte, allowedAudiences []string, certPEM string, now time.Time) (*FederatedIdentity, error) {
+	cert, err := parseCertificatePEM(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("invalid workspace IdP certificate: %w", err)
+	}
+	identity, err := h.parseAssertionWithoutSignatureWithAudiences(xmlData, allowedAudiences, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.VerifySignature(xmlData, cert); err != nil {
+		return nil, err
+	}
 	return identity, nil
 }
 

@@ -129,6 +129,25 @@ func TestCSRFProtectionMiddleware(t *testing.T) {
 	if wEvil.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for evil origin POST, got %d", wEvil.Code)
 	}
+
+	// 6. POST carrying ambient session cookies without Origin or Sec-Fetch-Site must fail closed
+	reqCookieNoOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/resource", nil)
+	reqCookieNoOrigin.Header.Set("Cookie", "scandrix_token=ambient.cookie.jwt")
+	wCookieNoOrigin := httptest.NewRecorder()
+	csrfHandler.ServeHTTP(wCookieNoOrigin, reqCookieNoOrigin)
+	if wCookieNoOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cookie-bearing POST missing Origin/Sec-Fetch-Site, got %d", wCookieNoOrigin.Code)
+	}
+
+	// 7. POST carrying ambient session cookies with Sec-Fetch-Site: same-origin is permitted
+	reqSameOrigin := httptest.NewRequest(http.MethodPost, "/api/v1/resource", nil)
+	reqSameOrigin.Header.Set("Cookie", "scandrix_token=ambient.cookie.jwt")
+	reqSameOrigin.Header.Set("Sec-Fetch-Site", "same-origin")
+	wSameOrigin := httptest.NewRecorder()
+	csrfHandler.ServeHTTP(wSameOrigin, reqSameOrigin)
+	if wSameOrigin.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for Sec-Fetch-Site: same-origin POST, got %d", wSameOrigin.Code)
+	}
 }
 
 func TestRateLimitMiddleware(t *testing.T) {

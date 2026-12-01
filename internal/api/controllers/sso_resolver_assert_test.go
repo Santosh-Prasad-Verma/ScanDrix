@@ -14,4 +14,7 @@ func TestRepositorySatisfiesSSODomainResolver(t *testing.T) {
 	if _, ok := repo.(SSODomainResolver); !ok {
 		t.Fatal("*database.Repository must satisfy SSODomainResolver")
 	}
+	if _, ok := repo.(SAMLConfigAndUserResolver); !ok {
+		t.Fatal("*database.Repository must satisfy SAMLConfigAndUserResolver")
+	}
 }

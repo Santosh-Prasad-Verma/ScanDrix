@@ -13,7 +13,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -62,6 +61,7 @@ func (c *WebhookController) RegisterRoutes(r chi.Router) {
 
 // HandleRazorpayWebhook handles Razorpay event payloads with HMAC-SHA256 verification.
 func (c *WebhookController) HandleRazorpayWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
@@ -88,7 +88,7 @@ func (c *WebhookController) HandleRazorpayWebhook(w http.ResponseWriter, r *http
 		return
 	}
 
-	event := c.normalizeRazorpayEvent(rzpEv.Event, rawBody)
+	event := c.normalizeRazorpayEvent(rzpEv.Event, rawBody, r.Header.Get("X-Razorpay-Event-Id"))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -101,6 +101,7 @@ func (c *WebhookController) HandleRazorpayWebhook(w http.ResponseWriter, r *http
 
 // HandleScanDrixWebhook handles direct ScanDrix platform billing payloads.
 func (c *WebhookController) HandleScanDrixWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
@@ -158,7 +159,7 @@ func (c *WebhookController) verifyGenericSignature(rawBody []byte, signature str
 	return nil
 }
 
-func (c *WebhookController) normalizeRazorpayEvent(rzpEvent string, raw []byte) BillingWebhookEvent {
+func (c *WebhookController) normalizeRazorpayEvent(rzpEvent string, raw []byte, eventIDHeader string) BillingWebhookEvent {
 	var evType BillingEventType
 	switch rzpEvent {
 	case "subscription.charged", "payment.captured":
@@ -179,16 +180,27 @@ func (c *WebhookController) normalizeRazorpayEvent(rzpEvent string, raw []byte) 
 				Entity struct {
 					Notes struct {
 						OrganizationID string `json:"organization_id"`
+						WorkspaceID    string `json:"workspace_id"`
 					} `json:"notes"`
 				} `json:"entity"`
 			} `json:"payment"`
 		} `json:"payload"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
-	orgID, _ := uuid.Parse(parsed.Payload.Payment.Entity.Notes.OrganizationID)
+	orgStr := parsed.Payload.Payment.Entity.Notes.OrganizationID
+	if orgStr == "" {
+		orgStr = parsed.Payload.Payment.Entity.Notes.WorkspaceID
+	}
+	orgID, _ := uuid.Parse(orgStr)
+
+	eventID := eventIDHeader
+	if eventID == "" {
+		sum := sha256.Sum256(raw)
+		eventID = "rzp_" + hex.EncodeToString(sum[:12])
+	}
 
 	return BillingWebhookEvent{
-		ID:             fmt.Sprintf("rzp_%d", time.Now().UnixNano()),
+		ID:             eventID,
 		Provider:       ProviderRazorpay,
 		EventType:      evType,
 		OrganizationID: orgID,

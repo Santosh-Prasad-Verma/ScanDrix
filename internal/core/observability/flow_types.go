@@ -5,7 +5,6 @@ type StorageEnum string
 
 const (
 	StorageInMemory StorageEnum = "memory"
-	StorageMongoDB  StorageEnum = "mongodb"
 	StoragePostgres StorageEnum = "postgres"
 )
 
@@ -33,14 +32,4 @@ type ObservabilityStorageConfig struct {
 	SecondaryIndexes    []string          `json:"secondaryIndexes,omitempty"`
 	BucketKeys          []string          `json:"bucketKeys,omitempty"`
 	ExtraOptions        map[string]string `json:"extraOptions,omitempty"`
-}
-
-// MongoDBExporterConfig specifies connection and collection routing for document telemetry.
-type MongoDBExporterConfig struct {
-	ConnectionString string `json:"connectionString"`
-	Database         string `json:"database"`
-	LogsCollection   string `json:"logsCollection"`
-	TelemetryCollection string `json:"telemetryCollection"`
-	BatchSize        int    `json:"batchSize"`
-	FlushIntervalMs  int    `json:"flushIntervalMs"`
 }

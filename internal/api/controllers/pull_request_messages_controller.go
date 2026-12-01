@@ -37,9 +37,31 @@ func (c *PullRequestMessagesController) Routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Get("/", c.handleGetMessages)
+	r.Get("/find-by-repository-or-directory", c.handleGetMessages)
+	r.Get("/override-counts", c.handleOverrideCounts)
 	r.Post("/", c.handleSaveMessages)
 
 	return r
+}
+
+func (c *PullRequestMessagesController) handleOverrideCounts(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if summaryProvider, ok := c.repo.(interface {
+		GetAllCodeReviewOverrideSummary(ctx context.Context, wsID uuid.UUID) ([]map[string]any, error)
+	}); ok {
+		res, qErr := summaryProvider.GetAllCodeReviewOverrideSummary(r.Context(), wsID)
+		if qErr == nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode([]any{})
 }
 
 func (c *PullRequestMessagesController) handleGetMessages(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Shared Database Module
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package database
@@ -50,14 +51,15 @@ func DefaultSharedPostgresOptions() SharedPostgresOptions {
 			user = "postgres"
 		}
 		pass := os.Getenv("POSTGRES_PASSWORD")
-		if pass == "" {
-			pass = "postgres"
-		}
 		db := os.Getenv("POSTGRES_DB")
 		if db == "" {
 			db = "scandrix"
 		}
-		url = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", user, pass, host, port, db)
+		if pass != "" {
+			url = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", user, pass, host, port, db)
+		} else {
+			url = fmt.Sprintf("postgres://%s@%s:%s/%s?sslmode=disable", user, host, port, db)
+		}
 	}
 
 	return SharedPostgresOptions{

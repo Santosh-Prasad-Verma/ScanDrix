@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // File: sso_config_repository.go
 // ═══════════════════════════════════════════════════════════════
 
@@ -174,6 +175,40 @@ func (r *Repository) FindWorkspaceIDBySSODomain(ctx context.Context, domain stri
 		return uuid.Nil, false, fmt.Errorf("failed resolving sso domain: %w", err)
 	}
 	return wsID, enforced, nil
+}
+
+// IsSAMLRequired reports whether the user's email domain or workspace enforces
+// active SAML SSO authentication, blocking non-SAML password/OAuth/refresh flows.
+func (r *Repository) IsSAMLRequired(ctx context.Context, email string, wsID uuid.UUID) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, fmt.Errorf("database unavailable")
+	}
+
+	if at := strings.LastIndex(strings.TrimSpace(email), "@"); at != -1 && at+1 < len(email) {
+		domain := strings.ToLower(strings.TrimSpace(email[at+1:]))
+		if _, enforced, err := r.FindWorkspaceIDBySSODomain(ctx, domain); err == nil && enforced {
+			return true, nil
+		}
+	}
+
+	if wsID != uuid.Nil {
+		var enforced bool
+		err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT COALESCE(bool_or(active AND saml_required), false)
+				FROM sso_configs
+				WHERE workspace_id = $1;
+			`, wsID).Scan(&enforced)
+		})
+		if err != nil {
+			return false, fmt.Errorf("failed checking workspace sso enforcement: %w", err)
+		}
+		if enforced {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // sealSSOProviderConfig encrypts the IdP provider settings for storage.

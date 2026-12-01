@@ -298,8 +298,8 @@ func TestLicenseSignedLicenseTakesPrecedenceOverStoredRow(t *testing.T) {
 	var body map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
 
-	if body["plan"] != string(license.TierScale) {
-		t.Fatalf("expected the signed license to win with SCALE, got %v", body["plan"])
+	if body["plan"] != string(license.TierEnterprise) {
+		t.Fatalf("expected the signed license to win with ENTERPRISE (normalized from SCALE), got %v", body["plan"])
 	}
 	if body["source"] != string(license.SourceSigned) {
 		t.Fatalf("expected source=signed, got %v", body["source"])
@@ -547,8 +547,8 @@ func TestWithResolverIsHonouredOverTheStoreAdapter(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("failed decoding response: %v", err)
 	}
-	if body["plan_tier"] != string(license.TierScale) {
-		t.Fatalf("expected the injected resolver's SCALE tier, got %v", body["plan_tier"])
+	if body["plan_tier"] != string(license.TierEnterprise) {
+		t.Fatalf("expected the injected resolver's ENTERPRISE tier, got %v", body["plan_tier"])
 	}
 }
 

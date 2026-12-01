@@ -24,6 +24,7 @@ const (
 type Entitlement struct {
 	Tier            LicenseTier          `json:"tier"`
 	Valid           bool                 `json:"valid"`
+	IsTrial         bool                 `json:"is_trial,omitempty"`
 	ExpiresAt       time.Time            `json:"expires_at"`
 	MaxSeats        int                  `json:"max_seats"`        // 0 = unlimited
 	MaxRepositories int                  `json:"max_repositories"` // 0 = unlimited
@@ -31,6 +32,32 @@ type Entitlement struct {
 	Features        map[FeatureFlag]bool `json:"features"`
 	Source          EntitlementSource    `json:"source"`
 	Reason          string               `json:"reason,omitempty"`
+}
+
+// TrialTeamFeatures returns the exact commercial feature slugs granted during an
+// active 14-day trial (Teams capabilities without Enterprise-only SSO/SCIM/Audit/AirGapped).
+func TrialTeamFeatures() []string {
+	return []string{
+		"automated_reviews",
+		"custom_rules",
+		"global_rule_sources",
+		"plugins_unlimited",
+		"unlimited_repos",
+		"unlimited_users",
+		"byok_encryption",
+		"scandrix_credits",
+		"conditional_approval",
+		"risk_assessment",
+		"custom_agents",
+		"business_logic_validation",
+		"heavy_mode",
+		"ultra_review",
+		"linked_repositories",
+		"cockpit",
+		"dora_metrics",
+		"code_hotspots",
+		"priority_ai_router",
+	}
 }
 
 // Community features are available on every plan, including the unlicensed
@@ -78,9 +105,7 @@ func EntitlementFromLicense(p *LicensePayload) *Entitlement {
 	}
 
 	ent.Valid = true
-	for _, f := range p.Features {
-		ent.Features[FeatureFlag(f)] = true
-	}
+	grantFeatures(ent.Features, p.Features)
 	return ent
 }
 
@@ -111,10 +136,34 @@ func EntitlementFromPlan(tier LicenseTier, features []string, maxSeats, maxRepos
 	}
 
 	ent.Valid = true
-	for _, f := range features {
-		ent.Features[FeatureFlag(f)] = true
-	}
+	grantFeatures(ent.Features, features)
 	return ent
+}
+
+// grantFeatures normalizes both canonical FEATURE_* flags and DB features_enabled
+// slugs into FeatureFlag entries so DB plan rows and signed licenses share one gate model.
+func grantFeatures(dst map[FeatureFlag]bool, raw []string) {
+	for _, f := range raw {
+		dst[FeatureFlag(f)] = true
+		switch f {
+		case "saml_sso":
+			dst[FeatureSSOSAML] = true
+		case "scim_provisioning":
+			dst[FeatureSCIM] = true
+		case "audit_log_cef", "data_warehouse_exports":
+			dst[FeatureAuditWarehouse] = true
+		case "custom_agents", "heavy_mode", "ultra_review", "business_logic_validation":
+			dst[FeatureMultiAgentDeliberation] = true
+		case "custom_rules", "custom_rules_10", "global_rule_sources":
+			dst[FeatureCustomRules] = true
+		case "dora_metrics", "cockpit", "code_hotspots":
+			dst[FeatureDORAMetrics] = true
+		case "air_gapped":
+			dst[FeatureAirGapped] = true
+		case "byok_encryption":
+			dst[FeatureBYOK] = true
+		}
+	}
 }
 
 // FeatureList returns the entitled feature flags as a sorted string slice, for

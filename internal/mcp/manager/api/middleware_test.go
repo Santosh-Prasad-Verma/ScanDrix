@@ -89,3 +89,16 @@ func TestMCPAuthGuard_RejectsAlgNoneAndMissingExpiration(t *testing.T) {
 		}
 	})
 }
+
+func TestDocsBasicAuthFailsClosedWhenUnconfigured(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := mcpapi.DocsBasicAuth("", "")(next)
+	req := httptest.NewRequest(http.MethodGet, "/docs", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected DocsBasicAuth with empty creds to fail closed 401, got %d", rec.Code)
+	}
+}

@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package mcp_manager_test
@@ -52,7 +53,7 @@ func TestJSONRPCClientGetToolsSuccess(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := client.NewMCPClient(ts.URL, map[string]string{"Authorization": "Bearer test-token"}, "test-server", models.ProviderCustom)
+	c := client.NewTestLoopbackMCPClient(ts.URL, map[string]string{"Authorization": "Bearer test-token"}, "test-server", models.ProviderCustom)
 	ctx := context.Background()
 
 	tools, err := c.GetTools(ctx)
@@ -90,7 +91,7 @@ func TestJSONRPCClientCallToolSuccess(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := client.NewMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
+	c := client.NewTestLoopbackMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
 	ctx := context.Background()
 
 	res, err := c.CallTool(ctx, "sample_tool", map[string]any{"query": "test"})
@@ -118,7 +119,7 @@ func TestJSONRPCClientErrorResponse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := client.NewMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
+	c := client.NewTestLoopbackMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
 	ctx := context.Background()
 
 	_, err := c.GetTools(ctx)
@@ -133,7 +134,7 @@ func TestJSONRPCClientHTTPFailure(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := client.NewMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
+	c := client.NewTestLoopbackMCPClient(ts.URL, nil, "test-server", models.ProviderCustom)
 	ctx := context.Background()
 
 	_, err := c.GetTools(ctx)

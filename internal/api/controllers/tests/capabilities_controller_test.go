@@ -161,7 +161,7 @@ func TestCapabilitiesEndpointReportsExpiredPlan(t *testing.T) {
 	if caps.SubscriptionStatus != "expired" {
 		t.Fatalf("expected subscriptionStatus=expired, got %s", caps.SubscriptionStatus)
 	}
-	if caps.Tier != string(license.TierScale) {
+	if caps.Tier != string(license.TierEnterprise) {
 		t.Fatalf("an expired plan must retain its tier for display, got %s", caps.Tier)
 	}
 	if caps.Features[string(license.FeatureSSOSAML)] {

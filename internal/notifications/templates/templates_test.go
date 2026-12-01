@@ -10,13 +10,13 @@ import (
 
 func TestRenderSubscriptionWelcome(t *testing.T) {
 	models := []string{"claude-sonnet-5", "gpt-5.6-terra", "gemini-3.7-flash"}
-	subj, body := templates.RenderSubscriptionWelcome("Alice Smith", "Acme Corp", "TEAM", 10000000, models, "https://app.scandrix.dev")
+	subj, body := templates.RenderSubscriptionWelcome("Alice Smith", "Acme Corp", "TEAM", 0, models, "https://app.scandrix.dev")
 
-	if !strings.Contains(subj, "Pro Team Plan") {
-		t.Errorf("expected subject to contain Pro Team Plan, got %s", subj)
+	if !strings.Contains(subj, "Teams Plan") {
+		t.Errorf("expected subject to contain Teams Plan, got %s", subj)
 	}
-	if !strings.Contains(body, "10,000,000") {
-		t.Errorf("expected body to contain formatted 10,000,000 tokens")
+	if !strings.Contains(body, "Unlimited BYOK") {
+		t.Errorf("expected body to contain Unlimited BYOK allowance")
 	}
 	if !strings.Contains(body, "claude-sonnet-5") {
 		t.Errorf("expected body to list claude-sonnet-5")
@@ -321,7 +321,7 @@ func TestRenderTrialExpiring(t *testing.T) {
 	if !strings.Contains(body, "64") || !strings.Contains(body, "Pull Requests Scanned") {
 		t.Errorf("expected PRs scanned stat in body")
 	}
-	if !strings.Contains(body, "Upgrade to ScanDrix Pro") {
+	if !strings.Contains(body, "Upgrade to ScanDrix Teams") {
 		t.Errorf("expected upgrade CTA in body")
 	}
 }

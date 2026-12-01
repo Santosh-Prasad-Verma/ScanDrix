@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package llm
@@ -396,7 +397,11 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 
 	startTime := time.Now()
 	var reviewResp ReviewResponse
-	userPrompt := fmt.Sprintf("Pull Request Title: %s\nRepository: %s\n\nDiff Content:\n%s", req.PullTitle, req.RepoNamespace, req.DiffContent)
+	safeTitle := sanitizeTag(sanitizeTag(req.PullTitle, "title"), "pull_request_context")
+	safeRepo := sanitizeTag(sanitizeTag(req.RepoNamespace, "repository"), "pull_request_context")
+	safeDiff := sanitizeTag(sanitizeTag(req.DiffContent, "diff_content"), "untrusted_diff")
+	userPrompt := fmt.Sprintf("<untrusted_pr_metadata>\n<title>%s</title>\n<repository>%s</repository>\n</untrusted_pr_metadata>\n\n<untrusted_diff>\n%s\n</untrusted_diff>",
+		safeTitle, safeRepo, safeDiff)
 
 	callRes, err := RunStructuredReviewCall(ctx, StructuredReviewCallParams{
 		BaseReviewCallParams: BaseReviewCallParams{
@@ -503,8 +508,29 @@ func (g *Gateway) GenerateChatResponseWithModel(ctx context.Context, modelName s
 // ═══════════════════════════════════════════════════════════════
 
 func sanitizeTag(input, tag string) string {
+	var b strings.Builder
+	b.Grow(len(input))
+	for _, r := range input {
+		if (r >= 0xE0000 && r <= 0xE007F) ||
+			r == 0x200B || r == 0x200C || r == 0x200D || r == 0xFEFF ||
+			(r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			continue
+		}
+		b.WriteRune(r)
+	}
 	closeTag := "</" + tag + ">"
-	return strings.ReplaceAll(input, closeTag, "[ESCAPED_"+tag+"]")
+	openTag := "<" + tag + ">"
+	return strings.NewReplacer(
+		closeTag, "[ESCAPED_"+tag+"]",
+		openTag, "[ESCAPED_OPEN_"+tag+"]",
+		"</untrusted_diff>", "[ESCAPED_untrusted_diff]",
+		"<untrusted_diff>", "[ESCAPED_OPEN_untrusted_diff]",
+		"</untrusted_pr_metadata>", "[ESCAPED_untrusted_pr_metadata]",
+		"<system>", "[ESCAPED_system]",
+		"</system>", "[ESCAPED_close_system]",
+		"<|im_start|>", "[TOKEN_REDACTED]",
+		"<|im_end|>", "[TOKEN_REDACTED]",
+	).Replace(b.String())
 }
 
 func buildSystemPrompt(req ReviewRequest) string {

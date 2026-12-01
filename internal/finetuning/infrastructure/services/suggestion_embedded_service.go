@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Fine-Tuning Subsystem
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package services
@@ -140,8 +141,8 @@ func (s *SuggestionEmbeddedService) Update(
 	return s.repo.Update(ctx, suggestionID, data)
 }
 
-// BulkCreateFromMongoData converts raw suggestions, computes vector embeddings, and stores them in bulk.
-func (s *SuggestionEmbeddedService) BulkCreateFromMongoData(
+// BulkCreateFromSuggestions converts raw suggestions, computes vector embeddings, and stores them in pgvector in bulk.
+func (s *SuggestionEmbeddedService) BulkCreateFromSuggestions(
 	ctx context.Context,
 	suggestions []suggestionembedded.SuggestionToEmbed,
 ) ([]*suggestionembedded.SuggestionEmbeddedEntity, error) {

@@ -660,11 +660,19 @@ func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *ht
 	}
 
 	allocatedSeats := 0
+	candidates := make([]string, 0)
 	assigned, _ := c.loadAssignedSeats(r.Context(), wsID)
 	if len(assigned) > 0 {
 		for _, a := range assigned {
 			if a.LicenseStatus != "inactive" {
 				allocatedSeats++
+			}
+			handle := strings.TrimSpace(a.GitID)
+			if handle == "" {
+				handle = strings.TrimSpace(a.ID)
+			}
+			if handle != "" && a.LicenseStatus == "inactive" && !a.AutoRetain {
+				candidates = append(candidates, handle)
 			}
 		}
 	}
@@ -685,6 +693,10 @@ func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *ht
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":           "ok",
+		"candidates":       candidates,
+		"revoked":          []string{},
+		"failed":           []string{},
 		"total_seats":      totalSeats,
 		"allocated_seats":  allocatedSeats,
 		"available_seats":  availableSeats,
@@ -702,22 +714,26 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req struct {
-		TeamID string   `json:"teamId,omitempty"`
-		GitIDs []string `json:"gitIds,omitempty"`
+		TeamID       string   `json:"teamId,omitempty"`
+		ConnectionID string   `json:"connectionId,omitempty"`
+		GitIDs       []string `json:"gitIds,omitempty"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	pruned := 0
+	revoked := make([]string, 0, len(req.GitIDs))
+	failed := make([]string, 0)
 	if len(req.GitIDs) > 0 {
 		if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
 			for _, id := range req.GitIDs {
-				if removed, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, normalizeGitHandle(id)); removed {
-					pruned++
-				} else if removed, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, strings.TrimSpace(id)); removed {
-					pruned++
+				if okRev, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, normalizeGitHandle(id)); okRev {
+					revoked = append(revoked, id)
+				} else if okRev, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, strings.TrimSpace(id)); okRev {
+					revoked = append(revoked, id)
+				} else {
+					failed = append(failed, id)
 				}
 			}
-			if pruned > 0 {
+			if len(revoked) > 0 {
 				c.invalidateLicenseCache(r.Context(), wsID)
 			}
 		} else {
@@ -728,14 +744,23 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 			}
 			existing, _ := c.loadAssignedSeats(r.Context(), wsID)
 			next := make([]persistedSeatAssignment, 0, len(existing))
+			matchedLower := make(map[string]bool, len(req.GitIDs))
 			for _, s := range existing {
 				if removeSet[strings.ToLower(s.GitID)] || removeSet[strings.ToLower(s.ID)] {
-					pruned++
+					matchedLower[strings.ToLower(s.GitID)] = true
+					matchedLower[strings.ToLower(s.ID)] = true
 					continue
 				}
 				next = append(next, s)
 			}
-			if pruned > 0 {
+			for _, id := range req.GitIDs {
+				if matchedLower[strings.ToLower(normalizeGitHandle(id))] || matchedLower[strings.ToLower(strings.TrimSpace(id))] {
+					revoked = append(revoked, id)
+				} else {
+					failed = append(failed, id)
+				}
+			}
+			if len(revoked) > 0 {
 				_ = c.saveAssignedSeats(r.Context(), wsID, next)
 				c.invalidateLicenseCache(r.Context(), wsID)
 			}
@@ -744,8 +769,11 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"prunedCount": pruned,
-		"status":      "pruned",
+		"status":      "ok",
+		"candidates":  req.GitIDs,
+		"revoked":     revoked,
+		"failed":      failed,
+		"prunedCount": len(revoked),
 	})
 }
 

@@ -89,6 +89,7 @@ func (c *PullRequestController) Routes() chi.Router {
 
 	// Execution listings, digest, and facets
 	r.Get("/executions", c.handleGetExecutions)
+	r.Get("/executions/totals", c.handleGetExecutionsTotals)
 	r.Get("/executions/summary", c.handleGetDailyDigest)
 	r.Get("/executions/facets", c.handleGetFacets)
 	r.Get("/awaiting", c.handleGetAwaiting)
@@ -111,13 +112,7 @@ func (c *PullRequestController) Routes() chi.Router {
 	return r
 }
 
-func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *http.Request) {
-	wsID, err := auth.WorkspaceFromContext(r.Context())
-	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
-		return
-	}
-
+func parseExecutionFilter(r *http.Request, defaultLimit int) models.PullRequestExecutionFilter {
 	q := r.URL.Query()
 	filter := models.PullRequestExecutionFilter{
 		RepositoryName:   q.Get("repositoryName"),
@@ -135,11 +130,15 @@ func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *ht
 		}
 	}
 	if filter.Limit == 0 {
-		envLimit, _ := strconv.Atoi(os.Getenv("SCANDRIX_PR_PAGE_LIMIT"))
-		if envLimit > 0 {
-			filter.Limit = envLimit
+		if defaultLimit > 0 {
+			filter.Limit = defaultLimit
 		} else {
-			filter.Limit = 20
+			envLimit, _ := strconv.Atoi(os.Getenv("SCANDRIX_PR_PAGE_LIMIT"))
+			if envLimit > 0 {
+				filter.Limit = envLimit
+			} else {
+				filter.Limit = 20
+			}
 		}
 	}
 
@@ -182,6 +181,17 @@ func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *ht
 			filter.CreatedAtTo = &t
 		}
 	}
+	return filter
+}
+
+func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	filter := parseExecutionFilter(r, 0)
 
 	if c.repo == nil {
 		http.Error(w, `{"error":"pull requests unavailable: no data source"}`, http.StatusServiceUnavailable)
@@ -197,6 +207,36 @@ func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *ht
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (c *PullRequestController) handleGetExecutionsTotals(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	if c.repo == nil {
+		http.Error(w, `{"error":"pull request totals unavailable: no data source"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	filter := parseExecutionFilter(r, 1)
+	filter.Page = 1
+	resp, err := c.repo.ListPullRequestExecutions(r.Context(), wsID, filter)
+	if err != nil {
+		slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", err)
+		http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": map[string]any{
+			"totalItems":      resp.Total,
+			"distinctPrTotal": resp.Total,
+		},
+	})
 }
 
 func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *http.Request) {

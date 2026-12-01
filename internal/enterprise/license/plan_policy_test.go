@@ -25,15 +25,10 @@ func TestCanAccessModelPolicy(t *testing.T) {
 		{"Free tier sonnet ALLOWED with BYOK", license.TierCommunity, "claude-sonnet-5", true, true},
 		{"Free tier opus ALLOWED with BYOK", license.TierCommunity, "claude-opus-5", true, true},
 
-		// Developer Tier Tests
-		{"Developer tier gemini-3.7-flash allowed", license.TierDeveloper, "gemini-3.7-flash", false, true},
-		{"Developer tier deepseek-chat allowed", license.TierDeveloper, "deepseek-chat", false, true},
-		{"Developer tier gpt-5.6-luna allowed", license.TierDeveloper, "gpt-5.6-luna", false, true},
-		{"Developer tier qwen3.8-max allowed", license.TierDeveloper, "qwen3.8-max", false, true},
-		{"Developer tier sonnet blocked without BYOK", license.TierDeveloper, "claude-sonnet-5", false, false},
-		{"Developer tier sonnet ALLOWED with BYOK", license.TierDeveloper, "claude-sonnet-5", true, true},
-		{"Developer tier opus blocked without BYOK", license.TierDeveloper, "claude-opus-5", false, false},
-		{"Developer tier opus ALLOWED with BYOK", license.TierDeveloper, "claude-opus-5", true, true},
+		// Legacy Developer Tier normalizes onto Team Tier
+		{"Developer alias normalizes to Team sonnet allowed", license.TierDeveloper, "claude-sonnet-5", false, true},
+		{"Developer alias normalizes to Team opus blocked without BYOK", license.TierDeveloper, "claude-opus-5", false, false},
+		{"Developer alias opus ALLOWED with BYOK", license.TierDeveloper, "claude-opus-5", true, true},
 
 		// Pro / Team Tier Tests
 		{"Pro tier sonnet 5 allowed", license.TierTeam, "claude-sonnet-5", false, true},
@@ -62,23 +57,30 @@ func TestCanAccessModelPolicy(t *testing.T) {
 
 func TestPlanQuotas(t *testing.T) {
 	qFree := license.GetPlanQuota(license.TierCommunity)
-	if qFree.MonthlyTokens != 1_000_000 || qFree.BurstLimitPerMin != 100_000 {
+	if qFree.MonthlyTokens != 0 || qFree.MaxSeats != 0 || qFree.MaxRepositories != 0 || !qFree.BYOKAllowed {
 		t.Fatalf("unexpected free quota: %+v", qFree)
 	}
-
-	qDev := license.GetPlanQuota(license.TierDeveloper)
-	if qDev.MonthlyTokens != 6_000_000 || qDev.BurstLimitPerMin != 300_000 || qDev.MaxSeats != 10 {
-		t.Fatalf("unexpected developer quota: %+v", qDev)
+	if license.MaxCustomRulesForPlan(license.TierCommunity, false) != 10 {
+		t.Fatalf("expected 10 rule cap on free plan")
+	}
+	if license.MaxPluginsForPlan(license.TierCommunity, false) != 3 {
+		t.Fatalf("expected 3 plugin cap on free plan")
 	}
 
 	qTeam := license.GetPlanQuota(license.TierTeam)
-	if qTeam.MonthlyTokens != 14_000_000 || qTeam.BurstLimitPerMin != 700_000 || qTeam.MaxSeats != 25 {
+	if qTeam.MonthlyTokens != 0 || qTeam.MaxSeats != 1 || !qTeam.PriorityQueueing || !qTeam.AdvancedRulesAllowed {
 		t.Fatalf("unexpected team quota: %+v", qTeam)
+	}
+	if license.MaxCustomRulesForPlan(license.TierTeam, false) != 0 {
+		t.Fatalf("expected unlimited rules on team plan")
 	}
 
 	qEnt := license.GetPlanQuota(license.TierEnterprise)
-	if qEnt.MonthlyTokens != 100_000_000 || qEnt.BurstLimitPerMin != 2_000_000 {
+	if qEnt.MonthlyTokens != 0 || qEnt.MaxSeats != 0 || !qEnt.PriorityQueueing {
 		t.Fatalf("unexpected enterprise quota: %+v", qEnt)
+	}
+	if !license.IsEnterprisePlan(license.TierEnterprise) || license.IsEnterprisePlan(license.TierTeam) {
+		t.Fatalf("enterprise plan guard mismatch")
 	}
 }
 

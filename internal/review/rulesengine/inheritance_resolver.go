@@ -125,7 +125,7 @@ func (r *InheritanceResolver) ResolveActiveRules(ctx context.Context, input Inhe
 		}
 	}
 
-	// Stage 5: In-Repo Rules (.scandrix/rules, .coderabbit.yaml, .kodus.yaml)
+	// Stage 5: In-Repo Rules (.scandrix/rules, .drixy.yaml, .coderabbit.yaml)
 	for _, rule := range input.InRepoRules {
 		if rule.Status != StatusActive {
 			continue

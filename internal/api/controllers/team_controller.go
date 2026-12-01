@@ -244,6 +244,10 @@ func (c *TeamController) Routes() chi.Router {
 
 	r.Post("/", c.handleCreateTeam)
 	r.Get("/", c.handleListTeams)
+	r.Put("/", auth.RoleGuard(models.RoleAdmin, c.handleUpdateTeamByBody))
+	r.Delete("/", auth.RoleGuard(models.RoleAdmin, c.handleDeleteTeamByQueryOrBody))
+	r.Get("/get-by-id", c.handleGetTeamByID)
+	r.Get("/first-created", c.handleFirstCreatedTeam)
 	r.Patch("/{id}", auth.RoleGuard(models.RoleAdmin, c.handleUpdateTeam))
 	r.Delete("/{id}", auth.RoleGuard(models.RoleAdmin, c.handleDeleteTeam))
 	r.Get("/list-with-integrations", c.handleListWithIntegrations)
@@ -346,11 +350,6 @@ type teamMemberRoleUpdater interface {
 }
 
 func (c *TeamController) handleUpdateTeam(w http.ResponseWriter, r *http.Request) {
-	wsID, err := auth.WorkspaceFromContext(r.Context())
-	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
-		return
-	}
 	teamID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
 		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
@@ -361,12 +360,51 @@ func (c *TeamController) handleUpdateTeam(w http.ResponseWriter, r *http.Request
 		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
 		return
 	}
+	c.applyTeamUpdate(w, r, teamID, req.Name, req.Description)
+}
+
+func (c *TeamController) handleUpdateTeamByBody(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID          string `json:"id"`
+		UUID        string `json:"uuid"`
+		TeamID      string `json:"teamId"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
+		return
+	}
+	rawID := strings.TrimSpace(body.ID)
+	if rawID == "" {
+		rawID = strings.TrimSpace(body.UUID)
+	}
+	if rawID == "" {
+		rawID = strings.TrimSpace(body.TeamID)
+	}
+	if rawID == "" {
+		rawID = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	teamID, err := uuid.Parse(rawID)
+	if err != nil {
+		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		return
+	}
+	c.applyTeamUpdate(w, r, teamID, body.Name, body.Description)
+}
+
+func (c *TeamController) applyTeamUpdate(w http.ResponseWriter, r *http.Request, teamID uuid.UUID, name, description string) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
 	updater, ok := c.repo.(teamUpdater)
 	if !ok || updater == nil {
 		http.Error(w, `{"error":"team update is unavailable on this repository"}`, http.StatusServiceUnavailable)
 		return
 	}
-	updated, err := updater.UpdateTeam(r.Context(), wsID, teamID, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description))
+	updated, err := updater.UpdateTeam(r.Context(), wsID, teamID, strings.TrimSpace(name), strings.TrimSpace(description))
 	if err != nil {
 		http.Error(w, `{"error":"failed updating team"}`, http.StatusInternalServerError)
 		return
@@ -383,14 +421,47 @@ func (c *TeamController) handleUpdateTeam(w http.ResponseWriter, r *http.Request
 }
 
 func (c *TeamController) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
-	wsID, err := auth.WorkspaceFromContext(r.Context())
-	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
-		return
-	}
 	teamID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
 		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		return
+	}
+	c.applyTeamDelete(w, r, teamID)
+}
+
+func (c *TeamController) handleDeleteTeamByQueryOrBody(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if rawID == "" {
+		rawID = strings.TrimSpace(r.URL.Query().Get("teamId"))
+	}
+	if rawID == "" && r.Body != nil {
+		var body struct {
+			ID     string `json:"id"`
+			UUID   string `json:"uuid"`
+			TeamID string `json:"teamId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			rawID = strings.TrimSpace(body.ID)
+			if rawID == "" {
+				rawID = strings.TrimSpace(body.UUID)
+			}
+			if rawID == "" {
+				rawID = strings.TrimSpace(body.TeamID)
+			}
+		}
+	}
+	teamID, err := uuid.Parse(rawID)
+	if err != nil {
+		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		return
+	}
+	c.applyTeamDelete(w, r, teamID)
+}
+
+func (c *TeamController) applyTeamDelete(w http.ResponseWriter, r *http.Request, teamID uuid.UUID) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
 		return
 	}
 	deleter, ok := c.repo.(teamDeleter)
@@ -404,6 +475,126 @@ func (c *TeamController) handleDeleteTeam(w http.ResponseWriter, r *http.Request
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *TeamController) resolveWorkspaceTeamResponses(ctx context.Context, wsID uuid.UUID) ([]dtos.TeamResponse, error) {
+	var bulkCounts map[uuid.UUID]int
+	if bulkReader, ok := c.repo.(teamMemberCountBulkReader); ok && bulkReader != nil && wsID != uuid.Nil {
+		bulkCounts, _ = bulkReader.CountTeamMembersByWorkspace(ctx, wsID)
+	}
+	if c.listTeamsUC != nil {
+		profile, ok := auth.AccountProfileFromContext(ctx)
+		var userID *uuid.UUID
+		var userRole string
+		if ok && profile != nil {
+			userID = &profile.ID
+			userRole = string(profile.Role)
+		}
+		teams, err := c.listTeamsUC.ExecuteWithRole(ctx, wsID, userID, userRole)
+		if err != nil {
+			return nil, err
+		}
+		res := make([]dtos.TeamResponse, 0, len(teams))
+		for _, t := range teams {
+			memberCount := 0
+			if bulkCounts != nil {
+				memberCount = bulkCounts[t.UUID]
+			} else if c.getMembersUC != nil {
+				mems, _ := c.getMembersUC.Execute(ctx, wsID, t.UUID, false)
+				memberCount = len(mems)
+			}
+			res = append(res, dtos.TeamResponse{
+				ID:          t.UUID,
+				WorkspaceID: t.WorkspaceID,
+				Name:        t.Name,
+				Description: t.Description,
+				MemberCount: memberCount,
+				CreatedAt:   t.CreatedAt,
+			})
+		}
+		return res, nil
+	}
+	if c.repo == nil {
+		return []dtos.TeamResponse{}, nil
+	}
+	teams, err := c.repo.ListTeams(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	res := make([]dtos.TeamResponse, 0, len(teams))
+	for _, t := range teams {
+		memberCount := 0
+		if bulkCounts != nil {
+			memberCount = bulkCounts[t.ID]
+		} else {
+			members, _ := c.repo.ListTeamMembers(ctx, wsID, t.ID)
+			memberCount = len(members)
+		}
+		res = append(res, dtos.TeamResponse{
+			ID:          t.ID,
+			WorkspaceID: t.WorkspaceID,
+			Name:        t.Name,
+			Description: t.Description,
+			MemberCount: memberCount,
+			CreatedAt:   t.CreatedAt,
+		})
+	}
+	return res, nil
+}
+
+func (c *TeamController) handleGetTeamByID(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if rawID == "" {
+		rawID = strings.TrimSpace(r.URL.Query().Get("teamId"))
+	}
+	teamID, err := uuid.Parse(rawID)
+	if err != nil {
+		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		return
+	}
+	teams, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed loading teams"}`, http.StatusInternalServerError)
+		return
+	}
+	for _, t := range teams {
+		if t.ID == teamID {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(t)
+			return
+		}
+	}
+	http.Error(w, `{"error":"team not found"}`, http.StatusNotFound)
+}
+
+func (c *TeamController) handleFirstCreatedTeam(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	teams, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed loading teams"}`, http.StatusInternalServerError)
+		return
+	}
+	if len(teams) == 0 {
+		http.Error(w, `{"error":"no teams found in workspace"}`, http.StatusNotFound)
+		return
+	}
+	first := teams[0]
+	for _, candidate := range teams[1:] {
+		if candidate.CreatedAt.Before(first.CreatedAt) {
+			first = candidate
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(first)
 }
 
 func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *http.Request) {
@@ -481,76 +672,11 @@ func (c *TeamController) handleListTeams(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	var bulkCounts map[uuid.UUID]int
-	if bulkReader, ok := c.repo.(teamMemberCountBulkReader); ok && bulkReader != nil && wsID != uuid.Nil {
-		bulkCounts, _ = bulkReader.CountTeamMembersByWorkspace(r.Context(), wsID)
-	}
-
-	if c.listTeamsUC != nil {
-		profile, ok := auth.AccountProfileFromContext(r.Context())
-		var userID *uuid.UUID
-		var userRole string
-		if ok && profile != nil {
-			userID = &profile.ID
-			userRole = string(profile.Role)
-		}
-		teams, err := c.listTeamsUC.ExecuteWithRole(r.Context(), wsID, userID, userRole)
-		if err != nil {
-			slog.Error("Failed to list teams", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to list teams"}`, http.StatusInternalServerError)
-			return
-		}
-		res := make([]dtos.TeamResponse, 0, len(teams))
-		for _, t := range teams {
-			memberCount := 0
-			if bulkCounts != nil {
-				memberCount = bulkCounts[t.UUID]
-			} else if c.getMembersUC != nil {
-				mems, _ := c.getMembersUC.Execute(r.Context(), wsID, t.UUID, false)
-				memberCount = len(mems)
-			}
-			res = append(res, dtos.TeamResponse{
-				ID:          t.UUID,
-				WorkspaceID: t.WorkspaceID,
-				Name:        t.Name,
-				Description: t.Description,
-				MemberCount: memberCount,
-				CreatedAt:   t.CreatedAt,
-			})
-		}
-		cache.SetJSON(r.Context(), c.cache, cKey, res, 30*time.Second)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(res)
+	res, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
+	if err != nil {
+		slog.Error("Failed to list teams", "workspace_id", wsID, "error", err)
+		http.Error(w, `{"error":"failed listing teams"}`, http.StatusInternalServerError)
 		return
-	}
-
-	var teams []models.Team
-	if c.repo != nil {
-		var err error
-		teams, err = c.repo.ListTeams(r.Context(), wsID)
-		if err != nil {
-			http.Error(w, `{"error":"failed listing teams"}`, http.StatusInternalServerError)
-			return
-		}
-	}
-
-	res := make([]dtos.TeamResponse, 0, len(teams))
-	for _, t := range teams {
-		memberCount := 0
-		if bulkCounts != nil {
-			memberCount = bulkCounts[t.ID]
-		} else if c.repo != nil {
-			members, _ := c.repo.ListTeamMembers(r.Context(), wsID, t.ID)
-			memberCount = len(members)
-		}
-		res = append(res, dtos.TeamResponse{
-			ID:          t.ID,
-			WorkspaceID: t.WorkspaceID,
-			Name:        t.Name,
-			Description: t.Description,
-			MemberCount: memberCount,
-			CreatedAt:   t.CreatedAt,
-		})
 	}
 
 	cache.SetJSON(r.Context(), c.cache, cKey, res, 30*time.Second)
@@ -742,8 +868,22 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 		userID = uuid.New()
 	}
 
-	err = c.repo.AddTeamMember(r.Context(), wsID, teamID, userID, req.Email, string(req.Role))
+	if allocator, ok := c.repo.(interface {
+		AllocateTeamMemberSeatTx(ctx context.Context, wsID, teamID, userID uuid.UUID, email, role string, seatCap int) error
+	}); ok {
+		seatCap := 0
+		if c.entitlementResolver != nil && wsID != uuid.Nil {
+			seatCap = c.entitlementResolver.Resolve(r.Context(), wsID).SeatLimit()
+		}
+		err = allocator.AllocateTeamMemberSeatTx(r.Context(), wsID, teamID, userID, req.Email, string(req.Role), seatCap)
+	} else {
+		err = c.repo.AddTeamMember(r.Context(), wsID, teamID, userID, req.Email, string(req.Role))
+	}
 	if err != nil {
+		if errors.Is(err, database.ErrSeatQuotaExceeded) {
+			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusForbidden)
+			return
+		}
 		http.Error(w, `{"error":"failed adding member"}`, http.StatusInternalServerError)
 		return
 	}

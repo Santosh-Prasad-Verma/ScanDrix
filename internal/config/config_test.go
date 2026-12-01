@@ -201,3 +201,43 @@ func TestConfigS3Storage(t *testing.T) {
 	}
 }
 
+func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
+	t.Setenv("SMTP_HOST", "smtp.example.com")
+	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "prod-test-encryption-key-32-bytes!!")
+	t.Setenv("REQUIRE_EMAIL_VERIFICATION", "")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !cfg.RequireEmailVerification {
+		t.Fatal("expected RequireEmailVerification to default to true in production when unset")
+	}
+
+	// Production must also fail closed even if someone sets REQUIRE_EMAIL_VERIFICATION=false.
+	t.Setenv("REQUIRE_EMAIL_VERIFICATION", "false")
+	cfg2, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !cfg2.RequireEmailVerification {
+		t.Fatal("expected RequireEmailVerification to stay true in production even when env is false")
+	}
+
+	// Non-production honors explicit false default.
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("REQUIRE_EMAIL_VERIFICATION", "")
+	cfgDev, err := config.Load()
+	if err != nil {
+		t.Fatalf("dev config.Load failed: %v", err)
+	}
+	if cfgDev.RequireEmailVerification {
+		t.Fatal("expected RequireEmailVerification to default to false in development")
+	}
+}
+

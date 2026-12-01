@@ -82,6 +82,8 @@ func initSharedTestDB() {
 		"043_billing_intervals", "045_billing_webhook_integrity",
 		"046_billing_seats_single_row_per_workspace", "047_plan_annual_pricing",
 		"050_enable_tenant_rls", "056_razorpay_finops_ledger",
+		"072_scandrix_tier_seat_pricing", "073_remediation_hardening",
+		"075_email_dlq_and_trial_stages",
 	} {
 		body, err := os.ReadFile("../../../migrations/" + migration + ".sql")
 		if err != nil {

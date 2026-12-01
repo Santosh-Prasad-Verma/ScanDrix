@@ -1461,8 +1461,16 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 		t.Fatalf("Expected valid session_id, got %v", startResp["session_id"])
 	}
 
-	// 4. Poll SSO Connection Test Result (should be PENDING)
+	// 4. Poll SSO Connection Test Result (requires authenticated workspace token and matching workspace)
+	reqUnauthResult := httptest.NewRequest(http.MethodGet, "/sso/test-connection/result?session_id="+sessionID, nil)
+	wUnauthResult := httptest.NewRecorder()
+	router.ServeHTTP(wUnauthResult, reqUnauthResult)
+	if wUnauthResult.Code != http.StatusUnauthorized {
+		t.Fatalf("Unauthenticated GetSSOConnectionTestResult expected 401, got %d", wUnauthResult.Code)
+	}
+
 	reqResult := httptest.NewRequest(http.MethodGet, "/sso/test-connection/result?session_id="+sessionID, nil)
+	reqResult.Header.Set("Authorization", "Bearer "+token)
 	wResult := httptest.NewRecorder()
 	router.ServeHTTP(wResult, reqResult)
 

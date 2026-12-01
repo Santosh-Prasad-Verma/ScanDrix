@@ -68,6 +68,7 @@ func (s *SpendLimitAlertCron) Run(ctx context.Context) error {
 				alertLevel = "CRITICAL_90_PERCENT"
 			}
 
+			now := time.Now().UTC()
 			payload, _ := json.Marshal(map[string]any{
 				"workspace_id":      e.WorkspaceID.String(),
 				"organization_name": e.OrganizationName,
@@ -77,19 +78,28 @@ func (s *SpendLimitAlertCron) Run(ctx context.Context) error {
 				"current_spend_usd": e.CurrentSpendUSD,
 				"usage_percentage":  e.UsagePercentage,
 				"total_tokens_used": e.TotalTokensUsed,
-				"evaluated_at":      time.Now().UTC().Format(time.RFC3339),
+				"evaluated_at":      now.Format(time.RFC3339),
 			})
 
+			// Deterministic monthly outbox ID ensures each workspace receives at most one
+			// alert per threshold level per billing month even across pod restarts or retries.
+			dedupeKey := fmt.Sprintf("spend_alert:%s:%s:%s", e.WorkspaceID.String(), now.Format("2006-01"), alertLevel)
 			outbox := &models.OutboxRecord{
-				ID:          uuid.New(),
+				ID:          uuid.NewSHA1(uuid.NameSpaceOID, []byte(dedupeKey)),
 				WorkspaceID: e.WorkspaceID,
 				EventType:   fmt.Sprintf("spend_limit.alert.%s", alertLevel),
 				Payload:     payload,
 				Status:      models.OutboxPending,
-				CreatedAt:   time.Now().UTC(),
+				CreatedAt:   now,
 			}
 
-			if err := s.repo.InsertOutboxEvent(ctx, outbox); err == nil {
+			if err := s.repo.InsertOutboxEvent(ctx, outbox); err != nil {
+				slog.Error("SpendLimitAlertCron: failed inserting spend alert outbox event",
+					"workspace_id", e.WorkspaceID,
+					"alert_level", alertLevel,
+					"error", err,
+				)
+			} else {
 				alertsDispatched++
 				slog.Warn("Dispatched spend limit threshold alert",
 					"workspace_id", e.WorkspaceID,

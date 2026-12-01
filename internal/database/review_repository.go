@@ -708,6 +708,22 @@ func (r *Repository) CreateWorkspaceWithUser(ctx context.Context, ws *models.Wor
 			return fmt.Errorf("failed provisioning initial organization license: %w", err)
 		}
 
+		// 5. Provision 14-day complimentary Team-parity trial when workspace_trials exists.
+		var hasTrialsTable bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('workspace_trials') IS NOT NULL`).Scan(&hasTrialsTable); err == nil && hasTrialsTable {
+			queryTrial := `
+				INSERT INTO workspace_trials (
+					workspace_id, plan_tier, started_at, ends_at,
+					trial_review_credits_total, trial_review_credits_used,
+					trial_credit_tier, unlocks, byok, updated_at
+				) VALUES ($1, 'TEAM', now(), now() + interval '14 days', 5, 0, 'base', '[]'::jsonb, false, now())
+				ON CONFLICT (workspace_id) DO NOTHING;
+			`
+			if _, err := tx.Exec(ctx, queryTrial, ws.ID); err != nil {
+				return fmt.Errorf("failed provisioning initial workspace trial: %w", err)
+			}
+		}
+
 		return nil
 	})
 
@@ -907,7 +923,7 @@ func (r *Repository) InsertReviewAttestation(ctx context.Context, rec intoto.Att
 	query := `
 		INSERT INTO review_attestations (
 			id, workspace_id, review_id, predicate_type, decision, key_id, envelope_json, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
 		ON CONFLICT (workspace_id, review_id, predicate_type)
 		DO UPDATE SET
 			decision = EXCLUDED.decision,
@@ -918,7 +934,7 @@ func (r *Repository) InsertReviewAttestation(ctx context.Context, rec intoto.Att
 
 	return r.client.ExecWithTenant(ctx, rec.WorkspaceID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query,
-			rec.ID, rec.WorkspaceID, rec.ReviewID, rec.PredicateType, rec.Decision, rec.KeyID, envBytes, rec.CreatedAt,
+			rec.ID, rec.WorkspaceID, rec.ReviewID, rec.PredicateType, rec.Decision, rec.KeyID, string(envBytes), rec.CreatedAt,
 		)
 		return err
 	})

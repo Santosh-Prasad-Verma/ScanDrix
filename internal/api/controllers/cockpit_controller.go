@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -32,8 +33,9 @@ type AnalyticsRepository interface {
 
 // CockpitController provides enterprise security cockpit, code health, and productivity endpoints.
 type CockpitController struct {
-	repo      CockpitRepository
-	analytics AnalyticsRepository
+	repo                CockpitRepository
+	analytics           AnalyticsRepository
+	entitlementResolver *license.Resolver
 }
 
 // NewCockpitController creates the cockpit controller.
@@ -42,6 +44,14 @@ func NewCockpitController(repo CockpitRepository) *CockpitController {
 		repo = nil
 	}
 	return &CockpitController{repo: repo}
+}
+
+// WithEntitlements attaches license resolution for Cockpit & DORA entitlement checks.
+func (c *CockpitController) WithEntitlements(resolver *license.Resolver) *CockpitController {
+	if c != nil {
+		c.entitlementResolver = resolver
+	}
+	return c
 }
 
 // WithAnalytics attaches the real analytics repository. Without it the metric
@@ -94,6 +104,9 @@ func (c *CockpitController) Routes() chi.Router {
 	// models.SuggestionSearchResult matches searchSuggestions.
 	r.Get("/review-summary", c.handleReviewAnalytics)
 	r.Get("/suggestions", c.handleSearchSuggestions)
+	r.Get("/validate", c.handleCockpitValidate)
+	r.Get("/access", c.handleCockpitAccess)
+	r.Get("/source/{organizationId}", c.handleCockpitSource)
 
 	return r
 }
@@ -104,6 +117,10 @@ func (c *CockpitController) CodeHealthRoutes() chi.Router {
 
 	r.Get("/overview", c.handleCodeHealthOverview)
 	r.Get("/files", c.handleCodeHealthFiles)
+	r.Get("/charts/suggestions-by-category", c.handleCodeHealthByCategory)
+	r.Get("/charts/suggestions-by-repository", c.handleCodeHealthByRepo)
+	r.Get("/highlights/bug-ratio", c.handleCodeHealthBugRatio)
+	r.Get("/highlights/suggestions-implementation-rate", c.handleCodeHealthImplRate)
 
 	return r
 }
@@ -114,6 +131,14 @@ func (c *CockpitController) ProductivityRoutes() chi.Router {
 
 	r.Get("/overview", c.handleProductivityOverview)
 	r.Get("/dora", c.handleProductivityDORA)
+	r.Get("/charts/developer-activity", c.handleProductivityDevActivity)
+	r.Get("/charts/lead-time-breakdown", c.handleProductivityLeadBreakdown)
+	r.Get("/charts/lead-time-for-change", c.handleProductivityLeadWeekly)
+	r.Get("/charts/pull-requests-by-developer", c.handleProductivityByDeveloper)
+	r.Get("/charts/pull-requests-opened-vs-closed", c.handleProductivityOpenedVsClosed)
+	r.Get("/highlights/deploy-frequency", c.handleProductivityDeployFreq)
+	r.Get("/highlights/lead-time-for-change", c.handleProductivityLeadHighlight)
+	r.Get("/highlights/pr-size", c.handleProductivityPRSize)
 
 	return r
 }

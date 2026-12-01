@@ -32,7 +32,7 @@ You agree NOT to:
 1. Attempt to bypass, compromise, or probe other tenants' Row-Level Security isolation or data boundaries.
 2. Exploit the Service to distribute malware, malicious exploits, or unauthorized automated attacks.
 3. Circumvent API rate limits, seat quotas, or billing restrictions.
-4. Reverse engineer or extract proprietary prompt orchestration engines without authorization.
+4. Attempt unauthorized access or scraping against ScanDrix Cloud endpoints (nothing in these Terms restricts rights granted under GNU AGPL-3.0 for open-source ScanDrix software).
 
 Violations may result in immediate suspension or termination of access.
 

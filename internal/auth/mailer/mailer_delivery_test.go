@@ -175,3 +175,113 @@ func TestSMTPDispatchesMultipartTextAndHTML(t *testing.T) {
 		t.Fatalf("expected reset URL in MIME payload")
 	}
 }
+
+func TestMailerRetriesTransientFailuresAndDoesNotRetryPermanent400(t *testing.T) {
+	t.Setenv("RESEND_API_KEY", "re_live_retry_test_key")
+
+	var mu sync.Mutex
+	attempts := 0
+	statusSeq := []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusOK}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		idx := attempts
+		attempts++
+		mu.Unlock()
+		status := http.StatusOK
+		if idx < len(statusSeq) {
+			status = statusSeq[idx]
+		}
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			_, _ = w.Write([]byte(`{"id":"email_retry_ok"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"message":"transient upstream error"}`))
+		}
+	}))
+	defer srv.Close()
+
+	sender := mailer.NewSender(mailer.SMTPConfig{
+		From:           "ScanDrix <no-reply@scandrix.dev>",
+		ResendEndpoint: srv.URL,
+	})
+	if err := sender.SendPasswordResetEmail(context.Background(), "retry@acme.dev", "https://app.scandrix.dev/reset?t=1"); err != nil {
+		t.Fatalf("expected Resend retry sequence (503 -> 429 -> 200) to succeed, got %v", err)
+	}
+	mu.Lock()
+	gotAttempts := attempts
+	mu.Unlock()
+	if gotAttempts != 3 {
+		t.Fatalf("expected 3 attempts across transient 503/429 failures, got %d", gotAttempts)
+	}
+
+	// Permanent 400 client error must NOT burn retry budget.
+	permCalls := 0
+	permSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		permCalls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"invalid recipient"}`))
+	}))
+	defer permSrv.Close()
+
+	permSender := mailer.NewSender(mailer.SMTPConfig{
+		From:           "ScanDrix <no-reply@scandrix.dev>",
+		ResendEndpoint: permSrv.URL,
+	})
+	if err := permSender.SendPasswordResetEmail(context.Background(), "bad@acme.dev", "https://app.scandrix.dev/reset?t=2"); err == nil {
+		t.Fatal("expected permanent 400 error to fail")
+	}
+	mu.Lock()
+	gotPerm := permCalls
+	mu.Unlock()
+	if gotPerm != 1 {
+		t.Fatalf("expected permanent 400 error not to retry, got %d calls", gotPerm)
+	}
+}
+
+type spyDLQStore struct {
+	entries []mailer.DeadLetterEntry
+}
+
+func (s *spyDLQStore) EnqueueEmailDeadLetter(_ context.Context, entry mailer.DeadLetterEntry) error {
+	s.entries = append(s.entries, entry)
+	return nil
+}
+
+func TestMailerEnqueuesRetryableEmailsToDeadLetterAndExcludesSecrets(t *testing.T) {
+	t.Setenv("RESEND_API_KEY", "re_live_dlq_test_key")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"message":"upstream maintenance"}`))
+	}))
+	defer srv.Close()
+
+	dlq := &spyDLQStore{}
+	sender := mailer.NewSMTPSender(mailer.SMTPConfig{
+		From:           "ScanDrix <no-reply@scandrix.dev>",
+		ResendEndpoint: srv.URL,
+	})
+	sender.ConfigureDeadLetter(dlq)
+
+	// 1. Sensitive token-bearing emails must NEVER be persisted into DLQ.
+	if err := sender.SendPasswordResetEmail(context.Background(), "sec@acme.dev", "https://app.scandrix.dev/reset?token=secret123"); err == nil {
+		t.Fatal("expected reset email delivery failure on 503")
+	}
+	if len(dlq.entries) != 0 {
+		t.Fatalf("expected password reset token email NOT to be stored in DLQ, got %d", len(dlq.entries))
+	}
+
+	// 2. Retryable billing/onboarding emails MUST enqueue into DLQ after inline retries fail.
+	if err := sender.SendNewUserWelcomeEmail(context.Background(), "founder@acme.dev", "Alice", "https://app.scandrix.dev/dashboard"); err == nil {
+		t.Fatal("expected welcome email delivery failure on 503")
+	}
+	if len(dlq.entries) != 1 {
+		t.Fatalf("expected 1 DLQ entry for failed welcome email, got %d", len(dlq.entries))
+	}
+	if dlq.entries[0].Recipient != "founder@acme.dev" || dlq.entries[0].Category != mailer.CategoryOnboarding {
+		t.Fatalf("unexpected DLQ entry metadata: %+v", dlq.entries[0])
+	}
+}

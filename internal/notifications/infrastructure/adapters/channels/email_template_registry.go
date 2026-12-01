@@ -317,6 +317,29 @@ func (r *EmailTemplateRegistry) ResolveEmail(event catalog.Event, payload map[st
 			ReplyTo: replyTo,
 		}
 
+	case catalog.EventBillingTrialStarted:
+		days := getInt(payload, "trialDays")
+		if days <= 0 {
+			days = 14
+		}
+		byok, _ := payload["byok"].(bool)
+		subj, body := templates.RenderTrialStarted(templates.TrialStartedDetails{
+			RecipientName:      getStringDefault(payload, "recipientName", "there"),
+			OrgName:            getStringDefault(payload, "organizationName", "your workspace"),
+			PlanTier:           getStringDefault(payload, "planTier", "Team Plan"),
+			TrialDays:          days,
+			TrialEndDate:       time.Now().AddDate(0, 0, days),
+			IncludedCreditsUSD: getFloat(payload, "includedCreditsUsd"),
+			BYOK:               byok,
+			DashboardURL:       fmt.Sprintf("%s/cockpit", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
 	case catalog.EventBillingTrialExpiring:
 		days := getInt(payload, "daysRemaining")
 		if days <= 0 {
@@ -330,7 +353,42 @@ func (r *EmailTemplateRegistry) ResolveEmail(event catalog.Event, payload map[st
 			PRsScanned:    getInt(payload, "prsScanned"),
 			IssuesBlocked: getInt(payload, "issuesBlocked"),
 			HoursSaved:    getFloat(payload, "hoursSaved"),
-			UpgradeURL:    fmt.Sprintf("%s/billing", r.webURL),
+			UpgradeURL:    fmt.Sprintf("%s/settings/subscription", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingTrialEnded:
+		subj, body := templates.RenderTrialEnded(templates.TrialEndedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			EndedAt:       time.Now().UTC(),
+			PRsScanned:    getInt(payload, "prsScanned"),
+			IssuesBlocked: getInt(payload, "issuesBlocked"),
+			UpgradeURL:    fmt.Sprintf("%s/settings/subscription", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingCreditsPurchased:
+		autoTopUp, _ := payload["isAutoTopUp"].(bool)
+		subj, body := templates.RenderCreditsPurchased(templates.CreditsPurchasedDetails{
+			RecipientName:   getStringDefault(payload, "recipientName", "there"),
+			OrgName:         getStringDefault(payload, "organizationName", "your workspace"),
+			CreditAmountUSD: getFloat(payload, "creditUsd"),
+			ChargeAmountUSD: getFloat(payload, "chargeUsd"),
+			OrderID:         getString(payload, "orderId"),
+			PaymentID:       getString(payload, "paymentId"),
+			IsAutoTopUp:     autoTopUp,
+			WalletURL:       fmt.Sprintf("%s/byok#scandrix", r.webURL),
 		})
 		return &ResolvedEmail{
 			From:    fromBilling,

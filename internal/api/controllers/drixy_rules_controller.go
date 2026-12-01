@@ -6,17 +6,24 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/rules/drixy/application/usecases"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/contracts"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/interfaces"
 	"github.com/scandrix/backend/internal/rules/drixy/dtos"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 // DrixyRulesUseCases aggregates all business use cases for the Drixy rules domain.
@@ -53,14 +60,66 @@ type DrixyRulesUseCases struct {
 	BackfillRuleDetectorsUseCase        *usecases.BackfillRuleDetectorsUseCase
 }
 
+type drixyTrackedRepoReader interface {
+	ListTrackedRepositories(ctx context.Context, wsID uuid.UUID) ([]models.TrackedRepository, error)
+}
+
 // DrixyRulesController exposes REST API endpoints for Drixy Rules.
 type DrixyRulesController struct {
-	useCases DrixyRulesUseCases
+	useCases     DrixyRulesUseCases
+	repo         drixyTrackedRepoReader
+	scmResolver  *apiservices.SCMContextResolver
+	entitlements *license.Resolver
 }
 
 // NewDrixyRulesController initializes the REST controller with injected use cases.
 func NewDrixyRulesController(useCases DrixyRulesUseCases) *DrixyRulesController {
 	return &DrixyRulesController{useCases: useCases}
+}
+
+// WithEntitlements attaches workspace tier resolution for server-side custom rule caps.
+func (c *DrixyRulesController) WithEntitlements(resolver *license.Resolver) *DrixyRulesController {
+	if c != nil {
+		c.entitlements = resolver
+	}
+	return c
+}
+
+func (c *DrixyRulesController) enforceActiveRuleQuota(ctx context.Context, orgID string, additionalActive int) (bool, string) {
+	if c == nil || c.entitlements == nil || additionalActive <= 0 {
+		return true, ""
+	}
+	wsID, err := uuid.Parse(strings.TrimSpace(orgID))
+	if err != nil || wsID == uuid.Nil {
+		return true, ""
+	}
+	ent := c.entitlements.Resolve(ctx, wsID)
+	if ent == nil {
+		return false, "workspace entitlement could not be verified"
+	}
+	cap := license.MaxCustomRulesForPlan(ent.Tier, ent.IsTrial)
+	if cap <= 0 || c.useCases.GetRulesLimitStatusUseCase == nil {
+		return true, ""
+	}
+	status, err := c.useCases.GetRulesLimitStatusUseCase.Execute(ctx, orgID, "")
+	if err != nil {
+		return false, "failed verifying active custom rules quota"
+	}
+	if status.Total+additionalActive > cap {
+		return false, fmt.Sprintf("free Community plan supports up to %d active custom rules (%d currently active); upgrade to ScanDrix Teams for unlimited custom rules", cap, status.Total)
+	}
+	return true, ""
+}
+
+// WithSCMContext attaches tracked-repository and live SCM inspection dependencies.
+func (c *DrixyRulesController) WithSCMContext(repo drixyTrackedRepoReader, resolver *apiservices.SCMContextResolver) *DrixyRulesController {
+	if c != nil {
+		if !isNilInterface(repo) {
+			c.repo = repo
+		}
+		c.scmResolver = resolver
+	}
+	return c
 }
 
 // Routes mounts all Drixy rules endpoints matching the enterprise API contract.
@@ -99,9 +158,11 @@ func (c *DrixyRulesController) Routes() chi.Router {
 	r.Post("/import-fast-ide-rules", c.handleImportFastIdeRules)
 	r.Post("/review-fast-ide-rules", c.handleReviewFastIdeRules)
 	r.Get("/inherited-rules", c.handleGetInheritedRules)
+	r.Get("/index", c.handleFindByOrganizationID)
 	r.Post("/resync-ide-rules", c.handleResyncIdeRules)
 	r.Post("/imported/manage", c.handleManageImportedDrixyRules)
 	r.Get("/imported/count", c.handleCountImportedDrixyRules)
+	r.Get("/agent-instruction-files", c.handleGetAgentInstructionFiles)
 
 	return r
 }
@@ -125,13 +186,6 @@ func (c *DrixyRulesController) getOrgAndUserInfo(r *http.Request) (string, *cont
 		userInfo = &contracts.UserAuditInfo{
 			UserID: wsID.String(),
 		}
-	}
-
-	if reqOrg := r.URL.Query().Get("organizationId"); reqOrg != "" && orgID == "" {
-		orgID = reqOrg
-	}
-	if hOrg := r.Header.Get("x-organization-id"); hOrg != "" && orgID == "" {
-		orgID = hOrg
 	}
 
 	return orgID, userInfo
@@ -164,6 +218,13 @@ func (c *DrixyRulesController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
 		writeJSONError(w, r, http.StatusBadRequest, "Invalid JSON payload", err)
 		return
+	}
+
+	if strings.TrimSpace(dto.UUID) == "" && (dto.Status == "" || dto.Status == interfaces.DrixyRulesStatusActive) {
+		if ok, reason := c.enforceActiveRuleQuota(r.Context(), orgID, 1); !ok {
+			c.jsonError(w, http.StatusForbidden, reason)
+			return
+		}
 	}
 
 	res, err := c.useCases.CreateOrUpdateUseCase.Execute(r.Context(), dto, orgID, userInfo)
@@ -426,6 +487,27 @@ func (c *DrixyRulesController) handleChangeStatusDrixyRules(w http.ResponseWrite
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
 		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
+	}
+
+	if dto.Status == interfaces.DrixyRulesStatusActive && len(dto.RuleIDs) > 0 && c.useCases.FindByOrganizationIDUseCase != nil {
+		delta := len(dto.RuleIDs)
+		if existing, fErr := c.useCases.FindByOrganizationIDUseCase.Execute(r.Context(), orgID); fErr == nil && existing != nil {
+			targetSet := make(map[string]bool, len(dto.RuleIDs))
+			for _, id := range dto.RuleIDs {
+				targetSet[id] = true
+			}
+			newlyActivated := 0
+			for _, rule := range existing.Rules {
+				if targetSet[rule.UUID] && rule.Status != interfaces.DrixyRulesStatusActive {
+					newlyActivated++
+				}
+			}
+			delta = newlyActivated
+		}
+		if ok, reason := c.enforceActiveRuleQuota(r.Context(), orgID, delta); !ok {
+			c.jsonError(w, http.StatusForbidden, reason)
+			return
+		}
 	}
 
 	res, err := c.useCases.ChangeStatusDrixyRulesUseCase.Execute(r.Context(), orgID, dto)
@@ -830,4 +912,88 @@ func (c *DrixyRulesController) handleCountImportedDrixyRules(w http.ResponseWrit
 	}
 
 	c.jsonResponse(w, http.StatusOK, counts)
+}
+
+func isAgentInstructionFilename(relPath string) bool {
+	norm := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "/"))
+	base := strings.ToLower(filepath.Base(norm))
+	switch base {
+	case "claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "conventions.md":
+		return true
+	}
+	return norm == ".github/copilot-instructions.md" ||
+		strings.HasPrefix(norm, ".cursor/rules/") ||
+		strings.HasPrefix(norm, ".github/instructions/")
+}
+
+func (c *DrixyRulesController) handleGetAgentInstructionFiles(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		c.jsonError(w, http.StatusUnauthorized, "Organization context required")
+		return
+	}
+	if c.repo == nil {
+		c.jsonResponse(w, http.StatusOK, []any{})
+		return
+	}
+	repos, err := c.repo.ListTrackedRepositories(r.Context(), wsID)
+	if err != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed loading tracked repositories", err)
+		return
+	}
+	results := make([]map[string]any, 0, len(repos))
+	for _, tr := range repos {
+		if !tr.IsActive {
+			continue
+		}
+		entry := map[string]any{
+			"repositoryId":   tr.ID.String(),
+			"repositoryName": tr.NamespacePath,
+			"files":          []string{},
+		}
+		if c.scmResolver == nil {
+			entry["unavailable"] = true
+			results = append(results, entry)
+			continue
+		}
+		resolved, resErr := c.scmResolver.Resolve(r.Context(), wsID, tr.ID)
+		if resErr != nil || resolved == nil || resolved.Adapter == nil {
+			entry["unavailable"] = true
+			results = append(results, entry)
+			continue
+		}
+		branch := tr.DefaultBranch
+		if branch == "" {
+			branch = "main"
+		}
+		allFiles, listErr := resolved.Adapter.GetRepositoryAllFiles(r.Context(), resolved.OrgData, resolved.Descriptor, branch, nil, nil, 500)
+		if listErr != nil {
+			// Fallback to direct candidate batch fetch when tree listing fails.
+			candidates := []string{"CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".windsurfrules", ".github/copilot-instructions.md", "CONVENTIONS.md"}
+			batch, batchErr := resolved.Adapter.GetRepositoryContentBatch(r.Context(), resolved.OrgData, resolved.Descriptor, candidates, branch)
+			if batchErr != nil {
+				entry["unavailable"] = true
+				results = append(results, entry)
+				continue
+			}
+			found := make([]string, 0)
+			for _, candidate := range candidates {
+				if f, ok := batch[candidate]; ok && f != nil && f.Content != "" {
+					found = append(found, candidate)
+				}
+			}
+			entry["files"] = found
+			results = append(results, entry)
+			continue
+		}
+		found := make([]string, 0)
+		for _, f := range allFiles {
+			if f != nil && isAgentInstructionFilename(f.Path) {
+				found = append(found, f.Path)
+			}
+		}
+		entry["files"] = found
+		results = append(results, entry)
+	}
+	c.jsonResponse(w, http.StatusOK, results)
 }

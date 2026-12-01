@@ -58,11 +58,11 @@ func TestBillingSandbox(t *testing.T) {
 		require.NoError(t, command.Run())
 		plan, err := repository.GetWorkspacePlanDetails(ctx, workspace)
 		require.NoError(t, err)
-		require.Equal(t, "DEVELOPER", plan.PlanTier)
+		require.Equal(t, "TEAM", plan.PlanTier)
 		require.False(t, plan.ExpiresAt.IsZero())
 		return
 	}
-	order, err := service.CreateSubscriptionOrder(ctx, workspace, "DEVELOPER", "INR", "monthly")
+	order, err := service.CreateSubscriptionOrder(ctx, workspace, "TEAM", "INR", "monthly")
 	require.NoError(t, err)
 	stored, err := repository.GetBillingTransaction(ctx, workspace, order.OrderID)
 	require.NoError(t, err)

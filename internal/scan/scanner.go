@@ -1,5 +1,5 @@
-// Copyright (c) ScanDrix Authors. All rights reserved.
-// Licensed under the Apache License, Version 2.0 (the "License").
+// Copyright (c) ScanDrix Authors.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 
 package scan
 
@@ -98,6 +98,16 @@ func (s *RepositoryScanner) Scan(ctx context.Context, target ScanTarget) (*ScanR
 		Findings: allFindings,
 		Batches:  batches,
 	}, nil
+}
+
+// AnalyzeScannedFiles runs static security & bug pattern checks across pre-fetched SCM files.
+func (s *RepositoryScanner) AnalyzeScannedFiles(files []ScannedFile, mode ScanMode) []ScanFinding {
+	allFindings := make([]ScanFinding, 0)
+	for _, f := range files {
+		findings := s.analyzeFile(f, mode)
+		allFindings = append(allFindings, findings...)
+	}
+	return allFindings
 }
 
 // Invariant patterns for codebase security and bug detection

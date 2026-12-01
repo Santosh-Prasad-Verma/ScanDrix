@@ -90,6 +90,18 @@ func TestUnconfiguredSenderFailsEveryPath(t *testing.T) {
 		"data export ready": func() error {
 			return s.SendDataExportReadyEmail(ctx, "u@example.test", templates.DataExportReadyDetails{RecipientName: "U", OrgName: "Org", ExportType: "Audit"})
 		},
+		"trial started": func() error {
+			return s.SendTrialStartedEmail(ctx, "u@example.test", templates.TrialStartedDetails{RecipientName: "U", OrgName: "Org", TrialDays: 14})
+		},
+		"trial expiring": func() error {
+			return s.SendTrialExpiringEmail(ctx, "u@example.test", templates.TrialExpiringDetails{RecipientName: "U", OrgName: "Org", DaysRemaining: 3})
+		},
+		"trial ended": func() error {
+			return s.SendTrialEndedEmail(ctx, "u@example.test", templates.TrialEndedDetails{RecipientName: "U", OrgName: "Org"})
+		},
+		"credits purchased": func() error {
+			return s.SendCreditsPurchasedEmail(ctx, "u@example.test", templates.CreditsPurchasedDetails{RecipientName: "U", OrgName: "Org", CreditAmountUSD: 25})
+		},
 	}
 
 	for name, send := range cases {

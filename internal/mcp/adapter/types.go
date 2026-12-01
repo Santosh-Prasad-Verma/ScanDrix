@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Agent Tools Architecture
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package adapter
@@ -205,6 +206,7 @@ type MCPServerConfig struct {
 	Provider     string            `json:"provider,omitempty"`
 	Category     string            `json:"category,omitempty"`
 	Metadata     map[string]any    `json:"metadata,omitempty"`
+	AllowLoopback bool             `json:"-"` // Server/test-only internal loopback opt-in; never decoded from JSON.
 }
 
 // MCPClientConfig configures an MCP client connection.
@@ -214,16 +216,17 @@ type MCPClientConfig struct {
 		Version string `json:"version"`
 	} `json:"clientInfo"`
 	Transport struct {
-		Type      TransportType     `json:"type"`
-		Command   string            `json:"command,omitempty"`
-		Args      []string          `json:"args,omitempty"`
-		Env       map[string]string `json:"env,omitempty"`
-		Cwd       string            `json:"cwd,omitempty"`
-		URL       string            `json:"url,omitempty"`
-		Headers   map[string]string `json:"headers,omitempty"`
-		Timeout   time.Duration     `json:"timeout,omitempty"`
-		Retries   int               `json:"retries,omitempty"`
-		KeepAlive bool              `json:"keepAlive,omitempty"`
+		Type          TransportType     `json:"type"`
+		Command       string            `json:"command,omitempty"`
+		Args          []string          `json:"args,omitempty"`
+		Env           map[string]string `json:"env,omitempty"`
+		Cwd           string            `json:"cwd,omitempty"`
+		URL           string            `json:"url,omitempty"`
+		Headers       map[string]string `json:"headers,omitempty"`
+		Timeout       time.Duration     `json:"timeout,omitempty"`
+		Retries       int               `json:"retries,omitempty"`
+		KeepAlive     bool              `json:"keepAlive,omitempty"`
+		AllowLoopback bool              `json:"-"`
 	} `json:"transport"`
 	Capabilities CompleteClientCapabilities `json:"capabilities"`
 	Security     *SecurityPolicy            `json:"security,omitempty"`

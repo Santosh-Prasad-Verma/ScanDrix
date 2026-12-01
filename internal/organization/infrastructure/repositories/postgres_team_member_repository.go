@@ -407,6 +407,40 @@ func (r *PostgresTeamMemberRepository) Create(ctx context.Context, entity *membe
 	var createdAt time.Time
 
 	err := r.client.ExecWithTenant(ctx, entity.WorkspaceID, func(tx pgx.Tx) error {
+		// Serialize concurrent team member seat allocations on the workspace row and enforce paid seat caps atomically.
+		if entity.WorkspaceID != uuid.Nil {
+			var lockedWS uuid.UUID
+			_ = tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, entity.WorkspaceID).Scan(&lockedWS)
+
+			var maxSeats int
+			_ = tx.QueryRow(ctx, `
+				SELECT COALESCE(total_seats, 0)
+				FROM organization_licenses
+				WHERE workspace_id = $1 AND expires_at > NOW() AND COALESCE(dunning_state, 'ok') <> 'halted'
+				ORDER BY activated_at DESC
+				LIMIT 1
+				FOR UPDATE;
+			`, entity.WorkspaceID).Scan(&maxSeats)
+			if maxSeats > 0 {
+				var already bool
+				_ = tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id
+						WHERE t.workspace_id = $1 AND tm.user_id = $2
+					);
+				`, entity.WorkspaceID, entity.UserID).Scan(&already)
+				if !already {
+					var used int
+					if cntErr := tx.QueryRow(ctx, `
+						SELECT COUNT(DISTINCT tm.user_id)::int
+						FROM team_members tm JOIN teams t ON t.id = tm.team_id
+						WHERE t.workspace_id = $1;
+					`, entity.WorkspaceID).Scan(&used); cntErr == nil && used+1 > maxSeats {
+						return fmt.Errorf("%w: %d of %d seats used", database.ErrSeatQuotaExceeded, used, maxSeats)
+					}
+				}
+			}
+		}
 		return tx.QueryRow(
 			ctx, query,
 			entity.UUID, entity.TeamID, entity.UserID, entity.Email, string(entity.Role), entity.JoinedAt,

@@ -407,6 +407,124 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 	})
 }
 
+// TriggerOnboardingReview enqueues an automated review for the PR chosen during onboarding.
+func (c *ReviewController) TriggerOnboardingReview(ctx context.Context, wsID, repoID uuid.UUID, repoName string, pullNumber int, actorEmail string) (uuid.UUID, error) {
+	if c == nil || c.repo == nil || wsID == uuid.Nil || repoID == uuid.Nil || pullNumber <= 0 {
+		return uuid.Nil, fmt.Errorf("review trigger prerequisites missing")
+	}
+	reviewID := uuid.New()
+	req := dtos.TriggerReviewRequest{
+		RepositoryID:  repoID,
+		RepoNamespace: strings.TrimSpace(repoName),
+		PullNumber:    pullNumber,
+		Author:        strings.TrimSpace(actorEmail),
+	}
+	provider := models.ProviderGitHub
+	var installationID int64
+	if tracked, err := c.repo.ListTrackedRepositories(ctx, wsID); err == nil {
+		for _, tr := range tracked {
+			if tr.ID == repoID {
+				provider = tr.Provider
+				if req.RepoNamespace == "" {
+					req.RepoNamespace = tr.NamespacePath
+				}
+				break
+			}
+		}
+	}
+	if connReader, ok := c.repo.(interface {
+		GetIntegrationConnection(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (*models.IntegrationConnection, error)
+	}); ok {
+		if conn, err := connReader.GetIntegrationConnection(ctx, wsID, provider); err == nil && conn != nil && conn.IsConnected {
+			installationID = conn.InstallationID
+			if provider == models.ProviderGitHub && req.RepoNamespace != "" {
+				tok := conn.AccessTokenEnc
+				if conn.AuthType == "app" && conn.InstallationID > 0 && c.tokenRotator != nil {
+					if minted, mErr := c.tokenRotator.GetInstallationToken(ctx, conn.InstallationID); mErr == nil {
+						tok = minted
+					}
+				} else if dec, ok := c.repo.(interface {
+					GetDecryptedIntegrationToken(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (string, error)
+				}); ok {
+					if dTok, dErr := dec.GetDecryptedIntegrationToken(ctx, wsID, provider); dErr == nil && dTok != "" {
+						tok = dTok
+					}
+				}
+				if tok != "" {
+					_ = c.enrichGitHubPRDetails(ctx, tok, req.RepoNamespace, &req)
+				}
+			}
+		}
+	}
+	initialReview := &models.PullRequestReview{
+		ID:             reviewID,
+		WorkspaceID:    wsID,
+		RepositoryID:   repoID,
+		PullNumber:     pullNumber,
+		Title:          req.Title,
+		HeadSHA:        req.HeadSHA,
+		BaseSHA:        req.BaseSHA,
+		AuthorUsername: req.Author,
+		State:          models.ReviewStateProcessing,
+	}
+	outboxTask := consumer.ReviewTaskPayload{
+		ID:                reviewID,
+		TaskID:            reviewID,
+		EventID:           reviewID,
+		WorkspaceID:       wsID,
+		Provider:          provider,
+		RepoNamespace:     req.RepoNamespace,
+		RepositoryID:      repoID,
+		PullRequestNumber: pullNumber,
+		InstallationID:    installationID,
+		HeadSHA:           req.HeadSHA,
+		BaseSHA:           req.BaseSHA,
+		Sender:            req.Author,
+		Title:             req.Title,
+		RawDiff:           req.RawDiff,
+		Manual:            true,
+		EnqueuedAt:        time.Now().UTC(),
+	}
+	taskPayload, err := json.Marshal(outboxTask)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	outboxRec := &models.OutboxRecord{
+		ID:          reviewID,
+		WorkspaceID: wsID,
+		EventType:   "review.triggered",
+		Payload:     taskPayload,
+		Status:      models.OutboxPending,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if err := c.repo.IngestWebhookEventTx(ctx, initialReview, outboxRec); err != nil {
+		return uuid.Nil, err
+	}
+	if strings.EqualFold(os.Getenv("ENABLE_INPROCESS_REVIEW"), "true") && c.orchestrator != nil {
+		task := review.ExecutionTask{
+			ReviewID:       reviewID,
+			WorkspaceID:    wsID,
+			RepositoryID:   repoID,
+			RepoNamespace:  req.RepoNamespace,
+			PullNumber:     pullNumber,
+			Title:          req.Title,
+			HeadSHA:        req.HeadSHA,
+			BaseSHA:        req.BaseSHA,
+			Author:         req.Author,
+			RawDiff:        req.RawDiff,
+			InstallationID: installationID,
+			Manual:         true,
+			Provider:       provider,
+		}
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			defer cancel()
+			_ = c.orchestrator.ProcessReview(bgCtx, task)
+		}()
+	}
+	return reviewID, nil
+}
+
 func (c *ReviewController) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	reviewID, err := uuid.Parse(idStr)

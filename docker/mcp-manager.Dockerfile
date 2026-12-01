@@ -1,6 +1,7 @@
 # ═══════════════════════════════════════════════════════════════
-# ScanDrix AI - Enterprise Code Review Platform
-# Copyright (c) 2026 ScanDrix AI. All rights reserved.
+# ScanDrix AI - MCP Manager Service
+# Copyright (c) 2026 ScanDrix AI.
+# Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 # ═══════════════════════════════════════════════════════════════
 
 FROM golang:alpine AS builder
@@ -18,6 +19,7 @@ RUN apk add --no-cache ca-certificates tzdata curl && \
     adduser -u 10001 -S scandrix -G scandrix -h /home/scandrix
 WORKDIR /app
 COPY --from=builder /build/bin/scandrix-mcp-manager /app/bin/scandrix-mcp-manager
+COPY --from=builder /build/LICENSE /app/LICENSE
 RUN chown -R scandrix:scandrix /app
 USER scandrix:scandrix
 EXPOSE 3101

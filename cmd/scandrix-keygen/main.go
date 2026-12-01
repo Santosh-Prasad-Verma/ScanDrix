@@ -82,7 +82,7 @@ func usage() {
   issue         Mint a signed license token in the format LoadLicense accepts.
                   -customer <name>     (required) customer organization name
                   -customer-id <id>    defaults to a generated UUID
-                  -tier <tier>         COMMUNITY|DEVELOPER|TEAM|SCALE|ENTERPRISE
+                  -tier <tier>         COMMUNITY|TEAM|ENTERPRISE
                   -seats <n>           max seats, 0 = unlimited (default 100)
                   -repos <n>           max repositories, 0 = unlimited (default 0)
                   -days <n>            validity in days (default 365)

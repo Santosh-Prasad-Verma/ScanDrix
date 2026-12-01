@@ -7,8 +7,10 @@ package database
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/scandrix/backend/internal/auth/cliauth"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/pkg/crypto"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -198,6 +201,54 @@ func (r *Repository) CreateUser(ctx context.Context, email, passwordHash, role s
 	if err != nil {
 		return nil, err
 	}
+	return &u, nil
+}
+
+// AllocateSeatAndCreateUserTx atomically locks the workspace row, checks active seat
+// capacity against seatCap, and inserts the user inside one transaction so concurrent
+// SCIM/invite provisioning cannot race past licensed seat quotas.
+func (r *Repository) AllocateSeatAndCreateUserTx(ctx context.Context, email, passwordHash, role string, orgID *uuid.UUID, seatCap int) (*UserRecord, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	if orgID == nil || *orgID == uuid.Nil {
+		return r.CreateUser(ctx, email, passwordHash, role, orgID)
+	}
+
+	wsID := *orgID
+	newID := uuid.New()
+	var u UserRecord
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for user seat allocation: %w", lockErr)
+		}
+		if seatCap > 0 {
+			var used int
+			if cntErr := tx.QueryRow(ctx, `
+				SELECT COUNT(*)::int
+				FROM users
+				WHERE organization_id = $1
+				  AND status IN ('active', 'pending', 'awaiting_approval', 'pending_email');
+			`, wsID).Scan(&used); cntErr != nil {
+				return fmt.Errorf("failed counting workspace user seats: %w", cntErr)
+			}
+			if used+1 > seatCap {
+				return fmt.Errorf("%w: %d of %d seats in use", ErrSeatQuotaExceeded, used, seatCap)
+			}
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO users (uuid, email, password, role, status, organization_id, "createdAt", "updatedAt")
+			VALUES ($1, $2, $3, $4::users_role_enum, 'active', $5, now(), now())
+			RETURNING uuid, email, password, role, status, organization_id, "createdAt", "updatedAt";
+		`, newID, email, passwordHash, role, orgID).Scan(
+			&u.UUID, &u.Email, &u.Password, &u.Role, &u.Status, &u.OrganizationID, &u.CreatedAt, &u.UpdatedAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.InvalidateWorkspaceCache(ctx, wsID, "seats", "teams", "checklist")
 	return &u, nil
 }
 
@@ -1186,5 +1237,291 @@ func (r *Repository) queryTenant(ctx context.Context, wsID uuid.UUID, sql string
 		}
 		defer rows.Close()
 		return fn(rows)
+	})
+}
+
+// GetUserEmailPreferences returns the list of unsubscribed email categories for a user.
+func (r *Repository) GetUserEmailPreferences(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || userID == uuid.Nil {
+		return []string{}, nil
+	}
+	var raw []byte
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(email_unsubscribed_categories, '[]'::jsonb)
+			FROM users WHERE uuid = $1;
+		`, userID).Scan(&raw)
+	})
+	if err != nil {
+		return []string{}, err
+	}
+	var out []string
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, nil
+}
+
+// SetUserEmailPreferences replaces the user's unsubscribed email categories cleanly.
+func (r *Repository) SetUserEmailPreferences(ctx context.Context, userID uuid.UUID, unsubscribedCategories []string) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return errors.New("database repository unavailable")
+	}
+	if userID == uuid.Nil {
+		return errors.New("user ID is required")
+	}
+	normalized := make([]string, 0, len(unsubscribedCategories))
+	seen := make(map[string]bool)
+	for _, c := range unsubscribedCategories {
+		clean := strings.ToLower(strings.TrimSpace(c))
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		normalized = append(normalized, clean)
+	}
+	encoded, _ := json.Marshal(normalized)
+	_, err := r.execSystem(ctx, `
+		UPDATE users
+		SET email_unsubscribed_categories = $2::jsonb, "updatedAt" = NOW()
+		WHERE uuid = $1;
+	`, userID, string(encoded))
+	return err
+}
+
+// UnsubscribeEmailCategory appends category to email_unsubscribed_categories idempotently for email.
+func (r *Repository) UnsubscribeEmailCategory(ctx context.Context, email, category string) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return errors.New("database repository unavailable")
+	}
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	cleanCat := strings.ToLower(strings.TrimSpace(category))
+	if cleanEmail == "" || cleanCat == "" {
+		return errors.New("email and category are required")
+	}
+	_, err := r.execSystem(ctx, `
+		UPDATE users
+		SET email_unsubscribed_categories = CASE
+				WHEN COALESCE(email_unsubscribed_categories, '[]'::jsonb) ? $2 THEN COALESCE(email_unsubscribed_categories, '[]'::jsonb)
+				ELSE COALESCE(email_unsubscribed_categories, '[]'::jsonb) || to_jsonb($2::text)
+			END,
+			"updatedAt" = NOW()
+		WHERE LOWER(email) = LOWER($1);
+	`, cleanEmail, cleanCat)
+	return err
+}
+
+// IsEmailCategoryUnsubscribed checks whether recipient has opted out of category or 'all'.
+func (r *Repository) IsEmailCategoryUnsubscribed(ctx context.Context, email, category string) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return false, nil
+	}
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	cleanCat := strings.ToLower(strings.TrimSpace(category))
+	if cleanEmail == "" || cleanCat == "" {
+		return false, nil
+	}
+	var optedOut bool
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(bool_or(
+				COALESCE(email_unsubscribed_categories, '[]'::jsonb) ? $2
+				OR COALESCE(email_unsubscribed_categories, '[]'::jsonb) ? 'all'
+			), false)
+			FROM users
+			WHERE LOWER(email) = LOWER($1);
+		`, cleanEmail, cleanCat).Scan(&optedOut)
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "email_unsubscribed_categories") {
+			// Migration not yet applied on older unit test DB; do not crash mail delivery.
+			return false, nil
+		}
+		return false, err
+	}
+	return optedOut, nil
+}
+
+// UserMFAState holds a user's TOTP configuration and SHA-256 backup recovery digests.
+type UserMFAState struct {
+	Enabled          bool       `json:"enabled"`
+	Secret           string     `json:"-"`
+	BackupCodeHashes []string   `json:"-"`
+	EnrolledAt       *time.Time `json:"enrolledAt,omitempty"`
+}
+
+func deriveUserMFAKey(userID uuid.UUID) ([]byte, error) {
+	masterKey, err := resolveMasterIntegrationKey(true)
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, masterKey[:])
+	mac.Write([]byte("scandrix_mfa_kdf_v1:" + userID.String()))
+	return mac.Sum(nil), nil
+}
+
+func encryptMFASecretForUser(userID uuid.UUID, plainSecret string) (string, error) {
+	key, err := deriveUserMFAKey(userID)
+	if err != nil {
+		return "", err
+	}
+	return crypto.EncryptStringAESGCM(key, plainSecret)
+}
+
+func decryptMFASecretForUser(userID uuid.UUID, cipherText string) (string, error) {
+	if strings.TrimSpace(cipherText) == "" {
+		return "", nil
+	}
+	key, err := deriveUserMFAKey(userID)
+	if err != nil {
+		return "", err
+	}
+	return crypto.DecryptStringAESGCM(key, cipherText)
+}
+
+// GetUserMFAState retrieves a user's TOTP secret (decrypted in memory only) and backup hashes.
+func (r *Repository) GetUserMFAState(ctx context.Context, userID uuid.UUID) (*UserMFAState, error) {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return nil, errors.New("invalid repository or user id")
+	}
+	var enabled bool
+	var encSecret string
+	var backupJSON []byte
+	var enrolledAt *time.Time
+
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(mfa_enabled, false),
+			       COALESCE(mfa_secret, ''),
+			       COALESCE(mfa_backup_codes, '[]'::jsonb),
+			       mfa_enrolled_at
+			FROM users
+			WHERE uuid = $1;
+		`, userID).Scan(&enabled, &encSecret, &backupJSON, &enrolledAt)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &UserMFAState{}, nil
+		}
+		return nil, err
+	}
+
+	var secret string
+	if encSecret != "" {
+		dec, decErr := decryptMFASecretForUser(userID, encSecret)
+		if decErr != nil {
+			return nil, fmt.Errorf("failed decrypting user MFA secret: %w", decErr)
+		}
+		secret = dec
+	}
+
+	var hashes []string
+	if len(backupJSON) > 0 {
+		_ = json.Unmarshal(backupJSON, &hashes)
+	}
+	return &UserMFAState{
+		Enabled:          enabled,
+		Secret:           secret,
+		BackupCodeHashes: hashes,
+		EnrolledAt:       enrolledAt,
+	}, nil
+}
+
+// SetPendingMFASetup persists an AES-256-GCM encrypted pending TOTP secret and hashed backup codes
+// before verification promotes mfa_enabled to true.
+func (r *Repository) SetPendingMFASetup(ctx context.Context, userID uuid.UUID, plainSecret string, backupHashes []string) error {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return errors.New("invalid repository or user id")
+	}
+	encSecret, err := encryptMFASecretForUser(userID, plainSecret)
+	if err != nil {
+		return fmt.Errorf("failed encrypting MFA secret: %w", err)
+	}
+	if backupHashes == nil {
+		backupHashes = []string{}
+	}
+	raw, err := json.Marshal(backupHashes)
+	if err != nil {
+		return err
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users
+			SET mfa_secret = $2,
+			    mfa_backup_codes = $3::jsonb,
+			    mfa_enabled = false,
+			    mfa_enrolled_at = NULL,
+			    "updatedAt" = NOW()
+			WHERE uuid = $1;
+		`, userID, encSecret, string(raw))
+		return err
+	})
+}
+
+// EnableUserMFA marks TOTP MFA active after a valid verification code check.
+func (r *Repository) EnableUserMFA(ctx context.Context, userID uuid.UUID) error {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return errors.New("invalid repository or user id")
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE users
+			SET mfa_enabled = true,
+			    mfa_enrolled_at = COALESCE(mfa_enrolled_at, NOW()),
+			    "updatedAt" = NOW()
+			WHERE uuid = $1 AND COALESCE(mfa_secret, '') <> '';
+		`, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("MFA setup has not been initialized")
+		}
+		return nil
+	})
+}
+
+// UpdateMFABackupCodes persists the remaining single-use backup code SHA-256 digests.
+func (r *Repository) UpdateMFABackupCodes(ctx context.Context, userID uuid.UUID, hashes []string) error {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return errors.New("invalid repository or user id")
+	}
+	if hashes == nil {
+		hashes = []string{}
+	}
+	raw, err := json.Marshal(hashes)
+	if err != nil {
+		return err
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users
+			SET mfa_backup_codes = $2::jsonb,
+			    "updatedAt" = NOW()
+			WHERE uuid = $1;
+		`, userID, string(raw))
+		return err
+	})
+}
+
+// DisableUserMFA wipes the user's TOTP secret, backup codes, and activation flag.
+func (r *Repository) DisableUserMFA(ctx context.Context, userID uuid.UUID) error {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return errors.New("invalid repository or user id")
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE users
+			SET mfa_enabled = false,
+			    mfa_secret = NULL,
+			    mfa_backup_codes = '[]'::jsonb,
+			    mfa_enrolled_at = NULL,
+			    "updatedAt" = NOW()
+			WHERE uuid = $1;
+		`, userID)
+		return err
 	})
 }

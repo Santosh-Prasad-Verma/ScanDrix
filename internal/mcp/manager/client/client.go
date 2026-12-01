@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package client
@@ -9,13 +10,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"time"
+	"testing"
 
 	"github.com/scandrix/backend/internal/mcp/manager/models"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // MCPClient communicates with remote Model Context Protocol servers over HTTP JSON-RPC 2.0.
@@ -25,21 +26,67 @@ type MCPClient struct {
 	headers      map[string]string
 	serverName   string
 	providerType models.MCPProviderType
+	urlOpts      netguard.Options
 }
 
-// NewMCPClient creates a client configured with circuit-breaker timeouts.
+// NewMCPClient creates a client configured with SSRF guards, DNS rebinding protection,
+// disabled redirects, and circuit-breaker timeouts.
 func NewMCPClient(baseURL string, headers map[string]string, serverName string, providerType models.MCPProviderType) *MCPClient {
 	if headers == nil {
 		headers = make(map[string]string)
 	}
+	opts := netguard.StrictExternalOptions
 	return &MCPClient{
-		httpClient: &http.Client{
-			Timeout: 8 * time.Second, // 8-second circuit breaker deadline
-		},
+		httpClient:   netguard.NewClient(8, opts),
 		baseURL:      baseURL,
 		headers:      headers,
 		serverName:   serverName,
 		providerType: providerType,
+		urlOpts:      opts,
+	}
+}
+
+// NewTestLoopbackMCPClient creates a client for automated tests against local httptest
+// servers (permitting loopback IPs while still blocking private LAN and metadata ranges).
+// Fails closed with StrictExternalOptions outside `go test`.
+func NewTestLoopbackMCPClient(baseURL string, headers map[string]string, serverName string, providerType models.MCPProviderType) *MCPClient {
+	if !testing.Testing() {
+		return NewMCPClient(baseURL, headers, serverName, providerType)
+	}
+	if headers == nil {
+		headers = make(map[string]string)
+	}
+	opts := netguard.Options{
+		AllowHTTPLoopback: true,
+		DisableRedirects:  true,
+	}
+	return &MCPClient{
+		httpClient:   netguard.NewClient(8, opts),
+		baseURL:      baseURL,
+		headers:      headers,
+		serverName:   serverName,
+		providerType: providerType,
+		urlOpts:      opts,
+	}
+}
+
+// NewInternalMCPClient creates an MCP client for explicitly server-configured
+// internal/loopback service endpoints (never callable with tenant-supplied URLs).
+func NewInternalMCPClient(baseURL string, headers map[string]string, serverName string, providerType models.MCPProviderType) *MCPClient {
+	if headers == nil {
+		headers = make(map[string]string)
+	}
+	opts := netguard.Options{
+		AllowHTTPLoopback: true,
+		DisableRedirects:  true,
+	}
+	return &MCPClient{
+		httpClient:   netguard.NewClient(8, opts),
+		baseURL:      baseURL,
+		headers:      headers,
+		serverName:   serverName,
+		providerType: providerType,
+		urlOpts:      opts,
 	}
 }
 
@@ -69,13 +116,17 @@ type RawToolDefinition struct {
 	} `json:"annotations"`
 }
 
-// GetTools sends a "tools/list" JSON-RPC request to the remote MCP server.
-func (c *MCPClient) GetTools(ctx context.Context) ([]models.MCPTool, error) {
+// postJSONRPC validates the target URL against SSRF policy and executes a JSON-RPC 2.0 POST.
+func (c *MCPClient) postJSONRPC(ctx context.Context, id int, method string, params any) (*JSONRPCResponse, error) {
+	if _, err := netguard.Validate(c.baseURL, c.urlOpts); err != nil {
+		return nil, fmt.Errorf("MCP target URL blocked by SSRF guard: %w", err)
+	}
+
 	reqPayload := JSONRPCRequest{
 		JSONRPC: "2.0",
-		ID:      1,
-		Method:  "tools/list",
-		Params:  map[string]any{},
+		ID:      id,
+		Method:  method,
+		Params:  params,
 	}
 
 	body, err := json.Marshal(reqPayload)
@@ -115,6 +166,16 @@ func (c *MCPClient) GetTools(ctx context.Context) ([]models.MCPTool, error) {
 		return nil, fmt.Errorf("remote MCP tool error: %s", string(errBytes))
 	}
 
+	return &jsonRPCResp, nil
+}
+
+// GetTools sends a "tools/list" JSON-RPC request to the remote MCP server.
+func (c *MCPClient) GetTools(ctx context.Context) ([]models.MCPTool, error) {
+	jsonRPCResp, err := c.postJSONRPC(ctx, 1, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+
 	var result struct {
 		Tools []RawToolDefinition `json:"tools"`
 	}
@@ -139,50 +200,12 @@ func (c *MCPClient) GetTools(ctx context.Context) ([]models.MCPTool, error) {
 
 // CallTool executes a specific tool on the remote MCP server.
 func (c *MCPClient) CallTool(ctx context.Context, toolName string, arguments map[string]any) (string, error) {
-	reqPayload := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      2,
-		Method:  "tools/call",
-		Params: map[string]any{
-			"name":      toolName,
-			"arguments": arguments,
-		},
-	}
-
-	body, err := json.Marshal(reqPayload)
+	jsonRPCResp, err := c.postJSONRPC(ctx, 2, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": arguments,
+	})
 	if err != nil {
 		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		respBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("tool call error (HTTP %d): %s", resp.StatusCode, string(respBytes))
-	}
-
-	var jsonRPCResp JSONRPCResponse
-	if err := json.NewDecoder(resp.Body).Decode(&jsonRPCResp); err != nil {
-		return "", err
-	}
-
-	if jsonRPCResp.Error != nil {
-		errBytes, _ := json.Marshal(jsonRPCResp.Error)
-		return "", errors.New(string(errBytes))
 	}
 
 	return string(jsonRPCResp.Result), nil

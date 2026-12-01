@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package oauth
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/scandrix/backend/internal/mcp/manager/models"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // GeneratePKCE creates a cryptographic verifier and S256 code challenge (RFC 7636).
@@ -83,13 +85,19 @@ func BuildWellKnownURL(baseURL, wellKnownName string) (string, error) {
 
 // DiscoverOAuth queries authorization server metadata via RFC 8414 and RFC 8707.
 func DiscoverOAuth(ctx context.Context, client *http.Client, baseURL string) (*models.OAuthProtectedResourceMetadata, *models.OAuthAuthorizationServerMetadata, error) {
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Scheme != "https" {
-		return nil, nil, errors.New("only HTTPS is allowed for OAuth discovery")
+	u, err := netguard.ValidateExternalHTTPSURL(baseURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("only public HTTPS endpoints are allowed for OAuth discovery: %w", err)
+	}
+	if client == nil {
+		client = netguard.NewStrictHTTPClient(10)
 	}
 
 	// 1. Discover Protected Resource Metadata
 	rsURL, _ := BuildWellKnownURL(baseURL, "oauth-protected-resource")
+	if _, err := netguard.ValidateExternalHTTPSURL(rsURL); err != nil {
+		return nil, nil, fmt.Errorf("protected resource metadata URL blocked by SSRF policy: %w", err)
+	}
 	var rs models.OAuthProtectedResourceMetadata
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rsURL, nil)
@@ -105,41 +113,62 @@ func DiscoverOAuth(ctx context.Context, client *http.Client, baseURL string) (*m
 
 	asIssuer := baseURL
 	if len(rs.AuthorizationServers) > 0 && rs.AuthorizationServers[0] != "" {
+		if _, err := netguard.ValidateExternalHTTPSURL(rs.AuthorizationServers[0]); err != nil {
+			return nil, nil, fmt.Errorf("authorization server URL blocked by SSRF policy: %w", err)
+		}
 		asIssuer = rs.AuthorizationServers[0]
 	}
 
 	// 2. Discover Authorization Server Metadata
 	asURL, _ := BuildWellKnownURL(asIssuer, "oauth-authorization-server")
+	if _, err := netguard.ValidateExternalHTTPSURL(asURL); err != nil {
+		return nil, nil, fmt.Errorf("authorization metadata URL blocked by SSRF policy: %w", err)
+	}
 	reqAS, err := http.NewRequestWithContext(ctx, http.MethodGet, asURL, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	var as models.OAuthAuthorizationServerMetadata
 	respAS, err := client.Do(reqAS)
 	if err != nil || respAS.StatusCode >= 400 {
+		if respAS != nil {
+			respAS.Body.Close()
+		}
 		// Fallback: try baseURL root origin
 		origin := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 		fallbackURL, _ := BuildWellKnownURL(origin, "oauth-authorization-server")
+		if _, err := netguard.ValidateExternalHTTPSURL(fallbackURL); err != nil {
+			return nil, nil, fmt.Errorf("fallback authorization metadata URL blocked by SSRF policy: %w", err)
+		}
 		reqFallback, errFB := http.NewRequestWithContext(ctx, http.MethodGet, fallbackURL, nil)
 		if errFB != nil {
-			return nil, nil, fmt.Errorf("failed fetching authorization server metadata: %w", err)
+			return nil, nil, fmt.Errorf("failed fetching authorization server metadata: %w", errFB)
 		}
 		respFallback, errFBDo := client.Do(reqFallback)
 		if errFBDo != nil || respFallback.StatusCode >= 400 {
+			if respFallback != nil {
+				respFallback.Body.Close()
+			}
 			return nil, nil, errors.New("failed to fetch authorization server metadata from all well-known paths")
 		}
 		defer respFallback.Body.Close()
-		var asFallback models.OAuthAuthorizationServerMetadata
-		if err := json.NewDecoder(respFallback.Body).Decode(&asFallback); err != nil {
+		if err := json.NewDecoder(respFallback.Body).Decode(&as); err != nil {
 			return nil, nil, err
 		}
-		return &rs, &asFallback, nil
+	} else {
+		defer respAS.Body.Close()
+		if err := json.NewDecoder(respAS.Body).Decode(&as); err != nil {
+			return nil, nil, err
+		}
 	}
-	defer respAS.Body.Close()
 
-	var as models.OAuthAuthorizationServerMetadata
-	if err := json.NewDecoder(respAS.Body).Decode(&as); err != nil {
-		return nil, nil, err
+	for _, endpoint := range []string{as.AuthorizationEndpoint, as.TokenEndpoint, as.RegistrationEndpoint} {
+		if strings.TrimSpace(endpoint) != "" {
+			if _, err := netguard.ValidateExternalHTTPSURL(endpoint); err != nil {
+				return nil, nil, fmt.Errorf("discovered OAuth endpoint blocked by SSRF policy: %w", err)
+			}
+		}
 	}
 
 	return &rs, &as, nil
@@ -147,6 +176,12 @@ func DiscoverOAuth(ctx context.Context, client *http.Client, baseURL string) (*m
 
 // RegisterOAuthClient executes Dynamic Client Registration (RFC 7591).
 func RegisterOAuthClient(ctx context.Context, client *http.Client, registrationEndpoint, redirectURI string, scopes []string) (string, string, error) {
+	if _, err := netguard.ValidateExternalHTTPSURL(registrationEndpoint); err != nil {
+		return "", "", fmt.Errorf("registration endpoint blocked by SSRF policy: %w", err)
+	}
+	if client == nil {
+		client = netguard.NewStrictHTTPClient(10)
+	}
 	body := map[string]any{
 		"client_name":                "ScanDrix MCP Manager",
 		"client_uri":                 "https://scandrix.io",
@@ -191,9 +226,9 @@ func RegisterOAuthClient(ctx context.Context, client *http.Client, registrationE
 
 // BuildAuthorizationURL creates the full browser redirect URL for authorization.
 func BuildAuthorizationURL(authEndpoint, clientID, redirectURI, challenge, state, resource string, scopes []string) (string, error) {
-	u, err := url.Parse(authEndpoint)
+	u, err := netguard.ValidateExternalHTTPSURL(authEndpoint)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("authorization endpoint blocked by SSRF policy: %w", err)
 	}
 
 	q := u.Query()
@@ -219,6 +254,12 @@ func BuildAuthorizationURL(authEndpoint, clientID, redirectURI, challenge, state
 
 // ExchangeCodeForTokens exchanges an authorization code for access and refresh tokens.
 func ExchangeCodeForTokens(ctx context.Context, client *http.Client, tokenEndpoint, clientID, clientSecret, code, codeVerifier, redirectURI, resource string) (*models.OAuthTokenData, error) {
+	if _, err := netguard.ValidateExternalHTTPSURL(tokenEndpoint); err != nil {
+		return nil, fmt.Errorf("token endpoint blocked by SSRF policy: %w", err)
+	}
+	if client == nil {
+		client = netguard.NewStrictHTTPClient(10)
+	}
 	data := url.Values{}
 	data.Set("grant_type", "authorization_code")
 	data.Set("client_id", clientID)
@@ -276,6 +317,12 @@ func ExchangeCodeForTokens(ctx context.Context, client *http.Client, tokenEndpoi
 
 // RefreshToken exchanges an expired token for fresh access credentials.
 func RefreshToken(ctx context.Context, client *http.Client, tokenEndpoint, clientID, clientSecret, refreshToken string) (*models.OAuthTokenData, error) {
+	if _, err := netguard.ValidateExternalHTTPSURL(tokenEndpoint); err != nil {
+		return nil, fmt.Errorf("refresh token endpoint blocked by SSRF policy: %w", err)
+	}
+	if client == nil {
+		client = netguard.NewStrictHTTPClient(10)
+	}
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("client_id", clientID)

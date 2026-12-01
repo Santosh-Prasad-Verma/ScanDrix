@@ -49,6 +49,26 @@ type Options struct {
 	// BlockPrivateNetworks blocks access to private (RFC 1918), link-local/metadata
 	// (e.g. 169.254.169.254), loopback (127.0.0.1, ::1, localhost), and unspecified IPs.
 	BlockPrivateNetworks bool
+
+	// DisableRedirects rejects any HTTP 3xx redirect instead of following hops.
+	DisableRedirects bool
+}
+
+// StrictExternalOptions enforces HTTPS, blocks all private/loopback/metadata
+// addresses (including DNS rebinding), and refuses HTTP redirects.
+var StrictExternalOptions = Options{
+	BlockPrivateNetworks: true,
+	DisableRedirects:     true,
+}
+
+// ValidateExternalHTTPSURL rejects non-HTTPS URLs and private/loopback/metadata targets.
+func ValidateExternalHTTPSURL(raw string) (*url.URL, error) {
+	return Validate(raw, StrictExternalOptions)
+}
+
+// NewStrictHTTPClient returns an HTTP client configured with StrictExternalOptions.
+func NewStrictHTTPClient(timeoutSeconds int) *http.Client {
+	return NewClient(timeoutSeconds, StrictExternalOptions)
 }
 
 // Validate parses raw and returns it when it satisfies opts.
@@ -130,9 +150,15 @@ func RedirectPolicy(opts Options, maxHops int) func(req *http.Request, via []*ht
 // to every redirect hop. When BlockPrivateNetworks is set, it also installs a
 // dial-time Control hook to prevent DNS rebinding against private/metadata IPs.
 func NewClient(timeoutSeconds int, opts Options) *http.Client {
+	redirectPolicy := RedirectPolicy(opts, 3)
+	if opts.DisableRedirects {
+		redirectPolicy = func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("redirects disabled by SSRF policy")
+		}
+	}
 	client := &http.Client{
 		Timeout:       time.Duration(timeoutSeconds) * time.Second,
-		CheckRedirect: RedirectPolicy(opts, 3),
+		CheckRedirect: redirectPolicy,
 	}
 	if opts.BlockPrivateNetworks {
 		dialer := &net.Dialer{
@@ -200,15 +226,21 @@ func isMetadataTarget(host string) bool {
 	return false
 }
 
+var _, cgnatNet, _ = net.ParseCIDR("100.64.0.0/10")
+
 func isPrivateOrLocalIP(ip net.IP) bool {
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast()
+	if cgnatNet != nil && cgnatNet.Contains(ip) {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast()
 }
 
 func isPrivateOrLocal(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
 		return true
 	}
 	ip := net.ParseIP(host)

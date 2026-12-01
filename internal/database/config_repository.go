@@ -204,12 +204,15 @@ func (r *Repository) UpdateWorkspaceReviewParameters(ctx context.Context, wsID u
 
 	query := `
 		INSERT INTO workspace_parameters (workspace_id, review_params, org_params, updated_at)
-		VALUES ($1, $2, '{}'::jsonb, now())
+		VALUES ($1, $2::jsonb, '{}'::jsonb, now())
 		ON CONFLICT (workspace_id) DO UPDATE
 		SET review_params = EXCLUDED.review_params, updated_at = now();
 	`
+	if len(reviewParams) == 0 {
+		reviewParams = []byte("{}")
+	}
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, wsID, reviewParams)
+		_, err := tx.Exec(ctx, query, wsID, string(reviewParams))
 		return err
 	})
 }
@@ -222,12 +225,15 @@ func (r *Repository) UpdateWorkspaceOrgParameters(ctx context.Context, wsID uuid
 
 	query := `
 		INSERT INTO workspace_parameters (workspace_id, review_params, org_params, updated_at)
-		VALUES ($1, '{}'::jsonb, $2, now())
+		VALUES ($1, '{}'::jsonb, $2::jsonb, now())
 		ON CONFLICT (workspace_id) DO UPDATE
 		SET org_params = EXCLUDED.org_params, updated_at = now();
 	`
+	if len(orgParams) == 0 {
+		orgParams = []byte("{}")
+	}
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, wsID, orgParams)
+		_, err := tx.Exec(ctx, query, wsID, string(orgParams))
 		return err
 	})
 }
@@ -852,7 +858,7 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 
 	query := `
 		INSERT INTO organization_parameters (id, workspace_id, config_key, config_value, description, is_active, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, true, now(), now())
+		VALUES ($1, $2, $3, $4::jsonb, $5, true, now(), now())
 		ON CONFLICT (workspace_id, config_key) DO UPDATE
 		SET config_value = EXCLUDED.config_value,
 		    description = CASE WHEN EXCLUDED.description <> '' THEN EXCLUDED.description ELSE organization_parameters.description END,
@@ -860,7 +866,7 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		    updated_at = now();
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, query, uuid.New(), wsID, key, val, desc); err != nil {
+		if _, err := tx.Exec(ctx, query, uuid.New(), wsID, key, string(val), desc); err != nil {
 			return err
 		}
 		if cockpitCfg != nil {
@@ -1097,14 +1103,14 @@ func (r *Repository) SetGlobalParameter(ctx context.Context, key string, val []b
 
 	query := `
 		INSERT INTO global_parameters (id, config_key, config_value, description, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, now(), now())
+		VALUES ($1, $2, $3::jsonb, $4, now(), now())
 		ON CONFLICT (config_key) DO UPDATE
 		SET config_value = EXCLUDED.config_value,
 		    description = CASE WHEN EXCLUDED.description <> '' THEN EXCLUDED.description ELSE global_parameters.description END,
 		    updated_at = now();
 	`
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, uuid.New(), key, val, desc)
+		_, err := tx.Exec(ctx, query, uuid.New(), key, string(val), desc)
 		return err
 	})
 }

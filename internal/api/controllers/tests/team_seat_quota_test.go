@@ -138,17 +138,31 @@ func TestInviteFailsClosedWhenSeatCountUnreadable(t *testing.T) {
 	}
 }
 
-func TestCommunityWorkspaceCannotExceedFiveSeats(t *testing.T) {
+func TestCommunityWorkspaceHasUnlimitedFreeMembers(t *testing.T) {
 	wsID := uuid.New()
 	teamID := uuid.New()
-	counter := &seatStubCounter{count: license.QuotaCommunity.MaxSeats}
+	counter := &seatStubCounter{count: 50}
 	resolver := license.NewResolver(nil, nil, counter)
 	ctrl := controllers.NewTeamController(nil).WithEntitlements(resolver)
 
 	rec := postInvite(t, ctrl, inviteBody(teamID.String(), "new@example.com"), wsID)
 
+	if rec.Code == http.StatusConflict || rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("community/free plan allows unlimited members without paid license seats, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTeamWorkspaceCannotExceedPurchasedSeats(t *testing.T) {
+	wsID := uuid.New()
+	teamID := uuid.New()
+	counter := &seatStubCounter{count: 5}
+	resolver := license.NewResolver(nil, seatPlanStore{tier: license.TierTeam, maxSeats: 5}, counter)
+	ctrl := controllers.NewTeamController(nil).WithEntitlements(resolver)
+
+	rec := postInvite(t, ctrl, inviteBody(teamID.String(), "new@example.com"), wsID)
+
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for an unlicensed workspace at the community cap, got %d", rec.Code)
+		t.Fatalf("expected 409 for a team workspace at its purchased seat cap, got %d", rec.Code)
 	}
 }
 

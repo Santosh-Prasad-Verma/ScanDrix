@@ -1,5 +1,5 @@
-// Copyright 2026 ScanDrix AI. All rights reserved.
-// Use of this source code is governed by an enterprise license.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 
 package bedrock
 

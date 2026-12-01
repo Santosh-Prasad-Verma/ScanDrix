@@ -52,10 +52,16 @@ func (c *AuthController) resolveAllowedFrontendOrigin(candidate string) string {
 	}
 	normCandidate := strings.ToLower(parsed.Scheme + "://" + parsed.Host)
 
-	allowed := make([]string, 0, len(c.allowedOrigins)+6)
+	allowed := make([]string, 0, len(c.allowedOrigins)+8)
 	allowed = append(allowed, c.allowedOrigins...)
 	if c.appBaseURL != "" {
 		allowed = append(allowed, c.appBaseURL)
+	}
+	if fe := strings.TrimSpace(os.Getenv("FRONTEND_URL")); fe != "" {
+		allowed = append(allowed, fe)
+	}
+	if fe := strings.TrimSpace(os.Getenv("NEXT_PUBLIC_APP_URL")); fe != "" {
+		allowed = append(allowed, fe)
 	}
 	allowed = append(allowed,
 		"https://app.scandrix.dev",
@@ -226,6 +232,20 @@ func (c *AuthController) handleOAuthAuthorize(w http.ResponseWriter, r *http.Req
 	})
 }
 
+func (c *AuthController) respondOAuthSAMLRequired(w http.ResponseWriter, r *http.Request, frontendOrigin string) {
+	if r.Method == http.MethodGet || strings.Contains(r.Header.Get("Accept"), "text/html") {
+		targetOrigin := c.resolveAllowedFrontendOrigin(frontendOrigin)
+		if targetOrigin == "" {
+			targetOrigin = c.resolveAllowedFrontendOrigin(c.appBaseURL)
+		}
+		if targetOrigin != "" {
+			http.Redirect(w, r, targetOrigin+"/login?error=saml_required", http.StatusFound)
+			return
+		}
+	}
+	writeSAMLRequiredError(w)
+}
+
 func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	if c.oauthService == nil {
 		http.Error(w, `{"error":"OAuth not configured"}`, http.StatusServiceUnavailable)
@@ -320,6 +340,10 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				slog.Warn("Failed touching user last_active_at on OAuth link", "workspace_id", wsID, "email", linkedUser.Email, "error", err)
 			}
 		} else {
+			if c.isSAMLRequired(r.Context(), oauthProfile.Email, uuid.Nil) {
+				c.respondOAuthSAMLRequired(w, r, frontendOrigin)
+				return
+			}
 			user, err := c.repo.GetUserByEmail(r.Context(), oauthProfile.Email)
 			if err != nil {
 				// New OAuth user: atomically create personal workspace and user account
@@ -365,6 +389,11 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 		}
 	} else {
 		http.Error(w, `{"error":"internal: database not available for OAuth flow"}`, http.StatusInternalServerError)
+		return
+	}
+
+	if c.isSAMLRequired(r.Context(), sessionEmail, wsID) {
+		c.respondOAuthSAMLRequired(w, r, frontendOrigin)
 		return
 	}
 

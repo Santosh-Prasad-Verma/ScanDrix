@@ -168,7 +168,10 @@ func TestBenchmark_WebhookBurst_ThroughputAndLatency(t *testing.T) {
 	// Assertions against enterprise SLAs
 	assert.Equal(t, int64(0), errorCount.Load(), "0%% error rate required under webhook burst")
 	targetP95 := 45 * time.Millisecond
-	if testing.CoverMode() != "" {
+	if raceDetectorEnabled {
+		// Under -race (and CI -race -cover), race instrumentation adds lock/atomic overhead.
+		targetP95 = 250 * time.Millisecond
+	} else if testing.CoverMode() != "" {
 		// When running with global coverage instrumentation (-cover), statement-level
 		// tracking adds compiler-injected latency under heavy parallel test executions.
 		targetP95 = 80 * time.Millisecond

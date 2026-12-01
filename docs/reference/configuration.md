@@ -64,7 +64,7 @@ Managed keys fund inference per tier (`CanAccessModel` gates); BYOK keys are per
 | `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | If billing enabled | Plan/subscription management |
 | `RAZORPAY_WEBHOOK_SECRET` | If billing webhooks used | Webhook signature verification (unverified billing events are dropped) |
 
-## Enterprise license (EE)
+## Signed self-hosted tier tokens (AGPL-3.0 + offline verification)
 
 | Variable | Required | Purpose |
 |---|---|---|

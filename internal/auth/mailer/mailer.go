@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scandrix/backend/internal/billing/invoicepdf"
 	"github.com/scandrix/backend/internal/notifications/templates"
 )
 
@@ -48,6 +50,10 @@ type EmailSender interface {
 	SendEmailChangeVerificationEmail(ctx context.Context, recipientEmail string, details templates.EmailChangeVerificationDetails) error
 	SendWorkspaceDeletedEmail(ctx context.Context, recipientEmail string, details templates.WorkspaceDeletedDetails) error
 	SendDataExportReadyEmail(ctx context.Context, recipientEmail string, details templates.DataExportReadyDetails) error
+	SendTrialStartedEmail(ctx context.Context, recipientEmail string, details templates.TrialStartedDetails) error
+	SendTrialExpiringEmail(ctx context.Context, recipientEmail string, details templates.TrialExpiringDetails) error
+	SendTrialEndedEmail(ctx context.Context, recipientEmail string, details templates.TrialEndedDetails) error
+	SendCreditsPurchasedEmail(ctx context.Context, recipientEmail string, details templates.CreditsPurchasedDetails) error
 }
 
 // SMTPConfig holds credentials and server connection details for SMTP or Resend HTTP transport.
@@ -60,9 +66,28 @@ type SMTPConfig struct {
 	ResendEndpoint string
 }
 
+// DeadLetterEntry captures a retryable outbound email after inline delivery attempts fail.
+type DeadLetterEntry struct {
+	Recipient string
+	Subject   string
+	HTMLBody  string
+	PlainBody string
+	Category  string
+	LastError string
+}
+
+// DeadLetterStore persists failed retryable emails for asynchronous recovery.
+type DeadLetterStore interface {
+	EnqueueEmailDeadLetter(ctx context.Context, entry DeadLetterEntry) error
+}
+
 // SMTPSender implements EmailSender using standard SMTP transport.
 type SMTPSender struct {
-	cfg SMTPConfig
+	cfg                SMTPConfig
+	unsubscribeStore   UnsubscribeStore
+	unsubscribeSecret  string
+	unsubscribeBaseURL string
+	deadLetterStore    DeadLetterStore
 }
 
 // NewSMTPSender creates a sender connected to an SMTP server.
@@ -74,6 +99,24 @@ func NewSMTPSender(cfg SMTPConfig) *SMTPSender {
 		cfg.From = "no-reply@scandrix.dev"
 	}
 	return &SMTPSender{cfg: cfg}
+}
+
+// ConfigureDeadLetter attaches a persistent dead-letter queue for retryable email failures.
+func (s *SMTPSender) ConfigureDeadLetter(store DeadLetterStore) {
+	if s == nil {
+		return
+	}
+	s.deadLetterStore = store
+}
+
+// ConfigureUnsubscribe attaches preference checking and HMAC one-click unsubscribe headers.
+func (s *SMTPSender) ConfigureUnsubscribe(store UnsubscribeStore, signingSecret, publicBaseURL string) {
+	if s == nil {
+		return
+	}
+	s.unsubscribeStore = store
+	s.unsubscribeSecret = strings.TrimSpace(signingSecret)
+	s.unsubscribeBaseURL = strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 }
 
 // sanitizeHeader strips carriage returns and line feeds to prevent CRLF injection / SMTP smuggling.
@@ -152,7 +195,52 @@ func randomMIMEBoundary() string {
 	return fmt.Sprintf("scandrix-%d", time.Now().UnixNano())
 }
 
+type emailAttachment struct {
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
 func (s *SMTPSender) sendHTML(ctx context.Context, recipientEmail, subject, htmlBody string) error {
+	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, "", "", nil, true)
+}
+
+func (s *SMTPSender) sendSensitiveHTML(ctx context.Context, recipientEmail, subject, htmlBody string) error {
+	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, "", "", nil, false)
+}
+
+func (s *SMTPSender) sendCategorizedHTML(ctx context.Context, recipientEmail, subject, htmlBody, category string) error {
+	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, "", category, nil, true)
+}
+
+func (s *SMTPSender) sendHTMLWithAttachments(ctx context.Context, recipientEmail, subject, htmlBody string, attachments []emailAttachment) error {
+	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, "", "", attachments, true)
+}
+
+// SendRawHTML delivers a pre-rendered HTML/text email without re-enqueueing to the dead-letter store.
+func (s *SMTPSender) SendRawHTML(ctx context.Context, recipientEmail, subject, htmlBody, plainBody, category string) error {
+	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, plainBody, category, nil, false)
+}
+
+func (s *SMTPSender) persistDeadLetter(ctx context.Context, recipient, subject, htmlBody, plainBody, category string, sendErr error) {
+	if s == nil || s.deadLetterStore == nil || sendErr == nil || errors.Is(sendErr, ErrSMTPNotConfigured) {
+		return
+	}
+	dlqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if qErr := s.deadLetterStore.EnqueueEmailDeadLetter(dlqCtx, DeadLetterEntry{
+		Recipient: recipient,
+		Subject:   subject,
+		HTMLBody:  htmlBody,
+		PlainBody: plainBody,
+		Category:  category,
+		LastError: sendErr.Error(),
+	}); qErr != nil {
+		slog.Warn("Failed queueing failed email into dead-letter store", "recipient", recipient, "error", qErr)
+	}
+}
+
+func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subject, htmlBody, plainBody, category string, attachments []emailAttachment, allowDeadLetter bool) error {
 	cleanSubj := sanitizeHeader(subject)
 	fromName, fromAddr := parseMailbox(s.cfg.From, "ScanDrix Platform")
 	toName, toAddr := parseMailbox(recipientEmail, "")
@@ -164,14 +252,35 @@ func (s *SMTPSender) sendHTML(ctx context.Context, recipientEmail, subject, html
 		return fmt.Errorf("invalid recipient email address: %q", recipientEmail)
 	}
 
-	plainBody := htmlToPlainText(htmlBody)
+	if category != "" && s.unsubscribeStore != nil {
+		optedOut, err := s.unsubscribeStore.IsEmailCategoryUnsubscribed(ctx, toAddr, category)
+		if err != nil {
+			slog.Warn("Failed checking email unsubscribe preference; proceeding safely", "recipient", toAddr, "category", category, "error", err)
+		} else if optedOut {
+			slog.Info("Skipping email dispatch: recipient opted out of category", "recipient", toAddr, "category", category)
+			return nil
+		}
+	}
 
+	var listUnsubscribeURL string
+	if category != "" {
+		listUnsubscribeURL = buildOneClickUnsubscribeURL(s.unsubscribeBaseURL, toAddr, category, s.unsubscribeSecret)
+	}
+
+	if strings.TrimSpace(plainBody) == "" {
+		plainBody = htmlToPlainText(htmlBody)
+	}
+
+	var resendErr error
 	if s.shouldUseResendHTTP() {
-		resendErr := s.sendViaResendHTTP(ctx, fromName, fromAddr, toAddr, cleanSubj, htmlBody, plainBody)
+		resendErr = s.sendViaResendHTTP(ctx, fromName, fromAddr, toAddr, cleanSubj, htmlBody, plainBody, listUnsubscribeURL, attachments)
 		if resendErr == nil {
 			return nil
 		}
 		if strings.TrimSpace(s.cfg.Host) == "" {
+			if allowDeadLetter {
+				s.persistDeadLetter(ctx, toAddr, cleanSubj, htmlBody, plainBody, category, resendErr)
+			}
 			return resendErr
 		}
 		slog.Warn("Resend HTTP dispatch failed; falling back to SMTP", "recipient", toAddr, "error", resendErr)
@@ -195,20 +304,62 @@ func (s *SMTPSender) sendHTML(ctx context.Context, recipientEmail, subject, html
 		toHeader = fmt.Sprintf("To: <%s>\r\n", toAddr)
 	}
 
-	boundary := randomMIMEBoundary()
-	mimeHeader := fmt.Sprintf("MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
-	multipartBody := fmt.Sprintf(
-		"--%s\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n"+
-			"--%s\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n"+
-			"--%s--\r\n",
-		boundary, strings.ReplaceAll(plainBody, "\n", "\r\n"),
-		boundary, strings.ReplaceAll(strings.ReplaceAll(htmlBody, "\r\n", "\n"), "\n", "\r\n"),
-		boundary,
-	)
+	extraHeaders := ""
+	if listUnsubscribeURL != "" {
+		safeUnsubURL := sanitizeHeader(listUnsubscribeURL)
+		extraHeaders = fmt.Sprintf("List-Unsubscribe: <%s>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n", safeUnsubURL)
+	}
 
-	msg := []byte(fromHeader + toHeader + subjectHeader + mimeHeader + multipartBody)
+	msg := buildMIMEMessage(fromHeader, toHeader, subjectHeader+extraHeaders, plainBody, htmlBody, attachments)
 	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
 
+	const maxAttempts = 3
+	backoff := 50 * time.Millisecond
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		err := s.dispatchSMTPSession(ctx, addr, fromAddr, toAddr, cleanSubj, msg)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if isPermanentSMTPError(err) || attempt == maxAttempts {
+			break
+		}
+		slog.Warn("Transient SMTP delivery failure; retrying", "recipient", toAddr, "attempt", attempt, "error", err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			lastErr = ctx.Err()
+			attempt = maxAttempts
+		case <-timer.C:
+		}
+		backoff *= 3
+	}
+	if allowDeadLetter && lastErr != nil && !isPermanentSMTPError(lastErr) {
+		s.persistDeadLetter(ctx, toAddr, cleanSubj, htmlBody, plainBody, category, lastErr)
+	}
+	return lastErr
+}
+
+func isPermanentSMTPError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "smtp authentication failed") ||
+		strings.Contains(msg, " 550") ||
+		strings.Contains(msg, " 551") ||
+		strings.Contains(msg, " 552") ||
+		strings.Contains(msg, " 553") ||
+		strings.Contains(msg, " 554")
+}
+
+func (s *SMTPSender) dispatchSMTPSession(ctx context.Context, addr, fromAddr, toAddr, cleanSubj string, msg []byte) error {
 	// Context-aware dialer supporting cancellation and timeouts
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -242,9 +393,9 @@ func (s *SMTPSender) sendHTML(ctx context.Context, recipientEmail, subject, html
 	defer c.Close()
 
 	if s.cfg.Username != "" && s.cfg.Password != "" {
-		auth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
+		smtpAuth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
 		if ok, _ := c.Extension("AUTH"); ok {
-			if err := c.Auth(auth); err != nil {
+			if err := c.Auth(smtpAuth); err != nil {
 				return fmt.Errorf("smtp authentication failed: %w", err)
 			}
 		}
@@ -283,31 +434,38 @@ func (s *SMTPSender) SendPasswordResetEmail(ctx context.Context, recipientEmail,
 // SendPasswordResetWithDetailsEmail sends a password reset link with request context details (IP, device, timestamp).
 func (s *SMTPSender) SendPasswordResetWithDetailsEmail(ctx context.Context, recipientEmail string, details templates.PasswordResetDetails) error {
 	subj, body := templates.RenderPasswordResetWithDetails(details)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendSensitiveHTML(ctx, recipientEmail, subj, body)
 }
 
 // SendEmailConfirmation sends an email confirmation link via SMTP using the branded template.
 func (s *SMTPSender) SendEmailConfirmation(ctx context.Context, recipientEmail, confirmURL string) error {
 	subj, body := templates.RenderEmailVerification("", confirmURL)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendSensitiveHTML(ctx, recipientEmail, subj, body)
 }
 
 // SendNewUserWelcomeEmail sends the onboarding welcome email when an account is activated.
 func (s *SMTPSender) SendNewUserWelcomeEmail(ctx context.Context, recipientEmail, recipientName, dashboardURL string) error {
 	subj, body := templates.RenderNewUserWelcome(recipientName, dashboardURL)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryOnboarding)
 }
 
 // SendSubscriptionWelcomeEmail sends an onboarding email with unlocked frontier models and quotas.
 func (s *SMTPSender) SendSubscriptionWelcomeEmail(ctx context.Context, recipientEmail, subscriberName, orgName, planTier string, monthlyTokens int64, allocatedModels []string, dashboardURL string) error {
 	subj, body := templates.RenderSubscriptionWelcome(subscriberName, orgName, planTier, monthlyTokens, allocatedModels, dashboardURL)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryOnboarding)
 }
 
-// SendPaymentInvoiceEmail sends an itemized payment receipt and invoice to the subscriber.
+// SendPaymentInvoiceEmail sends an itemized payment receipt and invoice to the subscriber
+// with the ScanDrix editorial PDF tax invoice attached.
 func (s *SMTPSender) SendPaymentInvoiceEmail(ctx context.Context, recipientEmail string, invoice templates.InvoiceDetails) error {
 	subj, body := templates.RenderInvoiceReceipt(invoice)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	var attachments []emailAttachment
+	if att, err := buildInvoiceAttachment(invoice); err != nil {
+		slog.Warn("Failed generating invoice PDF attachment; sending email without attachment", "invoice", invoice.InvoiceNumber, "error", err)
+	} else {
+		attachments = append(attachments, att)
+	}
+	return s.sendHTMLWithAttachments(ctx, recipientEmail, subj, body, attachments)
 }
 
 // SendPaymentFailedEmail notifies the subscriber of a declined payment with retry instructions.
@@ -319,7 +477,7 @@ func (s *SMTPSender) SendPaymentFailedEmail(ctx context.Context, recipientEmail,
 // SendSpendLimitAlertEmail alerts admins when token consumption reaches threshold caps (e.g. 80% or 100%).
 func (s *SMTPSender) SendSpendLimitAlertEmail(ctx context.Context, recipientEmail, subscriberName, orgName string, percent int, usedTokens, limitTokens int64, upgradeURL string) error {
 	subj, body := templates.RenderSpendLimitAlert(subscriberName, orgName, percent, usedTokens, limitTokens, upgradeURL)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryUsageAlerts)
 }
 
 // SendTeamInviteEmail sends an invitation to join a workspace.
@@ -331,7 +489,7 @@ func (s *SMTPSender) SendTeamInviteEmail(ctx context.Context, recipientEmail, in
 // SendReferralInviteEmail sends a referral invitation from a ScanDrix user to a peer.
 func (s *SMTPSender) SendReferralInviteEmail(ctx context.Context, recipientEmail, referrerName, referrerEmail, referralURL string) error {
 	subj, body := templates.RenderReferralInvite(referrerName, referrerEmail, referralURL)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryMarketing)
 }
 
 func (s *SMTPSender) SendPasswordChangedEmail(ctx context.Context, recipientEmail string, details templates.PasswordChangedDetails) error {
@@ -351,7 +509,7 @@ func (s *SMTPSender) SendRoleOrMembershipChangedEmail(ctx context.Context, recip
 
 func (s *SMTPSender) SendInvitationAcceptedEmail(ctx context.Context, recipientEmail string, details templates.InvitationAcceptedDetails) error {
 	subj, body := templates.RenderInvitationAccepted(details)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryOnboarding)
 }
 
 func (s *SMTPSender) SendIntegrationDisconnectedEmail(ctx context.Context, recipientEmail string, details templates.IntegrationDisconnectedDetails) error {
@@ -371,17 +529,17 @@ func (s *SMTPSender) SendRefundIssuedEmail(ctx context.Context, recipientEmail s
 
 func (s *SMTPSender) SendLicenseExpiringEmail(ctx context.Context, recipientEmail string, details templates.LicenseExpiringDetails) error {
 	subj, body := templates.RenderLicenseExpiring(details)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryBillingReminders)
 }
 
 func (s *SMTPSender) SendSeatReclaimedEmail(ctx context.Context, recipientEmail string, details templates.SeatReclaimedDetails) error {
 	subj, body := templates.RenderSeatReclaimed(details)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryBillingReminders)
 }
 
 func (s *SMTPSender) SendEmailChangeVerificationEmail(ctx context.Context, recipientEmail string, details templates.EmailChangeVerificationDetails) error {
 	subj, body := templates.RenderEmailChangeVerification(details)
-	return s.sendHTML(ctx, recipientEmail, subj, body)
+	return s.sendSensitiveHTML(ctx, recipientEmail, subj, body)
 }
 
 func (s *SMTPSender) SendWorkspaceDeletedEmail(ctx context.Context, recipientEmail string, details templates.WorkspaceDeletedDetails) error {
@@ -392,6 +550,183 @@ func (s *SMTPSender) SendWorkspaceDeletedEmail(ctx context.Context, recipientEma
 func (s *SMTPSender) SendDataExportReadyEmail(ctx context.Context, recipientEmail string, details templates.DataExportReadyDetails) error {
 	subj, body := templates.RenderDataExportReady(details)
 	return s.sendHTML(ctx, recipientEmail, subj, body)
+}
+
+func (s *SMTPSender) SendTrialStartedEmail(ctx context.Context, recipientEmail string, details templates.TrialStartedDetails) error {
+	subj, body := templates.RenderTrialStarted(details)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryTrialReminders)
+}
+
+func (s *SMTPSender) SendTrialExpiringEmail(ctx context.Context, recipientEmail string, details templates.TrialExpiringDetails) error {
+	subj, body := templates.RenderTrialExpiring(details)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryTrialReminders)
+}
+
+func (s *SMTPSender) SendTrialEndedEmail(ctx context.Context, recipientEmail string, details templates.TrialEndedDetails) error {
+	subj, body := templates.RenderTrialEnded(details)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryTrialReminders)
+}
+
+func (s *SMTPSender) SendCreditsPurchasedEmail(ctx context.Context, recipientEmail string, details templates.CreditsPurchasedDetails) error {
+	subj, body := templates.RenderCreditsPurchased(details)
+	return s.sendHTML(ctx, recipientEmail, subj, body)
+}
+
+func buildMIMEMessage(fromHeader, toHeader, subjectHeader, plainBody, htmlBody string, attachments []emailAttachment) []byte {
+	altBoundary := randomMIMEBoundary()
+	altBody := fmt.Sprintf(
+		"--%s\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n"+
+			"--%s\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n"+
+			"--%s--\r\n",
+		altBoundary, strings.ReplaceAll(plainBody, "\n", "\r\n"),
+		altBoundary, strings.ReplaceAll(strings.ReplaceAll(htmlBody, "\r\n", "\n"), "\n", "\r\n"),
+		altBoundary,
+	)
+
+	if len(attachments) == 0 {
+		mimeHeader := fmt.Sprintf("MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n", altBoundary)
+		return []byte(fromHeader + toHeader + subjectHeader + mimeHeader + altBody)
+	}
+
+	mixedBoundary := randomMIMEBoundary()
+	var buf bytes.Buffer
+	buf.WriteString(fromHeader)
+	buf.WriteString(toHeader)
+	buf.WriteString(subjectHeader)
+	fmt.Fprintf(&buf, "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%q\r\n\r\n", mixedBoundary)
+	fmt.Fprintf(&buf, "--%s\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n%s\r\n", mixedBoundary, altBoundary, altBody)
+	for _, att := range attachments {
+		ctype := att.ContentType
+		if ctype == "" {
+			ctype = "application/pdf"
+		}
+		fname := sanitizeAttachmentFilename(att.Filename)
+		fmt.Fprintf(&buf, "--%s\r\nContent-Type: %s; name=%q\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=%q\r\n\r\n%s\r\n",
+			mixedBoundary, ctype, fname, fname, wrapBase6476(att.Data))
+	}
+	fmt.Fprintf(&buf, "--%s--\r\n", mixedBoundary)
+	return buf.Bytes()
+}
+
+func wrapBase6476(data []byte) string {
+	encoded := base64.StdEncoding.EncodeToString(data)
+	var out strings.Builder
+	for i := 0; i < len(encoded); i += 76 {
+		end := i + 76
+		if end > len(encoded) {
+			end = len(encoded)
+		}
+		out.WriteString(encoded[i:end])
+		out.WriteString("\r\n")
+	}
+	return out.String()
+}
+
+func sanitizeAttachmentFilename(name string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '-'
+	}, strings.TrimSpace(name))
+	if cleaned == "" {
+		return "scandrix-invoice.pdf"
+	}
+	return cleaned
+}
+
+func buildInvoiceAttachment(inv templates.InvoiceDetails) (emailAttachment, error) {
+	billedName := strings.TrimSpace(inv.OrganizationName)
+	if billedName == "" {
+		billedName = strings.TrimSpace(inv.RecipientName)
+	}
+	var billedDetails []string
+	if strings.TrimSpace(inv.RecipientName) != "" && !strings.EqualFold(strings.TrimSpace(inv.RecipientName), billedName) {
+		billedDetails = append(billedDetails, inv.RecipientName)
+	}
+	if strings.TrimSpace(inv.RecipientEmail) != "" {
+		billedDetails = append(billedDetails, inv.RecipientEmail)
+	}
+
+	desc := strings.TrimSpace(inv.ItemDescription)
+	if desc == "" {
+		tier := strings.TrimSpace(inv.PlanTier)
+		interval := strings.TrimSpace(inv.BillingInterval)
+		if interval == "" {
+			interval = "monthly"
+		}
+		if tier != "" {
+			desc = fmt.Sprintf("ScanDrix %s Plan (%s)", strings.ToUpper(tier), interval)
+		} else {
+			desc = "ScanDrix AI Workspace Subscription"
+		}
+	}
+
+	grandTotal := invoicepdf.SanitizeWinAnsi(strings.TrimSpace(inv.AmountFormatted))
+	if grandTotal == "" {
+		grandTotal = "INR 0.00"
+	}
+	subtotal := invoicepdf.SanitizeWinAnsi(strings.TrimSpace(inv.AmountSubtotal))
+	if subtotal == "" {
+		subtotal = grandTotal
+	}
+	taxAmt := invoicepdf.SanitizeWinAnsi(strings.TrimSpace(inv.TaxAmount))
+	taxLabel := ""
+	if inv.TaxRatePercent > 0 || taxAmt != "" {
+		if inv.TaxRatePercent > 0 {
+			taxLabel = fmt.Sprintf("TAX (%.0f%% GST)", inv.TaxRatePercent)
+		} else {
+			taxLabel = "TAX"
+		}
+	}
+
+	provider := strings.TrimSpace(inv.PaymentProvider)
+	if provider == "" {
+		provider = "Razorpay"
+	}
+	billingPeriod := ""
+	if !inv.BillingDate.IsZero() && !inv.NextBillingDate.IsZero() {
+		billingPeriod = fmt.Sprintf("Period: %s - %s", inv.BillingDate.UTC().Format("Jan 2, 2006"), inv.NextBillingDate.UTC().Format("Jan 2, 2006"))
+	}
+
+	pdfBytes, err := invoicepdf.Render(invoicepdf.Data{
+		InvoiceNumber:   inv.InvoiceNumber,
+		IssuedAt:        inv.BillingDate,
+		BilledToName:    billedName,
+		BilledToDetails: billedDetails,
+		Items: []invoicepdf.LineItem{{
+			Description: desc,
+			Qty:         "1",
+			UnitPrice:   subtotal,
+			Total:       subtotal,
+		}},
+		Subtotal:          subtotal,
+		TaxLabel:          taxLabel,
+		TaxAmount:         taxAmt,
+		GrandTotal:        grandTotal,
+		PaymentProvider:   provider,
+		PaymentMethod:     inv.PaymentMethod,
+		PaymentID:         inv.PaymentID,
+		OrderID:           inv.OrderID,
+		Status:            "paid",
+		BillingPeriodText: billingPeriod,
+	})
+	if err != nil {
+		return emailAttachment{}, err
+	}
+
+	safeNum := strings.TrimSuffix(sanitizeAttachmentFilename(inv.InvoiceNumber), ".pdf")
+	if safeNum == "" {
+		safeNum = "invoice"
+	}
+	if !strings.HasPrefix(strings.ToLower(safeNum), "scandrix-") {
+		safeNum = "scandrix-" + safeNum
+	}
+	return emailAttachment{
+		Filename:    safeNum + ".pdf",
+		ContentType: "application/pdf",
+		Data:        pdfBytes,
+	}, nil
 }
 
 func (s *SMTPSender) resendAPIKey() string {
@@ -408,7 +743,7 @@ func (s *SMTPSender) shouldUseResendHTTP() bool {
 	return s.resendAPIKey() != ""
 }
 
-func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, toAddr, subject, htmlBody, plainBody string) error {
+func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, toAddr, subject, htmlBody, plainBody, listUnsubscribeURL string, attachments []emailAttachment) error {
 	apiKey := s.resendAPIKey()
 	if apiKey == "" {
 		return errors.New("resend API key unavailable")
@@ -424,6 +759,22 @@ func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, 
 		"html":    htmlBody,
 		"text":    plainBody,
 	}
+	if listUnsubscribeURL != "" {
+		payload["headers"] = map[string]string{
+			"List-Unsubscribe":      fmt.Sprintf("<%s>", sanitizeHeader(listUnsubscribeURL)),
+			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+		}
+	}
+	if len(attachments) > 0 {
+		attList := make([]map[string]string, 0, len(attachments))
+		for _, att := range attachments {
+			attList = append(attList, map[string]string{
+				"filename": sanitizeAttachmentFilename(att.Filename),
+				"content":  base64.StdEncoding.EncodeToString(att.Data),
+			})
+		}
+		payload["attachments"] = attList
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -432,26 +783,55 @@ func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, 
 	if endpoint == "" {
 		endpoint = "https://api.resend.com/emails"
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("resend HTTP request failed: %w", err)
+	const maxAttempts = 3
+	backoff := 50 * time.Millisecond
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if reqErr != nil {
+			cancel()
+			return reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = fmt.Errorf("resend HTTP request failed: %w", doErr)
+		} else {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			cancel()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				slog.Info("Email dispatched via Resend HTTPS API", "recipient", toAddr, "subject", subject)
+				return nil
+			}
+			lastErr = fmt.Errorf("resend API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				// Permanent 4xx error — do not burn retries
+				return lastErr
+			}
+		}
+
+		if attempt == maxAttempts {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 3
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("resend API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
-	}
-	slog.Info("Email dispatched via Resend HTTPS API", "recipient", toAddr, "subject", subject)
-	return nil
+	return lastErr
 }
 
 // NoopSender is a fallback that logs dispatch events without network requests (for testing/dev).
@@ -558,6 +938,22 @@ func (UnconfiguredSender) SendWorkspaceDeletedEmail(context.Context, string, tem
 }
 
 func (UnconfiguredSender) SendDataExportReadyEmail(context.Context, string, templates.DataExportReadyDetails) error {
+	return ErrSMTPNotConfigured
+}
+
+func (UnconfiguredSender) SendTrialStartedEmail(context.Context, string, templates.TrialStartedDetails) error {
+	return ErrSMTPNotConfigured
+}
+
+func (UnconfiguredSender) SendTrialExpiringEmail(context.Context, string, templates.TrialExpiringDetails) error {
+	return ErrSMTPNotConfigured
+}
+
+func (UnconfiguredSender) SendTrialEndedEmail(context.Context, string, templates.TrialEndedDetails) error {
+	return ErrSMTPNotConfigured
+}
+
+func (UnconfiguredSender) SendCreditsPurchasedEmail(context.Context, string, templates.CreditsPurchasedDetails) error {
 	return ErrSMTPNotConfigured
 }
 
@@ -725,6 +1121,26 @@ func (n *NoopSender) SendWorkspaceDeletedEmail(_ context.Context, recipientEmail
 func (n *NoopSender) SendDataExportReadyEmail(_ context.Context, recipientEmail string, details templates.DataExportReadyDetails) error {
 	subj, _ := templates.RenderDataExportReady(details)
 	return n.recordLifecycle(recipientEmail, subj, "data_export_ready")
+}
+
+func (n *NoopSender) SendTrialStartedEmail(_ context.Context, recipientEmail string, details templates.TrialStartedDetails) error {
+	subj, _ := templates.RenderTrialStarted(details)
+	return n.recordLifecycle(recipientEmail, subj, "trial_started")
+}
+
+func (n *NoopSender) SendTrialExpiringEmail(_ context.Context, recipientEmail string, details templates.TrialExpiringDetails) error {
+	subj, _ := templates.RenderTrialExpiring(details)
+	return n.recordLifecycle(recipientEmail, subj, "trial_expiring")
+}
+
+func (n *NoopSender) SendTrialEndedEmail(_ context.Context, recipientEmail string, details templates.TrialEndedDetails) error {
+	subj, _ := templates.RenderTrialEnded(details)
+	return n.recordLifecycle(recipientEmail, subj, "trial_ended")
+}
+
+func (n *NoopSender) SendCreditsPurchasedEmail(_ context.Context, recipientEmail string, details templates.CreditsPurchasedDetails) error {
+	subj, _ := templates.RenderCreditsPurchased(details)
+	return n.recordLifecycle(recipientEmail, subj, "credits_purchased")
 }
 
 func hasResendCredentials(cfg SMTPConfig) bool {

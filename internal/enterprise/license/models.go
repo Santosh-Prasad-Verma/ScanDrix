@@ -11,10 +11,24 @@ type LicenseTier string
 
 const (
 	TierCommunity  LicenseTier = "COMMUNITY"
-	TierDeveloper  LicenseTier = "DEVELOPER"
 	TierTeam       LicenseTier = "TEAM"
-	TierScale      LicenseTier = "SCALE"
 	TierEnterprise LicenseTier = "ENTERPRISE"
+
+	// Deprecated legacy tier identifiers kept solely for decoding historical
+	// records and normalizing them onto the canonical 3-tier catalog via NormalizeTier.
+	TierDeveloper LicenseTier = "DEVELOPER"
+	TierScale     LicenseTier = "SCALE"
+)
+
+// Plan capability caps aligned across Free (Community), Teams, and Enterprise.
+const (
+	FreeRuleLimit         = 10
+	FreePluginLimit       = 3
+	FreeMaxReviewFiles    = 2000
+	FreeGlobalRuleLimit   = 0
+	TrialGlobalRuleLimit  = 5
+	DefaultTrialDays      = 14
+	DefaultTrialReviews   = 5
 )
 
 // FeatureFlag specifies capabilities subject to enterprise license gating.

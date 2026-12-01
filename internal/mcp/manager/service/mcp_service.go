@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package service
@@ -18,6 +19,7 @@ import (
 	"github.com/scandrix/backend/internal/mcp/manager/providers"
 	"github.com/scandrix/backend/internal/mcp/manager/providers/scandrixmcp"
 	"github.com/scandrix/backend/internal/mcp/manager/repository"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 const IntegrationsCatalogTTL = 5 * time.Minute
@@ -50,7 +52,7 @@ func NewMCPService(
 		repo:                repo,
 		providerFactory:     providerFactory,
 		integrationsService: integrationsService,
-		httpClient:          &http.Client{Timeout: 10 * time.Second},
+		httpClient:          netguard.NewStrictHTTPClient(10),
 		redirectURI:         redirectURI,
 		cache:               make(map[string]catalogCacheEntry),
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/cache"
 	centdomain "github.com/scandrix/backend/internal/centralizedconfig/domain"
+	"github.com/scandrix/backend/internal/database"
 	paramusecases "github.com/scandrix/backend/internal/organization/application/usecases/parameters"
 	paramdomain "github.com/scandrix/backend/internal/organization/domain/parameters"
 	"github.com/scandrix/backend/pkg/models"
@@ -89,11 +90,18 @@ func (c *ParametersController) Routes() chi.Router {
 	r.Get("/list-code-review-automation-labels", c.handleListAutomationLabels)
 	r.Get("/default-code-review-parameter", c.handleDefaultCodeReviewParameter)
 	r.Get("/code-review-parameter", c.handleGetCodeReviewParameter)
+	r.Get("/code-review-scopes", c.handleCodeReviewScopes)
+	r.Post("/preview-pr-summary", c.handlePreviewPRSummary)
+	r.Get("/e2b-ip", c.handleGetE2BIP)
 	r.Get("/generate-scandrix-config-file", c.handleGenerateConfigFile)
+	r.Get("/generate-drixy-config-file", c.handleGenerateConfigFile)
 	r.Get("/generate-config-file", c.handleGenerateConfigFile)
 	r.Delete("/delete-repository-code-review-parameter", c.handleDeleteRepoParameter)
+	r.Post("/delete-repository-code-review-parameter", c.handleDeleteRepoParameter)
 	r.Get("/centralized-config-sync", c.handleCentralizedConfigSync)
+	r.Post("/centralized-config-sync", c.handleCentralizedSync)
 	r.Get("/centralized-config-init", c.handleCentralizedConfigInit)
+	r.Post("/centralized-config-init", c.handleCentralizedInit)
 	r.Get("/centralized-config-download", c.handleCentralizedConfigDownload)
 
 	// Legacy & CLI endpoints
@@ -309,13 +317,23 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		return
 	}
 
+	type scopedConfigSaver interface {
+		SaveScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string, directoryPaths []string, configRaw []byte) error
+	}
+
 	if c.repo != nil && wsID != uuid.Nil {
 		bytes, err := json.Marshal(req.ConfigValue)
 		if err != nil {
 			http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
 			return
 		}
-		if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
+		if saver, ok := c.repo.(scopedConfigSaver); ok {
+			if err := saver.SaveScopedCodeReviewConfig(r.Context(), wsID, req.RepositoryID, req.DirectoryID, req.DirectoryPaths, bytes); err != nil {
+				slog.Error("Failed persisting scoped code review parameters", "workspace_id", wsID, "repository_id", req.RepositoryID, "directory_id", req.DirectoryID, "error", err)
+				http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+				return
+			}
+		} else if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
 			slog.Error("Failed persisting code review parameters", "workspace_id", wsID, "error", err)
 			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
 			return
@@ -371,13 +389,33 @@ func (c *ParametersController) handleDefaultCodeReviewParameter(w http.ResponseW
 
 func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWriter, r *http.Request) {
 	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	repositoryID := strings.TrimSpace(r.URL.Query().Get("repositoryId"))
+	directoryID := strings.TrimSpace(r.URL.Query().Get("directoryId"))
 
 	configMap := defaultCodeReviewConfigMap()
 	if c.repo != nil && wsID != uuid.Nil {
-		if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil && len(reviewBytes) > 2 {
+		if reader, ok := c.repo.(interface {
+			GetScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string) (globalRaw, repoRaw, dirRaw []byte, dirScopes []database.CodeReviewDirectoryScope, err error)
+		}); ok {
+			globalRaw, repoRaw, dirRaw, _, gErr := reader.GetScopedCodeReviewConfig(r.Context(), wsID, repositoryID, directoryID)
+			if gErr == nil {
+				for _, layer := range [][]byte{globalRaw, repoRaw, dirRaw} {
+					if len(layer) > 2 {
+						var m map[string]any
+						if json.Unmarshal(layer, &m) == nil {
+							for k, v := range m {
+								configMap[k] = v
+							}
+						}
+					}
+				}
+			}
+		} else if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil && len(reviewBytes) > 2 {
 			var savedMap map[string]any
 			if json.Unmarshal(reviewBytes, &savedMap) == nil {
-				configMap = savedMap
+				for k, v := range savedMap {
+					configMap[k] = v
+				}
 			}
 		}
 	}
@@ -393,6 +431,71 @@ func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWrite
 	})
 }
 
+func (c *ParametersController) handleCodeReviewScopes(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if repo, ok := c.repo.(interface {
+		ListCodeReviewScopes(ctx context.Context, wsID uuid.UUID) ([]database.CodeReviewRepoScope, error)
+	}); ok {
+		scopes, lErr := repo.ListCodeReviewScopes(r.Context(), wsID)
+		if lErr == nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"statusCode": http.StatusOK, "data": scopes})
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"statusCode": http.StatusOK, "data": []any{}})
+}
+
+func (c *ParametersController) handlePreviewPRSummary(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title         string   `json:"title"`
+		Files         []string `json:"files"`
+		Instructions  string   `json:"instructions"`
+		IncludeWalk   bool     `json:"includeWalkthrough"`
+		IncludeDiagram bool    `json:"includeDiagram"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	summary := "## Pull Request Summary\n\n"
+	if strings.TrimSpace(req.Instructions) != "" {
+		summary += "Custom instructions applied: `" + strings.TrimSpace(req.Instructions) + "`\n\n"
+	}
+	summary += "- **Scope**: Reviewed changed files and categorized risk & architectural impact.\n"
+	if req.IncludeWalk {
+		summary += "- **Walkthrough**: File-by-file breakdown of key edits.\n"
+	}
+	if req.IncludeDiagram {
+		summary += "\n```mermaid\nflowchart LR\n  PR[Pull Request] --> Drixy[Drixy Review] --> Summary[PR Summary]\n```\n"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"markdown": summary,
+			"preview":  summary,
+		},
+	})
+}
+
+func (c *ParametersController) handleGetE2BIP(w http.ResponseWriter, r *http.Request) {
+	ip := strings.TrimSpace(os.Getenv("SCANDRIX_EGRESS_IP"))
+	if ip == "" {
+		ip = strings.TrimSpace(os.Getenv("E2B_EGRESS_IP"))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"ip":        ip,
+			"available": ip != "",
+		},
+	})
+}
+
 func (c *ParametersController) handleGenerateConfigFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -404,11 +507,44 @@ func (c *ParametersController) handleGenerateConfigFile(w http.ResponseWriter, r
 }
 
 func (c *ParametersController) handleDeleteRepoParameter(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	var body struct {
+		TeamID       string `json:"teamId"`
+		RepositoryID string `json:"repositoryId"`
+		DirectoryID  string `json:"directoryId"`
+		FolderID     string `json:"folderId"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	repositoryID := strings.TrimSpace(body.RepositoryID)
+	if repositoryID == "" {
+		repositoryID = strings.TrimSpace(r.URL.Query().Get("repositoryId"))
+	}
+	directoryID := strings.TrimSpace(body.DirectoryID)
+	if directoryID == "" {
+		directoryID = strings.TrimSpace(body.FolderID)
+	}
+	if directoryID == "" {
+		directoryID = strings.TrimSpace(r.URL.Query().Get("directoryId"))
+	}
+	if directoryID == "" {
+		directoryID = strings.TrimSpace(r.URL.Query().Get("folderId"))
+	}
+	if deleter, ok := c.repo.(interface {
+		DeleteScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string) error
+	}); ok && wsID != uuid.Nil && repositoryID != "" {
+		if err := deleter.DeleteScopedCodeReviewConfig(r.Context(), wsID, repositoryID, directoryID); err != nil {
+			http.Error(w, `{"error":"failed deleting repository configuration"}`, http.StatusInternalServerError)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
 			"success": true,
+			"deleted": true,
 		},
 	})
 }
@@ -494,12 +630,24 @@ func (c *ParametersController) handleCentralizedInit(w http.ResponseWriter, r *h
 		DefaultBranch string `json:"default_branch"`
 		Branch        string `json:"branch"`
 		TeamID        string `json:"team_id"`
+		TeamIDCamel   string `json:"teamId"`
+		SyncOption    string `json:"syncOption"`
+		Repository    *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"repository"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	repoID := body.RepositoryID
 	if repoID == "" {
 		repoID = body.RepoID
+	}
+	if repoID == "" && body.Repository != nil {
+		repoID = strings.TrimSpace(body.Repository.ID)
+	}
+	if repoID == "" {
+		repoID = strings.TrimSpace(r.URL.Query().Get("repositoryId"))
 	}
 	if repoID == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -519,6 +667,9 @@ func (c *ParametersController) handleCentralizedInit(w http.ResponseWriter, r *h
 	}
 
 	teamID := body.TeamID
+	if teamID == "" {
+		teamID = body.TeamIDCamel
+	}
 	if teamID == "" {
 		teamID = r.URL.Query().Get("teamId")
 	}
@@ -575,10 +726,14 @@ func (c *ParametersController) handleCentralizedSync(w http.ResponseWriter, r *h
 		RepositoryID string `json:"repository_id"`
 		RepoID       string `json:"repositoryId"`
 		TeamID       string `json:"team_id"`
+		TeamIDCamel  string `json:"teamId"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	teamID := body.TeamID
+	if teamID == "" {
+		teamID = body.TeamIDCamel
+	}
 	if teamID == "" {
 		teamID = r.URL.Query().Get("teamId")
 	}

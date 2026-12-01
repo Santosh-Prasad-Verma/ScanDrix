@@ -234,3 +234,70 @@ func (c *RazorpayClient) FetchOrderPayments(ctx context.Context, orderID string)
 
 	return collection.Items, nil
 }
+
+// PaymentLinkCustomer holds optional buyer details on a Razorpay Payment Link.
+type PaymentLinkCustomer struct {
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email,omitempty"`
+}
+
+// PaymentLinkRequest creates a Razorpay hosted payment link for prepaid credits or card setup.
+type PaymentLinkRequest struct {
+	Amount         int64                `json:"amount"`
+	Currency       string               `json:"currency"`
+	Description    string               `json:"description"`
+	ReferenceID    string               `json:"reference_id,omitempty"`
+	CallbackURL    string               `json:"callback_url,omitempty"`
+	CallbackMethod string               `json:"callback_method,omitempty"`
+	Customer       *PaymentLinkCustomer `json:"customer,omitempty"`
+	Notes          map[string]string    `json:"notes,omitempty"`
+}
+
+// PaymentLinkResponse represents a Razorpay Payment Link returned by POST /v1/payment_links.
+type PaymentLinkResponse struct {
+	ID          string            `json:"id"`
+	OrderID     string            `json:"order_id,omitempty"`
+	Amount      int64             `json:"amount"`
+	Currency    string            `json:"currency"`
+	Status      string            `json:"status"`
+	ShortURL    string            `json:"short_url"`
+	ReferenceID string            `json:"reference_id"`
+	Notes       map[string]string `json:"notes,omitempty"`
+}
+
+// CreatePaymentLink initializes a hosted checkout URL via Razorpay Payment Links API.
+func (c *RazorpayClient) CreatePaymentLink(ctx context.Context, req PaymentLinkRequest) (*PaymentLinkResponse, error) {
+	if c.keyID == "" || c.keySecret == "" {
+		return nil, errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET missing)")
+	}
+	bodyBytes, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed marshaling payment link payload: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/payment_links", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed creating payment link request: %w", err)
+	}
+	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
+	httpReq.Header.Set("Authorization", "Basic "+authStr)
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("razorpay payment_links request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed reading razorpay payment link response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("razorpay payment link creation failed (status %d): %s", resp.StatusCode, string(respBytes))
+	}
+	var out PaymentLinkResponse
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return nil, fmt.Errorf("failed unmarshaling razorpay payment link response: %w", err)
+	}
+	return &out, nil
+}

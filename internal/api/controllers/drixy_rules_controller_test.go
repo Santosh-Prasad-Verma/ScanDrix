@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/controllers"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/rules/drixy/application/usecases"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/interfaces"
 	"github.com/scandrix/backend/internal/rules/drixy/dtos"
@@ -84,9 +86,22 @@ func TestDrixyRulesController_CreateAndFetch(t *testing.T) {
 	}
 
 	payload, _ := json.Marshal(dto)
+	wsID := uuid.New()
+
+	// 0. Unauthenticated header/query organization spoofing MUST fail closed (401)
+	unauthReq := httptest.NewRequest("POST", "/api/v1/drixy-rules?organizationId="+wsID.String(), bytes.NewReader(payload))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthReq.Header.Set("x-organization-id", wsID.String())
+	wUnauth := httptest.NewRecorder()
+	router.ServeHTTP(wUnauth, unauthReq)
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when relying only on x-organization-id/organizationId without auth context, got %d: %s", wUnauth.Code, wUnauth.Body.String())
+	}
+
+	// 1. Create rule with verified workspace context
 	req := httptest.NewRequest("POST", "/api/v1/drixy-rules", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-organization-id", "org-test-ctrl")
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
 
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -105,7 +120,7 @@ func TestDrixyRulesController_CreateAndFetch(t *testing.T) {
 
 	// 2. Fetch rules for org
 	fetchReq := httptest.NewRequest("GET", "/api/v1/drixy-rules", nil)
-	fetchReq.Header.Set("x-organization-id", "org-test-ctrl")
+	fetchReq = fetchReq.WithContext(auth.WithWorkspaceContext(fetchReq.Context(), wsID))
 
 	wFetch := httptest.NewRecorder()
 	router.ServeHTTP(wFetch, fetchReq)
@@ -116,6 +131,7 @@ func TestDrixyRulesController_CreateAndFetch(t *testing.T) {
 
 	// 3. Query library buckets
 	bucketReq := httptest.NewRequest("GET", "/api/v1/drixy-rules/find-library-drixy-rules-buckets", nil)
+	bucketReq = bucketReq.WithContext(auth.WithWorkspaceContext(bucketReq.Context(), wsID))
 	wBucket := httptest.NewRecorder()
 	router.ServeHTTP(wBucket, bucketReq)
 

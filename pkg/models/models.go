@@ -395,6 +395,7 @@ type BillingTransaction struct {
 	Currency    string    `json:"currency" db:"currency"`
 	PlanTier        string    `json:"plan_tier" db:"plan_tier"`
 	BillingInterval string    `json:"billing_interval,omitempty" db:"billing_interval"`
+	Quantity        int       `json:"quantity" db:"quantity"`
 	Status          string    `json:"status" db:"status"`
 	Receipt     string    `json:"receipt" db:"receipt"`
 	CreatedAt   time.Time `json:"created_at" db:"created_at"`

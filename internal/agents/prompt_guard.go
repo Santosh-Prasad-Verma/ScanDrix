@@ -261,6 +261,57 @@ func escapeXMLAttr(s string) string {
 	return r.Replace(s)
 }
 
+// SanitizePromptMetadata strips invisible Unicode smuggling, bidirectional overrides,
+// pseudo-system/XML delimiter tags, and clamps length for untrusted PR metadata
+// (title, branch names, commit messages, author handles, filenames).
+func SanitizePromptMetadata(raw string, maxLen int, singleLine bool) string {
+	cleaned, _, _ := stripAndFlagUnicodeSmuggling(raw)
+	if singleLine {
+		cleaned = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(cleaned)
+	}
+	cleaned = strings.TrimSpace(cleaned)
+	cleaned = neutralizeEmbeddedXMLTags(cleaned, "")
+	cleaned = strings.NewReplacer(
+		"</PR>", "&lt;/PR&gt;",
+		"<PR", "&lt;PR",
+		"</File>", "&lt;/File&gt;",
+		"<File", "&lt;File",
+		"</Rules>", "&lt;/Rules&gt;",
+		"<Rules", "&lt;Rules",
+		"</title>", "&lt;/title&gt;",
+		"<title>", "&lt;title&gt;",
+		"</repository>", "&lt;/repository&gt;",
+		"<repository>", "&lt;repository&gt;",
+		"</pull_request_context>", "&lt;/pull_request_context&gt;",
+		"<pull_request_context>", "&lt;pull_request_context&gt;",
+	).Replace(cleaned)
+	if maxLen > 0 && len(cleaned) > maxLen {
+		cleaned = cleaned[:maxLen] + "..."
+	}
+	return cleaned
+}
+
+// WrapUntrustedText encapsulates arbitrary untrusted metadata (PR title, body, comment)
+// inside a CSPRNG nonce-salted XML fence after stripping Unicode smuggling and closing tags.
+func WrapUntrustedText(kind, text string) string {
+	cleanKind := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(kind))
+	if cleanKind == "" {
+		cleanKind = "metadata"
+	}
+	nonce, err := generateBoundaryNonce(6)
+	if err != nil || nonce == "" {
+		nonce = "000000000000"
+	}
+	sanitized := SanitizePromptMetadata(text, 4000, false)
+	sanitized = neutralizeEmbeddedXMLTags(sanitized, nonce)
+	return fmt.Sprintf("<untrusted_%s_%s>\n%s\n</untrusted_%s_%s>", cleanKind, nonce, sanitized, cleanKind, nonce)
+}
+
 func escalateRisk(current, candidate RiskLevel) RiskLevel {
 	rank := map[RiskLevel]int{
 		RiskNone:     0,

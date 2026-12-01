@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package scandrixmcp
@@ -195,6 +196,9 @@ func (p *ScandrixMCPProvider) BuildClient(integrationID string, authHeaders map[
 		headers[k] = v
 	}
 
+	if p.serverBaseURL != "" && strings.HasPrefix(cfg.BaseURL, p.serverBaseURL) {
+		return client.NewInternalMCPClient(cfg.BaseURL, headers, cfg.Name, models.ProviderScandrixMCP), nil
+	}
 	return client.NewMCPClient(cfg.BaseURL, headers, cfg.Name, models.ProviderScandrixMCP), nil
 }
 

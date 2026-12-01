@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package service
@@ -18,6 +19,7 @@ import (
 	"github.com/scandrix/backend/internal/mcp/manager/models"
 	"github.com/scandrix/backend/internal/mcp/manager/oauth"
 	"github.com/scandrix/backend/internal/mcp/manager/repository"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 const ManagedTokenKind = "managed-token"
@@ -35,15 +37,41 @@ func NewIntegrationsService(repo *repository.MCPRepository, encryptor *crypto.En
 	return &IntegrationsService{
 		repo:        repo,
 		encryptor:   encryptor,
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		httpClient:  netguard.NewStrictHTTPClient(10),
 		redirectURI: redirectURI,
 	}
+}
+
+func validateCustomIntegrationInputs(protocol models.MCPIntegrationProtocol, baseURL, logoURL string) error {
+	if protocol != "" {
+		switch protocol {
+		case models.ProtocolHTTP, models.ProtocolSSE:
+		case models.ProtocolStdio:
+			return errors.New("stdio protocol is disabled for custom integrations; use http or sse over HTTPS")
+		default:
+			return fmt.Errorf("unsupported MCP protocol %q", protocol)
+		}
+	}
+	if baseURL != "" {
+		if _, err := netguard.ValidateExternalHTTPSURL(baseURL); err != nil {
+			return fmt.Errorf("invalid baseUrl: %w", err)
+		}
+	}
+	if logoURL != "" {
+		if _, err := netguard.ValidateExternalHTTPSURL(logoURL); err != nil {
+			return fmt.Errorf("invalid logoUrl: %w", err)
+		}
+	}
+	return nil
 }
 
 // CreateCustomIntegration validates and persists a new custom MCP integration.
 func (s *IntegrationsService) CreateCustomIntegration(ctx context.Context, orgID string, dto models.CreateIntegrationDTO) (*models.MCPIntegrationEntity, error) {
 	if dto.Name == "" || dto.BaseURL == "" || dto.Protocol == "" || dto.AuthType == "" {
 		return nil, errors.New("name, baseUrl, protocol, and authType are required")
+	}
+	if err := validateCustomIntegrationInputs(dto.Protocol, dto.BaseURL, dto.LogoURL); err != nil {
+		return nil, err
 	}
 
 	authPayload := make(map[string]any)
@@ -112,6 +140,9 @@ func (s *IntegrationsService) CreateCustomIntegration(ctx context.Context, orgID
 
 // EditCustomIntegration updates an existing custom integration.
 func (s *IntegrationsService) EditCustomIntegration(ctx context.Context, orgID, integrationID string, dto models.CreateIntegrationDTO) (*models.MCPIntegrationEntity, error) {
+	if err := validateCustomIntegrationInputs(dto.Protocol, dto.BaseURL, dto.LogoURL); err != nil {
+		return nil, err
+	}
 	existing, err := s.repo.GetCustomIntegrationByID(ctx, orgID, integrationID, false)
 	if err != nil {
 		return nil, err

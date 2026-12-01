@@ -18,10 +18,13 @@ var RLS_TABLES = map[string]bool{
 	"account_profiles": true, "analytics_pull_request_events": true, "audit_logs": true, "auth": true,
 	"automation_execution_logs": true,
 	"drixy_embedding_vectors":   true, "global_parameters": true,
-	"billing_transactions": true, "cli_devices": true,
+	"billing_transactions": true, "business_logic_previews": true, "business_logic_runs": true, "cli_devices": true,
 	"code_ast_edges": true, "code_ast_nodes": true, "code_chunks": true, "code_findings": true, "code_symbols": true,
+	"custom_agent_runs": true, "custom_agent_try_runs": true,
 	"drixy_rule_likes": true, "drixy_rules": true,
-	"materialized_dora_daily_rollups": true,
+	"in_app_notifications":                 true,
+	"materialized_dora_daily_rollups":      true,
+	"workspace_notification_routing_rules": true,
 	"revoked_access_tokens":           true,
 	"cli_review_runs":                 true, "cli_session_captures": true, "cli_session_events": true,
 	"finding_feedback":                true, "finding_tickets": true, "inbox_records": true, "integration_connections": true,
@@ -33,6 +36,7 @@ var RLS_TABLES = map[string]bool{
 	"pentest_audit_reports": true, "plan_configurations": true, "platform_pull_requests": true, "pm_auto_ticket_configs": true,
 	"pull_request_reviews": true, "razorpay_webhook_events": true, "review_attestations": true, "review_rules": true, "review_stage_checkpoints": true,
 	"sandbox_leases": true, "scandrix_agent_sessions": true, "scim_group_members": true, "scim_groups": true,
+	"security_scan_schedules": true, "security_scans": true,
 	// AUDIT_REMEDIATION.md F-37: bound on the browser-approval leg, then
 	// covered by migration 042_cli_auth_sessions_rls.sql.
 	"cli_auth_sessions": true,
@@ -42,7 +46,8 @@ var RLS_TABLES = map[string]bool{
 	"tracked_issues":              true, "tracked_repositories": true, "users": true,
 	"warehouse_domain_events": true, "workflow_automations": true,
 	"user_avatars": true, "user_referrals": true,
-	"workspace_parameters": true, "workspace_spend_limits": true, "workspaces": true,
+	"workspace_parameters": true, "workspace_spend_limits": true, "workspace_trials": true, "workspaces": true,
+	"billing_coupons": true, "billing_coupon_redemptions": true, "billing_credit_auto_topup": true, "billing_credit_checkout_orders": true,
 	"warehouse_configs": true, "warehouse_ingestion_runs": true,
 }
 

@@ -1,7 +1,8 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise MCP HTTP Server Tests
 // File: http_server_test.go
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package mcp

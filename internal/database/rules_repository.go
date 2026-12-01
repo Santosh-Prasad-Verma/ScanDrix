@@ -27,7 +27,7 @@ func (r *Repository) CreateAutomationRule(ctx context.Context, rule *automation.
 
 	query := `
 		INSERT INTO workflow_automations (id, workspace_id, name, enabled, trigger, conditions, actions, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
 	`
 	now := time.Now().UTC()
 	if rule.ID == uuid.Nil {
@@ -39,7 +39,7 @@ func (r *Repository) CreateAutomationRule(ctx context.Context, rule *automation.
 	return r.client.ExecWithTenant(ctx, rule.WorkspaceID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query,
 			rule.ID, rule.WorkspaceID, rule.Name, rule.Enabled, string(rule.Trigger),
-			condJSON, actJSON, rule.CreatedAt, rule.UpdatedAt,
+			string(condJSON), string(actJSON), rule.CreatedAt, rule.UpdatedAt,
 		)
 		return err
 	})

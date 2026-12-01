@@ -18,6 +18,7 @@ type StoredLicense struct {
 	MaxRepos   int
 	ExpiresAt  time.Time
 	CustomerNm string
+	IsTrial    bool
 }
 
 // Store reads the persisted license row for a workspace.
@@ -85,13 +86,17 @@ func (r *Resolver) Resolve(ctx context.Context, wsID uuid.UUID) *Entitlement {
 		return CommunityEntitlement()
 	}
 
-	return EntitlementFromPlan(
+	ent := EntitlementFromPlan(
 		LicenseTier(stored.Tier),
 		stored.Features,
 		stored.MaxSeats,
 		stored.MaxRepos,
 		stored.ExpiresAt,
 	)
+	if ent != nil {
+		ent.IsTrial = stored.IsTrial
+	}
+	return ent
 }
 
 // SeatCounter reports how many user seats a workspace currently consumes.

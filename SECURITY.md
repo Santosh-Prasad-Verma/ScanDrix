@@ -1,103 +1,72 @@
 # Security Policy
 
+The security of ScanDrix and our customers' data is a priority. This policy explains how to report a vulnerability and what you can expect from us.
+
 ## Reporting a vulnerability
 
-**Do not open a public issue, pull request, or discussion for a security bug.**
+Please report security vulnerabilities privately to **security@scandrix.dev**. Do not open a public issue, pull request, or discussion for a security bug.
 
-Report privately to **security@scandrix.dev** — the same address published in
-[`docs/security/security.txt`](docs/security/security.txt) and served at
-`https://scandrix.dev/.well-known/security.txt`.
+This address is also published in [`docs/security/security.txt`](docs/security/security.txt) and served at <https://scandrix.dev/.well-known/security.txt>.
 
 Please include:
 
-- the affected component (service, binary, or route),
-- the steps to reproduce, and
-- the impact you observed.
+- The affected component (service, binary, or route)
+- Steps to reproduce the issue
+- The impact you observed
 
-You will get an acknowledgement within 3 business days. If the report is
-valid, you will get a severity assessment and a remediation plan.
+## Our response
 
-### What to expect
+- We will acknowledge your report within **3 business days**.
+- If the report is valid, we will provide a severity assessment and a remediation plan.
+- Fixes are released as a new patch version (see [Supported versions](#supported-versions)).
 
-Severity follows the classification already used in the incident runbook,
-[`docs/security/INCIDENT_RESPONSE.md`](docs/security/INCIDENT_RESPONSE.md):
-
-| Severity | Definition | Containment target |
-|---|---|---|
-| SEV-0 (Critical) | Active compromise of customer source code, RLS tenant-isolation failure, exposure of `SCANDRIX_ENCRYPTION_KEY`, or remote code execution | 30 minutes |
-| SEV-1 (High) | Broken authentication, privilege escalation, CSRF on mutating endpoints, SSRF with internal metadata access | 2 hours |
-| SEV-2 (Medium) | DoS on webhook ingestion, rate-limit bypass, transient worker anomalies | 8 hours |
-| SEV-3 (Low) | Missing security headers, low-impact advisories with no reachable path | Next sprint |
-
-### Scope
-
-In scope:
-
-- the Go engine and its services in this repository,
-- the ScanDrix CLI distributed from this repository,
-- the migrations and infrastructure-as-code under `infra/`,
-- the deployed multi-tenant behaviour (authentication, authorization, RLS).
-
-Out of scope:
-
-- findings that require an already-compromised host or an already-leaked
-  credential,
-- findings from automated scanners with no demonstrated path to impact and no
-  proof-of-concept,
-- reports about the availability of a self-hosted deployment that the
-  operator has not configured.
-
-The frontends are separate repositories with their own reporting routes.
+We ask that you give us a reasonable opportunity to remediate an issue before disclosing it publicly.
 
 ## Supported versions
 
-Only the current release line receives security fixes. Fixes are delivered
-through a new patch release on the `v*.*.*` tag series; there is no
-long-term-support branch.
+Only the latest release line receives security fixes. Fixes are delivered as a new patch release in the `v*.*.*` tag series. We do not maintain long-term-support branches.
 
 | Version | Supported |
 |---|---|
 | Latest `v*.*.*` release | Yes |
-| Any earlier tag | No — upgrade to the latest release |
+| Earlier releases | No |
 
-## Reporting a credential exposure
+## Scope
 
-If a secret is committed to this repository, treat it as compromised and
-rotate it at the provider. Deleting the line does not remove it from git
-history, and the object stays reachable from any existing clone, reflog, or
-fork.
+**In scope**
 
-The repository enforces this automatically: `.github/workflows/secret-scan.yml`
-runs [Gitleaks](https://github.com/gitleaks/gitleaks) over the full history on
-a schedule and over the diff on every push, and a second job asserts that no
-credential-bearing file is tracked and that `.env.example` carries names
-only, never real values.
+- The Go engine and its services in this repository
+- The ScanDrix CLI distributed from this repository
+- Migrations and infrastructure-as-code under `infra/`
+- Deployed multi-tenant behavior, including authentication, authorization, and row-level security
 
-## Security controls in this repository
+**Out of scope**
 
-- **Secrets.** Every credential is read from the environment. `.env`, `.env.*`
-  and Terraform state are git-ignored; `.env.example` and
-  `.env.production.template` carry variable names and empty placeholders only.
-- **Static analysis.** `gosec` and `govulncheck` run in
-  `.github/workflows/security-audit.yml`; `golangci-lint` runs in
-  `.github/workflows/golangci-lint.yml`.
-- **Container scanning.** Trivy scans every service image in
-  `.github/workflows/docker-build-scan.yml` before it can be published.
-- **Tenant isolation.** Row-level security is enforced in the database, and the
-  test suite provisions a least-privilege runtime role specifically so the
-  RLS tests cannot pass vacuously against a superuser.
-- **Least privilege.** CI workflows declare `permissions:` explicitly;
-  Terraform plan runs only from a trusted ref, never from fork-controlled
-  configuration.
+- Findings that require an already-compromised host or an already-leaked credential
+- Automated scanner output with no demonstrated impact or proof of concept
+- Availability issues in a self-hosted deployment that the operator has not configured
+
+The dashboard and website are maintained in separate repositories with their own reporting routes.
+
+## Exposed credentials
+
+If a secret is committed to this repository, treat it as compromised and rotate it at the provider immediately. Removing the line does not remove it from git history.
+
+Secret scanning with [Gitleaks](https://github.com/gitleaks/gitleaks) runs on every push and across the full history on a schedule.
+
+## Security practices
+
+- Credentials are read from the environment and never committed.
+- Static analysis (`gosec`, `govulncheck`, `golangci-lint`) and container image scanning (Trivy) run in CI.
+- Tenant isolation is enforced with database row-level security and covered by tests that run under a least-privilege role.
+- CI workflows declare explicit `permissions`, and Terraform plan runs only from trusted refs.
 
 ## Related documents
 
-- [`docs/security/INCIDENT_RESPONSE.md`](docs/security/INCIDENT_RESPONSE.md) —
-  severity classification, token and session revocation runbook
-- [`docs/security/threat-model.md`](docs/security/threat-model.md)
-- [`docs/security/AI_DATA_BOUNDARIES.md`](docs/security/AI_DATA_BOUNDARIES.md)
-- [`docs/security/egress-allowlist.md`](docs/security/egress-allowlist.md)
-- [`docs/security/PRIVACY_POLICY.md`](docs/security/PRIVACY_POLICY.md) —
-  privacy policy
-- [`docs/security/security-whitepaper.md`](docs/security/security-whitepaper.md)
-- [`docs/security/SUBPROCESSORS.md`](docs/security/SUBPROCESSORS.md)
+- [Incident response](docs/security/INCIDENT_RESPONSE.md)
+- [Threat model](docs/security/threat-model.md)
+- [AI data boundaries](docs/security/AI_DATA_BOUNDARIES.md)
+- [Egress allowlist](docs/security/egress-allowlist.md)
+- [Privacy policy](docs/security/PRIVACY_POLICY.md)
+- [Security whitepaper](docs/security/security-whitepaper.md)
+- [Subprocessors](docs/security/SUBPROCESSORS.md)

@@ -181,7 +181,7 @@ func TestLicenseWithinGracePeriodStaysValid(t *testing.T) {
 
 func TestEntitlementFromPlan(t *testing.T) {
 	ent := EntitlementFromPlan(
-		TierScale,
+		TierEnterprise,
 		[]string{string(FeatureAuditWarehouse)},
 		100,
 		0,
@@ -194,14 +194,24 @@ func TestEntitlementFromPlan(t *testing.T) {
 	if ent.Source != SourcePlan {
 		t.Fatalf("expected plan source, got %q", ent.Source)
 	}
-	if ent.Tier != TierScale {
-		t.Fatalf("expected SCALE, got %s", ent.Tier)
+	if ent.Tier != TierEnterprise {
+		t.Fatalf("expected ENTERPRISE, got %s", ent.Tier)
 	}
 	if !ent.Allows(FeatureAuditWarehouse) {
 		t.Fatal("expected audit warehouse to be granted")
 	}
-	if ent.Allows(FeatureSSOSAML) {
-		t.Fatal("unlisted feature must not be granted")
+	teamEnt := EntitlementFromPlan(
+		TierTeam,
+		[]string{string(FeatureDORAMetrics)},
+		5,
+		0,
+		time.Now().UTC().Add(30*24*time.Hour),
+	)
+	if teamEnt.Allows(FeatureSSOSAML) {
+		t.Fatal("Teams tier without sso feature must not grant SSO")
+	}
+	if !teamEnt.Allows(FeatureDORAMetrics) {
+		t.Fatal("Teams tier must grant DORA metrics")
 	}
 	if ent.SeatLimit() != 100 {
 		t.Fatalf("expected 100 seats, got %d", ent.SeatLimit())

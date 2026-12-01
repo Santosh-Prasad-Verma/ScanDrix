@@ -33,7 +33,7 @@ type IngestionRunSummary struct {
 	SuggestionsInserted int        `json:"suggestions_inserted"`
 	CommitsInserted     int        `json:"commits_inserted"`
 	ErrorsQuarantined   int        `json:"errors_quarantined"`
-	MongoMS             *int64     `json:"mongo_ms"`
+	PostgresMS          *int64     `json:"postgres_ms"`
 	WriteMS             *int64     `json:"write_ms"`
 	Error               *string    `json:"error"`
 }

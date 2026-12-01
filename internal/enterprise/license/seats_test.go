@@ -136,12 +136,12 @@ func TestCheckSeatsIgnoresNonPositiveRequests(t *testing.T) {
 	}
 }
 
-func TestCommunitySeatQuotaIsEnforced(t *testing.T) {
-	counter := &stubCounter{count: QuotaCommunity.MaxSeats}
+func TestCommunityWorkspaceHasUnlimitedMembers(t *testing.T) {
+	counter := &stubCounter{count: 50}
 	r := NewResolver(nil, nil, counter)
 
-	if err := r.CheckSeats(context.Background(), uuid.New(), 1); err == nil {
-		t.Fatalf("community must be capped at %d seats", QuotaCommunity.MaxSeats)
+	if err := r.CheckSeats(context.Background(), uuid.New(), 1); err != nil {
+		t.Fatalf("community/free workspaces support unlimited members without paid license seats, got err: %v", err)
 	}
 }
 

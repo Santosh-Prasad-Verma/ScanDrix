@@ -93,3 +93,35 @@ func TestForgotPasswordRedactsTokenLogs(t *testing.T) {
 	assert.Equal(t, "203.0.113.77", mailSpy.detailsCalls[0].IPAddress)
 	assert.Contains(t, mailSpy.detailsCalls[0].Device, "Chrome/130.0")
 }
+
+func TestForgotPasswordRejectsHeaderOriginPoisoning(t *testing.T) {
+	jwtSecret := "jwt-reset-origin-guard-secret-32b!"
+	authService := auth.NewAuthenticator(jwtSecret)
+	repo := &stubResetAuthRepo{
+		user: &database.UserRecord{
+			UUID:     uuid.New(),
+			Email:    "victim@scandrix.internal",
+			Password: "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+			Status:   "active",
+		},
+	}
+	mailSpy := &recordingDetailsMailer{}
+
+	ctrl := controllers.NewAuthController(authService, repo)
+	ctrl.SetJWTSecret(jwtSecret)
+	ctrl.SetMailer(mailSpy)
+	ctrl.SetAppBaseURL("https://app.scandrix.dev")
+
+	req := httptest.NewRequest(http.MethodPost, "/forgot-password", bytes.NewBufferString(`{"email":"victim@scandrix.internal"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://attacker-phish.example")
+	req.Header.Set("Referer", "https://attacker-phish.example/trap")
+	req.Header.Set("X-Frontend-URL", "https://attacker-phish.example")
+	w := httptest.NewRecorder()
+
+	ctrl.Routes().ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.True(t, strings.HasPrefix(mailSpy.LastResetURL, "https://app.scandrix.dev/"),
+		"reset link must use allowlisted frontend origin, got %s", mailSpy.LastResetURL)
+	assert.NotContains(t, mailSpy.LastResetURL, "attacker-phish.example")
+}

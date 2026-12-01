@@ -1,21 +1,27 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise SSO Configuration REST API Controller
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package controllers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/auth/sso"
 	"github.com/scandrix/backend/internal/notifications/templates"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -63,6 +69,12 @@ func (c *SSOConfigController) Routes() chi.Router {
 	r.Post("/test-connection", c.handleTestConnection)
 	r.Get("/test-connection/{sessionId}", c.handleGetTestResult)
 	r.Post("/verify-domain", c.handleVerifyDomain)
+	r.Post("/test/start", c.handleStartTest)
+	r.Get("/test/result", c.handleGetTestResultQuery)
+	r.Post("/domain-verification/request", c.handleRequestDomainVerification)
+	r.Post("/domain-verification/confirm", c.handleConfirmDomainVerification)
+	r.Post("/domain-verification/status", c.handleDomainVerificationStatus)
+	r.Get("/domain-verification/status", c.handleDomainVerificationStatus)
 
 	return r
 }
@@ -285,6 +297,306 @@ func (c *SSOConfigController) handleVerifyDomain(w http.ResponseWriter, r *http.
 		return
 	}
 	writeSSOError(w, http.StatusNotImplemented, "domain verification is not available on this deployment")
+}
+
+func (c *SSOConfigController) handleStartTest(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeSSOError(w, http.StatusUnauthorized, "unauthorized: missing workspace context")
+		return
+	}
+	if c.authCtrl == nil || c.authCtrl.testWorkbench == nil {
+		writeSSOError(w, http.StatusNotImplemented, "sso connection test is not available on this deployment")
+		return
+	}
+	var req struct {
+		Protocol       string         `json:"protocol"`
+		ProviderConfig map[string]any `json:"providerConfig"`
+		Domains        []string       `json:"domains"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeSSOError(w, http.StatusBadRequest, "invalid sso test request payload")
+		return
+	}
+	strField := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := req.ProviderConfig[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	pType := sso.ProviderTypeSAML2
+	endpoint := strField("entryPoint", "ssoUrl", "sso_url")
+	if strings.EqualFold(req.Protocol, string(models.SSOProtocolOIDC)) {
+		pType = sso.ProviderTypeOIDC
+		if endpoint == "" {
+			endpoint = strField("authorizeUrl", "authorizationEndpoint", "authorization_endpoint", "issuer")
+		}
+	}
+	if endpoint == "" {
+		writeSSOError(w, http.StatusBadRequest, "providerConfig entryPoint or authorizeUrl is required")
+		return
+	}
+	createdBy := actorEmailFromContext(r.Context())
+	if createdBy == "" {
+		createdBy = "admin"
+	}
+	session, err := c.authCtrl.testWorkbench.CreateSession(r.Context(), wsID, pType, endpoint, req.Domains, createdBy)
+	if err != nil {
+		writeSSOError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	parsedURL, parseErr := url.Parse(endpoint)
+	if parseErr != nil {
+		writeSSOError(w, http.StatusBadRequest, "invalid IdP endpoint URL")
+		return
+	}
+	q := parsedURL.Query()
+	if pType == sso.ProviderTypeSAML2 && c.authCtrl.samlHandler != nil {
+		baseURL := strings.TrimRight(c.authCtrl.appBaseURL, "/")
+		spEntityID := fmt.Sprintf("%s/api/v1/auth/saml/metadata", baseURL)
+		testAcsURL := fmt.Sprintf("%s/api/v1/auth/sso/test-connection/callback", baseURL)
+		authnXML, _ := c.authCtrl.samlHandler.GenerateAuthnRequest(spEntityID, testAcsURL, endpoint)
+		q.Set("SAMLRequest", base64.StdEncoding.EncodeToString([]byte(authnXML)))
+		q.Set("RelayState", session.SessionID)
+	} else {
+		q.Set("state", session.SessionID)
+		if clientID := strField("clientId", "client_id"); clientID != "" {
+			q.Set("client_id", clientID)
+		}
+		q.Set("response_type", "code")
+		if base := strings.TrimRight(c.authCtrl.appBaseURL, "/"); base != "" {
+			q.Set("redirect_uri", base+"/api/v1/auth/sso/test-connection/callback")
+		}
+	}
+	parsedURL.RawQuery = q.Encode()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"sessionId":         session.SessionID,
+			"redirectUrl":       parsedURL.String(),
+			"configFingerprint": session.ConfigFingerprint,
+		},
+	})
+}
+
+func (c *SSOConfigController) handleGetTestResultQuery(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeSSOError(w, http.StatusUnauthorized, "unauthorized: missing workspace context")
+		return
+	}
+	if c.authCtrl == nil || c.authCtrl.testWorkbench == nil {
+		writeSSOError(w, http.StatusNotImplemented, "sso connection test is not available on this deployment")
+		return
+	}
+	sessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.URL.Query().Get("session_id"))
+	}
+	if sessionID == "" {
+		writeSSOError(w, http.StatusBadRequest, "sessionId query parameter is required")
+		return
+	}
+	session, err := c.authCtrl.testWorkbench.GetSession(r.Context(), sessionID)
+	if err != nil || session == nil || session.WorkspaceID != wsID {
+		writeSSOError(w, http.StatusNotFound, "sso test session not found or expired")
+		return
+	}
+	var testedAt *string
+	if session.TestedAt != nil {
+		formatted := session.TestedAt.UTC().Format(time.RFC3339)
+		testedAt = &formatted
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"sessionId":         session.SessionID,
+			"status":            strings.ToLower(string(session.Status)),
+			"configFingerprint": session.ConfigFingerprint,
+			"failureCode":       session.FailureCode,
+			"failureMessage":    session.FailureMessage,
+			"testedAt":          testedAt,
+		},
+	})
+}
+
+func (c *SSOConfigController) handleRequestDomainVerification(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeSSOError(w, http.StatusUnauthorized, "unauthorized: missing workspace context")
+		return
+	}
+	if c.authCtrl == nil || c.authCtrl.domainVerifier == nil {
+		writeSSOError(w, http.StatusNotImplemented, "domain verification is not available on this deployment")
+		return
+	}
+	var req struct {
+		Domain           string `json:"domain"`
+		ContactEmail     string `json:"contactEmail"`
+		ContactEmailAlt  string `json:"contact_email"`
+		OrganizationName string `json:"organizationName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeSSOError(w, http.StatusBadRequest, "invalid domain verification payload")
+		return
+	}
+	contactEmail := strings.TrimSpace(req.ContactEmail)
+	if contactEmail == "" {
+		contactEmail = strings.TrimSpace(req.ContactEmailAlt)
+	}
+	record, err := c.authCtrl.domainVerifier.RequestVerification(r.Context(), wsID, req.Domain, contactEmail)
+	if err != nil {
+		writeSSOError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sent := false
+	if c.mailer != nil && contactEmail != "" && record.Token != "" {
+		base := normalizeMailBaseURL(c.appBaseURL)
+		if base == "" && c.authCtrl.appBaseURL != "" {
+			base = normalizeMailBaseURL(c.authCtrl.appBaseURL)
+		}
+		verifyURL := fmt.Sprintf("%s/organization/sso?domainToken=%s", base, url.QueryEscape(record.Token))
+		if mailErr := c.mailer.SendEmailConfirmation(r.Context(), contactEmail, verifyURL); mailErr == nil {
+			sent = true
+		} else {
+			slog.Warn("sso.domain_verification.email_failed", "workspace_id", wsID, "domain", record.Domain, "error", mailErr)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"domain":            record.Domain,
+			"contactEmail":      contactEmail,
+			"sent":              sent,
+			"txtRecordHost":     record.TXTRecordHost,
+			"txtRecordExpected": record.TXTRecordExpected,
+		},
+	})
+}
+
+func (c *SSOConfigController) handleConfirmDomainVerification(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeSSOError(w, http.StatusUnauthorized, "unauthorized: missing workspace context")
+		return
+	}
+	if c.authCtrl == nil || c.authCtrl.domainVerifier == nil {
+		writeSSOError(w, http.StatusNotImplemented, "domain verification is not available on this deployment")
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		token = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if token == "" {
+		writeSSOError(w, http.StatusBadRequest, "token is required")
+		return
+	}
+	record, err := c.authCtrl.domainVerifier.ConfirmToken(r.Context(), token)
+	if err != nil || record == nil {
+		writeSSOError(w, http.StatusBadRequest, "invalid or expired domain verification token")
+		return
+	}
+	if record.WorkspaceID != wsID {
+		writeSSOError(w, http.StatusForbidden, "domain verification token belongs to another workspace")
+		return
+	}
+	verifiedAt := time.Now().UTC().Format(time.RFC3339)
+	if record.VerifiedAt != nil {
+		verifiedAt = record.VerifiedAt.UTC().Format(time.RFC3339)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"domain":          record.Domain,
+			"verifiedAt":      verifiedAt,
+			"verifiedByEmail": record.VerifiedByEmail,
+		},
+	})
+}
+
+func (c *SSOConfigController) handleDomainVerificationStatus(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeSSOError(w, http.StatusUnauthorized, "unauthorized: missing workspace context")
+		return
+	}
+	var req struct {
+		Domains []string `json:"domains"`
+	}
+	if r.Body != nil && r.Method == http.MethodPost {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if len(req.Domains) == 0 {
+		if single := strings.TrimSpace(r.URL.Query().Get("domain")); single != "" {
+			req.Domains = []string{single}
+		} else if raw := strings.TrimSpace(r.URL.Query().Get("domains")); raw != "" {
+			for _, d := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(d); trimmed != "" {
+					req.Domains = append(req.Domains, trimmed)
+				}
+			}
+		}
+	}
+
+	var storedSSO *models.SSOConfig
+	if c.repo != nil {
+		storedSSO, _ = c.repo.GetSSOConfig(r.Context(), wsID)
+	}
+	if len(req.Domains) == 0 && storedSSO != nil {
+		req.Domains = storedSSO.Domains
+	}
+
+	items := make([]map[string]any, 0, len(req.Domains))
+	for _, rawDomain := range req.Domains {
+		norm := sso.NormalizeDomain(rawDomain)
+		if norm == "" {
+			continue
+		}
+		item := map[string]any{
+			"domain":   norm,
+			"verified": false,
+		}
+		if c.authCtrl != nil && c.authCtrl.domainVerifier != nil {
+			if rec, gErr := c.authCtrl.domainVerifier.GetDomainStatus(r.Context(), wsID, norm); gErr == nil && rec != nil && rec.Verified {
+				item["verified"] = true
+				if rec.VerifiedAt != nil {
+					item["verifiedAt"] = rec.VerifiedAt.UTC().Format(time.RFC3339)
+				}
+				if rec.VerifiedByEmail != "" {
+					item["verifiedByEmail"] = rec.VerifiedByEmail
+				}
+			}
+		}
+		if item["verified"] == false && storedSSO != nil && storedSSO.VerifiedAt != nil {
+			for _, configured := range storedSSO.Domains {
+				if sso.NormalizeDomain(configured) == norm {
+					item["verified"] = true
+					item["verifiedAt"] = storedSSO.VerifiedAt.UTC().Format(time.RFC3339)
+					break
+				}
+			}
+		}
+		items = append(items, item)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data":       items,
+	})
 }
 
 // providerConfigFromPayload maps the loosely typed request body onto the typed

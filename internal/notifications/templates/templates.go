@@ -94,10 +94,15 @@ type InvoiceDetails struct {
 	RecipientName    string    `json:"recipient_name"`
 	RecipientEmail   string    `json:"recipient_email"`
 	OrganizationName string    `json:"organization_name"`
-	PlanTier         string    `json:"plan_tier"`
-	AmountFormatted  string    `json:"amount_formatted"` // e.g. "₹2,499.00 INR" or "$29.00 USD"
+	PlanTier           string    `json:"plan_tier"`
+	BillingInterval    string    `json:"billing_interval,omitempty"`
+	Quantity           int       `json:"quantity,omitempty"`
+	ItemDescription    string    `json:"item_description,omitempty"`
+	UnitPriceFormatted string    `json:"unit_price_formatted,omitempty"`
+	AmountFormatted    string    `json:"amount_formatted"` // e.g. "₹850.00 INR" or "$10.00 USD"
 	AmountSubtotal   string    `json:"amount_subtotal"`
 	TaxAmount        string    `json:"tax_amount"`
+	TaxRatePercent   float64   `json:"tax_rate_percent,omitempty"`
 	OrderID          string    `json:"order_id"`
 	PaymentID        string    `json:"payment_id"`
 	PaymentProvider  string    `json:"payment_provider"` // "Razorpay"
@@ -105,6 +110,47 @@ type InvoiceDetails struct {
 	BillingDate      time.Time `json:"billing_date"`
 	NextBillingDate  time.Time `json:"next_billing_date"`
 	BillingPortalURL string    `json:"billing_portal_url"`
+}
+
+// FormatCurrencyDisplay formats a major amount for emails and UI ("₹2,499.00 INR" or "$29.00 USD").
+func FormatCurrencyDisplay(amount float64, currency string) string {
+	curr := strings.ToUpper(strings.TrimSpace(currency))
+	fixed := fmt.Sprintf("%.2f", amount)
+	parts := strings.SplitN(fixed, ".", 2)
+	intPart := formatCommaString(parts[0])
+	if curr == "USD" {
+		return "$" + intPart + "." + parts[1] + " USD"
+	}
+	if curr == "" {
+		curr = "INR"
+	}
+	return "₹" + intPart + "." + parts[1] + " " + curr
+}
+
+func formatCommaString(in string) string {
+	neg := ""
+	if strings.HasPrefix(in, "-") {
+		neg = "-"
+		in = in[1:]
+	}
+	if len(in) <= 3 {
+		return neg + in
+	}
+	var out []byte
+	rem := len(in) % 3
+	if rem > 0 {
+		out = append(out, in[:rem]...)
+		if len(in) > rem {
+			out = append(out, ',')
+		}
+	}
+	for i := rem; i < len(in); i += 3 {
+		out = append(out, in[i:i+3]...)
+		if i+3 < len(in) {
+			out = append(out, ',')
+		}
+	}
+	return neg + string(out)
 }
 
 // GenerateInvoiceNumber creates a standard sequential invoice identifier.

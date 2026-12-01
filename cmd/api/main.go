@@ -268,8 +268,19 @@ func main() {
 		Password: cfg.SMTPPassword,
 		From:     cfg.SMTPFrom,
 	})
+	if smtpSender, ok := emailSender.(*mailer.SMTPSender); ok {
+		pubURL := cfg.APIPublicURL
+		if pubURL == "" {
+			pubURL = cfg.AppBaseURL
+		}
+		smtpSender.ConfigureUnsubscribe(repo, cfg.JWTSecret, pubURL)
+		smtpSender.ConfigureDeadLetter(repo)
+	}
 
 	budgetLimiter := llm.NewTokenBudgetLimiter()
+	if cacheClient != nil {
+		budgetLimiter.SetRedisClient(cacheClient.RawClient(), cfg.Environment == config.EnvProduction)
+	}
 	billingService := razorpay.NewBillingService(repo, budgetLimiter, emailSender, cfg.AppBaseURL, cfg.RazorpayKeyID, cfg.RazorpayKeySecret, cfg.RazorpayWebhookSecret)
 
 	loopbackManager := cliauth.NewLoopbackManager(cfg.AppBaseURL)

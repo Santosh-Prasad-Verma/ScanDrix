@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Fine-Tuning Subsystem
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package services
@@ -398,8 +399,8 @@ func (s *DrixyFineTuningService) SyncronizeSuggestions(
 		return []*suggestionembedded.SuggestionEmbeddedEntity{}, nil
 	}
 
-	// 5. Bulk insert embedded suggestions
-	created, err := s.suggestionEmbeddedService.BulkCreateFromMongoData(ctx, toNormalize)
+	// 5. Bulk insert embedded suggestions into pgvector
+	created, err := s.suggestionEmbeddedService.BulkCreateFromSuggestions(ctx, toNormalize)
 	if err != nil {
 		return nil, err
 	}

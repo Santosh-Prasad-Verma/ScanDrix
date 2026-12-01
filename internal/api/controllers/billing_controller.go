@@ -1,19 +1,21 @@
 package controllers
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,10 +23,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/billing/invoicepdf"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/llm"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -67,15 +73,63 @@ type BillingRepository interface {
 	RecordWebhookEvent(ctx context.Context, eventID, paymentID, eventType string) (bool, error)
 }
 
+type trialCompletenessStore interface {
+	StartWorkspaceTrial(ctx context.Context, wsID uuid.UUID, planTier string, trialDays int, baseCredits float64, byok bool) (*database.WorkspaceTrialState, error)
+	RecalculateWorkspaceTrialUnlocksFromDB(ctx context.Context, wsID uuid.UUID) (*database.WorkspaceTrialState, error)
+	HasWorkspaceVerifiedBYOK(ctx context.Context, wsID uuid.UUID) (bool, error)
+	GetWorkspaceTrialState(ctx context.Context, wsID uuid.UUID) (*database.WorkspaceTrialState, error)
+	ConsumeTrialReviewCredit(ctx context.Context, wsID uuid.UUID, usageKey string) (bool, string, float64, error)
+	MarkWorkspaceTrialStartedEmailSent(ctx context.Context, wsID uuid.UUID) (bool, error)
+}
+
 // BillingController handles Razorpay subscription purchases, payment verification, and plan querying.
 type BillingController struct {
 	billingSvc           *razorpay.BillingService
 	repo                 BillingRepository
+	db                   *database.Repository
+	trialStore           trialCompletenessStore
 	limiter              *llm.TokenBudgetLimiter
 	cache                *cache.Client
+	mailer               mailer.EmailSender
+	appBaseURL           string
 	onTierChanged        func(wsID uuid.UUID)
 	sem                  chan struct{}
 	billingWebhookSecret string
+}
+
+// WithTrialStore injects a trial store implementation (used primarily for isolated unit testing).
+func (c *BillingController) WithTrialStore(store trialCompletenessStore) *BillingController {
+	if c != nil {
+		c.trialStore = store
+	}
+	return c
+}
+
+func (c *BillingController) resolveTrialStore() trialCompletenessStore {
+	if c.trialStore != nil {
+		return c.trialStore
+	}
+	if c.db != nil {
+		return c.db
+	}
+	return nil
+}
+
+// WithMailer configures transactional email delivery for trial and plan notifications.
+func (c *BillingController) WithMailer(sender mailer.EmailSender, appBaseURL string) *BillingController {
+	if c != nil {
+		c.mailer = sender
+		c.appBaseURL = normalizeMailBaseURL(appBaseURL)
+	}
+	return c
+}
+
+// WithCreditsRepo attaches the database repository for credit ledger & charge reads.
+func (c *BillingController) WithCreditsRepo(db *database.Repository) *BillingController {
+	if c != nil {
+		c.db = db
+	}
+	return c
 }
 
 // SetCacheClient attaches a Redis cache client to invalidate workspace plan & entitlement caches on billing changes.
@@ -128,10 +182,18 @@ func NewBillingController(
 	if sec == "" {
 		sec = os.Getenv("RAZORPAY_WEBHOOK_SECRET")
 	}
+	var mailSender mailer.EmailSender
+	var mailBaseURL string
+	if billingSvc != nil {
+		mailSender = billingSvc.Mailer()
+		mailBaseURL = normalizeMailBaseURL(billingSvc.AppBaseURL())
+	}
 	return &BillingController{
 		billingSvc:           billingSvc,
 		repo:                 repo,
 		limiter:              limiter,
+		mailer:               mailSender,
+		appBaseURL:           mailBaseURL,
 		sem:                  make(chan struct{}, 16),
 		billingWebhookSecret: sec,
 	}
@@ -148,6 +210,8 @@ func (c *BillingController) Routes() chi.Router {
 	r.Post("/billing/order", c.handleCreateOrder)
 	r.Post("/billing/create-order", c.handleCreateOrder)
 	r.Post("/razorpay/order", c.handleCreateOrder)
+	r.Post("/coupons/validate", c.HandleValidateCoupon)
+	r.Post("/billing/coupons/validate", c.HandleValidateCoupon)
 	r.Post("/verify", c.handleVerifyPayment)
 	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
@@ -187,6 +251,8 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/billing/order", c.handleCreateOrder)
 	r.Post("/billing/create-order", c.handleCreateOrder)
 	r.Post("/razorpay/order", c.handleCreateOrder)
+	r.Post("/coupons/validate", c.HandleValidateCoupon)
+	r.Post("/billing/coupons/validate", c.HandleValidateCoupon)
 	r.Post("/verify", c.handleVerifyPayment)
 	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
@@ -200,8 +266,546 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
 	r.Post("/billing/downgrade/confirm", c.handleConfirmDowngrade)
+	r.Get("/credits/balance", c.HandleGetCreditBalance)
+	r.Get("/credits/charges", c.HandleGetCreditCharges)
+	r.Post("/credits/checkout", c.HandleCreateCreditCheckout)
+	r.Post("/credits/verify", c.HandleVerifyCreditCheckout)
+	r.Get("/credits/auto-topup", c.HandleGetCreditAutoTopUp)
+	r.Put("/credits/auto-topup", c.HandleUpdateCreditAutoTopUp)
+	r.Post("/credits/payment-method/checkout", c.HandleCreateCreditPaymentMethodCheckout)
+	r.Delete("/credits/payment-method", c.HandleRemoveCreditPaymentMethod)
+	r.Get("/trial/terms", c.HandleGetTrialTerms)
+	r.Get("/trial-terms", c.HandleGetTrialTerms)
+	r.Get("/trial/status", c.HandleGetTrialStatus)
+	r.Post("/trial/start", c.HandleStartTrial)
+	r.Post("/trial/unlocks/recalculate", c.HandleRecalculateTrialUnlocks)
+	r.Post("/trial-review-credit/consume", c.HandleConsumeTrialReviewCredit)
+	r.Post("/manage-link", c.HandleCreateManageBillingLink)
+	r.Get("/manage-link", c.HandleCreateManageBillingLink)
 
 	return r
+}
+
+// HandleGetCreditBalance returns the workspace's prepaid credit balance, commercial terms, and auto top-up settings.
+func (c *BillingController) HandleGetCreditBalance(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"credit ledger database unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	bal, qErr := c.db.GetWorkspaceCreditBalanceUSD(r.Context(), wsID)
+	if qErr != nil {
+		http.Error(w, `{"error":"failed querying credit balance"}`, http.StatusInternalServerError)
+		return
+	}
+	lifetimePurchased, lastPurchaseAt, autoTopUp, sumErr := c.db.GetCreditSummaryState(r.Context(), wsID)
+	if sumErr != nil {
+		slog.Warn("Failed reading credit auto top-up state", "workspace_id", wsID, "error", sumErr)
+	}
+
+	usedUsd, _ := bal["usedUsd"].(float64)
+	resp := map[string]any{
+		"balanceUsd":           bal["balanceUsd"],
+		"grantedUsd":           bal["grantedUsd"],
+		"usedUsd":              usedUsd,
+		"low":                  bal["low"],
+		"exhausted":            bal["exhausted"],
+		"hasLedger":            bal["hasLedger"],
+		"lowThresholdUsd":      5,
+		"markupPct":            0,
+		"packsUsd":             []int{10, 25, 50, 100},
+		"minPurchaseUsd":       5,
+		"maxPurchaseUsd":       500,
+		"lifetimePurchasedUsd": lifetimePurchased,
+		"lifetimeDebitedUsd":   usedUsd,
+		"lastPurchaseAt":       lastPurchaseAt,
+	}
+	if autoTopUp != nil {
+		resp["autoTopUp"] = autoTopUp
+	} else {
+		resp["autoTopUp"] = map[string]any{
+			"enabled":       false,
+			"thresholdUsd":  nil,
+			"amountUsd":     nil,
+			"paymentMethod": nil,
+			"lastAt":        nil,
+			"lastError":     nil,
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// HandleGetCreditCharges returns metered ScanDrix-routed LLM usage charges and combined wallet ledger entries.
+func (c *BillingController) HandleGetCreditCharges(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, convErr := strconv.Atoi(raw); convErr == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	var prNum *int
+	if raw := r.URL.Query().Get("prNumber"); raw != "" {
+		if n, convErr := strconv.Atoi(raw); convErr == nil {
+			prNum = &n
+		}
+	}
+	var beforeTS *time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		if t, parseErr := time.Parse(time.RFC3339, raw); parseErr == nil {
+			beforeTS = &t
+		}
+	}
+	if c.db == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"charges": []any{}, "entries": []any{}})
+		return
+	}
+	charges, qErr := c.db.ListCreditCharges(r.Context(), wsID, limit, prNum)
+	if qErr != nil {
+		http.Error(w, `{"error":"failed querying credit charges"}`, http.StatusInternalServerError)
+		return
+	}
+	entries := make([]map[string]any, 0, len(charges))
+	for _, ch := range charges {
+		costUsd, _ := ch["costUsd"].(float64)
+		createdAtStr := fmt.Sprint(ch["createdAt"])
+		if beforeTS != nil {
+			if ts, err := time.Parse(time.RFC3339, createdAtStr); err == nil && !ts.Before(*beforeTS) {
+				continue
+			}
+		}
+		entries = append(entries, map[string]any{
+			"id":              fmt.Sprint(ch["id"]),
+			"organizationId":  wsID.String(),
+			"type":            "debit",
+			"amountUsd":       -math.Abs(costUsd),
+			"balanceAfterUsd": 0,
+			"usageKey":        fmt.Sprintf("%v:%v", ch["provider"], ch["model"]),
+			"createdAt":       createdAtStr,
+		})
+	}
+	if ledgerRows, lErr := c.db.GetCreditLedgerEntries(r.Context(), wsID); lErr == nil {
+		for _, lr := range ledgerRows {
+			if beforeTS != nil && !lr.CreatedAt.Before(*beforeTS) {
+				continue
+			}
+			entryType := "purchase"
+			if lr.DeltaCredits < 0 {
+				entryType = "refund"
+			}
+			entries = append(entries, map[string]any{
+				"id":              lr.ID.String(),
+				"organizationId":  wsID.String(),
+				"type":            entryType,
+				"amountUsd":       float64(lr.DeltaCredits) / 100.0,
+				"balanceAfterUsd": 0,
+				"usageKey":        lr.Reason,
+				"createdAt":       lr.CreatedAt.UTC().Format(time.RFC3339),
+			})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return fmt.Sprint(entries[i]["createdAt"]) > fmt.Sprint(entries[j]["createdAt"])
+	})
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"charges": charges, "entries": entries})
+}
+
+func writeBillingCodeError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"code":  code,
+		"error": msg,
+	})
+}
+
+// HandleCreateCreditCheckout creates a Razorpay payment link to purchase prepaid AI wallet credits.
+func (c *BillingController) HandleCreateCreditCheckout(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.billingSvc == nil {
+		writeBillingCodeError(w, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "billing service unavailable")
+		return
+	}
+	var req struct {
+		TeamID    string  `json:"teamId"`
+		CreditUsd float64 `json:"creditUsd"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid checkout payload")
+		return
+	}
+	actorEmail, _ := auth.CallerEmail(r.Context())
+	res, err := c.billingSvc.CreateCreditCheckout(r.Context(), wsID, req.CreditUsd, actorEmail)
+	if err != nil {
+		status := http.StatusBadGateway
+		if strings.Contains(err.Error(), "between 5 and 500") {
+			status = http.StatusBadRequest
+		} else if strings.Contains(err.Error(), "not configured") {
+			status = http.StatusServiceUnavailable
+		}
+		writeBillingCodeError(w, status, "CHECKOUT_FAILED", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// HandleVerifyCreditCheckout verifies a Razorpay payment signature/capture and credits the workspace ledger.
+func (c *BillingController) HandleVerifyCreditCheckout(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.billingSvc == nil {
+		writeBillingCodeError(w, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "billing service unavailable")
+		return
+	}
+	var req struct {
+		OrderID   string `json:"razorpay_order_id"`
+		PaymentID string `json:"razorpay_payment_id"`
+		Signature string `json:"razorpay_signature"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.OrderID == "" || req.PaymentID == "" {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_REQUEST", "razorpay_order_id and razorpay_payment_id are required")
+		return
+	}
+	creditedUsd, err := c.billingSvc.VerifyCreditPayment(r.Context(), wsID, req.OrderID, req.PaymentID, req.Signature)
+	if err != nil {
+		writeBillingCodeError(w, http.StatusBadRequest, "VERIFICATION_FAILED", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"verified":  true,
+		"creditUsd": creditedUsd,
+	})
+}
+
+// HandleGetCreditAutoTopUp reads the workspace's auto top-up configuration.
+func (c *BillingController) HandleGetCreditAutoTopUp(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	_, _, auto, err := c.db.GetCreditSummaryState(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed reading auto top-up configuration"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(auto)
+}
+
+// HandleUpdateCreditAutoTopUp updates prepaid credit auto top-up thresholds and limits.
+func (c *BillingController) HandleUpdateCreditAutoTopUp(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		TeamID          string   `json:"teamId"`
+		Enabled         bool     `json:"enabled"`
+		ThresholdUsd    *float64 `json:"thresholdUsd"`
+		AmountUsd       *float64 `json:"amountUsd"`
+		MonthlyLimitUsd *float64 `json:"monthlyLimitUsd"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_PAYLOAD", "invalid auto top-up payload")
+		return
+	}
+	if req.ThresholdUsd != nil && (*req.ThresholdUsd < 1 || *req.ThresholdUsd > 1000) {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_THRESHOLD", "thresholdUsd must be between 1 and 1000")
+		return
+	}
+	if req.AmountUsd != nil && (*req.AmountUsd < 5 || *req.AmountUsd > 500) {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_AMOUNT", "amountUsd must be between 5 and 500")
+		return
+	}
+	updated, uErr := c.db.UpsertCreditAutoTopUp(r.Context(), wsID, req.Enabled, req.ThresholdUsd, req.AmountUsd, req.MonthlyLimitUsd)
+	if uErr != nil {
+		switch {
+		case errors.Is(uErr, database.ErrNoPaymentMethodOnFile):
+			writeBillingCodeError(w, http.StatusConflict, "NO_PAYMENT_METHOD", "Save a card before enabling auto top-up")
+		case errors.Is(uErr, database.ErrAutoTopUpPending):
+			writeBillingCodeError(w, http.StatusConflict, "AUTO_TOP_UP_PENDING", "A previous auto top-up charge is still pending")
+		default:
+			writeBillingCodeError(w, http.StatusInternalServerError, "UPDATE_FAILED", "failed saving auto top-up configuration")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(updated)
+}
+
+// HandleCreateCreditPaymentMethodCheckout initiates a Razorpay card verification link for auto top-up.
+func (c *BillingController) HandleCreateCreditPaymentMethodCheckout(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.billingSvc == nil {
+		writeBillingCodeError(w, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "billing service unavailable")
+		return
+	}
+	actorEmail, _ := auth.CallerEmail(r.Context())
+	checkoutURL, err := c.billingSvc.CreateCreditPaymentMethodCheckout(r.Context(), wsID, actorEmail)
+	if err != nil {
+		status := http.StatusBadGateway
+		if strings.Contains(err.Error(), "not configured") {
+			status = http.StatusServiceUnavailable
+		}
+		writeBillingCodeError(w, status, "CARD_SETUP_FAILED", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"url": checkoutURL})
+}
+
+// HandleRemoveCreditPaymentMethod clears any saved payment method and turns off auto top-up.
+func (c *BillingController) HandleRemoveCreditPaymentMethod(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	updated, uErr := c.db.ClearCreditPaymentMethod(r.Context(), wsID)
+	if uErr != nil {
+		if errors.Is(uErr, database.ErrAutoTopUpPending) {
+			writeBillingCodeError(w, http.StatusConflict, "AUTO_TOP_UP_PENDING", "A previous auto top-up charge is still pending")
+			return
+		}
+		writeBillingCodeError(w, http.StatusInternalServerError, "REMOVE_CARD_FAILED", "failed removing payment method")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(updated)
+}
+
+func resolveTrialConfigDefaults() (int, float64) {
+	days := license.DefaultTrialDays
+	if raw := strings.TrimSpace(os.Getenv("TRIAL_DAYS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			days = v
+		}
+	}
+	credits := float64(license.DefaultTrialReviews)
+	if raw := strings.TrimSpace(os.Getenv("TRIAL_CREDITS_INCLUDED")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v >= 0 {
+			credits = v
+		}
+	}
+	return days, credits
+}
+
+// HandleGetTrialTerms returns configured trial duration and included complimentary PR reviews.
+func (c *BillingController) HandleGetTrialTerms(w http.ResponseWriter, r *http.Request) {
+	days, credits := resolveTrialConfigDefaults()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"trialDays":                  days,
+		"trialReviewCreditsIncluded": credits,
+	})
+}
+
+// HandleGetTrialStatus returns the workspace's persisted trial status and milestone unlocks.
+func (c *BillingController) HandleGetTrialStatus(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	state, err := c.db.GetWorkspaceTrialState(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed reading trial status"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if state == nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"valid":                       false,
+			"subscriptionStatus":          "none",
+			"trialReviewCreditsTotal":     0,
+			"trialReviewCreditsUsed":      0,
+			"trialReviewCreditsRemaining": 0,
+			"trialUnlocks":                []any{},
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(state)
+}
+
+// HandleConsumeTrialReviewCredit idempotently consumes 1 complimentary PR review credit for an active trial.
+func (c *BillingController) HandleConsumeTrialReviewCredit(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	store := c.resolveTrialStore()
+	if store == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		UsageKey string `json:"usageKey"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.UsageKey) == "" {
+		http.Error(w, `{"error":"usageKey is required"}`, http.StatusBadRequest)
+		return
+	}
+	allowed, reason, remaining, cErr := store.ConsumeTrialReviewCredit(r.Context(), wsID, req.UsageKey)
+	if cErr != nil {
+		http.Error(w, `{"error":"failed consuming trial review credit"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if !allowed {
+		w.WriteHeader(http.StatusPaymentRequired)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"allowed":   allowed,
+		"reason":    reason,
+		"remaining": remaining,
+	})
+}
+
+// HandleStartTrial initiates or returns the workspace's active trial state.
+func (c *BillingController) HandleStartTrial(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	store := c.resolveTrialStore()
+	if store == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	// Derive BYOK strictly from persisted DB configuration rather than client request payloads.
+	hasBYOK, bErr := store.HasWorkspaceVerifiedBYOK(r.Context(), wsID)
+	if bErr != nil {
+		hasBYOK = false
+	}
+	days, credits := resolveTrialConfigDefaults()
+	state, err := store.StartWorkspaceTrial(r.Context(), wsID, "teams_managed", days, credits, hasBYOK)
+	if err != nil {
+		http.Error(w, `{"error":"failed starting workspace trial"}`, http.StatusInternalServerError)
+		return
+	}
+	if c.mailer != nil && c.db != nil {
+		if claimed, claimErr := store.MarkWorkspaceTrialStartedEmailSent(r.Context(), wsID); claimErr == nil && claimed {
+			ownerEmail, ownerName, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.db, wsID)
+			if ownerEmail == "" {
+				ownerEmail = actorEmailFromContext(r.Context())
+			}
+			if ownerEmail != "" {
+				if ownerName == "" {
+					ownerName = emailLocalPart(ownerEmail)
+				}
+				var endDate time.Time
+				if strings.TrimSpace(state.TrialEnd) != "" {
+					if parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(state.TrialEnd)); pErr == nil {
+						endDate = parsed
+					}
+				}
+				dashURL := normalizeMailBaseURL(c.appBaseURL) + "/cockpit"
+				if mailErr := c.mailer.SendTrialStartedEmail(r.Context(), ownerEmail, templates.TrialStartedDetails{
+					RecipientName:      ownerName,
+					OrgName:            orgName,
+					PlanTier:           "Teams Plan",
+					TrialDays:          days,
+					TrialEndDate:       endDate,
+					IncludedCreditsUSD: credits,
+					BYOK:               hasBYOK,
+					DashboardURL:       dashURL,
+				}); mailErr != nil {
+					slog.Warn("billing.email.trial_started_failed", "workspace_id", wsID, "error", mailErr)
+				}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(state)
+}
+
+// HandleRecalculateTrialUnlocks evaluates milestone signals from DB truth and returns the updated trial state.
+func (c *BillingController) HandleRecalculateTrialUnlocks(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	store := c.resolveTrialStore()
+	if store == nil {
+		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	state, err := store.RecalculateWorkspaceTrialUnlocksFromDB(r.Context(), wsID)
+	if err != nil {
+		http.Error(w, `{"error":"failed recalculating trial unlocks"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(state)
+}
+
+// HandleCreateManageBillingLink builds the live subscription/billing management URL for the workspace.
+func (c *BillingController) HandleCreateManageBillingLink(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_BASE_URL")), "/")
+	targetURL := "/settings/subscription?workspaceId=" + wsID.String()
+	if base != "" {
+		targetURL = base + targetURL
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"url": targetURL})
 }
 
 // WebhookRoutes mounts public webhook receivers authenticated via HMAC signature.
@@ -242,18 +846,108 @@ func (c *BillingController) handleCreateOrder(w http.ResponseWriter, r *http.Req
 	if req.Plan == "" {
 		planTier = license.TierTeam
 	}
+	normTier := license.NormalizeTier(planTier)
+	if normTier != license.TierTeam {
+		http.Error(w, `{"error":"only the self-serve Teams plan is available for checkout"}`, http.StatusBadRequest)
+		return
+	}
 
-	// An annual selection must be priced as annual. The term was previously
-	// dropped here, so the UI's annual option was charged at the monthly rate.
-	orderResp, err := c.billingSvc.CreateSubscriptionOrder(r.Context(), wsID, planTier, req.Currency, req.BillingInterval)
+	qty := 1
+	if req.Quantity < 0 || req.Quantity > 10000 {
+		http.Error(w, `{"error":"quantity must be between 1 and 10000"}`, http.StatusBadRequest)
+		return
+	}
+	if req.Quantity > 0 {
+		qty = req.Quantity
+	}
+
+	orderResp, err := c.billingSvc.CreateSubscriptionOrderWithCoupon(r.Context(), wsID, normTier, req.Currency, req.BillingInterval, qty, req.CouponCode)
 	if err != nil {
-		slog.Error("Failed creating subscription order", "workspace_id", wsID, "plan", planTier, "error", err)
+		slog.Error("Failed creating subscription order", "workspace_id", wsID, "plan", normTier, "quantity", qty, "error", err)
+		if strings.Contains(err.Error(), "coupon") || strings.Contains(err.Error(), "minimum") || strings.Contains(err.Error(), "quantity") {
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
 		http.Error(w, `{"error":"failed creating subscription order"}`, http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(orderResp)
+}
+
+type billingCouponValidator interface {
+	ValidateAndComputeCouponDiscount(ctx context.Context, wsID uuid.UUID, code, tier, currency string, subtotalMinor int64) (int64, *database.BillingCoupon, error)
+}
+
+// HandleValidateCoupon checks coupon validity and computes minor-unit discount for checkout previews.
+func (c *BillingController) HandleValidateCoupon(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	var req dtos.ValidateCouponDTO
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", err)
+		return
+	}
+	if strings.TrimSpace(req.CouponCode) == "" {
+		writeJSONError(w, r, http.StatusBadRequest, "coupon_code is required", nil)
+		return
+	}
+	if c.billingSvc == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "billing service unavailable", nil)
+		return
+	}
+	var validator billingCouponValidator
+	if v, ok := c.repo.(billingCouponValidator); ok {
+		validator = v
+	} else if c.db != nil {
+		validator = c.db
+	}
+	if validator == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "coupon validation store unavailable", nil)
+		return
+	}
+
+	planTier := license.LicenseTier(req.Plan)
+	if strings.TrimSpace(req.Plan) == "" {
+		planTier = license.TierTeam
+	}
+	qty := req.Quantity
+	if qty <= 0 {
+		qty = 1
+	}
+	normTier, curr, interval, unitAmount, subtotal, err := c.billingSvc.ResolvePlanSubtotal(r.Context(), planTier, req.Currency, req.BillingInterval, qty)
+	if err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	discountMinor, coupon, err := validator.ValidateAndComputeCouponDiscount(r.Context(), wsID, req.CouponCode, string(normTier), curr, subtotal)
+	if err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	finalMinor := subtotal - discountMinor
+	if finalMinor < 100 {
+		writeJSONError(w, r, http.StatusBadRequest, "discounted order amount must be at least 1.00 currency unit for checkout", nil)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"valid":            true,
+		"coupon_code":      coupon.Code,
+		"plan_tier":        string(normTier),
+		"currency":         curr,
+		"billing_interval": interval,
+		"quantity":         qty,
+		"unit_amount":      unitAmount,
+		"subtotal_minor":   subtotal,
+		"discount_minor":   discountMinor,
+		"final_minor":      finalMinor,
+	})
 }
 
 func (c *BillingController) handleVerifyPayment(w http.ResponseWriter, r *http.Request) {
@@ -416,12 +1110,28 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 						Notes map[string]string `json:"notes"`
 					} `json:"entity"`
 				} `json:"order"`
+				PaymentLink struct {
+					Entity struct {
+						Notes map[string]string `json:"notes"`
+					} `json:"entity"`
+				} `json:"payment_link"`
+				Subscription struct {
+					Entity struct {
+						Notes map[string]string `json:"notes"`
+					} `json:"entity"`
+				} `json:"subscription"`
 			} `json:"payload"`
 		}
 		_ = json.Unmarshal(body, &rawEvent)
 		wsIDStr := rawEvent.Payload.Payment.Entity.Notes["workspace_id"]
 		if wsIDStr == "" {
 			wsIDStr = rawEvent.Payload.Order.Entity.Notes["workspace_id"]
+		}
+		if wsIDStr == "" {
+			wsIDStr = rawEvent.Payload.PaymentLink.Entity.Notes["workspace_id"]
+		}
+		if wsIDStr == "" {
+			wsIDStr = rawEvent.Payload.Subscription.Entity.Notes["workspace_id"]
 		}
 		if parsed, err := uuid.Parse(wsIDStr); err == nil {
 			wsID = parsed
@@ -646,15 +1356,7 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 
 	// Normalize plan tier and determine rule limits
 	tier := license.NormalizeTier(license.LicenseTier(payload.PlanType))
-	maxRules := 5 // default Community/Free limit
-	switch tier {
-	case license.TierEnterprise:
-		maxRules = 0 // unlimited
-	case license.TierTeam:
-		maxRules = 50
-	case license.TierDeveloper:
-		maxRules = 20
-	}
+	maxRules := license.MaxCustomRulesForPlan(tier, false)
 
 	disabledCount := 0
 	if c.repo != nil && wsID != uuid.Nil {
@@ -666,21 +1368,40 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 		}
 
 		// Update workspace license tier in database
-		maxSeats := 5
-		if tier == license.TierDeveloper {
-			maxSeats = 10
-		} else if tier == license.TierTeam {
-			maxSeats = 25
-		} else if tier == license.TierEnterprise {
-			maxSeats = 100
-		}
+		maxSeats := license.GetPlanQuota(tier).MaxSeats
 		expiresAt := time.Now().UTC().AddDate(1, 0, 0)
-		features := []string{"pr_reviews", "automated_rules"}
+		features := []string{"automated_reviews", "custom_rules_10", "plugins_3", "unlimited_repos", "unlimited_users", "byok_encryption"}
+		if tier == license.TierTeam {
+			features = []string{"automated_reviews", "custom_rules", "global_rule_sources", "plugins_unlimited", "unlimited_repos", "unlimited_users", "byok_encryption", "scandrix_credits", "custom_agents", "business_logic_validation", "heavy_mode", "ultra_review", "dora_metrics"}
+		} else if tier == license.TierEnterprise {
+			features = []string{"automated_reviews", "custom_rules", "global_rule_sources", "plugins_unlimited", "unlimited_repos", "unlimited_users", "byok_encryption", "scandrix_credits", "custom_agents", "business_logic_validation", "heavy_mode", "ultra_review", "dora_metrics", "saml_sso", "scim_provisioning", "audit_log_cef", "air_gapped"}
+		}
 		planName := strings.ToUpper(strings.TrimSpace(payload.PlanType))
 		if planName == "" {
 			planName = string(tier)
 		}
 		_ = c.repo.UpgradeWorkspacePlan(r.Context(), wsID, planName, maxSeats, expiresAt, features)
+		if tier != license.TierCommunity {
+			if c.db != nil {
+				_ = c.db.MarkWorkspaceTrialConverted(r.Context(), wsID)
+			}
+			if c.mailer != nil {
+				ownerEmail, ownerName, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+				if ownerEmail != "" {
+					if ownerName == "" {
+						ownerName = emailLocalPart(ownerEmail)
+					}
+					quota := license.GetPlanQuota(tier)
+					allocatedModels := license.GetAllocatedModelsList(tier)
+					if mailErr := c.mailer.SendSubscriptionWelcomeEmail(
+						r.Context(), ownerEmail, ownerName, orgName, string(tier),
+						quota.MonthlyTokens, allocatedModels, normalizeMailBaseURL(c.appBaseURL),
+					); mailErr != nil {
+						slog.Warn("billing.email.plan_changed_welcome_failed", "workspace_id", wsID, "error", mailErr)
+					}
+				}
+			}
+		}
 
 		// Record outbox event
 		if err := c.repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
@@ -707,6 +1428,115 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 	})
 }
 
+type billingDowngradeLedger interface {
+	ScheduleWorkspaceDowngrade(ctx context.Context, wsID uuid.UUID, targetTier string, effectiveAt time.Time) error
+	DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID uuid.UUID, planTier string, maxSeats int, expiresAt time.Time, features []string, orderID, paymentID string, deltaCreditsUSD int, reason string) error
+}
+
+type downgradeCalculation struct {
+	normCurrent     license.LicenseTier
+	normTarget      license.LicenseTier
+	targetConfig    *models.PlanConfiguration
+	proration       dtos.ProrationResultDTO
+	deltaCreditsUSD int
+}
+
+func computeDowngradeProration(currentPlan *models.WorkspacePlanDetails, targetPlanRaw, currencyRaw string, plans []models.PlanConfiguration, now time.Time) (*downgradeCalculation, int, string) {
+	if currentPlan == nil {
+		return nil, http.StatusInternalServerError, "failed querying workspace plan details"
+	}
+
+	trimmedTarget := strings.TrimSpace(targetPlanRaw)
+	if trimmedTarget == "" {
+		trimmedTarget = string(license.TierCommunity)
+	}
+	if !license.IsRecognizedTier(trimmedTarget) {
+		return nil, http.StatusBadRequest, "invalid target plan tier"
+	}
+
+	normCurrent := license.NormalizeTier(license.LicenseTier(currentPlan.PlanTier))
+	normTarget := license.NormalizeTier(license.LicenseTier(trimmedTarget))
+
+	if license.TierRank(normCurrent) == 0 {
+		return nil, http.StatusBadRequest, "workspace is already on the free Community plan"
+	}
+	if currentPlan.IsExpired || strings.EqualFold(currentPlan.SubscriptionStatus, "EXPIRED") || currentPlan.ExpiresAt.IsZero() || !currentPlan.ExpiresAt.After(now) {
+		return nil, http.StatusBadRequest, "active unpaid or expired subscription cannot be downgraded for proration"
+	}
+	if license.TierRank(normTarget) >= license.TierRank(normCurrent) {
+		return nil, http.StatusBadRequest, "target_plan must be strictly lower than current plan tier"
+	}
+
+	currency := strings.ToUpper(strings.TrimSpace(currencyRaw))
+	if currency != "USD" {
+		currency = "INR"
+	}
+
+	var currentRate, targetRate float64
+	var currentUSD, targetUSD int64
+	var targetConfig *models.PlanConfiguration
+	for i := range plans {
+		p := &plans[i]
+		pTier := license.NormalizeTier(license.LicenseTier(p.Tier))
+		if pTier == normCurrent {
+			currentUSD = p.AmountUSD
+			if currency == "USD" {
+				currentRate = float64(p.AmountUSD) / 100.0
+			} else {
+				currentRate = float64(p.AmountINR) / 100.0
+			}
+		}
+		if pTier == normTarget {
+			targetUSD = p.AmountUSD
+			targetConfig = p
+			if currency == "USD" {
+				targetRate = float64(p.AmountUSD) / 100.0
+			} else {
+				targetRate = float64(p.AmountINR) / 100.0
+			}
+		}
+	}
+
+	totalCycleDays := 30
+	duration := currentPlan.ExpiresAt.Sub(now)
+	daysRemaining := int(duration.Hours() / 24)
+	if daysRemaining > 31 {
+		totalCycleDays = 365
+	}
+
+	var proratedCredit float64
+	if daysRemaining > 0 && currentRate > targetRate {
+		dailyDiff := (currentRate - targetRate) / float64(totalCycleDays)
+		proratedCredit = math.Round(dailyDiff*float64(daysRemaining)*100) / 100
+	}
+
+	deltaCreditsUSD := 0
+	if daysRemaining > 0 && currentUSD > targetUSD {
+		usdDiff := float64(currentUSD - targetUSD)
+		deltaCreditsUSD = int(math.Round((usdDiff / float64(totalCycleDays)) * float64(daysRemaining)))
+	}
+
+	return &downgradeCalculation{
+		normCurrent:  normCurrent,
+		normTarget:   normTarget,
+		targetConfig: targetConfig,
+		proration: dtos.ProrationResultDTO{
+			CurrentPlan:          string(normCurrent),
+			TargetPlan:           string(normTarget),
+			Currency:             currency,
+			CurrentPlanRate:      currentRate,
+			TargetPlanRate:       targetRate,
+			TotalCycleDays:       totalCycleDays,
+			DaysRemaining:        daysRemaining,
+			ProratedCreditAmount: proratedCredit,
+			CreditBalanceApplied: proratedCredit,
+			NextBillingDate:      currentPlan.ExpiresAt,
+			ImmediateEffect:      true,
+		},
+		deltaCreditsUSD: deltaCreditsUSD,
+	}, 0, ""
+}
+
 func (c *BillingController) handleCalculateDowngradeProration(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
@@ -725,11 +1555,6 @@ func (c *BillingController) handleCalculateDowngradeProration(w http.ResponseWri
 		return
 	}
 
-	targetTier := strings.ToUpper(strings.TrimSpace(req.TargetPlan))
-	if targetTier == "" {
-		targetTier = "COMMUNITY"
-	}
-
 	currentPlan, err := c.repo.GetWorkspacePlanDetails(r.Context(), wsID)
 	if err != nil || currentPlan == nil {
 		http.Error(w, `{"error":"failed querying workspace plan details"}`, http.StatusInternalServerError)
@@ -737,64 +1562,14 @@ func (c *BillingController) handleCalculateDowngradeProration(w http.ResponseWri
 	}
 
 	plans, _ := c.repo.ListPlanConfigurations(r.Context())
-
-	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
-	if currency == "" {
-		currency = "INR"
-	}
-
-	var currentRate, targetRate float64
-	for _, p := range plans {
-		tierUpper := strings.ToUpper(p.Tier)
-		if tierUpper == strings.ToUpper(currentPlan.PlanTier) {
-			if currency == "USD" {
-				currentRate = float64(p.AmountUSD) / 100.0
-			} else {
-				currentRate = float64(p.AmountINR) / 100.0
-			}
-		}
-		if tierUpper == targetTier {
-			if currency == "USD" {
-				targetRate = float64(p.AmountUSD) / 100.0
-			} else {
-				targetRate = float64(p.AmountINR) / 100.0
-			}
-		}
-	}
-
-	now := time.Now().UTC()
-	daysRemaining := 0
-	totalCycleDays := 30
-	if !currentPlan.ExpiresAt.IsZero() && currentPlan.ExpiresAt.After(now) {
-		duration := currentPlan.ExpiresAt.Sub(now)
-		daysRemaining = int(duration.Hours() / 24)
-		if daysRemaining > 31 {
-			totalCycleDays = 365
-		}
-	}
-
-	var proratedCredit float64
-	if daysRemaining > 0 && currentRate > targetRate {
-		dailyDiff := (currentRate - targetRate) / float64(totalCycleDays)
-		proratedCredit = math.Round(dailyDiff*float64(daysRemaining)*100) / 100
-	}
-
-	resp := dtos.ProrationResultDTO{
-		CurrentPlan:          currentPlan.PlanTier,
-		TargetPlan:           targetTier,
-		Currency:             currency,
-		CurrentPlanRate:      currentRate,
-		TargetPlanRate:       targetRate,
-		TotalCycleDays:       totalCycleDays,
-		DaysRemaining:        daysRemaining,
-		ProratedCreditAmount: proratedCredit,
-		CreditBalanceApplied: proratedCredit,
-		NextBillingDate:      currentPlan.ExpiresAt,
-		ImmediateEffect:      true,
+	calc, errCode, errMsg := computeDowngradeProration(currentPlan, req.TargetPlan, req.Currency, plans, time.Now().UTC())
+	if errCode != 0 {
+		writeJSONError(w, r, errCode, errMsg, nil)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = json.NewEncoder(w).Encode(calc.proration)
 }
 
 func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *http.Request) {
@@ -815,95 +1590,104 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 		return
 	}
 
-	targetTier := strings.ToUpper(strings.TrimSpace(req.TargetPlan))
-	if targetTier == "" {
-		targetTier = "COMMUNITY"
-	}
-
 	currentPlan, err := c.repo.GetWorkspacePlanDetails(r.Context(), wsID)
 	if err != nil || currentPlan == nil {
 		http.Error(w, `{"error":"failed querying workspace plan details"}`, http.StatusInternalServerError)
 		return
 	}
 
-	plans, _ := c.repo.ListPlanConfigurations(r.Context())
-	var currentRate, targetRate float64
-	var targetConfig *models.PlanConfiguration
-	for i := range plans {
-		p := &plans[i]
-		if strings.EqualFold(p.Tier, currentPlan.PlanTier) {
-			currentRate = float64(p.AmountINR) / 100.0
-		}
-		if strings.EqualFold(p.Tier, targetTier) {
-			targetRate = float64(p.AmountINR) / 100.0
-			targetConfig = p
-		}
-	}
-
 	now := time.Now().UTC()
-	daysRemaining := 0
-	totalCycleDays := 30
-	if !currentPlan.ExpiresAt.IsZero() && currentPlan.ExpiresAt.After(now) {
-		daysRemaining = int(currentPlan.ExpiresAt.Sub(now).Hours() / 24)
-		if daysRemaining > 31 {
-			totalCycleDays = 365
-		}
+	plans, _ := c.repo.ListPlanConfigurations(r.Context())
+	calc, errCode, errMsg := computeDowngradeProration(currentPlan, req.TargetPlan, "", plans, now)
+	if errCode != 0 {
+		writeJSONError(w, r, errCode, errMsg, nil)
+		return
 	}
 
-	var proratedCredit float64
-	if daysRemaining > 0 && currentRate > targetRate {
-		dailyDiff := (currentRate - targetRate) / float64(totalCycleDays)
-		proratedCredit = math.Round(dailyDiff*float64(daysRemaining)*100) / 100
-	}
-
-	maxSeats := 5
-	var monthlyTokens int64 = 1000000
-	features := []string{"pr_reviews", "automated_rules"}
-
-	if targetConfig != nil {
-		maxSeats = targetConfig.MaxSeats
-		monthlyTokens = targetConfig.MonthlyTokens
-		if len(targetConfig.FeaturesEnabled) > 0 {
-			features = targetConfig.FeaturesEnabled
-		}
-	} else {
-		targetQuota := license.GetPlanQuota(license.LicenseTier(targetTier))
-		monthlyTokens = targetQuota.MonthlyTokens
-		if targetTier == "DEVELOPER" {
-			maxSeats = 1
-		} else if targetTier == "TEAM" {
-			maxSeats = 10
-		}
-	}
-
+	targetTier := string(calc.normTarget)
 	expiresAt := currentPlan.ExpiresAt
-	if expiresAt.IsZero() || expiresAt.Before(now) {
-		expiresAt = now.AddDate(0, 1, 0)
+	ledgerStore, hasLedgerStore := c.repo.(billingDowngradeLedger)
+
+	if !req.ImmediateEffect {
+		if !hasLedgerStore {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "scheduled downgrade store unavailable", nil)
+			return
+		}
+		if err := ledgerStore.ScheduleWorkspaceDowngrade(r.Context(), wsID, targetTier, expiresAt); err != nil {
+			slog.Error("Failed scheduling period-end plan downgrade", "workspace_id", wsID, "target_plan", targetTier, "error", err)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed scheduling plan downgrade", err)
+			return
+		}
+		c.invalidateWorkspaceBillingCache(r.Context(), wsID)
+
+		outboxPayload, _ := json.Marshal(map[string]any{
+			"workspace_id":  wsID.String(),
+			"previous_plan": currentPlan.PlanTier,
+			"new_plan":      targetTier,
+			"effective_at":  expiresAt,
+			"reason":        req.Reason,
+			"scheduled_at":  now,
+		})
+		_ = c.repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
+			ID:          uuid.New(),
+			WorkspaceID: wsID,
+			EventType:   "billing.plan_downgrade_scheduled",
+			Payload:     outboxPayload,
+		})
+
+		resp := dtos.ConfirmDowngradeResponse{
+			Success:              true,
+			NewPlanTier:          targetTier,
+			CreditBalanceAdded:   0,
+			Currency:             calc.proration.Currency,
+			Message:              "Scheduled plan downgrade to " + targetTier + " effective at period end.",
+			EffectiveAt:          expiresAt,
+			NextBillingDate:      expiresAt,
+			NewTotalSeats:        currentPlan.TotalSeats,
+			NewMonthlyTokenLimit: currentPlan.MonthlyTokenLimit,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
 	}
 
-	if err := c.repo.UpgradeWorkspacePlan(r.Context(), wsID, targetTier, maxSeats, expiresAt, features); err != nil {
+	maxSeats := license.GetPlanQuota(calc.normTarget).MaxSeats
+	monthlyTokens := license.GetPlanQuota(calc.normTarget).MonthlyTokens
+	features := []string{"automated_reviews", "custom_rules_10", "plugins_3", "unlimited_repos", "unlimited_users", "byok_encryption", "unconditional_auto_approve", "issues_tracker"}
+
+	if calc.targetConfig != nil {
+		maxSeats = calc.targetConfig.MaxSeats
+		monthlyTokens = calc.targetConfig.MonthlyTokens
+		if len(calc.targetConfig.FeaturesEnabled) > 0 {
+			features = calc.targetConfig.FeaturesEnabled
+		}
+	}
+
+	if hasLedgerStore {
+		prorationCycleID := fmt.Sprintf("prorate-%s-%s-%s", wsID.String(), targetTier, expiresAt.UTC().Format("20060102150405"))
+		reason := fmt.Sprintf("Prorated credit from %s -> %s downgrade", calc.normCurrent, targetTier)
+		if err := ledgerStore.DowngradeWorkspacePlanWithCredit(r.Context(), wsID, targetTier, maxSeats, expiresAt, features, prorationCycleID, prorationCycleID, calc.deltaCreditsUSD, reason); err != nil {
+			slog.Error("Failed executing plan downgrade with proration credit", "workspace_id", wsID, "target_plan", targetTier, "error", err)
+			http.Error(w, `{"error":"failed executing plan downgrade"}`, http.StatusInternalServerError)
+			return
+		}
+	} else if err := c.repo.UpgradeWorkspacePlan(r.Context(), wsID, targetTier, maxSeats, expiresAt, features); err != nil {
 		slog.Error("Failed executing plan downgrade", "workspace_id", wsID, "target_plan", targetTier, "error", err)
 		http.Error(w, `{"error":"failed executing plan downgrade"}`, http.StatusInternalServerError)
 		return
 	}
 	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 
-	maxRules := 5
-	if targetTier == "DEVELOPER" {
-		maxRules = 15
-	} else if targetTier == "TEAM" {
-		maxRules = 50
-	} else if targetTier == "SCALE" || targetTier == "ENTERPRISE" {
-		maxRules = 200
-	}
+	maxRules := license.MaxCustomRulesForPlan(calc.normTarget, false)
 	_, _ = c.repo.SyncRulesWithPlanLimit(r.Context(), wsID, maxRules)
 
 	outboxPayload, _ := json.Marshal(map[string]any{
 		"workspace_id":          wsID.String(),
 		"previous_plan":         currentPlan.PlanTier,
 		"new_plan":              targetTier,
-		"prorated_credit_added": proratedCredit,
-		"currency":              "INR",
+		"prorated_credit_added": calc.proration.ProratedCreditAmount,
+		"prorated_credits_usd":  calc.deltaCreditsUSD,
+		"currency":              calc.proration.Currency,
 		"reason":                req.Reason,
 		"downgraded_at":         now,
 	})
@@ -917,8 +1701,8 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 	resp := dtos.ConfirmDowngradeResponse{
 		Success:              true,
 		NewPlanTier:          targetTier,
-		CreditBalanceAdded:   proratedCredit,
-		Currency:             "INR",
+		CreditBalanceAdded:   calc.proration.ProratedCreditAmount,
+		Currency:             calc.proration.Currency,
 		Message:              "Successfully downgraded plan to " + targetTier + ". Prorated credit balance has been credited to your workspace account.",
 		EffectiveAt:          now,
 		NextBillingDate:      expiresAt,
@@ -936,21 +1720,48 @@ type billingInvoiceReader interface {
 }
 
 type billingInvoiceDTO struct {
-	ID             string  `json:"id"`
-	InvoiceNumber  string  `json:"invoiceNumber"`
-	Date           string  `json:"date"`
-	PeriodStart    string  `json:"periodStart"`
-	PeriodEnd      string  `json:"periodEnd"`
-	Amount         float64 `json:"amount"`
-	Currency       string  `json:"currency"`
-	Status         string  `json:"status"`
-	TaxAmount      float64 `json:"taxAmount"`
-	TaxRatePercent float64 `json:"taxRatePercent"`
-	CustomerName   string  `json:"customerName"`
-	DownloadURL    string  `json:"downloadUrl"`
+	ID              string  `json:"id"`
+	InvoiceNumber   string  `json:"invoiceNumber"`
+	Date            string  `json:"date"`
+	PeriodStart     string  `json:"periodStart"`
+	PeriodEnd       string  `json:"periodEnd"`
+	Quantity        int     `json:"quantity"`
+	UnitPrice       float64 `json:"unitPrice"`
+	Amount          float64 `json:"amount"`
+	SubtotalAmount  float64 `json:"subtotalAmount"`
+	Currency        string  `json:"currency"`
+	Status          string  `json:"status"`
+	TaxAmount       float64 `json:"taxAmount"`
+	TaxRatePercent  float64 `json:"taxRatePercent"`
+	CustomerName    string  `json:"customerName"`
+	CustomerEmail   string  `json:"customerEmail,omitempty"`
+	PlanTier        string  `json:"planTier,omitempty"`
+	BillingInterval string  `json:"billingInterval,omitempty"`
+	Description     string  `json:"description,omitempty"`
+	OrderID         string  `json:"orderId,omitempty"`
+	PaymentID       string  `json:"paymentId,omitempty"`
+	Provider        string  `json:"provider,omitempty"`
+	DownloadURL     string  `json:"downloadUrl"`
 }
 
-func mapBillingTxToInvoiceDTO(tx models.BillingTransaction, customerName string) billingInvoiceDTO {
+func formatInvoiceLineDescription(tx models.BillingTransaction) string {
+	tier := strings.TrimSpace(tx.PlanTier)
+	interval := strings.TrimSpace(tx.BillingInterval)
+	switch strings.ToUpper(tier) {
+	case "", "CREDITS", "CREDIT_PACK", "TOPUP":
+		if strings.Contains(strings.ToUpper(tier), "CREDIT") || strings.EqualFold(tier, "TOPUP") {
+			return "ScanDrix AI Review Credits Top-up"
+		}
+		return "ScanDrix AI Workspace Subscription"
+	default:
+		if interval == "" {
+			interval = "monthly"
+		}
+		return fmt.Sprintf("ScanDrix %s Plan (%s)", strings.ToUpper(tier), strings.ToLower(interval))
+	}
+}
+
+func mapBillingTxToInvoiceDTO(tx models.BillingTransaction, customerName, customerEmail string) billingInvoiceDTO {
 	curr := strings.ToUpper(strings.TrimSpace(tx.Currency))
 	if curr != "USD" {
 		curr = "INR"
@@ -962,6 +1773,7 @@ func mapBillingTxToInvoiceDTO(tx models.BillingTransaction, customerName string)
 		taxRate = 18.0
 		taxAmount = math.Round((majorAmount-(majorAmount/1.18))*100) / 100
 	}
+	subtotalAmount := math.Round((majorAmount-taxAmount)*100) / 100
 
 	status := strings.ToLower(strings.TrimSpace(tx.Status))
 	switch status {
@@ -991,19 +1803,44 @@ func mapBillingTxToInvoiceDTO(tx models.BillingTransaction, customerName string)
 		periodEnd = periodStart.AddDate(1, 0, 0)
 	}
 
+	interval := strings.TrimSpace(tx.BillingInterval)
+	if interval == "" {
+		interval = "monthly"
+	}
+	provider := strings.TrimSpace(tx.Provider)
+	if provider == "" {
+		provider = "Razorpay"
+	}
+
+	qty := tx.Quantity
+	if qty <= 0 {
+		qty = 1
+	}
+	unitPrice := math.Round((subtotalAmount/float64(qty))*100) / 100
+
 	return billingInvoiceDTO{
-		ID:             tx.ID.String(),
-		InvoiceNumber:  invoiceNum,
-		Date:           periodStart.Format(time.RFC3339),
-		PeriodStart:    periodStart.Format(time.RFC3339),
-		PeriodEnd:      periodEnd.Format(time.RFC3339),
-		Amount:         majorAmount,
-		Currency:       curr,
-		Status:         status,
-		TaxAmount:      taxAmount,
-		TaxRatePercent: taxRate,
-		CustomerName:   customerName,
-		DownloadURL:    fmt.Sprintf("/api/v1/billing/invoices/%s/pdf", tx.ID.String()),
+		ID:              tx.ID.String(),
+		InvoiceNumber:   invoiceNum,
+		Date:            periodStart.Format(time.RFC3339),
+		PeriodStart:     periodStart.Format(time.RFC3339),
+		PeriodEnd:       periodEnd.Format(time.RFC3339),
+		Quantity:        qty,
+		UnitPrice:       unitPrice,
+		Amount:          majorAmount,
+		SubtotalAmount:  subtotalAmount,
+		Currency:        curr,
+		Status:          status,
+		TaxAmount:       taxAmount,
+		TaxRatePercent:  taxRate,
+		CustomerName:    customerName,
+		CustomerEmail:   customerEmail,
+		PlanTier:        strings.TrimSpace(tx.PlanTier),
+		BillingInterval: interval,
+		Description:     formatInvoiceLineDescription(tx),
+		OrderID:         tx.OrderID,
+		PaymentID:       tx.PaymentID,
+		Provider:        provider,
+		DownloadURL:     fmt.Sprintf("/api/v1/billing/invoices/%s/pdf", tx.ID.String()),
 	}
 }
 
@@ -1025,10 +1862,10 @@ func (c *BillingController) handleListInvoices(w http.ResponseWriter, r *http.Re
 		http.Error(w, `{"error":"failed loading invoices"}`, http.StatusInternalServerError)
 		return
 	}
-	_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+	ownerEmail, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 	out := make([]billingInvoiceDTO, 0, len(txs))
 	for _, tx := range txs {
-		out = append(out, mapBillingTxToInvoiceDTO(tx, orgName))
+		out = append(out, mapBillingTxToInvoiceDTO(tx, orgName, ownerEmail))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
@@ -1061,9 +1898,14 @@ func (c *BillingController) handleDownloadInvoicePDF(w http.ResponseWriter, r *h
 		return
 	}
 
-	_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
-	dto := mapBillingTxToInvoiceDTO(*tx, orgName)
-	pdfBytes := buildInvoicePDFBytes(dto, *tx)
+	ownerEmail, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+	dto := mapBillingTxToInvoiceDTO(*tx, orgName, ownerEmail)
+	pdfBytes, renderErr := buildInvoicePDFBytes(dto, *tx)
+	if renderErr != nil {
+		slog.Error("Failed rendering editorial invoice PDF", "workspace_id", wsID, "invoice_id", invID, "error", renderErr)
+		http.Error(w, `{"error":"failed generating invoice pdf"}`, http.StatusInternalServerError)
+		return
+	}
 
 	safeNum := strings.Map(func(ch rune) rune {
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
@@ -1078,59 +1920,62 @@ func (c *BillingController) handleDownloadInvoicePDF(w http.ResponseWriter, r *h
 	_, _ = w.Write(pdfBytes)
 }
 
-func escapePDFText(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, "(", `\(`)
-	s = strings.ReplaceAll(s, ")", `\)`)
-	return strings.Map(func(r rune) rune {
-		if r >= 32 && r <= 126 {
-			return r
-		}
-		return ' '
-	}, s)
-}
-
-func buildInvoicePDFBytes(dto billingInvoiceDTO, tx models.BillingTransaction) []byte {
-	lines := []string{
-		"ScanDrix AI - Tax Invoice & Billing Receipt",
-		"Invoice Number: " + dto.InvoiceNumber,
-		"Customer Workspace: " + dto.CustomerName,
-		"Plan Tier: " + tx.PlanTier + " (" + tx.BillingInterval + ")",
-		fmt.Sprintf("Total Amount: %.2f %s", dto.Amount, dto.Currency),
-		fmt.Sprintf("Included Tax (%.0f%% GST): %.2f %s", dto.TaxRatePercent, dto.TaxAmount, dto.Currency),
-		"Status: " + strings.ToUpper(dto.Status),
-		"Order Reference: " + tx.OrderID,
-		"Payment Reference: " + tx.PaymentID,
-		"Issued Date (UTC): " + tx.CreatedAt.UTC().Format("2006-01-02 15:04:05 UTC"),
-	}
-	var stream bytes.Buffer
-	stream.WriteString("BT\n/F1 12 Tf\n50 740 Td\n18 TL\n")
-	for _, line := range lines {
-		stream.WriteString(fmt.Sprintf("(%s) Tj T*\n", escapePDFText(line)))
-	}
-	stream.WriteString("ET\n")
-	streamData := stream.String()
-
-	objs := []string{
-		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-		fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(streamData), streamData),
-		"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+func buildInvoicePDFBytes(dto billingInvoiceDTO, tx models.BillingTransaction) ([]byte, error) {
+	periodStart := tx.CreatedAt.UTC()
+	periodEnd := periodStart.AddDate(0, 1, 0)
+	if strings.EqualFold(tx.BillingInterval, "annual") || strings.EqualFold(tx.BillingInterval, "yearly") {
+		periodEnd = periodStart.AddDate(1, 0, 0)
 	}
 
-	var out bytes.Buffer
-	out.WriteString("%PDF-1.4\n")
-	offsets := make([]int, len(objs))
-	for i, obj := range objs {
-		offsets[i] = out.Len()
-		out.WriteString(obj)
+	var billedDetails []string
+	if dto.CustomerEmail != "" {
+		billedDetails = append(billedDetails, dto.CustomerEmail)
 	}
-	xrefOffset := out.Len()
-	out.WriteString(fmt.Sprintf("xref\n0 %d\n0000000000 65535 f \n", len(objs)+1))
-	for _, off := range offsets {
-		out.WriteString(fmt.Sprintf("%010d 00000 n \n", off))
+	billedDetails = append(billedDetails, "Workspace ID: "+tx.WorkspaceID.String())
+
+	taxLabel := "TAX (0%)"
+	if dto.TaxRatePercent > 0 {
+		taxLabel = fmt.Sprintf("TAX (%.0f%% GST)", dto.TaxRatePercent)
 	}
-	out.WriteString(fmt.Sprintf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xrefOffset))
-	return out.Bytes()
+
+	providerLabel := strings.TrimSpace(tx.Provider)
+	if strings.EqualFold(providerLabel, "razorpay") {
+		providerLabel = "Razorpay"
+	} else if providerLabel == "" {
+		providerLabel = "Razorpay"
+	}
+
+	qty := dto.Quantity
+	if qty <= 0 {
+		qty = 1
+	}
+	unitPrice := dto.UnitPrice
+	if unitPrice <= 0 {
+		unitPrice = math.Round((dto.SubtotalAmount/float64(qty))*100) / 100
+	}
+	subtotalFormatted := invoicepdf.FormatAmount(dto.SubtotalAmount, dto.Currency)
+	return invoicepdf.Render(invoicepdf.Data{
+		InvoiceNumber:   dto.InvoiceNumber,
+		IssuedAt:        periodStart,
+		BilledToName:    dto.CustomerName,
+		BilledToDetails: billedDetails,
+		Items: []invoicepdf.LineItem{
+			{
+				Description: dto.Description,
+				Qty:         strconv.Itoa(qty),
+				UnitPrice:   invoicepdf.FormatAmount(unitPrice, dto.Currency),
+				Total:       subtotalFormatted,
+			},
+		},
+		Subtotal:          subtotalFormatted,
+		TaxLabel:          taxLabel,
+		TaxAmount:         invoicepdf.FormatAmount(dto.TaxAmount, dto.Currency),
+		GrandTotal:        invoicepdf.FormatAmount(dto.Amount, dto.Currency),
+		PaymentProvider:   providerLabel,
+		PaymentMethod:     "Online Checkout",
+		PaymentID:         tx.PaymentID,
+		OrderID:           tx.OrderID,
+		Status:            dto.Status,
+		BillingPeriodText: fmt.Sprintf("Period: %s - %s", periodStart.Format("Jan 2, 2006"), periodEnd.Format("Jan 2, 2006")),
+	})
 }

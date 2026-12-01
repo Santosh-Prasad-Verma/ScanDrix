@@ -1,52 +1,33 @@
-# Frontend Architecture (scandrix-dashboard)
+# Frontend Architecture (`scandrix-dashboard`)
 
-Next.js 14 App Router dashboard (port 3001). 11 routes, 66 components, no Auth.js/React-Query — session is a locally verified JWT cookie, data flows through one API client. The marketing/docs site (`scandrix-website`, port 3000) is separate and out of scope here.
+Next.js 16 (`next@16.4.6`) App Router dashboard (port `3001`) backed by the Go REST/SSE API (`SCANDRIX_API_URL`, port `8080`), with `@tanstack/react-query`, strict CSP nonces, `httpOnly` cookie sessions, and a browser-safe BFF proxy.
 
-## 1. Route map
+> **Sibling site:** The marketing/docs site (`ScanDrix-website`, port `3000`, `next@^15.5.29`) runs separately with MDX docs under `ScanDrix-website/content/docs/`.
 
-| Route | File | Purpose | Data owner |
-|---|---|---|---|
-| `/` | `app/(dashboard)/page.tsx` | Cockpit: metrics, DORA, code health, hotspots, PRs, CLI reviews | `api-client` + `CockpitClientView` |
-| `/pull-requests`, `/pull-requests/[id]` | `…/pull-requests/page.tsx` | PR list + review studio (diff, findings, progress) | `ReviewStudioClient`, `review-store.tsx` |
-| `/cli-reviews` | `…/cli-reviews/page.tsx` | CLI execution history | `api-client` |
-| `/tokens` | `…/tokens/page.tsx` | Token usage & cost | `TokenUsageDashboard` |
-| `/byok` | `…/byok/page.tsx` | Provider keys, model routing, spend limits | `ByokClientView` |
-| `/rules` | `…/rules/page.tsx` | Rule studio, dry-run, test console | `RuleStudioClientView` |
-| `/integrations` | `…/integrations/page.tsx` | SCM/PM connections, repos, webhook health | `IntegrationsClientView` |
-| `/organization` | `…/organization/page.tsx` | Teams & RBAC, CLI keys, audit logs, enterprise SSO | `OrganizationClientView` (4 tabs) |
-| `/settings` | `…/settings/page.tsx` | Members + CLI tokens | server component |
-| `/sign-in`, `/sign-up` | `app/sign-in|sign-up/page.tsx` | Auth forms | `SignInForm`, `SignUpForm` |
-| `/api/proxy/api/[...path]` | `app/api/proxy/…` | Browser → backend proxy (injects bearer) | edge-ish route handler |
-| `/api/auth/{login,register,oauth/[provider]}` | `app/api/auth/…` | Auth endpoints | route handlers |
+## 1. Route surface
 
-## 2. Auth & session flow
+`scandrix-dashboard/src/app/` contains 105 `page.tsx` routes and 28 `layout.tsx` files across public auth flows (`/sign-in`, `/sign-up`, `/confirm-email`, `/reset-password`, legal pages) and authenticated workspace routes under `src/app/(app)/`:
 
-1. Sign-in posts to `/api/auth/login`, which tries the backend (`SCANDRIX_API_URL/auth/login`) and falls back to a locally minted session.
-2. Session = `scandrix_token` JWT + `scandrix_session` user JSON cookies; `middleware.ts` verifies the token and redirects `/login → /sign-in`.
-3. `(dashboard)/layout.tsx` re-verifies server-side before rendering.
-4. Browser → backend calls go through `/api/proxy/api/v1/*` with the cookie's bearer injected server-side; server components call `ScanDrixApi` directly (`src/lib/api-client.ts`, `cache: no-store`).
+| Area | Primary paths | Notes |
+|---|---|---|
+| Cockpit & Analytics | `/`, `/cockpit`, `/organization/cockpit` | Parallel slots (`@bugRatioAnalytics`, `@deployFrequencyAnalytics`, `@prCycleTimeChart`, etc.) |
+| Pull Requests & Reviews | `/pull-requests`, `/pull-requests/[repositoryId]/[prNumber]`, `/review-suggestions`, `/issues`, `/cli-reviews` | Inline diffs, findings, suggestions, SSE streaming |
+| Rules & Custom Agents | `/rules`, `/library/drixy-rules`, `/settings/code-review`, `/settings/code-review/[repositoryId]/risk` | Plain-language rules, library packs, dry-run previews |
+| BYOK & Token Usage | `/byok`, `/byok/provider`, `/byok/manual` | Per-workspace encrypted provider keys, model routing, token metrics |
+| Billing & Licensing | `/choose-plan`, `/billing`, `/settings/subscription`, `/referrals` | Razorpay plans (`COMMUNITY`, `TEAM`, `ENTERPRISE`), credits, seat management, signed license view |
+| Org, SSO & Integrations | `/organization/sso`, `/organization/cli-keys`, `/integrations`, `/settings/git`, `/settings/integrations`, `/cli` | SAML 2.0 SSO, RBAC, SCM apps, CLI device authorization |
+| BFF API Routes | `src/app/api/proxy/api/[...path]/route.ts`, `src/app/api/auth/*` | Origin check, path allowlist, `httpOnly` bearer injection, SSE passthrough |
 
-**Known deviations from the security baseline (must be fixed before EE is sold):** cookies are `httpOnly: false`; a dev-mode auth bypass exists; the OAuth route mints a stub session without an upstream exchange; the proxy doesn't forward `PATCH`. Tracked in `security/threat-model.md` T5 and the EE gap list — not to be presented as production auth.
+## 2. Auth, session & BFF proxy flow
 
-## 3. Conventions
+1. Authentication endpoints (`/api/auth/login`, `/api/auth/register`, `/api/auth/oauth/[provider]`, `/api/auth/oauth/complete`, `/api/auth/mfa/challenge`, `/api/auth/refresh`, `/api/auth/logout`) delegate credential validation and OAuth state handling directly to the Go backend (`SCANDRIX_API_URL`).
+2. Sessions are stored exclusively in **`httpOnly: true`** cookies (`scandrix_token` 15m access JWT + `scandrix_refresh` 30d refresh token, `sameSite: "lax"`, `secure` in production).
+3. `src/middleware.ts` generates per-request CSP nonces, verifies session JWTs via WebCrypto (`src/lib/auth-session.ts`), and enforces route-level role gates (`src/lib/permissions.ts`).
+4. Browser requests go through `/api/proxy/api/[...path]` (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, plus `/events` & `/stream` SSE passthrough) with `hasValidOrigin` enforcement on mutations and server-side Bearer header injection.
+5. `src/app/api/auth/dev-login/route.ts` fails closed with `404` outside `NODE_ENV === "development"` and requires explicit `DEV_LOGIN_EMAIL` / `DEV_LOGIN_PASSWORD` env vars (real backend login, no hardcoded bypass).
 
-- **One client:** `src/lib/api-client.ts` is the only place that talks to the backend. Components never `fetch` directly. Every method catches and returns an empty/zero fallback (visible as empty states, never as fake data).
-- **Types:** `src/types/*` (byok, capabilities, organization, rules, integrations) mirror backend DTOs; `types/capabilities.ts` is the entitlement snapshot the UI gates on.
-- **State:** server components fetch; interactive islands use local `useState`/`useReducer` + a small store (`pr-review/review-store.tsx`). No global cache layer yet.
-- **Styling:** Tailwind with CSS-variable theme tokens + brand palette; dark by class. Primitives in `components/ui/`.
-- **Entitlement UI mirrors backend gates:** hide/label gated controls from `capabilities` — but the backend `RequireFeature` middleware is the enforcement point, never the UI (`api/middleware/feature_gate.go`).
-- **Empty vs error:** components render `EmptyState`/`Skeleton`; failures degrade to empty, never to invented rows.
+## 3. Data integrity & licensing
 
-## 4. Enterprise surfaces in the UI (honest status)
-
-| Surface | State |
-|---|---|
-| Enterprise SSO config card | Real UI, **implemented backend** (`/sso-config` backed by `sso_configs` table and `SSOConfigRepository`) |
-| Audit logs table | Real viewer, reads the user-activity log; export/retention UI **missing** |
-| Teams & RBAC | Invite + roles (member/admin/viewer); role editing, per-repo scope UI, SCIM UI **missing** |
-| Team CLI keys | Full lifecycle (create/reveal-once/revoke) |
-| Billing/subscription | **Missing** (sidebar links to an unhandled query param) |
-| License activation | **Missing** (no key input, no expiry/seat display) |
-| SSO sign-in button | **Missing** (config exists, login path doesn't consume it) |
-
-The dashboard must not be demoed as if these exist; the API reference marks the same rows STUB/SPECCED.
+- **Zero synthetic metrics:** UI components surface API errors, loading skeletons, or explicit unavailable/empty states (`src/lib/format-metrics.ts`) instead of fabricating metric fallbacks.
+- **Server-authoritative enforcement:** UI plan/RBAC checks mirror `/capabilities`, while Go `RequireFeature` and RBAC middleware enforce access control server-side.
+- **License:** Open source under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](../../LICENSE)**.

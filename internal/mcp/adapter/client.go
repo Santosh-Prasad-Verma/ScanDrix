@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Agent Tools Architecture
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package adapter
@@ -16,11 +17,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // =============================================================================
@@ -393,12 +396,14 @@ func NewSpecCompliantMCPClient(config MCPClientConfig) *SpecCompliantMCPClient {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
+	timeoutSec := int(timeout.Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
 
 	c := &SpecCompliantMCPClient{
-		config: config,
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
+		config:           config,
+		httpClient:       netguard.NewClient(timeoutSec, transportNetguardOptions(config.Transport.AllowLoopback)),
 		consentManager:   NewConsentManager(),
 		sessionManager:   NewSessionManager(),
 		metricsCollector: NewMetricsCollector(tenantID),
@@ -414,6 +419,86 @@ func NewSpecCompliantMCPClient(config MCPClientConfig) *SpecCompliantMCPClient {
 	}
 
 	return c
+}
+
+var blockedStdioEnvKeys = map[string]bool{
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"DYLD_LIBRARY_PATH":     true,
+	"NODE_OPTIONS":          true,
+	"PYTHONPATH":            true,
+	"BASH_ENV":              true,
+	"ENV":                   true,
+	"IFS":                   true,
+	"PATH":                  true,
+}
+
+func transportNetguardOptions(allowLoopback bool) netguard.Options {
+	if allowLoopback {
+		return netguard.Options{
+			AllowHTTPLoopback: true,
+			DisableRedirects:  true,
+		}
+	}
+	return netguard.StrictExternalOptions
+}
+
+func validateStdioCommand(command, cwd string, env map[string]string) error {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("MCP_ALLOW_STDIO")), "true") {
+		return errors.New("stdio MCP transport is disabled by security policy (set MCP_ALLOW_STDIO=true with MCP_STDIO_ALLOWED_COMMANDS to enable)")
+	}
+	cmdTrimmed := strings.TrimSpace(command)
+	if cmdTrimmed == "" {
+		return errors.New("command is required for stdio transport")
+	}
+	if strings.Contains(cmdTrimmed, "..") || (cwd != "" && strings.Contains(cwd, "..")) {
+		return errors.New("path traversal detected in stdio transport configuration")
+	}
+
+	rawAllow := strings.TrimSpace(os.Getenv("MCP_STDIO_ALLOWED_COMMANDS"))
+	if rawAllow == "" {
+		return errors.New("stdio MCP transport requires an explicit MCP_STDIO_ALLOWED_COMMANDS allowlist")
+	}
+	allowed := false
+	baseCmd := filepath.Base(cmdTrimmed)
+	for _, entry := range strings.Split(rawAllow, ",") {
+		candidate := strings.TrimSpace(entry)
+		if candidate == "" {
+			continue
+		}
+		if cmdTrimmed == candidate || baseCmd == candidate {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("stdio command %q is not in MCP_STDIO_ALLOWED_COMMANDS allowlist", cmdTrimmed)
+	}
+
+	for k := range env {
+		if blockedStdioEnvKeys[strings.ToUpper(strings.TrimSpace(k))] {
+			return fmt.Errorf("environment override %q is blocked for stdio transport", k)
+		}
+	}
+	return nil
+}
+
+func validateTransportSecurity(t TransportType, rawURL, command string, _ []string, cwd string, env map[string]string, allowLoopback bool) error {
+	switch t {
+	case TransportHTTP, TransportSSE:
+		if strings.TrimSpace(rawURL) == "" {
+			return errors.New("URL is required for HTTP/SSE transport")
+		}
+		if _, err := netguard.Validate(rawURL, transportNetguardOptions(allowLoopback)); err != nil {
+			return fmt.Errorf("MCP transport URL blocked by SSRF guard: %w", err)
+		}
+		return nil
+	case TransportStdio:
+		return validateStdioCommand(command, cwd, env)
+	default:
+		return fmt.Errorf("unsupported transport: %s", t)
+	}
 }
 
 func (c *SpecCompliantMCPClient) Connect(ctx context.Context) error {
@@ -433,6 +518,19 @@ func (c *SpecCompliantMCPClient) Connect(ctx context.Context) error {
 
 	// Validate auth headers if present
 	if err := c.validateAuthHeaders(); err != nil {
+		c.metricsCollector.RecordSecurityEvent("violation")
+		return err
+	}
+
+	if err := validateTransportSecurity(
+		c.config.Transport.Type,
+		c.config.Transport.URL,
+		c.config.Transport.Command,
+		c.config.Transport.Args,
+		c.config.Transport.Cwd,
+		c.config.Transport.Env,
+		c.config.Transport.AllowLoopback,
+	); err != nil {
 		c.metricsCollector.RecordSecurityEvent("violation")
 		return err
 	}
@@ -982,6 +1080,19 @@ func (c *SpecCompliantMCPClient) GetAuditEvents() []AuditEvent {
 // ─── Helpers ─────────────────────────────────────────────────────────────
 
 func (c *SpecCompliantMCPClient) executeJSONRPC(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	if err := validateTransportSecurity(
+		c.config.Transport.Type,
+		c.config.Transport.URL,
+		c.config.Transport.Command,
+		c.config.Transport.Args,
+		c.config.Transport.Cwd,
+		c.config.Transport.Env,
+		c.config.Transport.AllowLoopback,
+	); err != nil {
+		c.metricsCollector.RecordSecurityEvent("violation")
+		return nil, err
+	}
+
 	switch c.config.Transport.Type {
 	case TransportHTTP, TransportSSE:
 		bodyBytes, err := json.Marshal(payload)

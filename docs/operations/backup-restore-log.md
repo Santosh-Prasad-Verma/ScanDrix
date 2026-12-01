@@ -6,7 +6,7 @@ This document is the authoritative compliance register for quarterly database di
 
 ## Target Service Level Objectives
 * **SaaS / Team Tier**: RPO ≤ 1h (PITR), RTO ≤ 4h
-* **Scale Tier**: RPO ≤ 15min, RTO ≤ 1h
+* **Teams Tier (High-Concurrency)**: RPO ≤ 15min, RTO ≤ 1h
 * **Enterprise / Monorepo**: RPO ≤ 5min, RTO ≤ 30min
 
 ---

@@ -33,14 +33,17 @@ type IdPConfiguration struct {
 
 // FederatedIdentity holds the authenticated identity attributes extracted from IdP assertion/token.
 type FederatedIdentity struct {
-	ExternalID string            `json:"external_id"`
-	Email      string            `json:"email"`
-	FirstName  string            `json:"first_name"`
-	LastName   string            `json:"last_name"`
-	Groups     []string          `json:"groups"`
-	MappedRole models.UserRole   `json:"mapped_role"`
-	Provider   SSOProviderType   `json:"provider"`
-	RawClaims  map[string]string `json:"raw_claims,omitempty"`
+	AssertionID  string            `json:"assertion_id,omitempty"`
+	Issuer       string            `json:"issuer,omitempty"`
+	NotOnOrAfter time.Time         `json:"not_on_or_after,omitempty"`
+	ExternalID   string            `json:"external_id"`
+	Email        string            `json:"email"`
+	FirstName    string            `json:"first_name"`
+	LastName     string            `json:"last_name"`
+	Groups       []string          `json:"groups"`
+	MappedRole   models.UserRole   `json:"mapped_role"`
+	Provider     SSOProviderType   `json:"provider"`
+	RawClaims    map[string]string `json:"raw_claims,omitempty"`
 }
 
 // SAMLAssertion represents parsed SAML XML attributes.

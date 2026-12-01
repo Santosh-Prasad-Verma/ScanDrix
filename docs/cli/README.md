@@ -1,6 +1,6 @@
 # 🛡️ ScanDrix CLI Documentation & Developer Manual
 
-The **ScanDrix CLI** (`scandrix`) is an enterprise-grade, autonomous AI code review and security assurance gate built in pure Go 1.24. It brings multi-agent adversarial code analysis, AST vulnerability detection, dynamic penetration testing, and coding session telemetry directly to developer terminals and CI/CD pipelines.
+The **ScanDrix CLI** (`scandrix`) is an open-source (AGPL-3.0), autonomous AI code review and security assurance gate built in pure Go 1.25. It brings multi-agent adversarial code analysis, AST vulnerability detection, dynamic penetration testing, and coding session telemetry directly to developer terminals and CI/CD pipelines.
 
 ---
 

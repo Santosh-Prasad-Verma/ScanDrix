@@ -122,3 +122,42 @@ func TestSupabaseStorageDriver_AutoEnsureBucketOn404(t *testing.T) {
 		t.Errorf("expected 2 upload attempts (1 failed with 404, 1 succeeded), got %d", uploadAttempts)
 	}
 }
+
+func TestSupabaseStorageDriver_AutoEnsureBucketOn400NoSuchBucket(t *testing.T) {
+	bucketCreated := false
+	uploadAttempts := 0
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/storage/v1/bucket" {
+			bucketCreated = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"review-artifacts"}`))
+			return
+		}
+
+		if r.Method == http.MethodPost {
+			uploadAttempts++
+			if !bucketCreated {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"statusCode":"404","error":"Bucket not found","message":"Bucket not found","code":"NoSuchBucket"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Key":"review-artifacts/pr-1.diff"}`))
+			return
+		}
+	}))
+	defer ts.Close()
+
+	driver := NewSupabaseStorageDriver(ts.URL, "test-key")
+	id, err := driver.UploadArtifact(context.Background(), "review-artifacts", "pr-1.diff", "pr-1.diff", bytes.NewReader([]byte("diff")))
+	if err != nil {
+		t.Fatalf("expected successful upload after HTTP 400 NoSuchBucket auto-create, got: %v", err)
+	}
+	if id != "pr-1.diff" {
+		t.Errorf("expected id 'pr-1.diff', got %q", id)
+	}
+	if !bucketCreated || uploadAttempts != 2 {
+		t.Errorf("expected bucket auto-creation and retry (created=%v, attempts=%d)", bucketCreated, uploadAttempts)
+	}
+}

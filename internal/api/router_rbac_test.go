@@ -59,6 +59,8 @@ func TestRouterRBACMatrix(t *testing.T) {
 		{http.MethodGet, "/api/v1/organization/name"},
 		{http.MethodGet, "/api/v1/notifications/channels"},
 		{http.MethodGet, "/api/v1/onboarding/checklist-status"},
+		{http.MethodGet, "/api/v1/pull-request-messages/"},
+		{http.MethodGet, "/api/v1/cockpit/access"},
 		{http.MethodGet, "/api/v1/issues/"},
 	}
 
@@ -125,6 +127,8 @@ func TestRouterRBACMatrix(t *testing.T) {
 		{http.MethodGet, "/api/v1/user-log/code-review-settings", ""},
 		{http.MethodPost, "/api/v1/user-log/status-change", `{}`},
 		{http.MethodPost, "/api/v1/onboarding/checklist-dismiss", `{}`},
+		{http.MethodPost, "/api/v1/pull-request-messages/", `{}`},
+		{http.MethodPost, "/api/v1/billing/trial/unlocks/recalculate", `{}`},
 	}
 
 	for _, tc := range adminOrOwnerOnly {
@@ -175,11 +179,44 @@ func TestRouterRBACMatrix(t *testing.T) {
 		}
 	}
 
-	// 4. Organization deletion remains Owner-only.
+	// 4. Organization deletion and SSO/SCIM credential mutations remain Owner-only;
+	//    Admin may read SSO/SCIM config status while Viewer/Member get 403 RBAC denial.
 	for _, role := range []models.UserRole{models.RoleViewer, models.RoleMember, models.RoleAdmin} {
 		rec := authzRequest(t, router, secret, role, http.MethodDelete, "/api/v1/organization/", "")
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("%s DELETE /api/v1/organization/: expected 403, got %d", role, rec.Code)
+		}
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/api/v1/sso-config/", `{"protocol":"SAML"}`},
+			{http.MethodPost, "/api/v1/scim-config/token", `{}`},
+			{http.MethodDelete, "/api/v1/scim-config/token", ""},
+		} {
+			assertForbiddenRBAC(t, role, tc.method, tc.path, tc.body, router, secret)
+		}
+	}
+	for _, role := range []models.UserRole{models.RoleViewer, models.RoleMember} {
+		assertForbiddenRBAC(t, role, http.MethodGet, "/api/v1/sso-config/", "", router, secret)
+		assertForbiddenRBAC(t, role, http.MethodGet, "/api/v1/scim-config/token", "", router, secret)
+	}
+	// Unrecognized role fails closed (401 from token validator or 403 from RBAC policy) on cockpit, DORA, checklist, and PR messages.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/cockpit/access"},
+		{http.MethodGet, "/api/v1/cockpit/overview"},
+		{http.MethodGet, "/api/v1/code-health/overview"},
+		{http.MethodGet, "/api/v1/productivity/dora"},
+		{http.MethodGet, "/api/v1/onboarding/checklist-status"},
+		{http.MethodGet, "/api/v1/pull-request-messages/"},
+	} {
+		rec := authzRequest(t, router, secret, models.UserRole("unknown_role"), tc.method, tc.path, "")
+		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+			t.Errorf("unknown_role %s %s: expected 401/403 fail-closed, got %d (body %q)", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
 

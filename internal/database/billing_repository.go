@@ -150,7 +150,18 @@ func (r *Repository) ActivateLicense(ctx context.Context, wsID uuid.UUID, licens
 		INSERT INTO organization_licenses (id, workspace_id, license_key, organization_name, plan_tier, total_seats, allocated_seats, expires_at, is_air_gapped, features_enabled, activated_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, 1, $7, false, $8, now(), now())
 		ON CONFLICT (license_key) DO UPDATE
-		SET total_seats = EXCLUDED.total_seats, expires_at = EXCLUDED.expires_at, features_enabled = EXCLUDED.features_enabled, updated_at = now();
+		SET plan_tier = EXCLUDED.plan_tier,
+		    total_seats = EXCLUDED.total_seats,
+		    expires_at = EXCLUDED.expires_at,
+		    features_enabled = EXCLUDED.features_enabled,
+		    activated_at = EXCLUDED.activated_at,
+		    scheduled_plan_tier = NULL,
+		    scheduled_effective_at = NULL,
+		    cancelled_at = NULL,
+		    dunning_state = 'good_standing',
+		    dunning_grace_end = NULL,
+		    dunning_attempts = 0,
+		    updated_at = now();
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, uuid.New(), wsID, licenseKey, orgName, planTier, totalSeats, expiresAt, string(featuresJSON))
@@ -175,22 +186,27 @@ func (r *Repository) RecordBillingTransaction(ctx context.Context, tx *models.Bi
 	if interval == "" {
 		interval = "monthly"
 	}
+	quantity := tx.Quantity
+	if quantity <= 0 {
+		quantity = 1
+	}
 
 	query := `
 		INSERT INTO billing_transactions (
 			id, workspace_id, provider, order_id, payment_id, signature,
-			amount, currency, plan_tier, billing_interval, status, receipt, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), now())
+			amount, currency, plan_tier, billing_interval, quantity, status, receipt, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), now())
 		ON CONFLICT (id) DO UPDATE SET
 			payment_id = EXCLUDED.payment_id,
 			signature = EXCLUDED.signature,
+			quantity = EXCLUDED.quantity,
 			status = EXCLUDED.status,
 			updated_at = now();
 	`
 	return r.client.ExecWithTenant(ctx, tx.WorkspaceID, func(pgTx pgx.Tx) error {
 		_, err := pgTx.Exec(ctx, query,
 			tx.ID, tx.WorkspaceID, tx.Provider, tx.OrderID, tx.PaymentID, tx.Signature,
-			tx.Amount, tx.Currency, tx.PlanTier, interval, tx.Status, tx.Receipt,
+			tx.Amount, tx.Currency, tx.PlanTier, interval, quantity, tx.Status, tx.Receipt,
 		)
 		return err
 	})
@@ -236,6 +252,15 @@ func (r *Repository) UpgradeWorkspacePlan(ctx context.Context, wsID uuid.UUID, p
 			total_seats = EXCLUDED.total_seats,
 			expires_at = EXCLUDED.expires_at,
 			features_enabled = EXCLUDED.features_enabled,
+			activated_at = EXCLUDED.activated_at,
+			scheduled_plan_tier = NULL,
+			scheduled_effective_at = NULL,
+			cancelled_at = NULL,
+			expiring_email_sent_at = NULL,
+			renewal_reminder_stage = 0,
+			dunning_state = 'good_standing',
+			dunning_grace_end = NULL,
+			dunning_attempts = 0,
 			updated_at = now();
 	`
 
@@ -244,6 +269,81 @@ func (r *Repository) UpgradeWorkspacePlan(ctx context.Context, wsID uuid.UUID, p
 			return err
 		}
 		return upsertBillingSeats(ctx, pgTx, wsID, planTier, maxSeats, expiresAt)
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
+}
+
+// ScheduleWorkspaceDowngrade schedules a plan downgrade to take effect at the end of the current paid period.
+func (r *Repository) ScheduleWorkspaceDowngrade(ctx context.Context, wsID uuid.UUID, targetTier string, effectiveAt time.Time) error {
+	if r == nil || r.client == nil {
+		return nil
+	}
+	query := `
+		UPDATE organization_licenses
+		SET scheduled_plan_tier = $2,
+		    scheduled_effective_at = $3,
+		    updated_at = now()
+		WHERE id = (
+			SELECT id FROM organization_licenses
+			WHERE workspace_id = $1
+			ORDER BY activated_at DESC
+			LIMIT 1
+		);
+	`
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		_, err := pgTx.Exec(ctx, query, wsID, strings.ToUpper(strings.TrimSpace(targetTier)), effectiveAt)
+		return err
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
+}
+
+// DowngradeWorkspacePlanWithCredit atomically downgrades the license and posts proration credits to org_credit_ledger.
+func (r *Repository) DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID uuid.UUID, planTier string, maxSeats int, expiresAt time.Time, features []string, orderID, paymentID string, deltaCreditsUSD int, reason string) error {
+	if r == nil || r.client == nil {
+		return nil
+	}
+	featuresJSON, _ := json.Marshal(features)
+	licenseKey := fmt.Sprintf("SUB-%s-%s", strings.ToUpper(planTier), wsID.String())
+	queryLicense := `
+		INSERT INTO organization_licenses (
+			id, workspace_id, license_key, organization_name, plan_tier,
+			total_seats, allocated_seats, expires_at, is_air_gapped, features_enabled,
+			activated_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, false, $8, now(), now())
+		ON CONFLICT (license_key) DO UPDATE SET
+			plan_tier = EXCLUDED.plan_tier,
+			total_seats = EXCLUDED.total_seats,
+			expires_at = EXCLUDED.expires_at,
+			features_enabled = EXCLUDED.features_enabled,
+			activated_at = EXCLUDED.activated_at,
+			scheduled_plan_tier = NULL,
+			scheduled_effective_at = NULL,
+			updated_at = now();
+	`
+	queryLedger := `
+		INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason, created_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (payment_id) DO NOTHING;
+	`
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		if _, err := pgTx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, maxSeats, expiresAt, string(featuresJSON)); err != nil {
+			return fmt.Errorf("failed upserting downgraded license: %w", err)
+		}
+		if err := upsertBillingSeats(ctx, pgTx, wsID, planTier, maxSeats, expiresAt); err != nil {
+			return fmt.Errorf("failed updating downgraded seats: %w", err)
+		}
+		if deltaCreditsUSD > 0 {
+			if _, err := pgTx.Exec(ctx, queryLedger, wsID, orderID, paymentID, deltaCreditsUSD, reason); err != nil {
+				return fmt.Errorf("failed posting proration credit ledger entry: %w", err)
+			}
+		}
+		return nil
 	})
 	if err == nil {
 		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
@@ -280,6 +380,15 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 			total_seats = EXCLUDED.total_seats,
 			expires_at = EXCLUDED.expires_at,
 			features_enabled = EXCLUDED.features_enabled,
+			activated_at = EXCLUDED.activated_at,
+			scheduled_plan_tier = NULL,
+			scheduled_effective_at = NULL,
+			cancelled_at = NULL,
+			expiring_email_sent_at = NULL,
+			renewal_reminder_stage = 0,
+			dunning_state = 'good_standing',
+			dunning_grace_end = NULL,
+			dunning_attempts = 0,
 			updated_at = now();
 	`
 
@@ -404,9 +513,11 @@ func (r *Repository) GetPlanConfiguration(ctx context.Context, tier string) (*mo
 	}
 
 	query := `
-		SELECT tier, display_name, amount_inr, amount_usd, monthly_tokens,
-		       burst_limit_per_min, max_seats, max_repositories, max_concurrent_reviews,
-		       byok_allowed, allocated_models, features_enabled, created_at, updated_at
+		SELECT tier, display_name, amount_inr, amount_usd,
+		       annual_amount_inr, annual_amount_usd,
+		       monthly_tokens, burst_limit_per_min, max_seats, max_repositories, max_concurrent_reviews,
+		       byok_allowed, sort_order, self_serve, allocated_models, features_enabled,
+		       created_at, updated_at
 		FROM plan_configurations
 		WHERE tier = $1;
 	`
@@ -415,8 +526,10 @@ func (r *Repository) GetPlanConfiguration(ctx context.Context, tier string) (*mo
 
 	err := r.client.Pool.QueryRow(ctx, query, normTier).Scan(
 		&plan.Tier, &plan.DisplayName, &plan.AmountINR, &plan.AmountUSD,
+		&plan.AnnualAmountINR, &plan.AnnualAmountUSD,
 		&plan.MonthlyTokens, &plan.BurstLimitPerMin, &plan.MaxSeats,
 		&plan.MaxRepositories, &plan.MaxConcurrentReviews, &plan.BYOKAllowed,
+		&plan.SortOrder, &plan.SelfServe,
 		&modelsJSON, &featuresJSON, &plan.CreatedAt, &plan.UpdatedAt,
 	)
 	if err != nil {
@@ -505,11 +618,15 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 	}
 
 	activeTier := "COMMUNITY"
-	orgName := "Community Workspace"
-	totalSeats := 5
+	orgName := "Free Workspace"
+	totalSeats := license.QuotaCommunity.MaxSeats
 	allocatedSeats := 1
 	var expiresAt time.Time
-	features := []string{"automated_reviews", "custom_rules"}
+	features := []string{
+		"automated_reviews", "custom_rules_10", "plugins_3",
+		"unlimited_repos", "unlimited_users", "byok_encryption",
+		"unconditional_auto_approve", "issues_tracker",
+	}
 	subscriptionStatus := "ACTIVE"
 	isExpired := false
 
@@ -621,6 +738,7 @@ type ExpiringLicenseNotice struct {
 	PlanTier      string
 	ExpiresAt     time.Time
 	DaysRemaining int
+	TargetStage   int
 	OwnerEmail    string
 	OwnerName     string
 }
@@ -697,7 +815,8 @@ func (r *Repository) ListExpiringLicenses(ctx context.Context, withinDays int) (
 			ORDER BY CASE WHEN UPPER(role) = 'OWNER' THEN 1 WHEN UPPER(role) = 'ADMIN' THEN 2 ELSE 3 END, created_at ASC
 			LIMIT 1
 		) ap ON true
-		WHERE UPPER(ol.plan_tier) <> 'FREE'
+		WHERE UPPER(ol.plan_tier) NOT IN ('FREE', 'COMMUNITY')
+		  AND ol.expiring_email_sent_at IS NULL
 		  AND ol.expires_at > NOW()
 		  AND ol.expires_at <= NOW() + ($1 || ' days')::interval
 		ORDER BY ol.workspace_id, ol.activated_at DESC;
@@ -714,7 +833,75 @@ func (r *Repository) ListExpiringLicenses(ctx context.Context, withinDays int) (
 			if scanErr := rows.Scan(&n.WorkspaceID, &n.WorkspaceName, &n.PlanTier, &n.ExpiresAt, &n.DaysRemaining, &n.OwnerEmail, &n.OwnerName); scanErr != nil {
 				return scanErr
 			}
+			n.TargetStage = licenseRenewalStageForDays(n.DaysRemaining)
 			notices = append(notices, n)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return notices, nil
+}
+
+func licenseRenewalStageForDays(daysRemaining int) int {
+	if daysRemaining <= 1 {
+		return 2
+	}
+	if daysRemaining <= 7 {
+		return 1
+	}
+	return 0
+}
+
+// ListExpiringLicensesByStage returns paid licenses due for a 7-day (stage 1) or 1-day (stage 2)
+// pre-renewal/expiring reminder without repeating already-sent stages in the current billing cycle.
+func (r *Repository) ListExpiringLicensesByStage(ctx context.Context, maxDays int) ([]ExpiringLicenseNotice, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || maxDays <= 0 {
+		return nil, nil
+	}
+	query := `
+		SELECT DISTINCT ON (ol.workspace_id)
+			ol.workspace_id,
+			COALESCE(w.name, ol.organization_name, 'Your Workspace') AS workspace_name,
+			ol.plan_tier,
+			ol.expires_at,
+			GREATEST(0, CEIL(EXTRACT(EPOCH FROM (ol.expires_at - NOW())) / 86400)::int) AS days_remaining,
+			COALESCE(ol.renewal_reminder_stage, 0) AS current_stage,
+			COALESCE(ap.email, ''),
+			COALESCE(ap.display_name, '')
+		FROM organization_licenses ol
+		LEFT JOIN workspaces w ON w.id = ol.workspace_id
+		LEFT JOIN LATERAL (
+			SELECT email, display_name
+			FROM account_profiles
+			WHERE workspace_id = ol.workspace_id
+			ORDER BY CASE WHEN UPPER(role) = 'OWNER' THEN 1 WHEN UPPER(role) = 'ADMIN' THEN 2 ELSE 3 END, created_at ASC
+			LIMIT 1
+		) ap ON true
+		WHERE UPPER(ol.plan_tier) NOT IN ('FREE', 'COMMUNITY')
+		  AND ol.expires_at > NOW()
+		  AND ol.expires_at <= NOW() + ($1 || ' days')::interval
+		ORDER BY ol.workspace_id, ol.activated_at DESC;
+	`
+	var notices []ExpiringLicenseNotice
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, fmt.Sprintf("%d", maxDays))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var n ExpiringLicenseNotice
+			var curStage int
+			if scanErr := rows.Scan(&n.WorkspaceID, &n.WorkspaceName, &n.PlanTier, &n.ExpiresAt, &n.DaysRemaining, &curStage, &n.OwnerEmail, &n.OwnerName); scanErr != nil {
+				return scanErr
+			}
+			target := licenseRenewalStageForDays(n.DaysRemaining)
+			if target > 0 && curStage < target {
+				n.TargetStage = target
+				notices = append(notices, n)
+			}
 		}
 		return rows.Err()
 	})
@@ -731,7 +918,7 @@ func (r *Repository) GetBillingTransaction(ctx context.Context, wsID uuid.UUID, 
 	}
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''), created_at, updated_at
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''), created_at, updated_at
 		FROM billing_transactions
 		WHERE workspace_id = $1 AND order_id = $2
 		LIMIT 1;
@@ -740,7 +927,7 @@ func (r *Repository) GetBillingTransaction(ctx context.Context, wsID uuid.UUID, 
 	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 		return pgTx.QueryRow(ctx, query, wsID, orderID).Scan(
 			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
-			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
 		)
 	})
 	if err != nil {
@@ -756,7 +943,7 @@ func (r *Repository) LookupBillingTransactionByOrderID(ctx context.Context, orde
 	}
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''), created_at, updated_at
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''), created_at, updated_at
 		FROM billing_transactions
 		WHERE order_id = $1
 		LIMIT 1;
@@ -765,7 +952,7 @@ func (r *Repository) LookupBillingTransactionByOrderID(ctx context.Context, orde
 	err := r.client.ExecAsSystem(ctx, func(pgTx pgx.Tx) error {
 		return pgTx.QueryRow(ctx, query, orderID).Scan(
 			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
-			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
 		)
 	})
 	if err != nil {
@@ -781,7 +968,7 @@ func (r *Repository) LookupBillingTransactionByPaymentID(ctx context.Context, pa
 	}
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''), created_at, updated_at
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''), created_at, updated_at
 		FROM billing_transactions
 		WHERE payment_id = $1
 		LIMIT 1;
@@ -790,7 +977,7 @@ func (r *Repository) LookupBillingTransactionByPaymentID(ctx context.Context, pa
 	err := r.client.ExecAsSystem(ctx, func(pgTx pgx.Tx) error {
 		return pgTx.QueryRow(ctx, query, paymentID).Scan(
 			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
-			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity, &tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
 		)
 	})
 	if err != nil {
@@ -831,7 +1018,7 @@ func (r *Repository) ListPendingReconciliationTransactions(ctx context.Context, 
 	cutoff := time.Now().UTC().Add(-olderThan)
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, status, COALESCE(receipt, ''), created_at, updated_at
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''), created_at, updated_at
 		FROM billing_transactions
 		WHERE (status = 'created' OR status = 'processing_upgrade')
 		  AND created_at <= $1
@@ -850,7 +1037,7 @@ func (r *Repository) ListPendingReconciliationTransactions(ctx context.Context, 
 			var t models.BillingTransaction
 			if err := rows.Scan(
 				&t.ID, &t.WorkspaceID, &t.Provider, &t.OrderID, &t.PaymentID, &t.Signature,
-				&t.Amount, &t.Currency, &t.PlanTier, &t.Status, &t.Receipt, &t.CreatedAt, &t.UpdatedAt,
+				&t.Amount, &t.Currency, &t.PlanTier, &t.BillingInterval, &t.Quantity, &t.Status, &t.Receipt, &t.CreatedAt, &t.UpdatedAt,
 			); err != nil {
 				return err
 			}
@@ -1227,7 +1414,8 @@ func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, o
 	}
 	queryLedger := `
 		INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason, created_at)
-		VALUES ($1, $2, $3, $4, $5, NOW());
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (payment_id) DO NOTHING;
 	`
 	queryTx := `
 		UPDATE billing_transactions
@@ -1237,20 +1425,22 @@ func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, o
 	`
 	queryLicense := `
 		UPDATE organization_licenses
-		SET plan_tier = 'FREE',
-		    total_seats = 1,
+		SET plan_tier = 'COMMUNITY',
+		    total_seats = 0,
+		    scheduled_plan_tier = NULL,
+		    scheduled_effective_at = NULL,
 		    updated_at = NOW()
 		WHERE workspace_id = $1;
 	`
 	querySeats := `
 		UPDATE organization_billing_seats
-		SET tier = 'FREE',
-		    max_seats = 1,
+		SET tier = 'COMMUNITY',
+		    max_seats = 0,
 		    updated_at = NOW()
 		WHERE workspace_id = $1;
 	`
-	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-		refundPaymentID := fmt.Sprintf("%s_%s_%d", paymentID, reason, time.Now().UnixNano())
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		refundPaymentID := fmt.Sprintf("refund_%s_%s", strings.TrimSpace(paymentID), strings.TrimSpace(reason))
 		if _, err := pgTx.Exec(ctx, queryLedger, wsID, orderID, refundPaymentID, -deltaCredits, reason); err != nil {
 			return err
 		}
@@ -1262,6 +1452,368 @@ func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, o
 			_, _ = pgTx.Exec(ctx, querySeats, wsID)
 		}
 		return nil
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return err
+}
+
+// MarkLicenseExpiringEmailSent records idempotently that the expiring-license renewal notice was sent.
+func (r *Repository) MarkLicenseExpiringEmailSent(ctx context.Context, wsID uuid.UUID) (bool, error) {
+	return r.MarkLicenseRenewalStageSent(ctx, wsID, 2)
+}
+
+// MarkLicenseRenewalStageSent idempotently advances renewal_reminder_stage to stage (1 = 7d, 2 = 1d).
+func (r *Repository) MarkLicenseRenewalStageSent(ctx context.Context, wsID uuid.UUID, stage int) (bool, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil || stage <= 0 {
+		return false, nil
+	}
+	var updated bool
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		tag, err := pgTx.Exec(ctx, `
+			UPDATE organization_licenses
+			SET renewal_reminder_stage = GREATEST(COALESCE(renewal_reminder_stage, 0), $2),
+			    expiring_email_sent_at = CASE WHEN $2 >= 2 THEN NOW() ELSE expiring_email_sent_at END,
+			    updated_at = NOW()
+			WHERE workspace_id = $1
+			  AND UPPER(plan_tier) NOT IN ('FREE', 'COMMUNITY')
+			  AND COALESCE(renewal_reminder_stage, 0) < $2
+		`, wsID, stage)
+		if err == nil && tag.RowsAffected() > 0 {
+			updated = true
+		}
+		return err
+	})
+	return updated, err
+}
+
+// RecordWorkspacePaymentFailureDunning increments dunning attempts and sets a bounded grace window.
+func (r *Repository) RecordWorkspacePaymentFailureDunning(ctx context.Context, wsID uuid.UUID, graceDays int) (int, time.Time, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return 0, time.Time{}, nil
+	}
+	if graceDays <= 0 {
+		graceDays = 7
+	}
+	var attempts int
+	var graceEnd time.Time
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		return pgTx.QueryRow(ctx, `
+			UPDATE organization_licenses
+			SET dunning_attempts = dunning_attempts + 1,
+			    dunning_state = CASE WHEN dunning_attempts + 1 >= 3 THEN 'restricted' ELSE 'past_due' END,
+			    dunning_grace_end = COALESCE(dunning_grace_end, NOW() + ($2 || ' days')::interval),
+			    updated_at = NOW()
+			WHERE id = (
+				SELECT id FROM organization_licenses
+				WHERE workspace_id = $1
+				ORDER BY activated_at DESC
+				LIMIT 1
+			)
+			RETURNING dunning_attempts, COALESCE(dunning_grace_end, NOW())
+		`, wsID, fmt.Sprintf("%d", graceDays)).Scan(&attempts, &graceEnd)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, time.Time{}, nil
+	}
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return attempts, graceEnd, err
+}
+
+// MarkWorkspaceSubscriptionCancelled marks cancellation while preserving paid entitlements until current period end.
+func (r *Repository) MarkWorkspaceSubscriptionCancelled(ctx context.Context, wsID uuid.UUID, periodEnd *time.Time) (time.Time, error) {
+	now := time.Now().UTC()
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return now, nil
+	}
+	var effectiveAt time.Time
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var curExpiry time.Time
+		qErr := pgTx.QueryRow(ctx, `
+			SELECT expires_at
+			FROM organization_licenses
+			WHERE workspace_id = $1
+			ORDER BY activated_at DESC
+			LIMIT 1
+		`, wsID).Scan(&curExpiry)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			effectiveAt = now
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		if periodEnd != nil && periodEnd.After(now) {
+			curExpiry = *periodEnd
+		}
+		if curExpiry.After(now) {
+			effectiveAt = curExpiry
+			_, uErr := pgTx.Exec(ctx, `
+				UPDATE organization_licenses
+				SET cancelled_at = COALESCE(cancelled_at, NOW()),
+				    scheduled_plan_tier = 'COMMUNITY',
+				    scheduled_effective_at = $2,
+				    dunning_state = 'cancelled',
+				    updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID, curExpiry)
+			return uErr
+		}
+		effectiveAt = now
+		if _, uErr := pgTx.Exec(ctx, `
+			UPDATE organization_licenses
+			SET plan_tier = 'COMMUNITY',
+			    total_seats = 0,
+			    cancelled_at = COALESCE(cancelled_at, NOW()),
+			    scheduled_plan_tier = NULL,
+			    scheduled_effective_at = NULL,
+			    dunning_state = 'cancelled',
+			    updated_at = NOW()
+			WHERE workspace_id = $1
+		`, wsID); uErr != nil {
+			return uErr
+		}
+		_, uErr := pgTx.Exec(ctx, `
+			UPDATE organization_billing_seats
+			SET tier = 'COMMUNITY', max_seats = 0, updated_at = NOW()
+			WHERE workspace_id = $1
+		`, wsID)
+		return uErr
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
+	}
+	return effectiveAt, err
+}
+
+// ExecuteScheduledDowngradesAndDunning finalizes period-end scheduled downgrades and expired dunning grace windows.
+func (r *Repository) ExecuteScheduledDowngradesAndDunning(ctx context.Context) (int, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return 0, nil
+	}
+	type dueRow struct {
+		wsID       uuid.UUID
+		targetTier string
+		reason     string
+	}
+	var due []dueRow
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT DISTINCT ON (workspace_id)
+				workspace_id,
+				COALESCE(NULLIF(UPPER(TRIM(scheduled_plan_tier)), ''), 'COMMUNITY') AS target_tier,
+				CASE WHEN dunning_grace_end IS NOT NULL AND dunning_grace_end <= NOW() AND dunning_state IN ('past_due', 'restricted')
+					THEN 'grace_expired' ELSE 'scheduled' END AS reason
+			FROM organization_licenses
+			WHERE (scheduled_plan_tier IS NOT NULL AND scheduled_effective_at IS NOT NULL AND scheduled_effective_at <= NOW())
+			   OR (dunning_grace_end IS NOT NULL AND dunning_grace_end <= NOW() AND dunning_state IN ('past_due', 'restricted') AND UPPER(plan_tier) NOT IN ('FREE', 'COMMUNITY'))
+			ORDER BY workspace_id, activated_at DESC
+			LIMIT 100
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item dueRow
+			if sErr := rows.Scan(&item.wsID, &item.targetTier, &item.reason); sErr != nil {
+				return sErr
+			}
+			due = append(due, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return 0, err
+	}
+	processed := 0
+	for _, item := range due {
+		normTier := string(license.NormalizeTier(license.LicenseTier(item.targetTier)))
+		dunningStatus := "good_standing"
+		if item.reason == "grace_expired" {
+			dunningStatus = "grace_expired"
+			normTier = "COMMUNITY"
+		}
+		features := []string{"automated_reviews", "custom_rules_10", "plugins_3", "unlimited_repos", "unlimited_users", "byok_encryption"}
+		featuresJSON, _ := json.Marshal(features)
+		tErr := r.client.ExecWithTenant(ctx, item.wsID, func(pgTx pgx.Tx) error {
+			if _, e := pgTx.Exec(ctx, `
+				UPDATE organization_licenses
+				SET plan_tier = $2,
+				    total_seats = 0,
+				    features_enabled = $3::jsonb,
+				    scheduled_plan_tier = NULL,
+				    scheduled_effective_at = NULL,
+				    dunning_state = $4,
+				    updated_at = NOW()
+				WHERE workspace_id = $1
+			`, item.wsID, normTier, string(featuresJSON), dunningStatus); e != nil {
+				return e
+			}
+			_, e := pgTx.Exec(ctx, `
+				UPDATE organization_billing_seats
+				SET tier = $2, max_seats = 0, updated_at = NOW()
+				WHERE workspace_id = $1
+			`, item.wsID, normTier)
+			return e
+		})
+		if tErr == nil {
+			processed++
+			r.InvalidateWorkspaceCache(ctx, item.wsID, "license", "plan_details", "capabilities", "checklist")
+		}
+	}
+	return processed, nil
+}
+
+// BillingCoupon describes a validated commercial discount coupon.
+type BillingCoupon struct {
+	Code            string   `json:"code"`
+	DiscountType    string   `json:"discount_type"`
+	DiscountValue   int64    `json:"discount_value"`
+	Currency        string   `json:"currency"`
+	ApplicableTiers []string `json:"applicable_tiers"`
+	MaxRedemptions  int      `json:"max_redemptions"`
+	TimesRedeemed   int      `json:"times_redeemed"`
+	MaxPerWorkspace int      `json:"max_per_workspace"`
+}
+
+// computeCouponDiscountMinor computes a bounded minor-unit discount without integer underflow.
+func computeCouponDiscountMinor(c BillingCoupon, subtotalMinor int64) int64 {
+	if subtotalMinor <= 0 || c.DiscountValue <= 0 {
+		return 0
+	}
+	var discount int64
+	if strings.EqualFold(c.DiscountType, "percent") {
+		pct := c.DiscountValue
+		if pct > 100 {
+			pct = 100
+		}
+		discount = (subtotalMinor * pct) / 100
+	} else {
+		discount = c.DiscountValue
+	}
+	if discount > subtotalMinor {
+		discount = subtotalMinor
+	}
+	if discount < 0 {
+		discount = 0
+	}
+	return discount
+}
+
+// ValidateAndComputeCouponDiscount validates coupon eligibility (expiry, global cap, per-workspace cap, tier/currency)
+// and computes the exact discount in minor units for the provided order subtotal.
+func (r *Repository) ValidateAndComputeCouponDiscount(ctx context.Context, wsID uuid.UUID, code, tier, currency string, subtotalMinor int64) (int64, *BillingCoupon, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return 0, nil, fmt.Errorf("billing coupon store unavailable")
+	}
+	normCode := strings.ToUpper(strings.TrimSpace(code))
+	if normCode == "" {
+		return 0, nil, fmt.Errorf("coupon_code is required")
+	}
+	normTier := string(license.NormalizeTier(license.LicenseTier(tier)))
+	normCurr := strings.ToUpper(strings.TrimSpace(currency))
+
+	var coupon BillingCoupon
+	var tiersJSON []byte
+	var active bool
+	var validFrom time.Time
+	var expiresAt *time.Time
+	var wsRedemptions int
+
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		if qErr := tx.QueryRow(ctx, `
+			SELECT code, discount_type, discount_value, currency, COALESCE(applicable_tiers, '[]'::jsonb),
+			       max_redemptions, times_redeemed, max_per_workspace, valid_from, expires_at, active
+			FROM billing_coupons
+			WHERE code = $1
+		`, normCode).Scan(
+			&coupon.Code, &coupon.DiscountType, &coupon.DiscountValue, &coupon.Currency, &tiersJSON,
+			&coupon.MaxRedemptions, &coupon.TimesRedeemed, &coupon.MaxPerWorkspace, &validFrom, &expiresAt, &active,
+		); qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return fmt.Errorf("coupon code not found")
+			}
+			return qErr
+		}
+		return tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM billing_coupon_redemptions
+			WHERE workspace_id = $1 AND coupon_code = $2
+		`, wsID, normCode).Scan(&wsRedemptions)
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+
+	now := time.Now().UTC()
+	if !active || validFrom.After(now) || (expiresAt != nil && !expiresAt.After(now)) {
+		return 0, nil, fmt.Errorf("coupon code is inactive or expired")
+	}
+	if coupon.MaxRedemptions > 0 && coupon.TimesRedeemed >= coupon.MaxRedemptions {
+		return 0, nil, fmt.Errorf("coupon redemption limit reached")
+	}
+	if coupon.MaxPerWorkspace > 0 && wsRedemptions >= coupon.MaxPerWorkspace {
+		return 0, nil, fmt.Errorf("coupon already redeemed for this workspace")
+	}
+	if coupon.Currency != "" && !strings.EqualFold(coupon.Currency, normCurr) {
+		return 0, nil, fmt.Errorf("coupon only valid for currency %s", coupon.Currency)
+	}
+	if len(tiersJSON) > 0 {
+		_ = json.Unmarshal(tiersJSON, &coupon.ApplicableTiers)
+	}
+	if len(coupon.ApplicableTiers) > 0 {
+		matched := false
+		for _, t := range coupon.ApplicableTiers {
+			if string(license.NormalizeTier(license.LicenseTier(t))) == normTier {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return 0, nil, fmt.Errorf("coupon is not applicable to %s plan", normTier)
+		}
+	}
+
+	discount := computeCouponDiscountMinor(coupon, subtotalMinor)
+	return discount, &coupon, nil
+}
+
+// RedeemCoupon atomically claims a coupon redemption slot for a checkout order.
+func (r *Repository) RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCode, orderID string, discountAmount int64, currency string) error {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return nil
+	}
+	normCode := strings.ToUpper(strings.TrimSpace(couponCode))
+	if normCode == "" {
+		return nil
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var updatedCode string
+		uErr := tx.QueryRow(ctx, `
+			UPDATE billing_coupons
+			SET times_redeemed = times_redeemed + 1, updated_at = NOW()
+			WHERE code = $1
+			  AND active = true
+			  AND valid_from <= NOW()
+			  AND (expires_at IS NULL OR expires_at > NOW())
+			  AND (max_redemptions = 0 OR times_redeemed < max_redemptions)
+			RETURNING code
+		`, normCode).Scan(&updatedCode)
+		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				return fmt.Errorf("coupon is no longer redeemable")
+			}
+			return uErr
+		}
+		_, insErr := tx.Exec(ctx, `
+			INSERT INTO billing_coupon_redemptions (coupon_code, workspace_id, order_id, discount_amount, currency, redeemed_at)
+			VALUES ($1, $2, $3, $4, $5, NOW())
+		`, normCode, wsID, orderID, discountAmount, strings.ToUpper(strings.TrimSpace(currency)))
+		return insErr
 	})
 }
 
@@ -1303,7 +1855,7 @@ func (r *Repository) ListBillingInvoices(ctx context.Context, wsID uuid.UUID) ([
 	}
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''),
 		       created_at, updated_at
 		FROM billing_transactions
 		WHERE workspace_id = $1
@@ -1321,7 +1873,7 @@ func (r *Repository) ListBillingInvoices(ctx context.Context, wsID uuid.UUID) ([
 			var tx models.BillingTransaction
 			if scanErr := rows.Scan(
 				&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
-				&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt,
+				&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity, &tx.Status, &tx.Receipt,
 				&tx.CreatedAt, &tx.UpdatedAt,
 			); scanErr != nil {
 				return scanErr
@@ -1344,7 +1896,7 @@ func (r *Repository) GetBillingInvoice(ctx context.Context, wsID uuid.UUID, idOr
 	}
 	query := `
 		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
-		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1), status, COALESCE(receipt, ''),
 		       created_at, updated_at
 		FROM billing_transactions
 		WHERE workspace_id = $1 AND (id::text = $2 OR order_id = $2)
@@ -1354,7 +1906,7 @@ func (r *Repository) GetBillingInvoice(ctx context.Context, wsID uuid.UUID, idOr
 	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 		return pgTx.QueryRow(ctx, query, wsID, trimmed).Scan(
 			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
-			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity, &tx.Status, &tx.Receipt,
 			&tx.CreatedAt, &tx.UpdatedAt,
 		)
 	})
@@ -1422,6 +1974,47 @@ func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.
 		assignedAt = time.Now().UTC()
 	}
 	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		// Serialize concurrent seat allocations for the workspace.
+		var lockedWS uuid.UUID
+		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for seat assignment: %w", lockErr)
+		}
+
+		if status == "active" {
+			var maxSeats int
+			_ = pgTx.QueryRow(ctx, `
+				SELECT COALESCE(total_seats, 0)
+				FROM organization_licenses
+				WHERE workspace_id = $1 AND expires_at > NOW()
+				ORDER BY activated_at DESC
+				LIMIT 1
+				FOR UPDATE;
+			`, wsID).Scan(&maxSeats)
+
+			if maxSeats > 0 {
+				var existingStatus string
+				rowErr := pgTx.QueryRow(ctx, `
+					SELECT license_status
+					FROM license_seat_assignments
+					WHERE workspace_id = $1 AND git_tool = $2 AND git_id = $3
+					FOR UPDATE;
+				`, wsID, tool, strings.TrimSpace(a.GitID)).Scan(&existingStatus)
+				alreadyActive := rowErr == nil && existingStatus == "active"
+				if !alreadyActive {
+					var activeCount int
+					if cntErr := pgTx.QueryRow(ctx, `
+						SELECT COUNT(*)::int FROM license_seat_assignments
+						WHERE workspace_id = $1 AND license_status = 'active';
+					`, wsID).Scan(&activeCount); cntErr != nil {
+						return cntErr
+					}
+					if activeCount+1 > maxSeats {
+						return fmt.Errorf("%w: %d of %d license seats active", ErrSeatQuotaExceeded, activeCount, maxSeats)
+					}
+				}
+			}
+		}
+
 		_, err := pgTx.Exec(ctx, `
 			INSERT INTO license_seat_assignments (
 				id, workspace_id, git_id, git_tool, license_status, auto_retain, assigned_at, last_activity_at, created_at, updated_at

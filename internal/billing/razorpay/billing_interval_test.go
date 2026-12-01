@@ -63,14 +63,23 @@ func TestCreateSubscriptionOrderHonoursTheBillingInterval(t *testing.T) {
 		t.Errorf("expected the annual term to be reported, got %q", annual.BillingInterval)
 	}
 
-	// The headline regression: annual must not cost the same as monthly.
+	// Annual pricing matches exact 20% discount across 12 months ($10 -> $8/mo = $96/yr, ₹850 -> ₹680/mo = ₹8,160/yr).
 	if annual.Amount <= monthly.Amount {
 		t.Fatalf("annual order was not priced above monthly: monthly=%d annual=%d",
 			monthly.Amount, annual.Amount)
 	}
-	if want := monthly.Amount * 10; annual.Amount != want {
-		t.Errorf("expected the documented 10x annual multiplier: got %d want %d",
+	if want := (monthly.Amount * 12 * 80) / 100; annual.Amount != want {
+		t.Errorf("expected the 20%% off 12-month annual price: got %d want %d",
 			annual.Amount, want)
+	}
+
+	multiSeat, err := svc.CreateSubscriptionOrder(ctx, wsID, license.TierTeam, "USD", "monthly", 4)
+	if err != nil {
+		t.Fatalf("multi-seat order failed: %v", err)
+	}
+	if multiSeat.Quantity != 4 || multiSeat.UnitAmount != 1000 || multiSeat.Amount != 4000 {
+		t.Errorf("expected 4 seats * 1000 = 4000 cents, got qty=%d unit=%d total=%d",
+			multiSeat.Quantity, multiSeat.UnitAmount, multiSeat.Amount)
 	}
 }
 

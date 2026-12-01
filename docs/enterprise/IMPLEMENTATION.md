@@ -2,7 +2,7 @@
 **Version:** 2.0 Enterprise  
 **Status:** Engineering Execution Roadmap  
 **Target:** Clean-Room Go 1.25 Implementation  
-**Confidentiality:** Proprietary & Confidential — ScanDrix  
+**License:** GNU Affero General Public License v3.0 (AGPL-3.0)  
 
 ---
 
@@ -220,9 +220,9 @@ go test -v -race -timeout 120s ./internal/enterprise/... ./internal/review/...
 # 3. Static security analysis
 gosec -quiet ./internal/enterprise/... ./internal/api/... ./internal/auth/...
 
-# 4. License compliance check (tool: go-licenses; allowlist: no AGPL/CPAL in
-#    commercial binaries). Fails the phase on any unapproved license.
-go-licenses check ./cmd/... --allowed=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MPL-2.0
+# 4. Dependency license compatibility check (tool: go-licenses; verify all deps
+#    are compatible with GNU AGPL-3.0). Fails the phase on any incompatible license.
+go-licenses check ./cmd/... --allowed=MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MPL-2.0,AGPL-3.0,GPL-3.0
 
 # 5. Eval gate (Phases 2-4, and before quoting any §6 quality number):
 #    frozen golden PR corpus with ground-truth labels; precision/recall from

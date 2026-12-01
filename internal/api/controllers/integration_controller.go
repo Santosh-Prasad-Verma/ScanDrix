@@ -71,8 +71,13 @@ func (c *IntegrationController) Routes() chi.Router {
 
 	// Web Dashboard integration contract routes (/integration/*)
 	r.Get("/connections", c.handleGetConnections)
+	r.Patch("/connections/{connectionId}", c.handlePatchConnection)
+	r.Get("/connections/{connectionId}/access", c.handleGetConnectionAccess)
+	r.Put("/connections/{connectionId}/access", c.handleSetConnectionAccess)
+	r.Post("/clone-integration", c.handleCloneIntegration)
 	r.Get("/organization-id", c.handleGetOrganizationID)
 	r.Get("/check-connection-platform", c.handleCheckConnectionPlatform)
+	r.Get("/issues-supported", c.handleIssuesSupported)
 
 	// SCM routes
 	r.Get("/", c.handleListIntegrations)
@@ -449,6 +454,9 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 
 	type ConnectionDTO struct {
 		ID               string            `json:"id,omitempty"`
+		ConnectionID     string            `json:"connectionId,omitempty"`
+		ConnectionName   string            `json:"connectionName,omitempty"`
+		ReviewEnabled    bool              `json:"reviewEnabled"`
 		PlatformName     string            `json:"platformName"`
 		OrganizationName string            `json:"organizationName,omitempty"`
 		IsSetupComplete  bool              `json:"isSetupComplete"`
@@ -491,8 +499,19 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 			if !conn.CreatedAt.IsZero() {
 				cfg["connectedAt"] = conn.CreatedAt.UTC().Format(time.RFC3339)
 			}
+			reviewEnabled := true
+			if revReader, ok := c.repo.(interface {
+				GetConnectionReviewEnabled(ctx context.Context, wsID, connID uuid.UUID) (bool, error)
+			}); ok {
+				if val, gErr := revReader.GetConnectionReviewEnabled(r.Context(), wsID, conn.ID); gErr == nil {
+					reviewEnabled = val
+				}
+			}
 			results = append(results, ConnectionDTO{
 				ID:               conn.ID.String(),
+				ConnectionID:     conn.ID.String(),
+				ConnectionName:   conn.AccountName,
+				ReviewEnabled:    reviewEnabled,
 				PlatformName:     strings.ToUpper(string(conn.Provider)),
 				OrganizationName: conn.AccountName,
 				IsSetupComplete:  true,
@@ -566,6 +585,42 @@ func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWri
 		"data": map[string]any{
 			"hasConnection": hasConnection,
 		},
+	})
+}
+
+// handleIssuesSupported reports whether the connected SCM provider exposes native issues
+// (GitHub, GitLab, and Bitbucket Cloud support issues; Azure DevOps repos do not).
+func (c *IntegrationController) handleIssuesSupported(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	supported := false
+	if c.repo != nil {
+		conns, listErr := c.repo.ListIntegrationConnections(r.Context(), wsID)
+		if listErr != nil {
+			http.Error(w, `{"error":"failed checking integration capabilities"}`, http.StatusInternalServerError)
+			return
+		}
+		for _, conn := range conns {
+			if !conn.IsConnected {
+				continue
+			}
+			switch strings.ToLower(string(conn.Provider)) {
+			case "github", "gitlab", "bitbucket":
+				supported = true
+			}
+			if supported {
+				break
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": supported,
 	})
 }
 
@@ -685,4 +740,166 @@ func (c *IntegrationController) resolveGitLabIdentity(ctx context.Context, token
 		return u.Username, repoCount
 	}
 	return "", 0
+}
+
+func (c *IntegrationController) handlePatchConnection(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Name          *string `json:"name"`
+		ReviewEnabled *bool   `json:"reviewEnabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid connection update payload"}`, http.StatusBadRequest)
+		return
+	}
+	updater, ok := c.repo.(interface {
+		UpdateIntegrationConnectionSettings(ctx context.Context, wsID, connID uuid.UUID, name *string, reviewEnabled *bool) (*models.IntegrationConnection, error)
+	})
+	if !ok {
+		http.Error(w, `{"error":"connection settings update unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	updated, err := updater.UpdateIntegrationConnectionSettings(r.Context(), wsID, connID, req.Name, req.ReviewEnabled)
+	if err != nil {
+		http.Error(w, `{"error":"connection not found or update failed"}`, http.StatusNotFound)
+		return
+	}
+	c.invalidateIntegrationCache(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"id":             updated.ID.String(),
+			"connectionId":   updated.ID.String(),
+			"connectionName": updated.AccountName,
+			"reviewEnabled":  req.ReviewEnabled == nil || *req.ReviewEnabled,
+		},
+	})
+}
+
+func (c *IntegrationController) handleGetConnectionAccess(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		return
+	}
+	reader, ok := c.repo.(interface {
+		GetIntegrationConnectionAccess(ctx context.Context, wsID, connID uuid.UUID) ([]string, error)
+	})
+	if !ok {
+		http.Error(w, `{"error":"connection access reader unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	userIDs, err := reader.GetIntegrationConnectionAccess(r.Context(), wsID, connID)
+	if err != nil {
+		http.Error(w, `{"error":"connection not found"}`, http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data":       map[string]any{"userIds": userIDs},
+	})
+}
+
+func (c *IntegrationController) handleSetConnectionAccess(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		UserIDs []string `json:"userIds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid access payload"}`, http.StatusBadRequest)
+		return
+	}
+	writer, ok := c.repo.(interface {
+		SetIntegrationConnectionAccess(ctx context.Context, wsID, connID uuid.UUID, userIDs []string) ([]string, error)
+	})
+	if !ok {
+		http.Error(w, `{"error":"connection access writer unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	updated, err := writer.SetIntegrationConnectionAccess(r.Context(), wsID, connID, req.UserIDs)
+	if err != nil {
+		http.Error(w, `{"error":"connection not found or update failed"}`, http.StatusNotFound)
+		return
+	}
+	c.invalidateIntegrationCache(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data":       map[string]any{"userIds": updated},
+	})
+}
+
+func (c *IntegrationController) handleCloneIntegration(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	var req struct {
+		TeamID          string `json:"teamId"`
+		TeamIDClone     string `json:"teamIdClone"`
+		IntegrationData struct {
+			Platform string `json:"platform"`
+			Category string `json:"category"`
+		} `json:"integrationData"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid clone integration payload"}`, http.StatusBadRequest)
+		return
+	}
+	srcTeamID, err := uuid.Parse(strings.TrimSpace(req.TeamIDClone))
+	if err != nil {
+		http.Error(w, `{"error":"invalid teamIdClone"}`, http.StatusBadRequest)
+		return
+	}
+	dstTeamID, err := uuid.Parse(strings.TrimSpace(req.TeamID))
+	if err != nil {
+		http.Error(w, `{"error":"invalid teamId"}`, http.StatusBadRequest)
+		return
+	}
+	cloner, ok := c.repo.(interface {
+		CloneIntegrationToTeam(ctx context.Context, wsID, sourceTeamID, targetTeamID uuid.UUID, platform, category string) error
+	})
+	if !ok {
+		http.Error(w, `{"error":"integration cloning unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if err := cloner.CloneIntegrationToTeam(r.Context(), wsID, srcTeamID, dstTeamID, req.IntegrationData.Platform, req.IntegrationData.Category); err != nil {
+		http.Error(w, `{"error":"failed cloning team integration settings"}`, http.StatusInternalServerError)
+		return
+	}
+	c.invalidateIntegrationCache(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"success": true,
+			"cloned":  true,
+		},
+	})
 }

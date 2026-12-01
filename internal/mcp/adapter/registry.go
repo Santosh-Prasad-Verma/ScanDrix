@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Agent Tools Architecture
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package adapter
@@ -111,7 +112,12 @@ func (r *MCPRegistry) Register(ctx context.Context, config MCPServerConfig) erro
 	clientConfig.Transport.Cwd = config.Cwd
 	clientConfig.Transport.Timeout = timeout
 	clientConfig.Transport.Retries = retries
+	clientConfig.Transport.AllowLoopback = config.AllowLoopback
 	clientConfig.AllowedTools = config.AllowedTools
+
+	if err := validateTransportSecurity(clientConfig.Transport.Type, clientConfig.Transport.URL, clientConfig.Transport.Command, clientConfig.Transport.Args, clientConfig.Transport.Cwd, clientConfig.Transport.Env, clientConfig.Transport.AllowLoopback); err != nil {
+		return fmt.Errorf("failed security validation for MCP server '%s': %w", name, err)
+	}
 
 	client := NewSpecCompliantMCPClient(clientConfig)
 	if err := client.Connect(ctx); err != nil {

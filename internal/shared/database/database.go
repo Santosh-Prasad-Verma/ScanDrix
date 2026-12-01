@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Shared Database Module
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package database
@@ -15,14 +16,11 @@ import (
 type DatabaseHealthStatus struct {
 	PostgresHealthy bool   `json:"postgres_healthy"`
 	PostgresError   string `json:"postgres_error,omitempty"`
-	MongoHealthy    bool   `json:"mongo_healthy"`
-	MongoError      string `json:"mongo_error,omitempty"`
 }
 
-// SharedDatabaseManager coordinates PostgreSQL and MongoDB resources.
+// SharedDatabaseManager coordinates PostgreSQL (pgvector) resources.
 type SharedDatabaseManager struct {
 	postgres *SharedPostgresPool
-	mongo    *SharedMongoManager
 	logger   *slog.Logger
 	mu       sync.RWMutex
 }
@@ -30,7 +28,6 @@ type SharedDatabaseManager struct {
 // NewSharedDatabaseManager initializes the unified database manager.
 func NewSharedDatabaseManager(
 	postgres *SharedPostgresPool,
-	mongo *SharedMongoManager,
 	logger *slog.Logger,
 ) *SharedDatabaseManager {
 	if logger == nil {
@@ -38,7 +35,6 @@ func NewSharedDatabaseManager(
 	}
 	return &SharedDatabaseManager{
 		postgres: postgres,
-		mongo:    mongo,
 		logger:   logger.With("component", "shared_database_manager"),
 	}
 }
@@ -50,18 +46,10 @@ func (m *SharedDatabaseManager) Postgres() *SharedPostgresPool {
 	return m.postgres
 }
 
-// Mongo returns the MongoDB manager.
-func (m *SharedDatabaseManager) Mongo() *SharedMongoManager {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.mongo
-}
-
-// CheckHealth queries connectivity for both configured databases.
+// CheckHealth queries connectivity for the configured PostgreSQL database.
 func (m *SharedDatabaseManager) CheckHealth(ctx context.Context) DatabaseHealthStatus {
 	status := DatabaseHealthStatus{
 		PostgresHealthy: true,
-		MongoHealthy:    true,
 	}
 
 	if m.postgres != nil {
@@ -72,16 +60,6 @@ func (m *SharedDatabaseManager) CheckHealth(ctx context.Context) DatabaseHealthS
 	} else {
 		status.PostgresHealthy = false
 		status.PostgresError = "postgres pool not configured"
-	}
-
-	if m.mongo != nil {
-		if err := m.mongo.Ping(ctx); err != nil {
-			status.MongoHealthy = false
-			status.MongoError = err.Error()
-		}
-	} else {
-		status.MongoHealthy = false
-		status.MongoError = "mongo manager not configured"
 	}
 
 	return status

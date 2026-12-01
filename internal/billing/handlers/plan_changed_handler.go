@@ -74,7 +74,7 @@ func (h *PlanChangedHandler) HandleBillingEvent(ctx context.Context, event billi
 }
 
 func getFeaturesForTier(tier string) []string {
-	switch license.LicenseTier(tier) {
+	switch license.NormalizeTier(license.LicenseTier(tier)) {
 	case license.TierEnterprise:
 		return []string{
 			string(license.FeatureSSOSAML),
@@ -84,18 +84,19 @@ func getFeaturesForTier(tier string) []string {
 			string(license.FeatureBYOK),
 			string(license.FeatureCustomRules),
 			string(license.FeatureDORAMetrics),
+			string(license.FeatureAirGapped),
 		}
 	case license.TierTeam:
 		return []string{
 			string(license.FeatureMultiAgentDeliberation),
+			string(license.FeatureBYOK),
 			string(license.FeatureCustomRules),
 			string(license.FeatureDORAMetrics),
 		}
-	case license.TierDeveloper:
+	default:
 		return []string{
+			string(license.FeatureBYOK),
 			string(license.FeatureCustomRules),
 		}
-	default:
-		return []string{}
 	}
 }

@@ -46,7 +46,10 @@ const (
 
 	// Billing
 	EventBillingPaymentFailed        Event = "billing.payment_failed"
+	EventBillingTrialStarted         Event = "billing.trial_started"
 	EventBillingTrialExpiring        Event = "billing.trial_expiring"
+	EventBillingTrialEnded           Event = "billing.trial_ended"
+	EventBillingCreditsPurchased     Event = "billing.credits_purchased"
 	EventBillingSubscriptionCancelled Event = "billing.subscription_cancelled"
 	EventBillingRefundIssued         Event = "billing.refund_issued"
 	EventBillingLicenseExpiring      Event = "billing.license_expiring"

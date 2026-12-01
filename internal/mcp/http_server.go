@@ -1,7 +1,8 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise MCP Streamable HTTP Server
 // File: http_server.go
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package mcp

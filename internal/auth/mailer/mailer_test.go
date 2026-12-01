@@ -2,8 +2,14 @@ package mailer_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/notifications/templates"
@@ -99,5 +105,70 @@ func TestNewSenderFactory(t *testing.T) {
 	})
 	if _, ok := s2.(*mailer.SMTPSender); !ok {
 		t.Errorf("expected *mailer.SMTPSender when host is set, got %T", s2)
+	}
+}
+
+func TestSendPaymentInvoiceEmailAttachesEditorialPDF(t *testing.T) {
+	var received map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Fatalf("failed decoding resend payload: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"email_test_123"}`))
+	}))
+	defer srv.Close()
+
+	sender := mailer.NewSMTPSender(mailer.SMTPConfig{
+		Host:           "smtp.resend.com",
+		Port:           587,
+		Password:       "re_test_dummy_key",
+		From:           "ScanDrix Billing <billing@scandrix.dev>",
+		ResendEndpoint: srv.URL,
+	})
+
+	err := sender.SendPaymentInvoiceEmail(context.Background(), "finance@acme.dev", templates.InvoiceDetails{
+		InvoiceNumber:    "INV-2026-445566",
+		RecipientName:    "Korina Villanueva",
+		RecipientEmail:   "finance@acme.dev",
+		OrganizationName: "Acme Aerospace Corp",
+		PlanTier:         "TEAM",
+		BillingInterval:  "monthly",
+		AmountFormatted:  "₹2,499.00 INR",
+		AmountSubtotal:   "₹2,117.80 INR",
+		TaxAmount:        "₹381.20 INR",
+		TaxRatePercent:   18,
+		OrderID:          "order_abc",
+		PaymentID:        "pay_xyz",
+		PaymentProvider:  "Razorpay",
+		PaymentMethod:    "UPI",
+		BillingDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		BillingPortalURL: "https://app.scandrix.dev/settings/subscription?invoice=order_abc",
+	})
+	if err != nil {
+		t.Fatalf("SendPaymentInvoiceEmail failed: %v", err)
+	}
+
+	rawAtts, ok := received["attachments"].([]any)
+	if !ok || len(rawAtts) != 1 {
+		t.Fatalf("expected 1 PDF attachment in resend payload, got %#v", received["attachments"])
+	}
+	att, ok := rawAtts[0].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected attachment shape: %#v", rawAtts[0])
+	}
+	if att["filename"] != "scandrix-INV-2026-445566.pdf" {
+		t.Fatalf("unexpected attachment filename: %v", att["filename"])
+	}
+	pdfBytes, err := base64.StdEncoding.DecodeString(att["content"].(string))
+	if err != nil {
+		t.Fatalf("failed base64 decoding attachment: %v", err)
+	}
+	if !strings.HasPrefix(string(pdfBytes), "%PDF-1.4") {
+		t.Fatalf("expected decoded attachment to start with %%PDF-1.4")
+	}
+	if !strings.Contains(string(pdfBytes), "/Im1 Do") {
+		t.Fatalf("expected decoded PDF attachment to embed ScanDrix logo XObject")
 	}
 }

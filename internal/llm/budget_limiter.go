@@ -1,11 +1,15 @@
 package llm
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 )
 
 // WorkspaceTokenBudget defines token quotas and BYOK configuration per organization.
@@ -35,8 +39,10 @@ type QuotaSnapshot struct {
 
 // TokenBudgetLimiter enforces consumption quotas and BYOK isolation across multi-tenant review workflows.
 type TokenBudgetLimiter struct {
-	mu      sync.Mutex
-	budgets map[uuid.UUID]*WorkspaceTokenBudget
+	mu         sync.Mutex
+	budgets    map[uuid.UUID]*WorkspaceTokenBudget
+	rdb        *redis.Client
+	failClosed bool
 }
 
 func NewTokenBudgetLimiter() *TokenBudgetLimiter {
@@ -45,10 +51,71 @@ func NewTokenBudgetLimiter() *TokenBudgetLimiter {
 	}
 }
 
+// SetRedisClient attaches a shared Redis client so token quotas synchronize across pods.
+// When failClosed is true, Redis errors reject quota consumption rather than silently allowing unbounded spend.
+func (l *TokenBudgetLimiter) SetRedisClient(rdb *redis.Client, failClosed ...bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rdb = rdb
+	if len(failClosed) > 0 {
+		l.failClosed = failClosed[0]
+	}
+}
+
+var consumeTokenQuotaScript = redis.NewScript(`
+local monthKey = KEYS[1]
+local minKey = KEYS[2]
+local req = tonumber(ARGV[1])
+local monthlyLimit = tonumber(ARGV[2])
+local burstLimit = tonumber(ARGV[3])
+local monthTTL = tonumber(ARGV[4])
+local minTTL = tonumber(ARGV[5])
+local skipMonthly = tonumber(ARGV[6])
+
+local curMin = tonumber(redis.call("GET", minKey) or "0")
+if burstLimit > 0 and (curMin + req) > burstLimit then
+    return {0, 2, tonumber(redis.call("GET", monthKey) or "0"), curMin}
+end
+
+local curMonth = tonumber(redis.call("GET", monthKey) or "0")
+if skipMonthly == 0 and monthlyLimit > 0 and (curMonth + req) > monthlyLimit then
+    return {0, 1, curMonth, curMin}
+end
+
+local newMin = redis.call("INCRBY", minKey, req)
+redis.call("EXPIRE", minKey, minTTL)
+
+local newMonth = curMonth
+if skipMonthly == 0 then
+    newMonth = redis.call("INCRBY", monthKey, req)
+    redis.call("EXPIRE", monthKey, monthTTL)
+end
+
+return {1, 0, newMonth, newMin}
+`)
+
+func (l *TokenBudgetLimiter) syncConfigToRedis(b *WorkspaceTokenBudget) {
+	if l.rdb == nil || b == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cfgKey := fmt.Sprintf("quota:token:cfg:%s", b.WorkspaceID.String())
+	byokStr := "0"
+	if b.BYOKEnabled {
+		byokStr = "1"
+	}
+	_ = l.rdb.HSet(ctx, cfgKey, map[string]any{
+		"monthly_limit": b.MonthlyTokenLimit,
+		"burst_limit":   b.BurstLimitPerMin,
+		"byok":          byokStr,
+	}).Err()
+	_ = l.rdb.Expire(ctx, cfgKey, 45*24*time.Hour).Err()
+}
+
 // SetBudget registers or updates token quotas for a workspace.
 func (l *TokenBudgetLimiter) SetBudget(b WorkspaceTokenBudget) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	now := time.Now().UTC()
 	if b.LastMinuteWindow.IsZero() {
 		b.LastMinuteWindow = now
@@ -56,32 +123,50 @@ func (l *TokenBudgetLimiter) SetBudget(b WorkspaceTokenBudget) {
 	if b.LastMonthWindow.IsZero() {
 		b.LastMonthWindow = now
 	}
-	l.budgets[b.WorkspaceID] = &b
+	cp := b
+	l.budgets[b.WorkspaceID] = &cp
+	l.syncConfigToRedis(&cp)
+	l.mu.Unlock()
 }
 
 // SetBYOK updates the Bring-Your-Own-Key state for a workspace.
 func (l *TokenBudgetLimiter) SetBYOK(workspaceID uuid.UUID, enabled bool) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if b, ok := l.budgets[workspaceID]; ok {
+	b, ok := l.budgets[workspaceID]
+	if ok {
 		b.BYOKEnabled = enabled
 	} else {
 		now := time.Now().UTC()
-		l.budgets[workspaceID] = &WorkspaceTokenBudget{
+		b = &WorkspaceTokenBudget{
 			WorkspaceID:      workspaceID,
 			BYOKEnabled:      enabled,
 			LastMinuteWindow: now,
 			LastMonthWindow:  now,
 		}
+		l.budgets[workspaceID] = b
 	}
+	l.syncConfigToRedis(b)
+	l.mu.Unlock()
 }
 
-// SyncUsageFromDB synchronizes active in-memory counters with real PostgreSQL token usage records.
+// SyncUsageFromDB synchronizes active counters with PostgreSQL token usage records.
 func (l *TokenBudgetLimiter) SyncUsageFromDB(workspaceID uuid.UUID, usedThisMonth int64) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if b, ok := l.budgets[workspaceID]; ok {
+	b, ok := l.budgets[workspaceID]
+	if ok {
 		b.UsedThisMonth = usedThisMonth
+	}
+	rdb := l.rdb
+	l.mu.Unlock()
+
+	if rdb != nil && usedThisMonth > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		monthKey := fmt.Sprintf("quota:token:month:%s:%s", workspaceID.String(), time.Now().UTC().Format("2006-01"))
+		cur, err := rdb.Get(ctx, monthKey).Int64()
+		if err != nil || usedThisMonth > cur {
+			_ = rdb.Set(ctx, monthKey, usedThisMonth, 45*24*time.Hour).Err()
+		}
 	}
 }
 
@@ -95,10 +180,10 @@ func (l *TokenBudgetLimiter) ConsumeTokensWithBYOK(workspaceID uuid.UUID, reques
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	now := time.Now().UTC()
 	budget, exists := l.budgets[workspaceID]
 	if !exists {
 		// Apply baseline Community tier quota (500,000 monthly tokens, 50,000 burst tokens/min)
-		now := time.Now().UTC()
 		budget = &WorkspaceTokenBudget{
 			WorkspaceID:       workspaceID,
 			MonthlyTokenLimit: 500000,
@@ -109,7 +194,55 @@ func (l *TokenBudgetLimiter) ConsumeTokensWithBYOK(workspaceID uuid.UUID, reques
 		l.budgets[workspaceID] = budget
 	}
 
-	now := time.Now().UTC()
+	// Pull latest cross-pod quota configuration from Redis if present.
+	if l.rdb != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		cfgKey := fmt.Sprintf("quota:token:cfg:%s", workspaceID.String())
+		vals, cfgErr := l.rdb.HGetAll(ctx, cfgKey).Result()
+		if cfgErr == nil && len(vals) > 0 {
+			if ml, err := strconv.ParseInt(vals["monthly_limit"], 10, 64); err == nil {
+				budget.MonthlyTokenLimit = ml
+			}
+			if bl, err := strconv.ParseInt(vals["burst_limit"], 10, 64); err == nil {
+				budget.BurstLimitPerMin = bl
+			}
+			if bv, ok := vals["byok"]; ok {
+				budget.BYOKEnabled = bv == "1"
+			}
+		}
+
+		skipMonthly := 0
+		if budget.BYOKEnabled || isBYOKInvocation {
+			skipMonthly = 1
+		}
+		monthKey := fmt.Sprintf("quota:token:month:%s:%s", workspaceID.String(), now.Format("2006-01"))
+		minKey := fmt.Sprintf("quota:token:min:%s:%s", workspaceID.String(), now.Format("200601021504"))
+		res, scriptErr := consumeTokenQuotaScript.Run(ctx, l.rdb, []string{monthKey, minKey},
+			requestedTokens, budget.MonthlyTokenLimit, budget.BurstLimitPerMin,
+			int64((45 * 24 * time.Hour).Seconds()), int64((2 * time.Minute).Seconds()), skipMonthly,
+		).Int64Slice()
+		cancel()
+
+		if scriptErr == nil && len(res) == 4 {
+			budget.UsedThisMonth = res[2]
+			budget.UsedThisMinute = res[3]
+			if res[0] == 1 {
+				return nil
+			}
+			if res[1] == 2 {
+				return fmt.Errorf("workspace burst rate limit exceeded (%d/%d tokens/min); wait 60 seconds",
+					res[3]+requestedTokens, budget.BurstLimitPerMin)
+			}
+			return fmt.Errorf("workspace monthly token quota exhausted (%d/%d tokens); upgrade plan or configure BYOK",
+				res[2]+requestedTokens, budget.MonthlyTokenLimit)
+		}
+		if scriptErr != nil {
+			if l.failClosed && !budget.BYOKEnabled && !isBYOKInvocation {
+				return fmt.Errorf("token budget store unavailable (fail-closed): %w", scriptErr)
+			}
+			slog.Warn("TokenBudgetLimiter Redis unavailable; falling back to local bucket", "workspace_id", workspaceID, "error", scriptErr)
+		}
+	}
 
 	// 1. Reset 1-minute burst window if elapsed
 	if now.Sub(budget.LastMinuteWindow) >= time.Minute {

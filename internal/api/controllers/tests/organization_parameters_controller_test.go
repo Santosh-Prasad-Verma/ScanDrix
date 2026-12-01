@@ -541,3 +541,180 @@ func TestOrgParams_CockpitMetricsVisibility_RoundTripAndPayloadCap(t *testing.T)
 		t.Fatalf("expected 413 on oversized /cockpit-metrics-visibility, got %d: %s", bigRec.Code, bigRec.Body.String())
 	}
 }
+
+type orgParamRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f orgParamRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestOrgParams_ListProviders_ReturnsStructuredProviders(t *testing.T) {
+	wsID := uuid.New()
+	ctrl := controllers.NewOrganizationParametersController(newMockOrgParamRepo(wsID))
+	routes := ctrl.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/list-providers", nil)
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /list-providers, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		StatusCode int `json:"statusCode"`
+		Data       struct {
+			Providers []struct {
+				ID              string `json:"id"`
+				Name            string `json:"name"`
+				AcceptsBaseURL  bool   `json:"acceptsBaseUrl"`
+				ListsModelsLive bool   `json:"listsModelsLive"`
+				AutoListModels  bool   `json:"autoListModels"`
+			} `json:"providers"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /list-providers failed: %v", err)
+	}
+	if len(parsed.Data.Providers) == 0 {
+		t.Fatal("expected non-empty data.providers from /list-providers")
+	}
+
+	var sawOpenAI bool
+	for _, p := range parsed.Data.Providers {
+		if p.ID == "openai" {
+			sawOpenAI = true
+			if !p.AcceptsBaseURL || !p.ListsModelsLive {
+				t.Fatalf("expected openai acceptsBaseUrl and listsModelsLive, got %+v", p)
+			}
+		}
+	}
+	if !sawOpenAI {
+		t.Fatalf("expected openai provider in /list-providers response: %+v", parsed.Data.Providers)
+	}
+}
+
+func TestOrgParams_ListModels_LiveAndFailClosed(t *testing.T) {
+	wsID := uuid.New()
+	repo := newMockOrgParamRepo(wsID)
+
+	ctrl := controllers.NewOrganizationParametersController(repo).WithHTTPClient(&http.Client{
+		Transport: orgParamRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("Authorization") == "Bearer sk-bad-key" {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid api key"}}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(strings.NewReader(`{
+					"data": [
+						{"id": "gpt-4o"},
+						{"id": "o3-mini"}
+					]
+				}`)),
+				Header: make(http.Header),
+			}, nil
+		}),
+	})
+	routes := ctrl.Routes()
+
+	// 1. Live POST listing succeeds with real upstream data wrapped in data.models
+	goodBody := []byte(`{"provider":"openai","apiKey":"sk-live-good"}`)
+	req := httptest.NewRequest(http.MethodPost, "/list-models", bytes.NewReader(goodBody))
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on live POST /list-models, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var okResp struct {
+		Data struct {
+			Models []struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				Provider string `json:"provider"`
+			} `json:"models"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("decode /list-models failed: %v", err)
+	}
+	if len(okResp.Data.Models) != 2 || okResp.Data.Models[0].ID != "gpt-4o" {
+		t.Fatalf("unexpected live /list-models payload: %+v", okResp.Data.Models)
+	}
+
+	// 2. Bad API key fails closed (400), never substitutes fallback models
+	badBody := []byte(`{"provider":"openai","apiKey":"sk-bad-key"}`)
+	badReq := httptest.NewRequest(http.MethodPost, "/list-models", bytes.NewReader(badBody))
+	badReq = badReq.WithContext(auth.WithWorkspaceContext(badReq.Context(), wsID))
+	badRec := httptest.NewRecorder()
+	routes.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on rejected API key, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 3. Keyless POST for live-HTTP provider fails closed (400)
+	emptyBody := []byte(`{"provider":"openai"}`)
+	emptyReq := httptest.NewRequest(http.MethodPost, "/list-models", bytes.NewReader(emptyBody))
+	emptyReq = emptyReq.WithContext(auth.WithWorkspaceContext(emptyReq.Context(), wsID))
+	emptyRec := httptest.NewRecorder()
+	routes.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on keyless POST /list-models for openai, got %d: %s", emptyRec.Code, emptyRec.Body.String())
+	}
+
+	// 4. Static provider GET works without external HTTP
+	staticReq := httptest.NewRequest(http.MethodGet, "/list-models?provider=vertex", nil)
+	staticRec := httptest.NewRecorder()
+	routes.ServeHTTP(staticRec, staticReq)
+	if staticRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on static GET /list-models?provider=vertex, got %d: %s", staticRec.Code, staticRec.Body.String())
+	}
+	var staticResp struct {
+		Data struct {
+			Models []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(staticRec.Body.Bytes(), &staticResp); err != nil {
+		t.Fatalf("decode static /list-models failed: %v", err)
+	}
+	if len(staticResp.Data.Models) == 0 {
+		t.Fatal("expected static catalog models for vertex")
+	}
+}
+
+func TestOrgParams_ModelCapabilities_TypedFields(t *testing.T) {
+	ctrl := controllers.NewOrganizationParametersController(nil)
+	routes := ctrl.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/model-capabilities?provider=openai&model=o3-mini", nil)
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /model-capabilities, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		Data struct {
+			Temperature struct {
+				Kind string `json:"kind"`
+			} `json:"temperature"`
+			SupportsReasoning bool     `json:"supportsReasoning"`
+			ReasoningOptions  []string `json:"reasoningOptions"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /model-capabilities failed: %v", err)
+	}
+	if parsed.Data.Temperature.Kind != "unsupported" {
+		t.Fatalf("expected temperature kind unsupported for o3-mini, got %+v", parsed.Data.Temperature)
+	}
+	if !parsed.Data.SupportsReasoning || len(parsed.Data.ReasoningOptions) == 0 {
+		t.Fatalf("expected reasoning capabilities for o3-mini, got %+v", parsed.Data)
+	}
+}

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 const (
@@ -25,16 +27,19 @@ const (
 
 // Importer fetches and validates community rule packs from remote Git repositories or raw URLs.
 type Importer struct {
-	httpClient *http.Client
+	httpClient   *http.Client
+	customClient bool
 }
 
-// NewImporter creates a new rule pack importer.
+// NewImporter creates a new rule pack importer protected by strict SSRF and redirect guards.
 func NewImporter(client ...*http.Client) *Importer {
-	c := &http.Client{Timeout: DefaultHTTPTimeout}
+	c := netguard.NewStrictHTTPClient(int(DefaultHTTPTimeout.Seconds()))
+	custom := false
 	if len(client) > 0 && client[0] != nil {
 		c = client[0]
+		custom = true
 	}
-	return &Importer{httpClient: c}
+	return &Importer{httpClient: c, customClient: custom}
 }
 
 // NormalizeRemoteURL converts common GitHub/GitLab blob URLs into their direct raw file counterparts.
@@ -67,6 +72,11 @@ func NormalizeRemoteURL(rawURL string) string {
 // FetchAndValidate downloads a remote rule pack JSON/YAML, sanitizes and verifies each rule.
 func (imp *Importer) FetchAndValidate(ctx context.Context, targetURL string) (*RulePack, error) {
 	directURL := NormalizeRemoteURL(targetURL)
+	if !imp.customClient {
+		if _, err := netguard.ValidateExternalHTTPSURL(directURL); err != nil {
+			return nil, fmt.Errorf("rule pack URL blocked by SSRF policy: %w", err)
+		}
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, directURL, nil)
 	if err != nil {

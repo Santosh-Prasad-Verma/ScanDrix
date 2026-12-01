@@ -236,6 +236,66 @@ func (r *Repository) GetTeamByID(ctx context.Context, wsID, teamID uuid.UUID) (*
 	return &t, nil
 }
 
+// ErrSeatQuotaExceeded is returned when an atomic seat allocation exceeds the workspace quota.
+var ErrSeatQuotaExceeded = fmt.Errorf("license seat quota exceeded")
+
+// AllocateTeamMemberSeatTx atomically locks the workspace row, checks active seat
+// usage against seatCap inside the transaction, and adds the member if room exists.
+func (r *Repository) AllocateTeamMemberSeatTx(ctx context.Context, wsID, teamID, userID uuid.UUID, email, role string, seatCap int) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		// Serialize concurrent seat allocations within the same workspace.
+		var lockedWS uuid.UUID
+		if lockErr := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for seat allocation: %w", lockErr)
+		}
+
+		if seatCap > 0 {
+			var alreadySeated bool
+			if existsErr := tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM team_members tm
+					JOIN teams t ON t.id = tm.team_id
+					WHERE t.workspace_id = $1 AND tm.user_id = $2
+				);
+			`, wsID, userID).Scan(&alreadySeated); existsErr != nil {
+				return fmt.Errorf("failed checking existing seat membership: %w", existsErr)
+			}
+
+			if !alreadySeated {
+				var usedSeats int
+				if cntErr := tx.QueryRow(ctx, `
+					SELECT COUNT(DISTINCT tm.user_id)::int
+					FROM team_members tm
+					JOIN teams t ON t.id = tm.team_id
+					WHERE t.workspace_id = $1;
+				`, wsID).Scan(&usedSeats); cntErr != nil {
+					return fmt.Errorf("failed counting workspace team seats: %w", cntErr)
+				}
+				if usedSeats+1 > seatCap {
+					return fmt.Errorf("%w: %d of %d seats used", ErrSeatQuotaExceeded, usedSeats, seatCap)
+				}
+			}
+		}
+
+		_, execErr := tx.Exec(ctx, `
+			INSERT INTO team_members (id, team_id, user_id, email, role, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (team_id, user_id) DO UPDATE
+			SET role = EXCLUDED.role, email = EXCLUDED.email;
+		`, uuid.New(), teamID, userID, email, role, time.Now().UTC())
+		return execErr
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "teams", "seats", "checklist")
+	}
+	return err
+}
+
 // AddTeamMember adds a user to a team.
 func (r *Repository) AddTeamMember(ctx context.Context, wsID, teamID, userID uuid.UUID, email, role string) error {
 	if r == nil || r.client == nil {

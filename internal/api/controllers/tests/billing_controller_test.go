@@ -55,7 +55,7 @@ func TestBillingControllerOrderAndVerifyFlow(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"id": "pay_test_999888",
 				"entity": "payment",
-				"amount": 149900,
+				"amount": 85000,
 				"currency": "INR",
 				"status": "captured",
 				"order_id": "order_test_ctrl_999"
@@ -65,8 +65,8 @@ func TestBillingControllerOrderAndVerifyFlow(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"id": "order_test_ctrl_999",
 			"entity": "order",
-			"amount": 149900,
-			"amount_due": 149900,
+			"amount": 85000,
+			"amount_due": 85000,
 			"currency": "INR",
 			"receipt": "rcpt_test_ctrl",
 			"status": "created"
@@ -103,8 +103,8 @@ func TestBillingControllerOrderAndVerifyFlow(t *testing.T) {
 		t.Fatalf("failed decoding order response: %v", err)
 	}
 
-	if orderResp.Amount != 149900 {
-		t.Fatalf("expected 149900 paise, got %d", orderResp.Amount)
+	if orderResp.Amount != 85000 {
+		t.Fatalf("expected 85000 paise, got %d", orderResp.Amount)
 	}
 
 	// 2. Generate valid signature
@@ -222,11 +222,27 @@ func TestBillingWebhookDecoupledAccepted(t *testing.T) {
 	}
 }
 
+type scheduledDowngradeCall struct {
+	WorkspaceID uuid.UUID
+	TargetTier  string
+	EffectiveAt time.Time
+}
+
+type creditLedgerCall struct {
+	WorkspaceID uuid.UUID
+	OrderID     string
+	PaymentID   string
+	DeltaUSD    int
+	Reason      string
+}
+
 type mockBillingRepo struct {
-	planDetails      *models.WorkspacePlanDetails
-	outboxEvents     []*models.OutboxRecord
-	syncRulesCalls   []syncRulesCall
-	upgradePlanCalls []upgradePlanCall
+	planDetails         *models.WorkspacePlanDetails
+	outboxEvents        []*models.OutboxRecord
+	syncRulesCalls      []syncRulesCall
+	upgradePlanCalls    []upgradePlanCall
+	scheduledDowngrades []scheduledDowngradeCall
+	creditLedgerEntries []creditLedgerCall
 }
 
 type syncRulesCall struct {
@@ -274,37 +290,63 @@ func (m *mockBillingRepo) UpgradeWorkspacePlan(ctx context.Context, wsID uuid.UU
 	return nil
 }
 
+func (m *mockBillingRepo) ScheduleWorkspaceDowngrade(ctx context.Context, wsID uuid.UUID, targetTier string, effectiveAt time.Time) error {
+	m.scheduledDowngrades = append(m.scheduledDowngrades, scheduledDowngradeCall{
+		WorkspaceID: wsID,
+		TargetTier:  targetTier,
+		EffectiveAt: effectiveAt,
+	})
+	return nil
+}
+
+func (m *mockBillingRepo) DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID uuid.UUID, planTier string, maxSeats int, expiresAt time.Time, features []string, orderID, paymentID string, deltaCreditsUSD int, reason string) error {
+	m.upgradePlanCalls = append(m.upgradePlanCalls, upgradePlanCall{
+		WorkspaceID: wsID,
+		PlanTier:    planTier,
+		MaxSeats:    maxSeats,
+		ExpiresAt:   expiresAt,
+		Features:    features,
+	})
+	m.creditLedgerEntries = append(m.creditLedgerEntries, creditLedgerCall{
+		WorkspaceID: wsID,
+		OrderID:     orderID,
+		PaymentID:   paymentID,
+		DeltaUSD:    deltaCreditsUSD,
+		Reason:      reason,
+	})
+	return nil
+}
+
 func (m *mockBillingRepo) ListPlanConfigurations(ctx context.Context) ([]models.PlanConfiguration, error) {
+	annualINR := int64(816000)
+	annualUSD := int64(9600)
 	return []models.PlanConfiguration{
 		{
 			Tier:        "COMMUNITY",
-			DisplayName: "Community Free Plan",
+			DisplayName: "Free",
 			AmountINR:   0,
 			AmountUSD:   0,
+			SortOrder:   10,
+			SelfServe:   true,
 		},
 		{
-			Tier:        "DEVELOPER",
-			DisplayName: "Developer Plan",
-			AmountINR:   79900,
-			AmountUSD:   999,
-		},
-		{
-			Tier:        "TEAM",
-			DisplayName: "Team Plan",
-			AmountINR:   149900,
-			AmountUSD:   1900,
-		},
-		{
-			Tier:        "SCALE",
-			DisplayName: "Scale Plan",
-			AmountINR:   2499000,
-			AmountUSD:   29900,
+			Tier:            "TEAM",
+			DisplayName:     "Teams",
+			AmountINR:       85000,
+			AmountUSD:       1000,
+			AnnualAmountINR: &annualINR,
+			AnnualAmountUSD: &annualUSD,
+			MaxSeats:        1,
+			SortOrder:       20,
+			SelfServe:       true,
 		},
 		{
 			Tier:        "ENTERPRISE",
-			DisplayName: "Enterprise Custom Plan",
-			AmountINR:   999900,
-			AmountUSD:   12900,
+			DisplayName: "Enterprise",
+			AmountINR:   0,
+			AmountUSD:   0,
+			SortOrder:   30,
+			SelfServe:   false,
 		},
 	}, nil
 }
@@ -433,12 +475,12 @@ func TestBillingLifecycleWebhooksPlanChangedAndRuleQuotaSync(t *testing.T) {
 		t.Fatalf("expected plan tier PRO, got %s", repo.upgradePlanCalls[0].PlanTier)
 	}
 
-	// Verify SyncRulesWithPlanLimit was called with Pro limit (50)
+	// Verify SyncRulesWithPlanLimit was called with unlimited (0) for PRO/TEAM
 	if len(repo.syncRulesCalls) != 1 {
 		t.Fatalf("expected 1 syncRulesCall, got %d", len(repo.syncRulesCalls))
 	}
-	if repo.syncRulesCalls[0].MaxAllowedRules != 50 {
-		t.Fatalf("expected max 50 allowed rules for PRO, got %d", repo.syncRulesCalls[0].MaxAllowedRules)
+	if repo.syncRulesCalls[0].MaxAllowedRules != 0 {
+		t.Fatalf("expected max 0 (unlimited) allowed rules for TEAM/PRO, got %d", repo.syncRulesCalls[0].MaxAllowedRules)
 	}
 }
 
@@ -468,25 +510,30 @@ func TestBillingControllerListPlans(t *testing.T) {
 		t.Fatalf("expected success=true")
 	}
 
-	if len(resp.Plans) != 5 {
-		t.Fatalf("expected 5 plans, got %d", len(resp.Plans))
+	if len(resp.Plans) != 3 {
+		t.Fatalf("expected 3 canonical plans, got %d", len(resp.Plans))
 	}
 
-	// Verify SCALE plan is in the response with correct database pricing
-	var foundScale bool
+	var foundTeam bool
 	for _, p := range resp.Plans {
-		if p.Tier == "SCALE" {
-			foundScale = true
-			if p.AmountINR != 2499000 {
-				t.Fatalf("expected SCALE AmountINR=2499000, got %d", p.AmountINR)
+		if p.Tier == "TEAM" {
+			foundTeam = true
+			if p.AmountINR != 85000 {
+				t.Fatalf("expected TEAM AmountINR=85000, got %d", p.AmountINR)
 			}
-			if p.AmountUSD != 29900 {
-				t.Fatalf("expected SCALE AmountUSD=29900, got %d", p.AmountUSD)
+			if p.AmountUSD != 1000 {
+				t.Fatalf("expected TEAM AmountUSD=1000, got %d", p.AmountUSD)
+			}
+			if p.AnnualAmountUSD == nil || *p.AnnualAmountUSD != 9600 {
+				t.Fatalf("expected TEAM AnnualAmountUSD=9600, got %v", p.AnnualAmountUSD)
 			}
 		}
+		if p.Tier == "ENTERPRISE" && p.SelfServe {
+			t.Fatalf("ENTERPRISE must not be marked self_serve")
+		}
 	}
-	if !foundScale {
-		t.Fatalf("SCALE plan not found in ListPlans response")
+	if !foundTeam {
+		t.Fatalf("TEAM plan not found in ListPlans response")
 	}
 }
 
@@ -552,6 +599,195 @@ func TestBillingControllerDowngradeFlow(t *testing.T) {
 
 	if !confirmResp.Success || confirmResp.NewPlanTier != "COMMUNITY" {
 		t.Fatalf("expected successful downgrade to COMMUNITY, got: %+v", confirmResp)
+	}
+}
+
+func TestBillingControllerPerSeatOrderAndTrialTermsDefaults(t *testing.T) {
+	wsID := uuid.New()
+	keyID := "rzp_test_seat_123"
+	keySecret := "sec_checkout_seat_123"
+	limiter := llm.NewTokenBudgetLimiter()
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"order_test_seat_3","entity":"order","amount":2400,"amount_due":2400,"currency":"USD","receipt":"rcpt_seat_3","status":"created"}`))
+	}))
+	defer mockServer.Close()
+
+	client := razorpay.NewRazorpayClient(keyID, keySecret)
+	client.SetBaseURL(mockServer.URL)
+	billingSvc := razorpay.NewBillingService(nil, limiter, nil, "https://app.scandrix.dev", keyID, keySecret, "wh_sec_123")
+	billingSvc.SetClient(client)
+	ctrl := controllers.NewBillingController(billingSvc, nil, limiter)
+	router := ctrl.ProtectedRoutes()
+
+	// 1. Check default trial terms (14 days, 5 complimentary PR reviews)
+	tReq := httptest.NewRequest(http.MethodGet, "/trial/terms", nil)
+	tReq = tReq.WithContext(context.WithValue(tReq.Context(), auth.WorkspaceContextKey, wsID))
+	tRec := httptest.NewRecorder()
+	router.ServeHTTP(tRec, tReq)
+	if tRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for trial/terms, got %d", tRec.Code)
+	}
+	var terms map[string]any
+	_ = json.Unmarshal(tRec.Body.Bytes(), &terms)
+	if terms["trialDays"] != float64(14) || terms["trialReviewCreditsIncluded"] != float64(5) {
+		t.Fatalf("expected 14 days / 5 complimentary PR reviews, got %v", terms)
+	}
+
+	// 2. Annual 3-seat order on TEAM USD -> 3 * $96/yr = $288.00 (28800 cents)
+	orderBody, _ := json.Marshal(dtos.CreateOrderDTO{
+		Plan:            "TEAM",
+		Currency:        "USD",
+		BillingInterval: "annual",
+		Quantity:        3,
+	})
+	oReq := httptest.NewRequest(http.MethodPost, "/razorpay/order", bytes.NewReader(orderBody))
+	oReq = oReq.WithContext(context.WithValue(oReq.Context(), auth.WorkspaceContextKey, wsID))
+	oRec := httptest.NewRecorder()
+	router.ServeHTTP(oRec, oReq)
+	if oRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for multi-seat order, got %d: %s", oRec.Code, oRec.Body.String())
+	}
+	var orderResp razorpay.CreateOrderResponse
+	_ = json.NewDecoder(oRec.Body).Decode(&orderResp)
+	if orderResp.Quantity != 3 || orderResp.UnitAmount != 9600 || orderResp.Amount != 28800 {
+		t.Fatalf("expected qty=3 unit=9600 amount=28800, got %+v", orderResp)
+	}
+
+	// 3. Enterprise quote-only tier must reject checkout with 400
+	entBody, _ := json.Marshal(dtos.CreateOrderDTO{Plan: "ENTERPRISE", Currency: "USD", Quantity: 1})
+	eReq := httptest.NewRequest(http.MethodPost, "/razorpay/order", bytes.NewReader(entBody))
+	eReq = eReq.WithContext(context.WithValue(eReq.Context(), auth.WorkspaceContextKey, wsID))
+	eRec := httptest.NewRecorder()
+	router.ServeHTTP(eRec, eReq)
+	if eRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for Enterprise self-serve order attempt, got %d", eRec.Code)
+	}
+}
+
+func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
+	wsID := uuid.New()
+	limiter := llm.NewTokenBudgetLimiter()
+
+	// Helper to post JSON to downgrade endpoints
+	callDowngrade := func(repo *mockBillingRepo, endpoint string, payload any) *httptest.ResponseRecorder {
+		ctrl := controllers.NewBillingController(nil, repo, limiter)
+		router := ctrl.ProtectedRoutes()
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), auth.WorkspaceContextKey, wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	futureExpiry := time.Now().UTC().Add(15 * 24 * time.Hour).Truncate(time.Second)
+
+	// 1. COMMUNITY cannot downgrade to TEAM (or COMMUNITY)
+	repoComm := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID: wsID,
+			PlanTier:    "COMMUNITY",
+			ExpiresAt:   futureExpiry,
+		},
+	}
+	if rec := callDowngrade(repoComm, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{TargetPlan: "TEAM", ImmediateEffect: true}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when COMMUNITY tries downgrading to TEAM, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. TEAM cannot downgrade to ENTERPRISE (upgrade disguise) or TEAM (same rank) or bogus plan
+	repoTeam := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID: wsID,
+			PlanTier:    "TEAM",
+			TotalSeats:  10,
+			ExpiresAt:   futureExpiry,
+		},
+	}
+	for _, badTarget := range []string{"ENTERPRISE", "TEAM", "ULTRA_TIER"} {
+		if rec := callDowngrade(repoTeam, "/downgrade/calculate", dtos.CalculateDowngradeDTO{TargetPlan: badTarget}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid/non-lower target %q, got %d: %s", badTarget, rec.Code, rec.Body.String())
+		}
+		if rec := callDowngrade(repoTeam, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{TargetPlan: badTarget, ImmediateEffect: true}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on confirm for target %q, got %d: %s", badTarget, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Expired TEAM subscription cannot downgrade for fake cycle extension or proration credit
+	repoExpired := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID:        wsID,
+			PlanTier:           "TEAM",
+			TotalSeats:         10,
+			ExpiresAt:          time.Now().UTC().Add(-2 * time.Hour),
+			IsExpired:          true,
+			SubscriptionStatus: "EXPIRED",
+		},
+	}
+	if rec := callDowngrade(repoExpired, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{TargetPlan: "COMMUNITY", ImmediateEffect: true}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for expired workspace downgrade, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Valid immediate downgrade TEAM -> COMMUNITY records proration credits into org_credit_ledger and preserves real ExpiresAt
+	repoImmediate := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID: wsID,
+			PlanTier:    "TEAM",
+			TotalSeats:  10,
+			ExpiresAt:   futureExpiry,
+		},
+	}
+	recImm := callDowngrade(repoImmediate, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{
+		TargetPlan:      "COMMUNITY",
+		ImmediateEffect: true,
+		Reason:          "Switching to BYOK free tier",
+	})
+	if recImm.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid immediate downgrade, got %d: %s", recImm.Code, recImm.Body.String())
+	}
+	var immResp dtos.ConfirmDowngradeResponse
+	if err := json.NewDecoder(recImm.Body).Decode(&immResp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !immResp.Success || immResp.NewPlanTier != "COMMUNITY" || immResp.CreditBalanceAdded <= 0 {
+		t.Fatalf("expected positive prorated credit on immediate downgrade, got %+v", immResp)
+	}
+	if !immResp.NextBillingDate.Equal(futureExpiry) {
+		t.Fatalf("expected preserved expiry %v, got %v", futureExpiry, immResp.NextBillingDate)
+	}
+	if len(repoImmediate.creditLedgerEntries) != 1 || repoImmediate.creditLedgerEntries[0].DeltaUSD <= 0 {
+		t.Fatalf("expected positive USD cents ledger entry, got %+v", repoImmediate.creditLedgerEntries)
+	}
+
+	// 5. Scheduled downgrade (ImmediateEffect=false) schedules at period end without altering active seats or issuing proration credit
+	repoSched := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID: wsID,
+			PlanTier:    "TEAM",
+			TotalSeats:  10,
+			ExpiresAt:   futureExpiry,
+		},
+	}
+	recSched := callDowngrade(repoSched, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{
+		TargetPlan:      "COMMUNITY",
+		ImmediateEffect: false,
+		Reason:          "Downgrade next cycle",
+	})
+	if recSched.Code != http.StatusOK {
+		t.Fatalf("expected 200 on scheduled downgrade, got %d: %s", recSched.Code, recSched.Body.String())
+	}
+	var schedResp dtos.ConfirmDowngradeResponse
+	_ = json.NewDecoder(recSched.Body).Decode(&schedResp)
+	if schedResp.CreditBalanceAdded != 0 || schedResp.NewTotalSeats != 10 || !schedResp.EffectiveAt.Equal(futureExpiry) {
+		t.Fatalf("expected zero credit and period-end schedule, got %+v", schedResp)
+	}
+	if len(repoSched.scheduledDowngrades) != 1 || repoSched.scheduledDowngrades[0].TargetTier != "COMMUNITY" {
+		t.Fatalf("expected scheduledDowngrades record, got %+v", repoSched.scheduledDowngrades)
+	}
+	if len(repoSched.upgradePlanCalls) != 0 {
+		t.Fatalf("scheduled downgrade must not immediately mutate organization_licenses tier, got %d calls", len(repoSched.upgradePlanCalls))
 	}
 }
 

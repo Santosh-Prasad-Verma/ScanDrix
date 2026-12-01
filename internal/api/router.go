@@ -160,8 +160,37 @@ type billingLicenseStore struct {
 
 func (s billingLicenseStore) GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*license.StoredLicense, error) {
 	lic, err := s.repo.GetActiveLicense(ctx, wsID)
-	if err != nil || lic == nil {
+	if err != nil {
 		return nil, err
+	}
+	now := time.Now().UTC()
+	if lic != nil && license.NormalizeTier(license.LicenseTier(lic.PlanTier)) != license.TierCommunity {
+		return &license.StoredLicense{
+			Tier:       lic.PlanTier,
+			Features:   lic.FeaturesEnabled,
+			MaxSeats:   lic.TotalSeats,
+			CustomerNm: lic.OrganizationName,
+			ExpiresAt:  lic.ExpiresAt,
+		}, nil
+	}
+	// Check active 14-day workspace trial: unlocks TEAM features (without Enterprise-only SSO/SCIM/Audit/AirGapped).
+	if trial, tErr := s.repo.GetWorkspaceTrialState(ctx, wsID); tErr == nil && trial != nil && trial.Valid && trial.SubscriptionStatus == "trial" {
+		trialEnd, pErr := time.Parse(time.RFC3339, strings.TrimSpace(trial.TrialEnd))
+		if pErr != nil || trialEnd.IsZero() {
+			trialEnd = now.Add(24 * time.Hour)
+		}
+		return &license.StoredLicense{
+			Tier:       string(license.TierTeam),
+			Features:   license.TrialTeamFeatures(),
+			MaxSeats:   0,
+			MaxRepos:   0,
+			ExpiresAt:  trialEnd,
+			CustomerNm: "Trial Workspace",
+			IsTrial:    true,
+		}, nil
+	}
+	if lic == nil {
+		return nil, nil
 	}
 	return &license.StoredLicense{
 		Tier:       lic.PlanTier,
@@ -248,7 +277,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	r.Use(func(next http.Handler) http.Handler {
 		wrapped := timeoutMiddleware(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			if strings.HasSuffix(req.URL.Path, "/executions/events") {
+			if strings.HasSuffix(req.URL.Path, "/executions/events") || strings.HasSuffix(req.URL.Path, "/stream") {
 				next.ServeHTTP(w, req)
 				return
 			}
@@ -626,6 +655,9 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	if cfg.CacheClient != nil {
 		authCtrl.SetCacheClient(cfg.CacheClient)
 	}
+	if cfg.Repo != nil {
+		authCtrl.SetTrialStarter(cfg.Repo)
+	}
 
 	reviewCtrl := controllers.NewReviewController(reviewRepo, cfg.Orchestrator, cfg.StreamHub)
 	reviewCtrl.SetTokenRotator(cfg.GitHubTokenRotator)
@@ -768,11 +800,12 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		}
 	})
 	healthCtrl := controllers.NewWebhookHealthController(healthRepo)
-	notifCtrl := controllers.NewNotificationController(notifRepo)
+	notifCtrl := controllers.NewNotificationController(notifRepo).WithDatabase(cfg.Repo)
 	feedCtrl := controllers.NewFeedbackController(feedRepo)
 	issuesCtrl := controllers.NewIssuesController(issuesRepo)
 	automationCtrl := controllers.NewAutomationController(autoRepo)
-	billingCtrl := controllers.NewBillingController(cfg.BillingService, billingRepo, cfg.BudgetLimiter, cfg.BillingWebhookSecret)
+	billingCtrl := controllers.NewBillingController(cfg.BillingService, billingRepo, cfg.BudgetLimiter, cfg.BillingWebhookSecret).
+		WithCreditsRepo(cfg.Repo)
 	billingCtrl.SetCacheClient(cfg.CacheClient)
 	billingCtrl.SetOnTierChanged(func(wsID uuid.UUID) {
 		if tierLimiter != nil {
@@ -831,10 +864,20 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		prCtrl = prCtrl.WithBackfillUseCase(backfillUC)
 	}
 	prMessagesCtrl := controllers.NewPullRequestMessagesController(cfg.Repo)
+	pgAnalytics := database.NewPostgresAnalyticsRepository(dbClient).WithCache(cfg.CacheClient)
 	cockpitCtrl := controllers.NewCockpitController(cfg.Repo).
 		// Analytics reads the same client as the rest of the data access layer, so
 		// every metric it returns is the workspace's own rows.
-		WithAnalytics(database.NewPostgresAnalyticsRepository(cfg.Repo.Client()).WithCache(cfg.CacheClient))
+		WithAnalytics(pgAnalytics).
+		WithEntitlements(cfg.EntitlementResolver())
+	scmResolver := apiservices.NewSCMContextResolver(cfg.Repo, cfg.SCMProviders, cfg.GitHubTokenRotator)
+	codeCtrl.SetSCMResolver(scmResolver)
+	codeCtrl.SetReviewTrigger(reviewCtrl.TriggerOnboardingReview)
+	drixyRulesCtrl.WithSCMContext(cfg.Repo, scmResolver).WithEntitlements(cfg.EntitlementResolver())
+	secScanCtrl := controllers.NewSecurityScanController(cfg.Repo, scmResolver).WithLLMGateway(llmGw)
+	customAgentsCtrl := controllers.NewCustomAgentsController(cfg.Repo, scmResolver, llmGw)
+	riskCtrl := controllers.NewRiskAssessmentController(scmResolver)
+	bizLogicCtrl := controllers.NewBusinessLogicController(cfg.Repo, pgAnalytics, scmResolver).WithLLMGateway(llmGw)
 	spendLimitCtrl := controllers.NewSpendLimitController(cfg.Repo).WithSpendLimitServices(
 		spendLimitCfgSvc,
 		configureSpendLimitUC,
@@ -962,6 +1005,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		target.Mount("/webhooks/razorpay", billingCtrl.WebhookRoutes())
 		target.Mount("/api/webhooks/razorpay", billingCtrl.WebhookRoutes())
 		target.Get("/billing/plans", billingCtrl.HandleListPlans)
+		target.Get("/billing/trial-terms", billingCtrl.HandleGetTrialTerms)
+		target.Get("/billing/trial/terms", billingCtrl.HandleGetTrialTerms)
 
 		// Public SCM webhook receivers (GitHub, GitLab, Bitbucket, Azure DevOps, Forgejo)
 		target.Post("/webhooks/github", gitWebhookHandler.ServeHTTP)
@@ -1010,6 +1055,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		target.Mount("/system", systemCtrl.Routes())
 		target.Mount("/skills", skillsCtrl.Routes())
 		target.Mount("/user", userCtrl.Routes())
+		target.With(authCtrl.RateLimitMiddleware()).Get("/email/unsubscribe", userCtrl.HandlePublicUnsubscribe)
+		target.With(authCtrl.RateLimitMiddleware()).Post("/email/unsubscribe", userCtrl.HandlePublicUnsubscribe)
 
 		// ═══════════════════════════════════════════════════════════════
 		// 7. RBAC-PROTECTED DOMAIN ROUTES (Reviews, rules, teams & billing)
@@ -1076,14 +1123,16 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				userLogGroup.Mount("/user-log", userLogCtrl.Routes())
 			})
 			authGroup.Group(func(ssoGroup chi.Router) {
+				ssoGroup.Use(requireReadWritePolicy(rbac.ActionUpdate, rbac.ResourceWorkspace, rbac.ActionManage, rbac.ResourceWorkspace))
 				ssoGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureSSOSAML))
 				ssoGroup.Mount("/sso-config", ssoConfigCtrl.Routes())
 			})
 
-			// SCIM token administration. Behind the same entitlement gate as the
-			// provisioning endpoint itself, so a workspace that cannot provision
-			// cannot mint a credential for it either.
+			// SCIM token administration. Behind both strict Owner write RBAC and
+			// the FeatureSCIM entitlement gate so non-owners cannot view or mint
+			// directory-provisioning credentials.
 			authGroup.Group(func(scimGroup chi.Router) {
+				scimGroup.Use(requireReadWritePolicy(rbac.ActionUpdate, rbac.ResourceWorkspace, rbac.ActionManage, rbac.ResourceWorkspace))
 				scimGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureSCIM))
 				scimGroup.Mount("/scim-config", controllers.NewSCIMTokenController(cfg.SCIMService).Routes())
 			})
@@ -1136,13 +1185,47 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 					spendGroup.Method(route.Method, "/spend-limit"+route.Pattern, manageBilling(route.Handler))
 				}
 			})
-			authGroup.Mount("/cockpit", cockpitCtrl.Routes())
+			authGroup.Group(func(cockpitGroup chi.Router) {
+				doraGate := scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureDORAMetrics)
+				wsReadGuard := rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceWorkspace)
+				reviewReadGuard := rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceReviews)
+				cockpitGroup.Use(func(next http.Handler) http.Handler {
+					accessHandler := wsReadGuard(next)
+					gatedHandler := reviewReadGuard(doraGate(next))
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						cleanPath := strings.TrimSuffix(r.URL.Path, "/")
+						if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasSuffix(cleanPath, "/cockpit/access") {
+							accessHandler.ServeHTTP(w, r)
+							return
+						}
+						gatedHandler.ServeHTTP(w, r)
+					})
+				})
+				cockpitGroup.Mount("/cockpit", cockpitCtrl.Routes())
+			})
 			authGroup.Group(func(doraGroup chi.Router) {
+				doraGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceReviews))
 				doraGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureDORAMetrics))
+				cockpitCtrl.MountExtendedRoutes(doraGroup)
 				doraGroup.Mount("/code-health", cockpitCtrl.CodeHealthRoutes())
 				doraGroup.Mount("/productivity", cockpitCtrl.ProductivityRoutes())
 			})
-			authGroup.Mount("/pull-request-messages", prMessagesCtrl.Routes())
+			authGroup.Group(func(prMsgGroup chi.Router) {
+				prMsgGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceWorkspace, rbac.ActionUpdate, rbac.ResourceWorkspace))
+				prMsgGroup.Mount("/pull-request-messages", prMessagesCtrl.Routes())
+			})
+			authGroup.Group(func(secScanGroup chi.Router) {
+				secScanGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceReviews, rbac.ActionUpdate, rbac.ResourceReviews))
+				secScanGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation))
+				secScanGroup.Mount("/security-scans", secScanCtrl.Routes())
+			})
+			authGroup.Group(func(codeReviewFeatureGroup chi.Router) {
+				codeReviewFeatureGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceWorkspace, rbac.ActionUpdate, rbac.ResourceWorkspace))
+				codeReviewFeatureGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation))
+				codeReviewFeatureGroup.Mount("/code-review/custom-agents", customAgentsCtrl.Routes())
+				codeReviewFeatureGroup.Mount("/code-review/risk", riskCtrl.Routes())
+				codeReviewFeatureGroup.Mount("/business-logic", bizLogicCtrl.Routes())
+			})
 			authGroup.Group(func(reposGroup chi.Router) {
 				reposGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceRepository, rbac.ActionManage, rbac.ResourceRepository))
 				reposGroup.Mount("/repos", codeCtrl.Routes())
@@ -1176,7 +1259,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				reviewWorkGroup.Mount("/findings", feedCtrl.Routes())
 				reviewWorkGroup.Mount("/issues", issuesCtrl.Routes())
 			})
-			authGroup.Get("/onboarding/checklist-status", workspaceCtrl.HandleGetChecklistStatus)
+			authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceWorkspace)).
+				Get("/onboarding/checklist-status", workspaceCtrl.HandleGetChecklistStatus)
 			authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionUpdate, rbac.ResourceWorkspace)).
 				Post("/onboarding/checklist-dismiss", workspaceCtrl.HandleDismissChecklist)
 			authGroup.Group(func(integReadWriteGroup chi.Router) {
@@ -1223,6 +1307,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			authGroup.Group(func(teamGroup chi.Router) {
 				teamGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceMembers))
 				teamGroup.Mount("/teams", teamCtrl.Routes())
+				teamGroup.Mount("/team", teamCtrl.Routes())
 			})
 
 			// GitHub App handshake read-back. These disclose which GitHub account
@@ -1291,8 +1376,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						if r.Method == http.MethodGet || r.Method == http.MethodHead ||
 							strings.HasSuffix(r.URL.Path, "/rules/test") ||
-							strings.HasSuffix(r.URL.Path, "/rules/test/batch") ||
-							strings.HasSuffix(r.URL.Path, "/change-status-drixy-rules") {
+							strings.HasSuffix(r.URL.Path, "/rules/test/batch") {
 							next.ServeHTTP(w, r)
 							return
 						}
@@ -1327,8 +1411,37 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				seatGroup.Mount("/license", licCtrl.Routes())
 			})
 			authGroup.Group(func(billingGroup chi.Router) {
-				billingGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceBilling))
+				readBilling := rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceBilling)
+				manageBilling := rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceBilling)
+				billingGroup.Use(func(next http.Handler) http.Handler {
+					readGuard := readBilling(next)
+					manageGuard := manageBilling(next)
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						isReadOnly := r.Method == http.MethodGet ||
+							r.Method == http.MethodHead ||
+							strings.HasSuffix(r.URL.Path, "/trial/start")
+						if isReadOnly {
+							readGuard.ServeHTTP(w, r)
+							return
+						}
+						manageGuard.ServeHTTP(w, r)
+					})
+				})
 				billingGroup.Mount("/billing", billingCtrl.ProtectedRoutes())
+			})
+			authGroup.Group(func(creditsGroup chi.Router) {
+				creditsGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceBilling))
+				creditsGroup.Get("/credits/balance", billingCtrl.HandleGetCreditBalance)
+				creditsGroup.Get("/credits/charges", billingCtrl.HandleGetCreditCharges)
+				creditsGroup.Get("/credits/auto-topup", billingCtrl.HandleGetCreditAutoTopUp)
+			})
+			authGroup.Group(func(creditsManageGroup chi.Router) {
+				creditsManageGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceBilling))
+				creditsManageGroup.Post("/credits/checkout", billingCtrl.HandleCreateCreditCheckout)
+				creditsManageGroup.Post("/credits/verify", billingCtrl.HandleVerifyCreditCheckout)
+				creditsManageGroup.Put("/credits/auto-topup", billingCtrl.HandleUpdateCreditAutoTopUp)
+				creditsManageGroup.Post("/credits/payment-method/checkout", billingCtrl.HandleCreateCreditPaymentMethodCheckout)
+				creditsManageGroup.Delete("/credits/payment-method", billingCtrl.HandleRemoveCreditPaymentMethod)
 			})
 		})
 	}

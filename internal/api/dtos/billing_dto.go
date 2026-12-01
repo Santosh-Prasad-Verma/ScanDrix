@@ -4,13 +4,23 @@ import "time"
 
 // CreateOrderDTO specifies parameters to initiate a Razorpay order.
 type CreateOrderDTO struct {
-	Plan     string `json:"plan"`     // "PRO", "TEAM", "ENTERPRISE"
+	Plan     string `json:"plan"`     // "TEAM" (legacy "PRO"/"DEVELOPER" aliases accepted)
 	Currency string `json:"currency"` // "INR", "USD"
 	// BillingInterval is the subscription term: "monthly" or "annual".
-	//
-	// This was absent, so an annual selection was charged at the monthly price
-	// with no error anywhere. Empty is treated as monthly.
+	// Empty is treated as monthly.
 	BillingInterval string `json:"billing_interval"` // "monthly", "annual"
+	// Quantity is the number of developer license seats (>= 1). Empty/0 defaults to 1.
+	Quantity   int    `json:"quantity,omitempty"`
+	CouponCode string `json:"coupon_code,omitempty"`
+}
+
+// ValidateCouponDTO validates a promo coupon against plan subtotal before checkout.
+type ValidateCouponDTO struct {
+	CouponCode      string `json:"coupon_code"`
+	Plan            string `json:"plan"`
+	Currency        string `json:"currency"`
+	BillingInterval string `json:"billing_interval"`
+	Quantity        int    `json:"quantity,omitempty"`
 }
 
 // VerifyPaymentDTO passes frontend checkout cryptographic proof.
@@ -19,6 +29,7 @@ type VerifyPaymentDTO struct {
 	PaymentID      string `json:"razorpay_payment_id"`
 	Signature      string `json:"razorpay_signature"`
 	PlanTier       string `json:"plan_tier"`
+	Quantity       int    `json:"quantity,omitempty"`
 	RecipientEmail string `json:"recipient_email,omitempty"`
 	RecipientName  string `json:"recipient_name,omitempty"`
 }
@@ -41,7 +52,7 @@ type WorkspacePlanStatusResponse struct {
 
 // CalculateDowngradeDTO specifies target downgrade tier.
 type CalculateDowngradeDTO struct {
-	TargetPlan string `json:"target_plan"` // "COMMUNITY", "DEVELOPER", "TEAM"
+	TargetPlan string `json:"target_plan"` // "COMMUNITY", "TEAM"
 	Currency   string `json:"currency,omitempty"`
 }
 

@@ -2,10 +2,13 @@ package controllers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -76,10 +79,63 @@ func (c *GitHubController) Routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Get("/integration", c.handleGetIntegrationStatus)
+	r.Get("/installation-authorization", c.handleGetInstallationAuthorization)
 	r.Post("/installation", c.handleLinkInstallation)
 	r.Get("/organization-name", c.handleGetOrganizationName)
 
 	return r
+}
+
+func (c *GitHubController) handleGetInstallationAuthorization(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	clientID := strings.TrimSpace(c.appClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_ID"))
+	}
+	if clientID == "" {
+		clientID = strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID"))
+	}
+	if clientID == "" {
+		http.Error(w, `{"error":"GitHub App OAuth client ID is not configured (set GITHUB_APP_CLIENT_ID)"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	installationID := strings.TrimSpace(r.URL.Query().Get("installationId"))
+	newConnection := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("newConnection")), "true")
+	appBase := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_BASE_URL")), "/")
+	if appBase == "" {
+		appBase = strings.TrimRight(strings.TrimSpace(os.Getenv("NEXTAUTH_URL")), "/")
+	}
+	statePayload, _ := json.Marshal(map[string]any{
+		"installationId": installationID,
+		"newConnection":  newConnection,
+		"workspaceId":    wsID.String(),
+	})
+
+	u := url.URL{
+		Scheme: "https",
+		Host:   "github.com",
+		Path:   "/login/oauth/authorize",
+	}
+	q := u.Query()
+	q.Set("client_id", clientID)
+	q.Set("state", base64.RawURLEncoding.EncodeToString(statePayload))
+	if appBase != "" {
+		q.Set("redirect_uri", appBase+"/api/auth/callback/github/installation")
+	}
+	u.RawQuery = q.Encode()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"url": u.String(),
+		},
+	})
 }
 
 // handleLinkInstallation verifies and binds a GitHub App installation_id to the active workspace.

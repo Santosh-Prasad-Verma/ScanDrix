@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package orgparamusecases
@@ -164,8 +165,6 @@ func defaultFallbackModels(provider string) []ModelDescriptor {
 			{ID: "anthropic.claude-3-5-sonnet-20241022-v2:0", DisplayName: "Claude 3.5 Sonnet on Bedrock", Provider: "bedrock", Tier: "flagship"},
 		}
 	default:
-		return []ModelDescriptor{
-			{ID: "default-model", DisplayName: "Default Model", Provider: provider, Tier: "flagship"},
-		}
+		return []ModelDescriptor{}
 	}
 }

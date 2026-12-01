@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -52,6 +54,7 @@ type OrganizationParametersController struct {
 	ignoreBotsUC           *orgparamusecases.IgnoreBotsUseCase
 	testByokConnUC         *orgparamusecases.TestBYOKConnectionUseCase
 	testByokModelUC        *orgparamusecases.TestBYOKModelUseCase
+	httpClient             *http.Client
 }
 
 // NewOrganizationParametersController initializes the organization parameters controller.
@@ -59,7 +62,18 @@ func NewOrganizationParametersController(repo OrgParametersRepository) *Organiza
 	if isNilInterface(repo) {
 		repo = nil
 	}
-	return &OrganizationParametersController{repo: repo}
+	return &OrganizationParametersController{
+		repo:       repo,
+		httpClient: orgparamusecases.NewSafeHTTPClient(10 * time.Second),
+	}
+}
+
+// WithHTTPClient injects the HTTP client used for live BYOK provider model listing.
+func (c *OrganizationParametersController) WithHTTPClient(client *http.Client) *OrganizationParametersController {
+	if c != nil && client != nil {
+		c.httpClient = client
+	}
+	return c
 }
 
 // WithUseCases injects Clean Architecture organization parameter use cases.
@@ -113,6 +127,9 @@ func (c *OrganizationParametersController) Routes() chi.Router {
 	r.Get("/byok/providers", c.handleBYOKProviders)
 	r.Get("/cockpit-metrics-visibility", c.handleGetCockpitMetricsVisibility)
 	r.Post("/cockpit-metrics-visibility", c.handleUpdateCockpitMetricsVisibility)
+	r.Get("/fixed-egress-ip", c.handleGetFixedEgressIP)
+	r.Put("/fixed-egress-ip", c.handleSetFixedEgressIP)
+	r.Post("/author-filters", c.handleUpdateAuthorFilters)
 	r.Post("/auto-license/allowed-users", c.handleUpdateAutoLicenseAllowedUsers)
 	r.Post("/update-auto-license-allowed-users", c.handleUpdateAutoLicenseAllowedUsers)
 
@@ -131,8 +148,179 @@ func (c *OrganizationParametersController) ReadRoutes() chi.Router {
 	r.Get("/llm-config/status", c.handleLLMConfigStatus)
 	r.Get("/byok/providers", c.handleBYOKProviders)
 	r.Get("/cockpit-metrics-visibility", c.handleGetCockpitMetricsVisibility)
+	r.Get("/fixed-egress-ip", c.handleGetFixedEgressIP)
 
 	return r
+}
+
+type fixedEgressPrefStore interface {
+	GetFixedEgressIPPreference(ctx context.Context, wsID uuid.UUID) (bool, *time.Time, error)
+	SetFixedEgressIPPreference(ctx context.Context, wsID uuid.UUID, enabled bool) (*time.Time, error)
+}
+
+func (c *OrganizationParametersController) buildFixedEgressView(ctx context.Context, wsID uuid.UUID) map[string]any {
+	raw := strings.TrimSpace(os.Getenv("SCANDRIX_EGRESS_IP"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("E2B_EGRESS_IP"))
+	}
+	var ips []string
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				ips = append(ips, t)
+			}
+		}
+	}
+	fixedIP := ""
+	if len(ips) > 0 {
+		fixedIP = ips[0]
+	}
+	available := fixedIP != ""
+	allowedByPlan := available
+
+	// Check active subscription tier (or active trial) if repository supports it.
+	if licStore, ok := c.repo.(interface {
+		GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*models.OrganizationLicense, error)
+	}); ok && wsID != uuid.Nil {
+		if lic, err := licStore.GetActiveLicense(ctx, wsID); err == nil && lic != nil {
+			tier := strings.ToUpper(strings.TrimSpace(lic.PlanTier))
+			allowedByPlan = available && (tier == "TEAM" || tier == "SCALE" || tier == "ENTERPRISE" || tier == "TRIAL" || tier == "DEVELOPER" || tier == "PRO")
+		}
+	}
+	if !allowedByPlan && available && wsID != uuid.Nil {
+		if trialStore, ok := c.repo.(interface {
+			HasActiveWorkspaceTrial(ctx context.Context, wsID uuid.UUID) (bool, error)
+		}); ok {
+			if active, tErr := trialStore.HasActiveWorkspaceTrial(ctx, wsID); tErr == nil && active {
+				allowedByPlan = true
+			}
+		}
+	}
+
+	savedOn := available
+	var updatedAt *string
+	if c.repo != nil && wsID != uuid.Nil {
+		if prefStore, ok := c.repo.(fixedEgressPrefStore); ok {
+			if prefEnabled, ts, err := prefStore.GetFixedEgressIPPreference(ctx, wsID); err == nil {
+				if ts != nil {
+					savedOn = prefEnabled
+					formatted := ts.UTC().Format(time.RFC3339)
+					updatedAt = &formatted
+				}
+			}
+		}
+	}
+
+	effectiveEnabled := available && allowedByPlan && savedOn
+	view := map[string]any{
+		"available":     available,
+		"allowedByPlan": allowedByPlan,
+		"enabled":       effectiveEnabled,
+		"savedOn":       savedOn,
+		"inRollout":     available,
+		"source":        "manual",
+		"turnedOff":     !savedOn,
+		"ips":           ips,
+	}
+	if fixedIP != "" {
+		view["fixedIp"] = fixedIP
+	}
+	if updatedAt != nil {
+		view["updatedAt"] = *updatedAt
+	}
+	return view
+}
+
+func (c *OrganizationParametersController) handleGetFixedEgressIP(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := c.resolveWorkspaceID(r)
+	view := c.buildFixedEgressView(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"type":       "success",
+		"data":       view,
+	})
+}
+
+func (c *OrganizationParametersController) handleSetFixedEgressIP(w http.ResponseWriter, r *http.Request) {
+	wsID, err := c.resolveWorkspaceID(r)
+	if err != nil {
+		http.Error(w, `{"error":"organization not found"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !decodeBoundedOrgJSON(w, r, models.MaxOrganizationParameterPayloadBytes, &req, "invalid payload") {
+		return
+	}
+	if c.repo == nil {
+		http.Error(w, `{"error":"organization parameters unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	prefStore, ok := c.repo.(fixedEgressPrefStore)
+	if !ok {
+		http.Error(w, `{"error":"fixed egress persistence unavailable on repository"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := prefStore.SetFixedEgressIPPreference(r.Context(), wsID, req.Enabled); err != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to update fixed egress IP preference", err)
+		return
+	}
+	view := c.buildFixedEgressView(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"type":       "success",
+		"data":       view,
+	})
+}
+
+func (c *OrganizationParametersController) handleUpdateAuthorFilters(w http.ResponseWriter, r *http.Request) {
+	wsID, err := c.resolveWorkspaceID(r)
+	if err != nil {
+		http.Error(w, `{"error":"organization not found"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		ConnectionID string   `json:"connectionId"`
+		IgnoredUsers []string `json:"ignoredUsers"`
+		AllowedUsers []string `json:"allowedUsers"`
+	}
+	if !decodeBoundedOrgJSON(w, r, models.MaxOrganizationParameterPayloadBytes, &req, "invalid author filters payload") {
+		return
+	}
+	if len(req.IgnoredUsers) > 500 || len(req.AllowedUsers) > 500 {
+		http.Error(w, `{"error":"too many author filter entries (max 500)"}`, http.StatusBadRequest)
+		return
+	}
+	if c.repo == nil {
+		http.Error(w, `{"error":"organization parameters unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if updater, ok := c.repo.(interface {
+		UpdateAuthorFilters(ctx context.Context, wsID uuid.UUID, connectionID string, ignoredUsers, allowedUsers []string) error
+	}); ok {
+		if err := updater.UpdateAuthorFilters(r.Context(), wsID, req.ConnectionID, req.IgnoredUsers, req.AllowedUsers); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save author filters", err)
+			return
+		}
+	} else {
+		payload, _ := json.Marshal(map[string]any{
+			"connectionId": req.ConnectionID,
+			"ignoredUsers": req.IgnoredUsers,
+			"allowedUsers": req.AllowedUsers,
+		})
+		if err := c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyAutoLicenseAssignment, payload, "Auto-license author filters"); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save author filters", err)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data":       map[string]any{"success": true},
+	})
 }
 
 // WriteRoutePatterns returns the endpoints that mutate organization parameters
@@ -154,6 +342,8 @@ func (c *OrganizationParametersController) WriteRoutePatterns() []RoutePattern {
 		{Method: http.MethodPost, Pattern: "/test-byok-model", Handler: c.handleTestBYOK},
 		{Method: http.MethodPost, Pattern: "/model-overrides/clear", Handler: c.handleClearModelOverrides},
 		{Method: http.MethodPost, Pattern: "/cockpit-metrics-visibility", Handler: c.handleUpdateCockpitMetricsVisibility},
+		{Method: http.MethodPut, Pattern: "/fixed-egress-ip", Handler: c.handleSetFixedEgressIP},
+		{Method: http.MethodPost, Pattern: "/author-filters", Handler: c.handleUpdateAuthorFilters},
 		{Method: http.MethodPost, Pattern: "/auto-license/allowed-users", Handler: c.handleUpdateAutoLicenseAllowedUsers},
 		{Method: http.MethodPost, Pattern: "/update-auto-license-allowed-users", Handler: c.handleUpdateAutoLicenseAllowedUsers},
 	}
@@ -796,6 +986,7 @@ func (c *OrganizationParametersController) handleListProviders(w http.ResponseWr
 		Description     string `json:"description"`
 		RequiresApiKey  bool   `json:"requiresApiKey"`
 		RequiresBaseUrl bool   `json:"requiresBaseUrl"`
+		AcceptsBaseUrl  bool   `json:"acceptsBaseUrl"`
 		AutoListModels  bool   `json:"autoListModels"`
 		ListsModelsLive bool   `json:"listsModelsLive"`
 		Doc             string `json:"doc"`
@@ -803,6 +994,17 @@ func (c *OrganizationParametersController) handleListProviders(w http.ResponseWr
 
 	res := make([]ProviderDTO, 0, len(descriptors))
 	for _, d := range descriptors {
+		acceptsBaseURL := d.RequiresBaseURL
+		if !acceptsBaseURL {
+			if mod, ok := kernel.Get(d.ID); ok && mod != nil {
+				for _, field := range mod.UIFields() {
+					if field.Key == "baseURL" {
+						acceptsBaseURL = true
+						break
+					}
+				}
+			}
+		}
 		res = append(res, ProviderDTO{
 			ID:              d.ID,
 			Name:            d.Label,
@@ -810,6 +1012,7 @@ func (c *OrganizationParametersController) handleListProviders(w http.ResponseWr
 			Description:     d.Doc,
 			RequiresApiKey:  d.RequiresAPIKey,
 			RequiresBaseUrl: d.RequiresBaseURL,
+			AcceptsBaseUrl:  acceptsBaseURL,
 			AutoListModels:  d.AutoListModels,
 			ListsModelsLive: d.ListsModelsLive,
 			Doc:             d.Doc,
@@ -819,18 +1022,199 @@ func (c *OrganizationParametersController) handleListProviders(w http.ResponseWr
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
-		"data":       res,
+		"data": map[string]any{
+			"providers": res,
+		},
 	})
 }
 
-func (c *OrganizationParametersController) handleListModels(w http.ResponseWriter, r *http.Request) {
-	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
-	if provider == "" && r.Method == http.MethodPost {
-		var body struct {
-			Provider string `json:"provider"`
+type listModelsRequest struct {
+	Provider       string `json:"provider"`
+	APIKey         string `json:"apiKey"`
+	BaseURL        string `json:"baseURL"`
+	AWSBearerToken string `json:"awsBearerToken"`
+	AWSRegion      string `json:"awsRegion"`
+	CredentialID   string `json:"credentialId"`
+}
+
+func (c *OrganizationParametersController) resolveStoredBYOKListingCreds(
+	r *http.Request,
+	provider string,
+	credentialID string,
+) (kernel.ResolvedListingCreds, bool, int, error) {
+	var resolved kernel.ResolvedListingCreds
+	if c.repo == nil {
+		if credentialID != "" {
+			return resolved, false, http.StatusNotFound, errors.New("credential repository unavailable")
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		return resolved, false, 0, nil
+	}
+
+	wsID, err := c.resolveWorkspaceID(r)
+	if err != nil {
+		if credentialID != "" {
+			return resolved, false, http.StatusBadRequest, errors.New("organization not found")
+		}
+		return resolved, false, 0, nil
+	}
+
+	param, err := c.repo.GetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig)
+	if err != nil || param == nil || len(param.ConfigValue) == 0 {
+		if credentialID != "" {
+			return resolved, false, http.StatusNotFound, errors.New("credential not found")
+		}
+		return resolved, false, 0, nil
+	}
+
+	cfg, err := byok.MigrateLegacyToV2(param.ConfigValue)
+	if err != nil || cfg == nil {
+		if credentialID != "" {
+			return resolved, false, http.StatusInternalServerError, errors.New("stored BYOK configuration is malformed")
+		}
+		return resolved, false, 0, nil
+	}
+
+	var matched *byok.BYOKCredential
+	for i := range cfg.Credentials {
+		cr := &cfg.Credentials[i]
+		if credentialID != "" {
+			if cr.ID == credentialID {
+				matched = cr
+				break
+			}
+			continue
+		}
+		if provider != "" && strings.EqualFold(strings.TrimSpace(cr.Provider), strings.TrimSpace(provider)) {
+			matched = cr
+			break
+		}
+	}
+
+	if matched == nil {
+		if credentialID != "" {
+			return resolved, false, http.StatusNotFound, errors.New("credential not found")
+		}
+		return resolved, false, 0, nil
+	}
+
+	if strings.TrimSpace(matched.APIKey) != "" {
+		decKey, err := orgparamusecases.DecryptSecret(matched.APIKey)
+		if err != nil {
+			return resolved, false, http.StatusInternalServerError, errors.New("failed to decrypt stored credential")
+		}
+		resolved.APIKey = strings.TrimSpace(decKey)
+	}
+	if matched.Settings != nil {
+		if v, ok := matched.Settings["baseURL"].(string); ok && strings.TrimSpace(v) != "" {
+			resolved.BaseURL = strings.TrimSpace(v)
+		} else if v, ok := matched.Settings["baseUrl"].(string); ok && strings.TrimSpace(v) != "" {
+			resolved.BaseURL = strings.TrimSpace(v)
+		}
+		if v, ok := matched.Settings["awsBearerToken"].(string); ok && strings.TrimSpace(v) != "" {
+			decTok, err := orgparamusecases.DecryptSecret(v)
+			if err != nil {
+				return resolved, false, http.StatusInternalServerError, errors.New("failed to decrypt stored bearer token")
+			}
+			resolved.AWSBearerToken = strings.TrimSpace(decTok)
+		}
+		if v, ok := matched.Settings["awsRegion"].(string); ok && strings.TrimSpace(v) != "" {
+			resolved.AWSRegion = strings.TrimSpace(v)
+		}
+	}
+	return resolved, true, 0, nil
+}
+
+func (c *OrganizationParametersController) fetchLiveCatalogModels(
+	ctx context.Context,
+	listing *kernel.ModelListing,
+	creds kernel.ResolvedListingCreds,
+) ([]kernel.CatalogModel, int, error) {
+	if listing.RequiresBaseURL && strings.TrimSpace(creds.BaseURL) == "" {
+		return nil, http.StatusBadRequest, errors.New("baseURL is required to list models for this provider")
+	}
+	reqURL := listing.URL(creds)
+	if reqURL == "" {
+		return nil, http.StatusBadRequest, errors.New("provider model listing URL is unavailable")
+	}
+	if err := orgparamusecases.AssertSafeURL(reqURL); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+
+	timeout := 10 * time.Second
+	if listing.TimeoutMs > 0 {
+		timeout = time.Duration(listing.TimeoutMs) * time.Millisecond
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("invalid model listing request: %w", err)
+	}
+	if listing.Headers != nil {
+		for k, v := range listing.Headers(creds) {
+			req.Header.Set(k, v)
+		}
+	}
+
+	client := c.httpClient
+	if client == nil {
+		client = orgparamusecases.NewSafeHTTPClient(timeout)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, errors.New("failed to reach provider model listing endpoint")
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, http.StatusBadGateway, errors.New("failed to read provider model listing response")
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		status := http.StatusBadGateway
+		if resp.StatusCode == http.StatusBadRequest ||
+			resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusTooManyRequests {
+			status = http.StatusBadRequest
+		}
+		return nil, status, fmt.Errorf("provider rejected model listing request (HTTP %d)", resp.StatusCode)
+	}
+
+	parsed, err := listing.Parse(body)
+	if err != nil {
+		return nil, http.StatusBadGateway, errors.New("failed to parse provider model listing response")
+	}
+	return parsed, http.StatusOK, nil
+}
+
+func (c *OrganizationParametersController) handleListModels(w http.ResponseWriter, r *http.Request) {
+	var body listModelsRequest
+	if r.Method == http.MethodPost && r.Body != nil {
+		if !decodeBoundedOrgJSON(w, r, models.MaxOrganizationParameterPayloadBytes, &body, "invalid list-models payload") {
+			return
+		}
+	}
+
+	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+	if provider == "" {
 		provider = strings.TrimSpace(body.Provider)
+	}
+	explicitKey := strings.TrimSpace(body.APIKey)
+	explicitBaseURL := strings.TrimSpace(body.BaseURL)
+	explicitAWSBearer := strings.TrimSpace(body.AWSBearerToken)
+	explicitAWSRegion := strings.TrimSpace(body.AWSRegion)
+	credentialID := strings.TrimSpace(body.CredentialID)
+
+	if explicitBaseURL != "" {
+		if err := orgparamusecases.AssertSafeURL(explicitBaseURL); err != nil {
+			writeByokTestError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	type ModelDTO struct {
@@ -843,35 +1227,100 @@ func (c *OrganizationParametersController) handleListModels(w http.ResponseWrite
 		ReasoningConfig   map[string]any `json:"reasoningConfig,omitempty"`
 	}
 
-	var modelsList []ModelDTO
+	appendCatalog := func(dst []ModelDTO, provID string, items []kernel.CatalogModel) []ModelDTO {
+		for _, cm := range items {
+			dst = append(dst, ModelDTO{
+				ID:                cm.ID,
+				Name:              cm.Name,
+				Provider:          provID,
+				SupportsReasoning: cm.SupportsReasoning,
+				ReasoningConfig:   cm.ReasoningConfig,
+			})
+		}
+		return dst
+	}
+
+	modelsList := make([]ModelDTO, 0)
 
 	if provider != "" {
 		m, ok := kernel.Get(provider)
 		if !ok {
-			http.Error(w, fmt.Sprintf(`{"error":"unknown provider %s"}`, provider), http.StatusNotFound)
+			writeByokTestError(w, http.StatusNotFound, fmt.Sprintf("unknown provider %s", provider))
 			return
 		}
 
 		listing := m.ModelListing(provider)
 		if listing != nil {
-			for _, cm := range listing.StaticModels {
-				modelsList = append(modelsList, ModelDTO{
-					ID:                cm.ID,
-					Name:              cm.Name,
-					Provider:          provider,
-					SupportsReasoning: cm.SupportsReasoning,
-					ReasoningConfig:   cm.ReasoningConfig,
-				})
-			}
-			if len(modelsList) == 0 {
-				for _, cm := range listing.FallbackModels {
-					modelsList = append(modelsList, ModelDTO{
-						ID:                cm.ID,
-						Name:              cm.Name,
-						Provider:          provider,
-						SupportsReasoning: cm.SupportsReasoning,
-						ReasoningConfig:   cm.ReasoningConfig,
-					})
+			switch listing.Kind {
+			case kernel.ListingStatic:
+				modelsList = appendCatalog(modelsList, provider, listing.StaticModels)
+
+			case kernel.ListingManual:
+				modelsList = appendCatalog(modelsList, provider, listing.FallbackModels)
+
+			case kernel.ListingHTTP:
+				hasExplicitCreds := explicitKey != "" || explicitAWSBearer != ""
+				creds := kernel.ResolvedListingCreds{
+					APIKey:         explicitKey,
+					BaseURL:        explicitBaseURL,
+					AWSBearerToken: explicitAWSBearer,
+					AWSRegion:      explicitAWSRegion,
+				}
+				hasSavedCreds := false
+
+				if !hasExplicitCreds || credentialID != "" {
+					saved, found, errStatus, err := c.resolveStoredBYOKListingCreds(r, provider, credentialID)
+					if err != nil {
+						writeByokTestError(w, errStatus, err.Error())
+						return
+					}
+					if found {
+						hasSavedCreds = true
+						if creds.APIKey == "" {
+							creds.APIKey = saved.APIKey
+						}
+						if creds.BaseURL == "" {
+							creds.BaseURL = saved.BaseURL
+						}
+						if creds.AWSBearerToken == "" {
+							creds.AWSBearerToken = saved.AWSBearerToken
+						}
+						if creds.AWSRegion == "" {
+							creds.AWSRegion = saved.AWSRegion
+						}
+					}
+				}
+
+				if creds.BaseURL != "" {
+					if err := orgparamusecases.AssertSafeURL(creds.BaseURL); err != nil {
+						writeByokTestError(w, http.StatusBadRequest, err.Error())
+						return
+					}
+				}
+				if creds.BaseURL == "" && listing.BaseURLEnv != "" {
+					creds.BaseURL = strings.TrimSpace(os.Getenv(listing.BaseURLEnv))
+				}
+				if creds.BaseURL == "" {
+					creds.BaseURL = listing.DefaultBaseURL
+				}
+				if !hasExplicitCreds && !hasSavedCreds && r.Method == http.MethodGet && listing.APIKeyEnv != "" {
+					creds.APIKey = strings.TrimSpace(os.Getenv(listing.APIKeyEnv))
+				}
+
+				canCallLive := listing.URL != nil && listing.Parse != nil &&
+					(creds.APIKey != "" || creds.AWSBearerToken != "")
+				if canCallLive {
+					liveModels, errStatus, err := c.fetchLiveCatalogModels(r.Context(), listing, creds)
+					if err != nil {
+						writeByokTestError(w, errStatus, err.Error())
+						return
+					}
+					modelsList = appendCatalog(modelsList, provider, liveModels)
+				} else if len(listing.FallbackModels) > 0 {
+					modelsList = appendCatalog(modelsList, provider, listing.FallbackModels)
+				} else if r.Method == http.MethodPost {
+					writeByokTestError(w, http.StatusBadRequest, "credentials are required to list live models for this provider")
+					return
 				}
 			}
 		}
@@ -880,24 +1329,8 @@ func (c *OrganizationParametersController) handleListModels(w http.ResponseWrite
 			id := m.ID()
 			listing := m.ModelListing(id)
 			if listing != nil {
-				for _, cm := range listing.StaticModels {
-					modelsList = append(modelsList, ModelDTO{
-						ID:                cm.ID,
-						Name:              cm.Name,
-						Provider:          id,
-						SupportsReasoning: cm.SupportsReasoning,
-						ReasoningConfig:   cm.ReasoningConfig,
-					})
-				}
-				for _, cm := range listing.FallbackModels {
-					modelsList = append(modelsList, ModelDTO{
-						ID:                cm.ID,
-						Name:              cm.Name,
-						Provider:          id,
-						SupportsReasoning: cm.SupportsReasoning,
-						ReasoningConfig:   cm.ReasoningConfig,
-					})
-				}
+				modelsList = appendCatalog(modelsList, id, listing.StaticModels)
+				modelsList = appendCatalog(modelsList, id, listing.FallbackModels)
 			}
 		}
 	}
@@ -905,7 +1338,9 @@ func (c *OrganizationParametersController) handleListModels(w http.ResponseWrite
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
-		"data":       modelsList,
+		"data": map[string]any{
+			"models": modelsList,
+		},
 	})
 }
 
@@ -935,15 +1370,39 @@ func (c *OrganizationParametersController) handleModelCapabilities(w http.Respon
 	})
 
 	supportsTemp := true
-	if policy != nil && policy.Mode == kernel.TemperatureUnsupported {
-		supportsTemp = false
+	tempPolicy := map[string]any{"kind": "adjustable"}
+	if policy != nil {
+		switch policy.Mode {
+		case kernel.TemperatureUnsupported:
+			supportsTemp = false
+			tempPolicy = map[string]any{"kind": "unsupported"}
+		case kernel.TemperatureFixed:
+			val := 1.0
+			if policy.FixedValue != nil {
+				val = *policy.FixedValue
+			} else if policy.Value != nil {
+				val = *policy.Value
+			}
+			tempPolicy = map[string]any{"kind": "fixed", "value": val}
+		}
 	}
+
+	supportsReasoning := caps.SupportsReasoning || traits.ThinksByDefault
+	reasoningOptions := make([]string, 0)
+	if supportsReasoning && traits.BudgetMode != "none" {
+		reasoningOptions = []string{"low", "medium", "high"}
+	}
+	reasoningAlwaysOn := traits.ThinksByDefault && !traits.CanDisableThinking
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
-			"supportsThinking":       caps.SupportsReasoning || traits.ThinksByDefault,
+			"temperature":            tempPolicy,
+			"supportsReasoning":      supportsReasoning,
+			"reasoningAlwaysOn":      reasoningAlwaysOn,
+			"reasoningOptions":       reasoningOptions,
+			"supportsThinking":       supportsReasoning,
 			"supportsStreaming":      caps.SupportsStreaming,
 			"supportsTools":          caps.ToolCalling == "native",
 			"supportsJsonSchema":     caps.StructuredOutput == "json_schema",

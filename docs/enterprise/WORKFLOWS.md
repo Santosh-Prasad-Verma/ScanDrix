@@ -2,7 +2,7 @@
 **Version:** 2.0 Enterprise  
 **Status:** Canonical Visual Reference  
 **Audience:** System Architects, Staff Engineers, Enterprise DevOps  
-**Confidentiality:** Proprietary & Confidential — ScanDrix  
+**License:** GNU Affero General Public License v3.0 (AGPL-3.0)  
 
 > Conformance legend used in this doc: **[IMPLEMENTED]** = behavior exists in code today (path cited);
 > **[SPECCED]** = normative target, implementation tracked in IMPLEMENTATION.md. Flows marked SPECCED

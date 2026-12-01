@@ -1,6 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // ScanDrix AI - Enterprise Agent Tools Architecture Tests
-// Copyright (c) 2026 ScanDrix AI. All rights reserved.
+// Copyright (c) 2026 ScanDrix AI.
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // ═══════════════════════════════════════════════════════════════
 
 package tools
@@ -40,7 +41,7 @@ func TestMCPToolAdapter_Execution(t *testing.T) {
 	}))
 	defer server.Close()
 
-	mcpClient := client.NewMCPClient(server.URL, nil, "jira", models.ProviderCustom)
+	mcpClient := client.NewTestLoopbackMCPClient(server.URL, nil, "jira", models.ProviderCustom)
 
 	toolDef := models.MCPTool{
 		Name:        "jira_get_issue",

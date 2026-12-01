@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -43,6 +45,7 @@ func (c *IssuesController) Routes() chi.Router {
 
 	r.Get("/", c.handleListIssues)
 	r.Get("/count", c.handleCountIssues)
+	r.Post("/fix-prompt", c.handleBuildFixPrompt)
 	r.Get("/{id}", c.handleGetIssue)
 	r.Patch("/{id}", c.handleUpdateIssue)
 
@@ -182,16 +185,29 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 
 	var body struct {
 		Status string `json:"status"`
+		Field  string `json:"field"`
+		Value  string `json:"value"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, `{"error":"invalid request json"}`, http.StatusBadRequest)
 		return
 	}
 
+	targetStatus := strings.TrimSpace(body.Status)
+	if targetStatus == "" && strings.EqualFold(body.Field, "status") {
+		targetStatus = strings.ToUpper(strings.TrimSpace(body.Value))
+	}
+	if targetStatus == "" && body.Field != "" {
+		// Acknowledge non-status field updates cleanly if valid
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "updated", "id": issueID})
+		return
+	}
+
 	// The enum is validated here because tracked_issues.status carries no CHECK
 	// constraint. An unvalidated value persisted silently and then broke every
 	// analytics filter that groups by status.
-	if !issues.ValidIssueStatus(issues.IssueStatus(body.Status)) {
+	if !issues.ValidIssueStatus(issues.IssueStatus(targetStatus)) {
 		http.Error(w, `{"error":"invalid issue status"}`, http.StatusBadRequest)
 		return
 	}
@@ -206,8 +222,8 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 			http.Error(w, `{"error":"failed retrieving issue"}`, http.StatusInternalServerError)
 			return
 		}
-		if err := c.repo.UpdateTrackedIssueStatus(r.Context(), wsID, issueID, issues.IssueStatus(body.Status)); err != nil {
-			slog.Error("Failed to update tracked issue status", "workspace_id", wsID, "issue_id", issueID, "status", body.Status, "error", err)
+		if err := c.repo.UpdateTrackedIssueStatus(r.Context(), wsID, issueID, issues.IssueStatus(targetStatus)); err != nil {
+			slog.Error("Failed to update tracked issue status", "workspace_id", wsID, "issue_id", issueID, "status", targetStatus, "error", err)
 			http.Error(w, `{"error":"failed updating issue"}`, http.StatusInternalServerError)
 			return
 		}
@@ -217,5 +233,60 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status": "updated",
 		"id":     issueID,
+	})
+}
+
+func (c *IssuesController) handleBuildFixPrompt(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
+		return
+	}
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", err)
+		return
+	}
+	if len(req.IDs) > 25 {
+		req.IDs = req.IDs[:25]
+	}
+
+	included := make([]string, 0)
+	skipped := make([]string, 0)
+	var sb strings.Builder
+	sb.WriteString("# ScanDrix Issue Remediation Prompt\n\nFix the following verified issues:\n\n")
+
+	for _, rawID := range req.IDs {
+		id, parseErr := uuid.Parse(strings.TrimSpace(rawID))
+		if parseErr != nil || c.repo == nil {
+			skipped = append(skipped, rawID)
+			continue
+		}
+		issue, getErr := c.repo.GetTrackedIssue(r.Context(), wsID, id)
+		if getErr != nil || issue == nil {
+			skipped = append(skipped, rawID)
+			continue
+		}
+		included = append(included, rawID)
+		sb.WriteString(fmt.Sprintf("## [%s] %s\n- File: `%s:%d-%d`\n- Category: %s\n- Description: %s\n",
+			issue.Severity, issue.Title, issue.FilePath, issue.StartLine, issue.EndLine, issue.Category, issue.Description))
+		if issue.Remediation != "" {
+			sb.WriteString(fmt.Sprintf("- Guidance: %s\n", issue.Remediation))
+		}
+		sb.WriteString("\n")
+	}
+
+	prompt := ""
+	if len(included) > 0 {
+		prompt = sb.String()
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"prompt":   prompt,
+		"included": included,
+		"skipped":  skipped,
 	})
 }

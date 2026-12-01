@@ -65,7 +65,7 @@ services:
       - DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:-scandrix_dev_password}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable
       - REDIS_URL=redis://redis:6379/0
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:-scandrix_mq_password}@rabbitmq:5672/
-      - JWT_SECRET=${JWT_SECRET:-scandrix-dev-secret-key-32bytes-min}
+      - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env}
     ports:
       - "8080:8080"
     depends_on:

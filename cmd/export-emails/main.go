@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/scandrix/backend/internal/billing/invoicepdf"
 	"github.com/scandrix/backend/internal/notifications/templates"
 )
 
@@ -28,19 +29,54 @@ func main() {
 		}
 	}
 
+	now := time.Now().UTC()
 	sampleInvoice := templates.InvoiceDetails{
-		InvoiceNumber:    "INV-2026-0042",
-		RecipientName:    "Alex Rivera",
-		RecipientEmail:   "alex@acmecorp.dev",
-		OrganizationName: "Acme Engineering",
-		PlanTier:         "Enterprise Pro",
-		AmountFormatted:  "$149.00 USD",
-		OrderID:          "ord_99881122",
-		PaymentID:        "pay_77334411",
-		PaymentProvider:  "Stripe",
-		BillingDate:      time.Now(),
-		NextBillingDate:  time.Now().AddDate(0, 1, 0),
-		BillingPortalURL: "https://scandrix.dev/cockpit/billing",
+		InvoiceNumber:      "INV-2026-0042",
+		RecipientName:      "Alex Rivera",
+		RecipientEmail:     "alex@acmecorp.dev",
+		OrganizationName:   "Acme Engineering",
+		PlanTier:           "TEAM",
+		BillingInterval:    "monthly",
+		ItemDescription:    "ScanDrix Teams Plan (monthly)",
+		Quantity:           3,
+		UnitPriceFormatted: "₹720.34 INR",
+		AmountFormatted:    "₹2,550.00 INR",
+		AmountSubtotal:     "₹2,161.02 INR",
+		TaxAmount:          "₹388.98 INR",
+		TaxRatePercent:     18,
+		OrderID:            "ord_99881122",
+		PaymentID:          "pay_77334411",
+		PaymentProvider:    "Razorpay",
+		PaymentMethod:      "UPI / NetBanking / Cards",
+		BillingDate:        now,
+		NextBillingDate:    now.AddDate(0, 1, 0),
+		BillingPortalURL:   "https://app.scandrix.dev/settings/subscription?invoice=ord_99881122",
+	}
+
+	samplePDFBytes, err := invoicepdf.Render(invoicepdf.Data{
+		InvoiceNumber:   sampleInvoice.InvoiceNumber,
+		IssuedAt:        sampleInvoice.BillingDate,
+		BilledToName:    sampleInvoice.OrganizationName,
+		BilledToDetails: []string{sampleInvoice.RecipientName, sampleInvoice.RecipientEmail},
+		Items: []invoicepdf.LineItem{{
+			Description: sampleInvoice.ItemDescription,
+			Qty:         "3",
+			UnitPrice:   invoicepdf.FormatAmount(720.34, "INR"),
+			Total:       invoicepdf.FormatAmount(2161.02, "INR"),
+		}},
+		Subtotal:          invoicepdf.FormatAmount(2161.02, "INR"),
+		TaxLabel:          "TAX (18% GST)",
+		TaxAmount:         invoicepdf.FormatAmount(388.98, "INR"),
+		GrandTotal:        invoicepdf.FormatAmount(2550.00, "INR"),
+		PaymentProvider:   sampleInvoice.PaymentProvider,
+		PaymentMethod:     sampleInvoice.PaymentMethod,
+		PaymentID:         sampleInvoice.PaymentID,
+		OrderID:           sampleInvoice.OrderID,
+		Status:            "paid",
+		BillingPeriodText: fmt.Sprintf("Period: %s - %s", now.Format("Jan 2, 2006"), now.AddDate(0, 1, 0).Format("Jan 2, 2006")),
+	})
+	if err != nil {
+		panic(err)
 	}
 
 	type emailItem struct {
@@ -144,6 +180,17 @@ func main() {
 	emails = append(emails, emailItem{"pr_review_completed", "Developer Workflow", "PR Review Completed (Drixy)", sPR, hPR})
 
 	// --- 3. Account & Lifecycle ---
+	sTrialStart, hTrialStart := templates.RenderTrialStarted(templates.TrialStartedDetails{
+		RecipientName:      "Alex Rivera",
+		OrgName:            "Acme Engineering",
+		PlanTier:           "Teams Plan",
+		TrialDays:          14,
+		TrialEndDate:       time.Now().AddDate(0, 0, 14),
+		IncludedCreditsUSD: 5,
+		DashboardURL:       "https://scandrix.dev/cockpit",
+	})
+	emails = append(emails, emailItem{"trial_started", "Account & Lifecycle", "Free Trial Started", sTrialStart, hTrialStart})
+
 	sTrial, hTrial := templates.RenderTrialExpiring(templates.TrialExpiringDetails{
 		RecipientName: "Alex Rivera",
 		OrgName:       "Acme Engineering",
@@ -156,10 +203,31 @@ func main() {
 	})
 	emails = append(emails, emailItem{"trial_expiring", "Account & Lifecycle", "Trial Expiring in 3 Days", sTrial, hTrial})
 
+	sTrialEnd, hTrialEnd := templates.RenderTrialEnded(templates.TrialEndedDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Engineering",
+		EndedAt:       time.Now().UTC(),
+		PRsScanned:    64,
+		IssuesBlocked: 9,
+		UpgradeURL:    "https://scandrix.dev/settings/subscription",
+	})
+	emails = append(emails, emailItem{"trial_ended", "Account & Lifecycle", "Free Trial Ended", sTrialEnd, hTrialEnd})
+
+	sCredits, hCredits := templates.RenderCreditsPurchased(templates.CreditsPurchasedDetails{
+		RecipientName:   "Alex Rivera",
+		OrgName:         "Acme Engineering",
+		CreditAmountUSD: 25.00,
+		ChargeAmountUSD: 25.00,
+		OrderID:         "order_credits_1234",
+		PaymentID:       "pay_credits_5678",
+		WalletURL:       "https://scandrix.dev/byok#scandrix",
+	})
+	emails = append(emails, emailItem{"credits_purchased", "Billing & Payments", "AI Credits Purchased", sCredits, hCredits})
+
 	s80, h80 := templates.RenderUsageThresholdWarning(templates.UsageThresholdDetails{
 		RecipientName: "Alex Rivera",
 		OrgName:       "Acme Engineering",
-		PlanTier:      "Pro Team",
+		PlanTier:      "Teams",
 		PercentUsed:   80,
 		UsedUnits:     40000000,
 		LimitUnits:    50000000,
@@ -172,7 +240,7 @@ func main() {
 	s100, h100 := templates.RenderUsageThresholdWarning(templates.UsageThresholdDetails{
 		RecipientName: "Alex Rivera",
 		OrgName:       "Acme Engineering",
-		PlanTier:      "Pro Team",
+		PlanTier:      "Teams",
 		PercentUsed:   100,
 		UsedUnits:     50000000,
 		LimitUnits:    50000000,
@@ -185,7 +253,7 @@ func main() {
 	sWelcome, hWelcome := templates.RenderNewUserWelcome("Alex Rivera", "https://scandrix.dev/cockpit")
 	emails = append(emails, emailItem{"user_welcome", "Account & Lifecycle", "New User Welcome", sWelcome, hWelcome})
 
-	sSub, hSub := templates.RenderSubscriptionWelcome("Alex Rivera", "Acme Engineering", "Pro Team", 50000000, []string{"claude-sonnet-5", "gpt-5.6-turbo", "gemini-3.7-flash"}, "https://scandrix.dev/cockpit")
+	sSub, hSub := templates.RenderSubscriptionWelcome("Alex Rivera", "Acme Engineering", "TEAM", 0, []string{"claude-sonnet-5", "gpt-5.6-terra", "gemini-3.7-flash"}, "https://scandrix.dev/cockpit")
 	emails = append(emails, emailItem{"subscription_welcome", "Account & Lifecycle", "Subscription Welcome", sSub, hSub})
 
 	sInvite, hInvite := templates.RenderTeamInvite("Sarah Chen", "dev@acmecorp.dev", "Acme Engineering", "Senior Security Engineer", "https://scandrix.dev/invite/accept?token=invite_demo_token")
@@ -195,7 +263,7 @@ func main() {
 	sInv, hInv := templates.RenderInvoiceReceipt(sampleInvoice)
 	emails = append(emails, emailItem{"invoice_receipt", "Billing & Payments", "Invoice Receipt", sInv, hInv})
 
-	sFail, hFail := templates.RenderPaymentFailed("Alex Rivera", "Acme Engineering", "Pro Team", "ord_99881122", "Card declined by issuing bank (insufficient funds)", "https://scandrix.dev/cockpit/billing?retry=1")
+	sFail, hFail := templates.RenderPaymentFailed("Alex Rivera", "Acme Engineering", "Teams", "ord_99881122", "Card declined by issuing bank (insufficient funds)", "https://scandrix.dev/cockpit/billing?retry=1")
 	emails = append(emails, emailItem{"payment_failed", "Billing & Payments", "Payment Failed Alert", sFail, hFail})
 
 	sPwdChanged, hPwdChanged := templates.RenderPasswordChanged(templates.PasswordChangedDetails{
@@ -322,6 +390,12 @@ func main() {
 			}
 			fmt.Printf("Wrote: %s\n", filePath)
 		}
+
+		pdfPath := filepath.Join(dir, "sample-invoice.pdf")
+		if err := os.WriteFile(pdfPath, samplePDFBytes, 0644); err != nil {
+			panic(err)
+		}
+		fmt.Printf("Wrote PDF: %s\n", pdfPath)
 
 		// Also generate an interactive index.html viewer
 		indexHTML := `<!DOCTYPE html>
@@ -468,6 +542,7 @@ func main() {
         <button class="viewport-btn active" onclick="setMode('desktop')">Desktop (600px)</button>
         <button class="viewport-btn" onclick="setMode('mobile')">Mobile (390px)</button>
         <button class="viewport-btn" onclick="openRaw()">Open HTML ↗</button>
+        <button class="viewport-btn" onclick="window.open('sample-invoice.pdf', '_blank')">Invoice PDF ↗</button>
       </div>
     </div>
     <div id="preview-container">

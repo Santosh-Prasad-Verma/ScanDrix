@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth/mailer"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
@@ -29,10 +30,11 @@ import (
 	notifconsumer "github.com/scandrix/backend/internal/notifications/consumer"
 	"github.com/scandrix/backend/internal/platform"
 	_ "github.com/scandrix/backend/internal/platform/azuredevops"
-	_ "github.com/scandrix/backend/internal/platform/bitbucket"
+	platformbitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
+	platformcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
 	_ "github.com/scandrix/backend/internal/platform/forgejo"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
-	_ "github.com/scandrix/backend/internal/platform/gitlab"
+	platformgitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/consumer"
@@ -264,6 +266,9 @@ func main() {
 
 	// Enforce Token Budget Limiting & Burst Protection in Worker Reviews (Master Rule 5.3 & 2.1)
 	budgetLimiter := llm.NewTokenBudgetLimiter()
+	if cacheClient != nil {
+		budgetLimiter.SetRedisClient(cacheClient.RawClient(), cfg.Environment == config.EnvProduction)
+	}
 	aiGatewayOpts = append(aiGatewayOpts, llm.WithTokenBudgetLimiter(budgetLimiter))
 
 	aiGateway := llm.NewGateway(cfg.AnthropicAPIKey, cfg.OpenAIAPIKey, cfg.GeminiAPIKey, cfg.LocalLLMEndpoint, aiGatewayOpts...)
@@ -436,10 +441,23 @@ func main() {
 			return nil, decision.RefusalError()
 		}
 
-		// Dynamically seed workspace token budget if workspace is known
+		// Dynamically seed workspace token budget & enforce active trial credit quota
 		var planTier string = "COMMUNITY"
+		var trialUsageKey string
+		var trialCreditConsumed bool
 		if repo != nil && task.WorkspaceID != uuid.Nil {
-			if planDetails, err := repo.GetWorkspacePlanDetails(traceCtx, task.WorkspaceID); err == nil && planDetails != nil {
+			planDetails, usageKey, consumed, trialErr := enforceAndConsumeWorkerTrialCredit(traceCtx, repo, task)
+			if trialErr != nil {
+				slog.Warn("Review refused by trial credit gate",
+					"task_id", task.TaskID.String(),
+					"workspace_id", task.WorkspaceID.String(),
+					"repo", task.RepoNamespace,
+					"error", trialErr)
+				return nil, trialErr
+			}
+			trialUsageKey = usageKey
+			trialCreditConsumed = consumed
+			if planDetails != nil {
 				planTier = planDetails.PlanTier
 				if budgetLimiter != nil {
 					budgetLimiter.SetBudget(llm.WorkspaceTokenBudget{
@@ -591,6 +609,9 @@ func main() {
 		defer stopWatcher()
 
 		if err := orchestrator.ProcessReview(reviewCtx, reviewTask); err != nil {
+			if trialCreditConsumed && repo != nil {
+				refundWorkerTrialCreditOnPreLLMFailure(traceCtx, repo, task.WorkspaceID, trialUsageKey)
+			}
 			span.RecordError(err)
 			return nil, err
 		}
@@ -604,6 +625,25 @@ func main() {
 
 	notifEngine := buildWorkerNotificationEngine(repo, cacheClient, broker, cfg)
 
+	emailSender := mailer.NewSender(mailer.SMTPConfig{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+		From:     cfg.SMTPFrom,
+	})
+	if smtpSender, ok := emailSender.(*mailer.SMTPSender); ok {
+		pubURL := cfg.APIPublicURL
+		if pubURL == "" {
+			pubURL = cfg.AppBaseURL
+		}
+		smtpSender.ConfigureUnsubscribe(repo, cfg.JWTSecret, pubURL)
+		smtpSender.ConfigureDeadLetter(repo)
+	}
+
+	// Initialize Billing Service before outbox relay & RabbitMQ consumers so both paths can process billing events.
+	billingService := razorpay.NewBillingService(repo, budgetLimiter, emailSender, cfg.AppBaseURL, cfg.RazorpayKeyID, cfg.RazorpayKeySecret, cfg.RazorpayWebhookSecret)
+
 	var workerPool *consumer.WorkerPool
 	var reviewConsumer *consumer.ReviewConsumer
 
@@ -613,20 +653,12 @@ func main() {
 		workerPool = consumer.NewWorkerPool(consumerCfg.Concurrency, reviewConsumer)
 		workerPool.Start(ctx)
 
-		// Outbox Relay goroutine: polls PostgreSQL outbox_events and publishes to RabbitMQ
-		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator, notifEngine)
+		// Outbox Relay goroutine: polls PostgreSQL outbox_events and publishes to RabbitMQ (or processes in-process when broker is nil)
+		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator, notifEngine, billingService, budgetLimiter)
 		slog.Info("Worker code review consumers and outbox relay activated", "concurrency", consumerCfg.Concurrency)
 	} else {
 		slog.Info("Worker code review consumers disabled (WORKER_ROLE=analytics)")
 	}
-
-	emailSender := mailer.NewSender(mailer.SMTPConfig{
-		Host:     cfg.SMTPHost,
-		Port:     cfg.SMTPPort,
-		Username: cfg.SMTPUsername,
-		Password: cfg.SMTPPassword,
-		From:     cfg.SMTPFrom,
-	})
 
 	// Background Maintenance Cron Scheduler (Watchdog, Seat Pruner, Session Cleanup, DORA Rollup, PR Approvals, Rule Learning, Feedback Sync, Orphaned Sessions, Spend Limit, Repo Report, Sandbox Reaper)
 	cronScheduler := cron.NewScheduler()
@@ -637,6 +669,23 @@ func main() {
 		cronScheduler.Register(cron.NewReviewFeedbackCron(repo, 10*time.Minute))
 		cronScheduler.Register(cron.NewClassifyOrphanedSessionsCron(repo, 15*time.Minute, 30, 25))
 		cronScheduler.Register(cron.NewRepoReportCron(repo, 24*time.Hour, 15))
+		workerSCMHTTP := &http.Client{Timeout: 30 * time.Second}
+		workerSCMProviders := map[models.SCMProvider]platformcontracts.ICodeManagementService{
+			models.ProviderGitHub: platformgithub.NewGitHubService(platformgithub.GitHubServiceConfig{
+				HTTPClient:     workerSCMHTTP,
+				TokenRotator:   ghTokenRotator,
+				DefaultTimeout: 30 * time.Second,
+			}),
+			models.ProviderGitLab: platformgitlab.NewGitLabService(platformgitlab.GitLabServiceConfig{
+				HTTPClient:     workerSCMHTTP,
+				DefaultTimeout: 30 * time.Second,
+			}),
+			models.ProviderBitbucket: platformbitbucket.NewBitbucketService(nil, nil),
+		}
+		workerSCMResolver := apiservices.NewSCMContextResolver(repo, workerSCMProviders, ghTokenRotator)
+		cronScheduler.Register(cron.NewSecurityScanScheduler(repo, 5*time.Minute, func(sCtx context.Context, wsID, repoID, scanID uuid.UUID, mode string, modelID *string, maxUsd *float64, maxTokens *int64) {
+			apiservices.ExecuteDeepSecurityScan(sCtx, repo, workerSCMResolver, aiGateway, wsID, repoID, scanID, mode, modelID, maxUsd, maxTokens)
+		}))
 		// Background sandbox lease sweeper & idle-kill daemons
 		cronScheduler.Register(lease.NewReaperCronJob(sandboxReaper))
 		cronScheduler.Register(lease.NewIdleKillCronJob(sandboxReaper))
@@ -644,6 +693,11 @@ func main() {
 
 	if workerRole == worker.RoleAnalytics || workerRole == worker.RoleAll {
 		cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30).WithMailer(emailSender, cfg.AppBaseURL))
+		cronScheduler.Register(cron.NewTrialLifecycleCron(repo, 1*time.Hour).WithMailer(emailSender, cfg.AppBaseURL))
+		cronScheduler.Register(cron.NewBillingLifecycleCron(repo, 15*time.Minute).WithMailer(emailSender, cfg.AppBaseURL))
+		if rawDisp, ok := emailSender.(cron.RawEmailDispatcher); ok {
+			cronScheduler.Register(cron.NewEmailDeadLetterCron(repo, rawDisp, 5*time.Minute))
+		}
 		cronScheduler.Register(cron.NewSSOSessionCleanup(repo, 1*time.Hour))
 		cronScheduler.Register(cron.NewDORAAggregatorCron(repo, 6*time.Hour))
 		cronScheduler.Register(cron.NewSpendLimitAlertCron(repo, 1*time.Hour))
@@ -663,14 +717,11 @@ func main() {
 	}
 	cronScheduler.Start(ctx)
 
-	// Initialize Billing Service for outbox event consumption and async payment processing
-	billingService := razorpay.NewBillingService(repo, budgetLimiter, emailSender, cfg.AppBaseURL, cfg.RazorpayKeyID, cfg.RazorpayKeySecret, cfg.RazorpayWebhookSecret)
-
 	// RabbitMQ Consumer workers
 	var notifConsumer *notifconsumer.NotificationConsumer
 	if broker != nil && (workerRole == worker.RoleCodeReview || workerRole == worker.RoleAll) {
 		go runConsumer(ctx, broker, workerPool, reviewConsumer)
-		go runBillingConsumer(ctx, broker, billingService)
+		go runBillingConsumer(ctx, broker, repo, billingService, budgetLimiter)
 		go runSandboxInvalidateConsumer(ctx, broker, sandboxLeaseMgr)
 		go runLifecycleConsumer(ctx, broker, repo, ghTokenRotator)
 		if amqpConn := broker.AMQPConnection(); amqpConn != nil && notifEngine != nil {
@@ -700,7 +751,7 @@ func main() {
 // ═══════════════════════════════════════════════════════════════
 // 7. OUTBOX RELAY PUBLISHER (PostgreSQL outbox events to RabbitMQ)
 // ═══════════════════════════════════════════════════════════════
-func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine) {
+func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine, billingSvc *razorpay.BillingService, budgetLimiter *llm.TokenBudgetLimiter) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -779,6 +830,12 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 					if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
 						if lErr := handleLifecycleEvent(ctx, repo, rotator, evt.Payload); lErr != nil {
 							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, lErr.Error())
+						} else {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						}
+					} else if strings.HasPrefix(evt.EventType, "billing.") {
+						if bErr := handleWorkerBillingMessage(ctx, repo, billingSvc, budgetLimiter, evt.EventType, evt.Payload); bErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, bErr.Error())
 						} else {
 							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
 						}
@@ -946,8 +1003,8 @@ func runConsumer(ctx context.Context, broker *queue.Broker, pool *consumer.Worke
 // ═══════════════════════════════════════════════════════════════
 // 9. BILLING OUTBOX CONSUMER LOOP (Asynchronous payment webhooks)
 // ═══════════════════════════════════════════════════════════════
-func runBillingConsumer(ctx context.Context, broker *queue.Broker, billingSvc *razorpay.BillingService) {
-	if billingSvc == nil {
+func runBillingConsumer(ctx context.Context, broker *queue.Broker, repo *database.Repository, billingSvc *razorpay.BillingService, budgetLimiter *llm.TokenBudgetLimiter) {
+	if billingSvc == nil && repo == nil {
 		return
 	}
 	backoff := time.Second
@@ -988,7 +1045,7 @@ func runBillingConsumer(ctx context.Context, broker *queue.Broker, billingSvc *r
 				}
 
 				processCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-				err := billingSvc.ProcessVerifiedWebhook(processCtx, msg.Body)
+				err := handleWorkerBillingMessage(processCtx, repo, billingSvc, budgetLimiter, "", msg.Body)
 				cancel()
 
 				if err != nil {

@@ -80,11 +80,18 @@ func (c *UsageController) Routes() chi.Router {
 	r.Get("/tokens/overview", c.handleGetTokenOverview)
 	r.Get("/tokens/estimate", c.handleGetTokenEstimate)
 	r.Get("/tokens/developer", c.handleGetTokenDeveloper)
+	r.Get("/tokens/by-developer", c.handleGetTokenDeveloper)
+	r.Get("/tokens/daily-by-developer", c.handleGetTokenDailyByDeveloper)
 	r.Get("/tokens/pricing", c.handleGetTokenPricing)
+	r.Post("/tokens/pricing/batch", c.handleGetTokenPricingBatch)
 	r.Get("/tokens/daily", c.handleGetTokenDaily)
 	r.Get("/tokens/pr", c.handleGetTokenByPr)
+	r.Get("/tokens/by-pr", c.handleGetTokenByPr)
+	r.Get("/tokens/daily-by-pr", c.handleGetTokenDaily)
 	r.Get("/tokens/review", c.handleGetTokenByReview)
+	r.Get("/tokens/by-review", c.handleGetTokenByReview)
 	r.Get("/tokens/area", c.handleGetTokenByArea)
+	r.Get("/tokens/by-area", c.handleGetTokenByArea)
 
 	return r
 }
@@ -279,6 +286,46 @@ func (c *UsageController) handleGetTokenPricing(w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": model, "provider": provider})
+}
+
+func (c *UsageController) handleGetTokenDailyByDeveloper(w http.ResponseWriter, r *http.Request) {
+	q, status, err := c.parseQuery(r)
+	if err != nil {
+		writeJSONError(w, r, status, err.Error(), nil)
+		return
+	}
+	if c.developerUseCase != nil {
+		res, err := c.developerUseCase.ExecuteDaily(r.Context(), q)
+		if err != nil {
+			http.Error(w, `{"error":"failed querying daily developer usage"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode([]any{})
+}
+
+func (c *UsageController) handleGetTokenPricingBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Models []string `json:"models"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	out := make(map[string]any, len(req.Models))
+	for _, m := range req.Models {
+		if strings.TrimSpace(m) == "" {
+			continue
+		}
+		if c.pricingCatalog != nil {
+			out[m] = c.pricingCatalog.Execute(r.Context(), m, "")
+		} else {
+			out[m] = map[string]any{"id": m}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (c *UsageController) handleGetTokenDaily(w http.ResponseWriter, r *http.Request) {

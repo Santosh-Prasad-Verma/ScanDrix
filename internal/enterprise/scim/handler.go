@@ -467,8 +467,13 @@ func (s *SCIMService) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	var createdID string
 	if s.repo != nil {
-		createdUser, err := s.repo.CreateUser(r.Context(), email, "scim-sso-managed", "member", orgID)
+		seatCap := s.resolver.Resolve(r.Context(), wsID).SeatLimit()
+		createdUser, err := s.repo.AllocateSeatAndCreateUserTx(r.Context(), email, "scim-sso-managed", "member", orgID, seatCap)
 		if err != nil {
+			if errors.Is(err, database.ErrSeatQuotaExceeded) {
+				s.writeError(w, http.StatusConflict, "mutability", err.Error())
+				return
+			}
 			s.writeError(w, http.StatusInternalServerError, "mutability",
 				"failed to persist the provisioned user")
 			return
