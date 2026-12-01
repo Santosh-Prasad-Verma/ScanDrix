@@ -376,7 +376,7 @@ func main() {
 		})
 		defer span.End()
 
-		rawDiff := ""
+		rawDiff := task.RawDiff
 		var activeAdapter platform.SCMAdapter
 		provider := task.Provider
 
@@ -460,7 +460,7 @@ func main() {
 					if !conn.IsConnected || (provider != "" && conn.Provider != provider) {
 						continue
 					}
-					credToken := conn.AccessTokenEnc
+					credToken := ""
 					if conn.Provider == models.ProviderGitHub && conn.AuthType == "app" && conn.InstallationID > 0 {
 						if ghTokenRotator == nil {
 							slog.Warn("GitHub App connection exists but AppTokenRotator is not configured", "workspace_id", task.WorkspaceID, "installation_id", conn.InstallationID)
@@ -473,6 +473,13 @@ func main() {
 						}
 						credToken = tok
 						activeInstallationID = conn.InstallationID
+					} else {
+						decTok, decErr := repo.GetDecryptedIntegrationToken(traceCtx, task.WorkspaceID, conn.Provider)
+						if decErr != nil || decTok == "" {
+							slog.Warn("Failed decrypting workspace integration token in worker", "provider", conn.Provider, "workspace_id", task.WorkspaceID, "error", decErr)
+							continue
+						}
+						credToken = decTok
 					}
 					if credToken == "" {
 						continue
@@ -482,11 +489,16 @@ func main() {
 						Token:    credToken,
 					})
 					if err == nil {
-						if d, err := adapter.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
-							rawDiff = d
-							activeAdapter = adapter
-							provider = conn.Provider
-							slog.Info("Successfully fetched PR diff via workspace integration adapter", "provider", conn.Provider, "auth_type", conn.AuthType, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
+						activeAdapter = adapter
+						provider = conn.Provider
+						if rawDiff == "" && task.RepoNamespace != "" && task.PullRequestNumber > 0 {
+							if d, err := adapter.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
+								rawDiff = d
+								slog.Info("Successfully fetched PR diff via workspace integration adapter", "provider", conn.Provider, "auth_type", conn.AuthType, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
+								break
+							}
+						} else if rawDiff != "" {
+							slog.Info("Bound workspace integration adapter for pre-fetched PR review", "provider", conn.Provider, "auth_type", conn.AuthType, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
 							break
 						}
 					}
@@ -495,19 +507,27 @@ func main() {
 		}
 
 		// 2. Fall back to global SCM router clients (GitHub PAT, GitLab token)
-		if rawDiff == "" && task.RepoNamespace != "" && task.PullRequestNumber > 0 {
+		if (rawDiff == "" || activeAdapter == nil) && task.RepoNamespace != "" && task.PullRequestNumber > 0 {
 			// Enforce tenant boundary: do not allow global credentials fallback if repository is unverified/unassigned in this workspace
 			if repo != nil && task.WorkspaceID != uuid.Nil && task.RepositoryID == uuid.Nil {
 				slog.Warn("Refusing global SCM fallback for unassigned/unverified repository",
 					"repo", task.RepoNamespace, "workspace_id", task.WorkspaceID)
 			} else if client, err := scmRouter.Resolve(provider, task.RepoNamespace); err == nil && client != nil {
-				if d, err := client.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
-					rawDiff = d
+				if activeAdapter == nil {
 					activeAdapter = client.AsAdapter()
+				}
+				if provider == "" {
 					provider = client.Provider()
-					slog.Info("Successfully fetched PR diff via global SCM router", "provider", provider, "repo", task.RepoNamespace, "pr", task.PullRequestNumber, "diff_bytes", len(rawDiff))
-				} else if err != nil {
-					slog.Warn("Failed to fetch PR diff via global SCM router", "provider", provider, "error", err, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
+				}
+				if rawDiff == "" {
+					if d, err := client.FetchDiff(traceCtx, task.RepoNamespace, task.PullRequestNumber); err == nil && d != "" {
+						rawDiff = d
+						activeAdapter = client.AsAdapter()
+						provider = client.Provider()
+						slog.Info("Successfully fetched PR diff via global SCM router", "provider", provider, "repo", task.RepoNamespace, "pr", task.PullRequestNumber, "diff_bytes", len(rawDiff))
+					} else if err != nil {
+						slog.Warn("Failed to fetch PR diff via global SCM router", "provider", provider, "error", err, "repo", task.RepoNamespace, "pr", task.PullRequestNumber)
+					}
 				}
 			}
 		}
@@ -529,20 +549,7 @@ func main() {
 			}
 		}
 
-		reviewTask := review.ExecutionTask{
-			ReviewID:       task.TaskID,
-			WorkspaceID:    task.WorkspaceID,
-			RepositoryID:   task.RepositoryID,
-			RepoNamespace:  task.RepoNamespace,
-			PullNumber:     task.PullRequestNumber,
-			InstallationID: activeInstallationID,
-			HeadSHA:        task.HeadSHA,
-			BaseSHA:       task.BaseSHA,
-			Author:        task.Sender,
-			RawDiff:       rawDiff,
-			Provider:      provider,
-			SCMAdapter:    activeAdapter,
-		}
+		reviewTask := buildReviewExecutionTask(task, rawDiff, activeInstallationID, provider, activeAdapter)
 		workerTimeout := 15 * time.Minute
 		switch strings.ToUpper(strings.TrimSpace(planTier)) {
 		case "ENTERPRISE", "CUSTOM", "ENT":
@@ -780,11 +787,12 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 				}
 
 				if broker != nil {
-					targetQueue := queue.ReviewTaskQueue
-					if strings.HasPrefix(evt.EventType, "billing.") {
-						targetQueue = queue.BillingEventQueue
-					} else if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
-						targetQueue = queue.LifecycleEventQueue
+					targetQueue, shouldPublish := resolveOutboxTargetQueue(evt.EventType)
+					if !shouldPublish {
+						slog.Debug("Skipping non-executable outbox event without queue fan-out",
+							"event_id", evt.ID, "event_type", evt.EventType)
+						_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						continue
 					}
 
 					var priority uint8 = 1 // Default Community tier priority
@@ -1223,4 +1231,54 @@ func fetchInstallationRepoCount(ctx context.Context, rotator *platformgithub.App
 		return fallback
 	}
 	return body.TotalCount
+}
+
+// resolveOutboxTargetQueue maps an outbox event type to its target RabbitMQ queue.
+// Non-reviewable informational events (such as ignored/closed PR markers) return shouldPublish=false
+// so the relay marks them published without enqueueing dead review jobs.
+func resolveOutboxTargetQueue(eventType string) (targetQueue string, shouldPublish bool) {
+	switch strings.TrimSpace(eventType) {
+	case "scm.pull_request.ignored", "scm.pull_request.closed":
+		return "", false
+	}
+	if strings.HasPrefix(eventType, "billing.") {
+		return queue.BillingEventQueue, true
+	}
+	if strings.HasPrefix(eventType, "scm.lifecycle.") {
+		return queue.LifecycleEventQueue, true
+	}
+	return queue.ReviewTaskQueue, true
+}
+
+// buildReviewExecutionTask converts a queue consumer payload and resolved SCM context into
+// an orchestrator ExecutionTask while preserving pre-fetched diffs and manual trigger flags.
+func buildReviewExecutionTask(
+	task consumer.ReviewTaskPayload,
+	rawDiff string,
+	activeInstallationID int64,
+	provider models.SCMProvider,
+	activeAdapter platform.SCMAdapter,
+) review.ExecutionTask {
+	if rawDiff == "" {
+		rawDiff = task.RawDiff
+	}
+	return review.ExecutionTask{
+		ReviewID:       task.TaskID,
+		WorkspaceID:    task.WorkspaceID,
+		RepositoryID:   task.RepositoryID,
+		RepoNamespace:  task.RepoNamespace,
+		PullNumber:     task.PullRequestNumber,
+		Title:          task.Title,
+		BaseBranch:     task.BaseBranch,
+		InstallationID: activeInstallationID,
+		HeadSHA:        task.HeadSHA,
+		BaseSHA:        task.BaseSHA,
+		Author:         task.Sender,
+		RawDiff:        rawDiff,
+		CustomRules:    task.CustomRules,
+		CheckRunID:     task.CheckRunID,
+		Manual:         task.Manual,
+		Provider:       provider,
+		SCMAdapter:     activeAdapter,
+	}
 }

@@ -57,6 +57,23 @@ func NewClient(token string) *Client {
 	}
 }
 
+// NewClientWithBaseURL creates a GitHub API client targeting a custom base URL (e.g. GitHub Enterprise or test servers).
+func NewClientWithBaseURL(baseURL, token string, httpClient *http.Client) *Client {
+	if baseURL == "" {
+		baseURL = "https://api.github.com"
+	}
+	if httpClient == nil {
+		httpClient = netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		})
+	}
+	return &Client{
+		baseURL:    baseURL,
+		token:      token,
+		httpClient: httpClient,
+	}
+}
+
 // FetchPullRequestDiff retrieves the unified raw git diff for a specific pull request.
 func (c *Client) FetchPullRequestDiff(ctx context.Context, owner, repo string, pullNumber int) (string, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.baseURL, owner, repo, pullNumber)
@@ -275,6 +292,82 @@ func (c *Client) CreateCommentReply(ctx context.Context, owner, repo string, pul
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("github comment reply rejected (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	return nil
+}
+
+// CreateIssueComment posts a top-level sticky PR conversation comment and returns its numeric comment ID.
+func (c *Client) CreateIssueComment(ctx context.Context, owner, repo string, pullNumber int, body string) (int64, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.baseURL, owner, repo, pullNumber)
+
+	payloadBytes, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return 0, fmt.Errorf("failed marshaling issue comment: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return 0, fmt.Errorf("failed creating issue comment request: %w", err)
+	}
+
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("github create issue comment failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, fmt.Errorf("github create issue comment rejected (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return 0, fmt.Errorf("failed decoding created issue comment id: %w", err)
+	}
+	return created.ID, nil
+}
+
+// UpdateIssueComment updates an existing PR conversation comment in-place (sticky progress -> final summary).
+func (c *Client) UpdateIssueComment(ctx context.Context, owner, repo string, commentID int64, body string) error {
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", c.baseURL, owner, repo, commentID)
+
+	payloadBytes, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("failed marshaling updated issue comment: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return fmt.Errorf("failed creating update issue comment request: %w", err)
+	}
+
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github update issue comment failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("github update issue comment rejected (HTTP %d): %s", resp.StatusCode, string(respBody))
 	}
 
 	return nil

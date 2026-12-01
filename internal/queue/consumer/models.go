@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,12 @@ type ReviewTaskPayload struct {
 	HeadSHA           string    `json:"head_sha"`
 	BaseSHA           string    `json:"base_sha"`
 	Sender            string    `json:"sender"`
+	Title             string    `json:"title,omitempty"`
+	BaseBranch        string    `json:"base_branch,omitempty"`
+	RawDiff           string    `json:"raw_diff,omitempty"`
+	CustomRules       string    `json:"custom_rules,omitempty"`
+	CheckRunID        int64     `json:"check_run_id,omitempty"`
+	Manual            bool      `json:"manual,omitempty"`
 	AttemptCount      int       `json:"attempt_count"`
 	EnqueuedAt        time.Time `json:"enqueued_at"`
 
@@ -37,6 +44,102 @@ type ReviewTaskPayload struct {
 	// empty; it is data-driven rather than hardcoded so that adding a paid
 	// stage cannot silently ship ungated.
 	RequiredFeature string `json:"required_feature,omitempty"`
+}
+
+// legacyExecutionTaskPayload decodes historical PascalCase review.ExecutionTask JSON records
+// emitted into outbox_events before canonical ReviewTaskPayload serialization.
+type legacyExecutionTaskPayload struct {
+	ReviewID       uuid.UUID          `json:"ReviewID"`
+	WorkspaceID    uuid.UUID          `json:"WorkspaceID"`
+	RepositoryID   uuid.UUID          `json:"RepositoryID"`
+	RepoNamespace  string             `json:"RepoNamespace"`
+	PullNumber     int                `json:"PullNumber"`
+	Title          string             `json:"Title"`
+	HeadSHA        string             `json:"HeadSHA"`
+	BaseSHA        string             `json:"BaseSHA"`
+	Author         string             `json:"Author"`
+	BaseBranch     string             `json:"BaseBranch"`
+	RawDiff        string             `json:"RawDiff"`
+	CustomRules    string             `json:"CustomRules"`
+	CheckRunID     int64              `json:"CheckRunID"`
+	InstallationID int64              `json:"InstallationID"`
+	Manual         bool               `json:"Manual"`
+	Provider       models.SCMProvider `json:"Provider"`
+}
+
+// UnmarshalJSON decodes canonical snake_case ReviewTaskPayload payloads as well as
+// legacy PascalCase review.ExecutionTask JSON blobs stored in outbox_events.
+func (p *ReviewTaskPayload) UnmarshalJSON(data []byte) error {
+	type reviewTaskAlias ReviewTaskPayload
+	var primary reviewTaskAlias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	*p = ReviewTaskPayload(primary)
+
+	var legacy legacyExecutionTaskPayload
+	if err := json.Unmarshal(data, &legacy); err == nil {
+		if p.TaskID == uuid.Nil && legacy.ReviewID != uuid.Nil {
+			p.TaskID = legacy.ReviewID
+		}
+		if p.WorkspaceID == uuid.Nil && legacy.WorkspaceID != uuid.Nil {
+			p.WorkspaceID = legacy.WorkspaceID
+		}
+		if p.RepositoryID == uuid.Nil && legacy.RepositoryID != uuid.Nil {
+			p.RepositoryID = legacy.RepositoryID
+		}
+		if p.RepoNamespace == "" {
+			p.RepoNamespace = legacy.RepoNamespace
+		}
+		if p.PullRequestNumber == 0 {
+			p.PullRequestNumber = legacy.PullNumber
+		}
+		if p.Title == "" {
+			p.Title = legacy.Title
+		}
+		if p.HeadSHA == "" {
+			p.HeadSHA = legacy.HeadSHA
+		}
+		if p.BaseSHA == "" {
+			p.BaseSHA = legacy.BaseSHA
+		}
+		if p.Sender == "" {
+			p.Sender = legacy.Author
+		}
+		if p.BaseBranch == "" {
+			p.BaseBranch = legacy.BaseBranch
+		}
+		if p.RawDiff == "" {
+			p.RawDiff = legacy.RawDiff
+		}
+		if p.CustomRules == "" {
+			p.CustomRules = legacy.CustomRules
+		}
+		if p.CheckRunID == 0 {
+			p.CheckRunID = legacy.CheckRunID
+		}
+		if p.InstallationID == 0 {
+			p.InstallationID = legacy.InstallationID
+		}
+		if !p.Manual {
+			p.Manual = legacy.Manual
+		}
+		if p.Provider == "" {
+			p.Provider = legacy.Provider
+		}
+	}
+
+	if p.TaskID == uuid.Nil {
+		if p.EventID != uuid.Nil {
+			p.TaskID = p.EventID
+		} else if p.ID != uuid.Nil {
+			p.TaskID = p.ID
+		}
+	}
+	if p.EventID == uuid.Nil {
+		p.EventID = p.TaskID
+	}
+	return nil
 }
 
 // ConsumerConfig specifies queue connection and concurrency limits.

@@ -383,83 +383,11 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 		}
 	}
 
-	// 1. Resolve active slot from stored BYOKConfig (organization parameters)
-	var slot *byok.NormalizedModel
-	if req.BYOKConfig != nil {
-		slot, _, _ = byok.ResolveTaskSlot(req.BYOKConfig, byok.TaskCodeReview, "", "")
-	}
-
-	// 2. Fallback to transient BYOK config if legacy flat keys or request parameters provided
-	if slot == nil {
-		env := byok.LoadEnvLLMConfig()
-		if req.BYOKOpenAIKey != "" {
-			env.OpenAIKey = req.BYOKOpenAIKey
-		}
-		if req.BYOKAnthropicKey != "" {
-			env.AnthropicKey = req.BYOKAnthropicKey
-		}
-		if req.BYOKGeminiKey != "" {
-			env.GeminiKey = req.BYOKGeminiKey
-		}
-		if req.BYOKDeepSeekKey != "" {
-			env.NovitaKey = req.BYOKDeepSeekKey
-		}
-		if req.BYOKOpenRouterKey != "" {
-			env.OpenRouterKey = req.BYOKOpenRouterKey
-		}
-		if req.BaseURL != "" {
-			env.OpenAIBaseURL = req.BaseURL
-		}
-		if req.Model != "" {
-			env.DefaultModel = req.Model
-		}
-		if g.openAIKey != "" && env.OpenAIKey == "" {
-			env.OpenAIKey = g.openAIKey
-		}
-		if g.openAIBaseURL != "" && env.OpenAIBaseURL == "" {
-			env.OpenAIBaseURL = g.openAIBaseURL
-		}
-		if g.localEndpoint != "" && env.OpenAIBaseURL == "" {
-			env.OpenAIBaseURL = g.localEndpoint
-		}
-		if env.OpenAIBaseURL != "" && env.OpenAIKey == "" {
-			env.OpenAIKey = "local"
-		}
-		if g.anthropicKey != "" && env.AnthropicKey == "" {
-			env.AnthropicKey = g.anthropicKey
-		}
-		if g.geminiKey != "" && env.GeminiKey == "" {
-			env.GeminiKey = g.geminiKey
-		}
-		if g.mistralKey != "" && env.MistralKey == "" {
-			env.MistralKey = g.mistralKey
-		}
-		if g.groqKey != "" && env.GroqKey == "" {
-			env.GroqKey = g.groqKey
-		}
-		if g.cohereKey != "" && env.CohereKey == "" {
-			env.CohereKey = g.cohereKey
-		}
-		slot = byok.ResolveManagedSlotFromConfig(env)
-	}
-
-	// 3. Fallback to system managed default slot
-	if slot == nil {
-		slot = g.resolveDefaultSlot()
-	}
-	if slot != nil && req.Model != "" {
-		slot.Model = req.Model
-	}
-
-	// Enforce regional data sovereignty and VPC constraints before sending any diff externally.
-	if slot == nil {
-		res := byok.ResolveManagedSlot(req.Model, byok.ByokModelOptions{})
-		slot = res.SlotFromResolution()
-	}
-	pol := req.Sovereignty
-	if err := EnforceSovereigntyPolicy(slot, pol); err != nil {
+	slot, err := g.ResolveReviewSlot(req)
+	if err != nil {
 		return nil, err
 	}
+	pol := req.Sovereignty
 	if pol != nil && pol.ZeroDiffRetention {
 		defer func() {
 			req.DiffContent = ""

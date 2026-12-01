@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -28,7 +29,6 @@ import (
 	"github.com/scandrix/backend/internal/review/pipeline"
 	"github.com/scandrix/backend/internal/review/pipeline/stages"
 	"github.com/scandrix/backend/internal/review/priority"
-	"github.com/scandrix/backend/internal/review/suggestdiff"
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
 	"github.com/scandrix/backend/internal/sandbox/syntax"
@@ -67,6 +67,8 @@ type Orchestrator struct {
 	sandboxLeaseMgr   contracts.ISandboxLeaseManager
 	settingsReader    repositorySettingsReader
 	orgParamReader    OrgParamReader
+	githubAPIBaseURL  string
+	githubHTTPClient  *http.Client
 }
 
 // 2. DEPENDENCY INJECTION BINDINGS (Streaming hub, adapters & attestors)
@@ -132,6 +134,12 @@ func (o *Orchestrator) SetSCMAdapter(adapter platform.SCMAdapter) {
 // SetTokenRotator configures the GitHub App token rotator so sandbox clones can mint installation tokens.
 func (o *Orchestrator) SetTokenRotator(rotator *platformgithub.AppTokenRotator) {
 	o.tokenRotator = rotator
+}
+
+// SetGitHubAPIClientConfig overrides the GitHub API endpoint and HTTP client used for workspace PR publishing.
+func (o *Orchestrator) SetGitHubAPIClientConfig(baseURL string, httpClient *http.Client) {
+	o.githubAPIBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	o.githubHTTPClient = httpClient
 }
 
 // SetProvenanceAttestor attaches an in-toto provenance signer.
@@ -238,6 +246,8 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 		}
 	}()
 
+	initialRawDiffEmpty := len(strings.TrimSpace(task.RawDiff)) == 0
+
 	var settings models.RepositoryReviewSettings
 	if o.settingsReader != nil {
 		s, err := o.settingsReader.GetRepositoryReviewSettings(ctx, task.WorkspaceID, task.RepositoryID)
@@ -268,11 +278,16 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			}
 			return nil
 		}
+		if initialRawDiffEmpty {
+			return o.failEmptyDiffReview(ctx, task, "pull request diff is empty or could not be fetched from SCM")
+		}
 		task.RawDiff = filterRepositoryDiff(task.RawDiff, settings.IgnoredPaths)
 		if len(strings.TrimSpace(task.RawDiff)) == 0 {
 			slog.Info("Review skipped: all diff content filtered by repository policy", "review_id", task.ReviewID)
 			return nil
 		}
+	} else if initialRawDiffEmpty {
+		return o.failEmptyDiffReview(ctx, task, "pull request diff is empty or could not be fetched from SCM")
 	}
 
 	slog.Info("Starting pull request review execution",
@@ -312,6 +327,34 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			}
 		} else {
 			_ = o.repo.UpdateReviewState(ctx, task.WorkspaceID, task.ReviewID, models.ReviewStateProcessing, 0)
+		}
+	}
+
+	// Post sticky initial progress comment & check run (ScanDrix UX: immediate PR feedback)
+	var initialCommentID int64
+	activeGitHubPub, stickyPub := o.resolveGitHubPublisher(ctx, task)
+	if !settings.DryRunEnabled && (task.Provider == "" || task.Provider == models.ProviderGitHub) && task.RepoNamespace != "" && task.PullNumber > 0 {
+		parts := strings.Split(task.RepoNamespace, "/")
+		if len(parts) == 2 {
+			if stickyPub != nil {
+				initialCommentID = o.postInitialStickyComment(ctx, stickyPub, parts[0], parts[1], task.PullNumber, task)
+				if initialCommentID > 0 && o.streamHub != nil {
+					o.streamHub.Broadcast(task.ReviewID, "stage_completed", "INITIAL_COMMENT_POSTED", map[string]any{"comment_id": initialCommentID})
+				}
+			}
+			if task.CheckRunID == 0 && task.HeadSHA != "" {
+				if creator, ok := activeGitHubPub.(CheckRunCreator); ok {
+					now := time.Now().UTC()
+					if cr, crErr := creator.CreateCheckRun(ctx, parts[0], parts[1], github.CreateCheckRunRequest{
+						Name:      "ScanDrix Code Review",
+						HeadSHA:   task.HeadSHA,
+						Status:    "in_progress",
+						StartedAt: &now,
+					}); crErr == nil && cr != nil {
+						task.CheckRunID = cr.ID
+					}
+				}
+			}
 		}
 	}
 
@@ -473,6 +516,8 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	// Step 3: Run AI Gateway deep semantic analysis
 	aiSynthesisFailed := false
 	var aiErrorMsg string
+	var aiSummary string
+	var aiPositives []string
 	diffTruncated := false
 	const MaxDiffBytesForLLM = 250 * 1024 // 250 KB
 
@@ -558,7 +603,17 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			}
 		}
 
-		aiResp, err := o.llmGateway.AnalyzeDiff(ctx, llmReq)
+		var aiResp *llm.ReviewResponse
+		var err error
+		if strings.EqualFold(os.Getenv("API_AGENT_REVIEW_ENABLED"), "true") {
+			aiResp, err = o.runMultiAgentSpecialistReview(ctx, task, patches, llmReq)
+			if err != nil {
+				slog.Warn("Multi-agent specialist review fell back to gateway diff synthesis", "review_id", task.ReviewID, "error", err)
+				aiResp, err = o.llmGateway.AnalyzeDiff(ctx, llmReq)
+			}
+		} else {
+			aiResp, err = o.llmGateway.AnalyzeDiff(ctx, llmReq)
+		}
 		if err != nil {
 			aiSynthesisFailed = true
 			classified := llm.ClassifyLLMError(err, 0)
@@ -567,8 +622,10 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			if o.streamHub != nil {
 				o.streamHub.Broadcast(task.ReviewID, "stage_failed", "AI_SYNTHESIS", map[string]string{"error": aiErrorMsg})
 			}
-		} else {
-			if o.repo != nil && aiResp != nil && aiResp.Usage.Total() > 0 {
+		} else if aiResp != nil {
+			aiSummary = aiResp.Summary
+			aiPositives = aiResp.PositiveObservations
+			if o.repo != nil && aiResp.Usage.Total() > 0 {
 				calc := pricing.NewModelCostCalculator(pricing.NewPricingResolver(pricing.NewTokenPricingCatalog()))
 				costUSD, _ := calc.TotalCost(ctx, []pricing.CostUsageRow{
 					{
@@ -583,40 +640,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 				}
 			}
 
-			for _, f := range aiResp.Findings {
-				sev := models.SeverityMedium
-				switch strings.ToUpper(f.Severity) {
-				case "CRITICAL":
-					sev = models.SeverityCritical
-				case "HIGH":
-					sev = models.SeverityHigh
-				case "LOW":
-					sev = models.SeverityLow
-				case "INFO":
-					sev = models.SeverityInfo
-				}
-
-				suggestedDiff := f.SuggestedDiff
-				if suggestedDiff == "" && f.Remediation != "" {
-					suggestedDiff = suggestdiff.RenderUnifiedDiff(f.Description, f.Remediation, f.FilePath)
-				}
-
-				allFindings = append(allFindings, models.CodeFinding{
-					ID:            uuid.New(),
-					ReviewID:      task.ReviewID,
-					WorkspaceID:   task.WorkspaceID,
-					FilePath:      f.FilePath,
-					StartLine:     f.StartLine,
-					EndLine:       f.EndLine,
-					Severity:      sev,
-					Category:      f.Category,
-					Title:         f.Title,
-					Description:   f.Description,
-					Remediation:   f.Remediation,
-					SuggestedDiff: suggestedDiff,
-					Fingerprint:   crypto.FingerprintSHA256(f.FilePath + ":" + f.Title + ":" + f.Category),
-				})
-			}
+			allFindings = append(allFindings, candidateFindingsToModels(task, aiResp.Findings)...)
 			slog.Info("AI synthesis completed", "ai_findings", len(aiResp.Findings))
 		}
 	}
@@ -841,50 +865,40 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 		summaryText += "\n\n> ℹ️ **Notice:** PR diff size exceeded the 250KB context threshold; high blast-radius files and critical call-graph paths were prioritized."
 	}
 
-	if !settings.DryRunEnabled && adapter != nil && task.RepoNamespace != "" && task.PullNumber > 0 {
-		var inlineSpecs []platform.InlineCommentSpec
-		for _, f := range allFindings {
-			inlineSpecs = append(inlineSpecs, platform.InlineCommentSpec{
-				FilePath:  f.FilePath,
-				Line:      f.EndLine,
-				StartLine: f.StartLine,
-				Body:      formatCommentBody(f),
-			})
+	summaryMarkdown := formatScanDrixSummaryComment(task, len(patches), aiSummary, aiPositives, allFindings, aiSynthesisFailed, aiErrorMsg, diffTruncated)
+	activeGitHubPub, stickyPub = o.resolveGitHubPublisher(ctx, task)
+
+	if !settings.DryRunEnabled && task.RepoNamespace != "" && task.PullNumber > 0 {
+		if o.streamHub != nil {
+			o.streamHub.Broadcast(task.ReviewID, "stage_started", "PUBLISHING_REVIEW", nil)
 		}
-		if len(inlineSpecs) > 0 {
-			if err := adapter.PostInlineComments(ctx, task.RepoNamespace, task.PullNumber, inlineSpecs); err != nil {
-				slog.Warn("Failed posting platform inline comments", "error", err)
-			}
-		}
-		if err := adapter.PostReviewSummary(ctx, task.RepoNamespace, task.PullNumber, sanitizeMarkdownComment(summaryText), conclusion); err != nil {
-			slog.Warn("Failed posting platform review summary", "error", err)
-		}
-		if task.HeadSHA != "" {
-			_ = adapter.SetCommitStatus(ctx, task.RepoNamespace, task.HeadSHA, "scandrix/review", commitStatusState, "https://scandrix.dev", summaryText)
-		}
-	} else if !settings.DryRunEnabled && o.scmPublisher != nil && task.RepoNamespace != "" && task.PullNumber > 0 {
+
+		isGitHubTask := task.Provider == "" || task.Provider == models.ProviderGitHub
 		parts := strings.Split(task.RepoNamespace, "/")
-		if len(parts) == 2 {
+
+		if isGitHubTask && activeGitHubPub != nil && len(parts) == 2 {
 			owner, repoName := parts[0], parts[1]
 
-			var comments []github.ReviewCommentPayload
+			if stickyPub != nil {
+				if initialCommentID > 0 {
+					if uErr := stickyPub.UpdateIssueComment(ctx, owner, repoName, initialCommentID, summaryMarkdown); uErr != nil {
+						slog.Warn("Failed updating sticky PR summary comment, falling back to new comment", "comment_id", initialCommentID, "error", uErr)
+						_, _ = stickyPub.CreateIssueComment(ctx, owner, repoName, task.PullNumber, summaryMarkdown)
+					}
+				} else {
+					_, _ = stickyPub.CreateIssueComment(ctx, owner, repoName, task.PullNumber, summaryMarkdown)
+				}
+			}
+
+			inlineComments := filterInlineCommentsToDiff(patches, allFindings)
 			var annotations []github.CheckRunAnnotation
-
 			for _, f := range allFindings {
-				comments = append(comments, github.ReviewCommentPayload{
-					Path: f.FilePath,
-					Line: f.EndLine,
-					Side: "RIGHT",
-					Body: formatCommentBody(f),
-				})
-
 				level := "warning"
 				if f.Severity == models.SeverityCritical || f.Severity == models.SeverityHigh {
 					level = "failure"
 				} else if f.Severity == models.SeverityInfo || f.Severity == models.SeverityLow {
 					level = "notice"
 				}
-
 				if len(annotations) < 50 {
 					annotations = append(annotations, github.CheckRunAnnotation{
 						Path:            f.FilePath,
@@ -900,19 +914,38 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			event := "APPROVE"
 			if hasCriticalOrHigh || aiSynthesisFailed {
 				event = "REQUEST_CHANGES"
+			} else if len(inlineComments) > 0 {
+				event = "COMMENT"
 			}
 
-			submission := github.PullReviewSubmission{
-				CommitID: task.HeadSHA,
-				Body:     fmt.Sprintf("## 🚀 ScanDrix Automated Code Assurance Report\n\n%s\n\n- **Total Findings:** %d\n- **Review ID:** `%s`", summaryText, len(allFindings), task.ReviewID.String()),
-				Event:    event,
-				Comments: comments,
-			}
-
-			if err := o.scmPublisher.SubmitPullRequestReview(ctx, owner, repoName, task.PullNumber, submission); err != nil {
-				slog.Warn("Failed publishing review comments to SCM", "error", err)
-			} else {
-				slog.Info("Successfully published review comments to SCM", "owner", owner, "repo", repoName, "pr", task.PullNumber)
+			shouldSubmitReview := stickyPub == nil || len(inlineComments) > 0 || event == "REQUEST_CHANGES" || event == "APPROVE"
+			if shouldSubmitReview {
+				reviewBody := fmt.Sprintf("## 🚀 ScanDrix Automated Code Assurance Report\n\n%s\n\n- **Total Findings:** %d\n- **Review ID:** `%s`", summaryText, len(allFindings), task.ReviewID.String())
+				if stickyPub != nil {
+					reviewBody = fmt.Sprintf("ScanDrix completed review `%s` with **%d** inline finding(s). See the summary comment above for the full walkthrough.", task.ReviewID.String(), len(inlineComments))
+					if len(inlineComments) == 0 {
+						reviewBody = fmt.Sprintf("ScanDrix review verdict: **%s**. See the summary comment above for details.", event)
+					}
+				}
+				submission := github.PullReviewSubmission{
+					CommitID: task.HeadSHA,
+					Body:     reviewBody,
+					Event:    event,
+					Comments: inlineComments,
+				}
+				if err := activeGitHubPub.SubmitPullRequestReview(ctx, owner, repoName, task.PullNumber, submission); err != nil {
+					if len(inlineComments) > 0 {
+						slog.Warn("Batched GitHub inline review rejected, retrying verdict submission without inline positions", "error", err)
+						submission.Comments = nil
+						if retryErr := activeGitHubPub.SubmitPullRequestReview(ctx, owner, repoName, task.PullNumber, submission); retryErr != nil {
+							slog.Warn("Failed publishing fallback PR review verdict to GitHub", "error", retryErr)
+						}
+					} else {
+						slog.Warn("Failed publishing review comments to SCM", "error", err)
+					}
+				} else {
+					slog.Info("Successfully published review comments to SCM", "owner", owner, "repo", repoName, "pr", task.PullNumber, "inline_comments", len(inlineComments))
+				}
 			}
 
 			if task.CheckRunID > 0 {
@@ -927,9 +960,30 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 						Annotations: annotations,
 					},
 				}
-				if err := o.scmPublisher.UpdateCheckRun(ctx, owner, repoName, task.CheckRunID, updateReq); err != nil {
+				if err := activeGitHubPub.UpdateCheckRun(ctx, owner, repoName, task.CheckRunID, updateReq); err != nil {
 					slog.Warn("Failed updating SCM check run", "error", err)
 				}
+			}
+		} else if adapter != nil {
+			var inlineSpecs []platform.InlineCommentSpec
+			for _, f := range allFindings {
+				inlineSpecs = append(inlineSpecs, platform.InlineCommentSpec{
+					FilePath:  f.FilePath,
+					Line:      f.EndLine,
+					StartLine: f.StartLine,
+					Body:      formatCommentBody(f),
+				})
+			}
+			if len(inlineSpecs) > 0 {
+				if err := adapter.PostInlineComments(ctx, task.RepoNamespace, task.PullNumber, inlineSpecs); err != nil {
+					slog.Warn("Failed posting platform inline comments", "error", err)
+				}
+			}
+			if err := adapter.PostReviewSummary(ctx, task.RepoNamespace, task.PullNumber, sanitizeMarkdownComment(summaryMarkdown), conclusion); err != nil {
+				slog.Warn("Failed posting platform review summary", "error", err)
+			}
+			if task.HeadSHA != "" {
+				_ = adapter.SetCommitStatus(ctx, task.RepoNamespace, task.HeadSHA, "scandrix/review", commitStatusState, "https://scandrix.dev", summaryText)
 			}
 		}
 	}

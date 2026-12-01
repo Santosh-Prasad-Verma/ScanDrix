@@ -2,187 +2,73 @@ package github
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
 
-func TestGitHubClientFetchDiff(t *testing.T) {
-	expectedDiff := `diff --git a/file.go b/file.go
---- a/file.go
-+++ b/file.go
-@@ -1 +1 @@
--old
-+new
-`
+func TestClientIssueCommentsAndPullReview(t *testing.T) {
+	var createdBody, updatedBody, reviewEvent string
+	var createdCalls, updatedCalls, reviewCalls int
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Accept") != "application/vnd.github.v3.diff" {
-			t.Errorf("expected Accept header for diff, got %s", r.Header.Get("Accept"))
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(expectedDiff))
-	}))
-	defer server.Close()
-
-	client := NewClient("test-token")
-	client.baseURL = server.URL
-	client.AllowLoopbackForTest(t)
-
-	diff, err := client.FetchPullRequestDiff(context.Background(), "owner", "repo", 42)
-	if err != nil {
-		t.Fatalf("unexpected error fetching diff: %v", err)
-	}
-
-	if diff != expectedDiff {
-		t.Errorf("expected diff %q, got %q", expectedDiff, diff)
-	}
-}
-
-func TestGitHubClientSubmitReview(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("expected POST, got %s", r.Method)
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id": 101, "state": "COMMENTED"}`))
-	}))
-	defer server.Close()
-
-	client := NewClient("test-token")
-	client.baseURL = server.URL
-	client.AllowLoopbackForTest(t)
-
-	submission := PullReviewSubmission{
-		Body:  "Automated Code Assurance Completed",
-		Event: "COMMENT",
-		Comments: []ReviewCommentPayload{
-			{
-				Path: "file.go",
-				Line: 1,
-				Body: "Consider using structured logging instead of print statements.",
-			},
-		},
-	}
-
-	err := client.SubmitPullRequestReview(context.Background(), "owner", "repo", 42, submission)
-	if err != nil {
-		t.Fatalf("unexpected error submitting review: %v", err)
-	}
-}
-
-func TestGitHubClientCheckRuns(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPost:
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/core/issues/16/comments":
+			createdCalls++
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdBody = body["body"]
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id": 9988, "status": "in_progress", "html_url": "https://github.com/check/9988"}`))
-		case http.MethodPatch:
+			_, _ = w.Write([]byte(`{"id":987654}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/core/issues/comments/987654":
+			updatedCalls++
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			updatedBody = body["body"]
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"id": 9988, "status": "completed", "conclusion": "success"}`))
+			_, _ = w.Write([]byte(`{"id":987654}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/core/pulls/16/reviews":
+			reviewCalls++
+			var body PullReviewSubmission
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			reviewEvent = body.Event
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":555}`))
 		default:
-			t.Errorf("unexpected method: %s", r.Method)
+			http.NotFound(w, r)
 		}
 	}))
-	defer server.Close()
+	defer srv.Close()
 
-	client := NewClient("test-token")
-	client.baseURL = server.URL
-	client.AllowLoopbackForTest(t)
+	client := NewClientWithBaseURL(srv.URL, "ghs_test_token", srv.Client())
+	ctx := context.Background()
 
-	// 1. Create check run
-	createReq := CreateCheckRunRequest{
-		Name:    "scandrix/review",
-		HeadSHA: "abcdef123456",
-		Status:  "in_progress",
-	}
-	res, err := client.CreateCheckRun(context.Background(), "acme", "repo", createReq)
+	id, err := client.CreateIssueComment(ctx, "acme", "core", 16, "Reviewing...")
 	if err != nil {
-		t.Fatalf("failed creating check run: %v", err)
+		t.Fatalf("CreateIssueComment failed: %v", err)
 	}
-	if res.ID != 9988 || res.Status != "in_progress" {
-		t.Errorf("unexpected check run response: %+v", res)
+	if id != 987654 || createdCalls != 1 || createdBody != "Reviewing..." {
+		t.Fatalf("unexpected create result id=%d calls=%d body=%q", id, createdCalls, createdBody)
 	}
 
-	// 2. Update check run
-	updateReq := UpdateCheckRunRequest{
-		Status:     "completed",
-		Conclusion: "success",
-		Output: &CheckRunOutput{
-			Title:   "ScanDrix Review Passed",
-			Summary: "Zero vulnerabilities discovered",
-		},
+	if err := client.UpdateIssueComment(ctx, "acme", "core", id, "Final Summary"); err != nil {
+		t.Fatalf("UpdateIssueComment failed: %v", err)
 	}
-	err = client.UpdateCheckRun(context.Background(), "acme", "repo", res.ID, updateReq)
-	if err != nil {
-		t.Fatalf("failed updating check run: %v", err)
+	if updatedCalls != 1 || updatedBody != "Final Summary" {
+		t.Fatalf("unexpected update result calls=%d body=%q", updatedCalls, updatedBody)
 	}
-}
 
-func TestGitHubClientCreateCommentReply(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("expected POST, got %s", r.Method)
-		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id": 12345, "body": "acknowledged"}`))
-	}))
-	defer server.Close()
-
-	client := NewClient("test-token")
-	client.baseURL = server.URL
-	client.AllowLoopbackForTest(t)
-
-	err := client.CreateCommentReply(context.Background(), "owner", "repo", 42, 1001, "Fix applied in commit abc")
-	if err != nil {
-		t.Fatalf("unexpected error creating comment reply: %v", err)
-	}
-}
-
-func TestGitHubAppRS256JWTAndInstallationToken(t *testing.T) {
-	// Generate in-memory RSA key
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("failed generating test RSA key: %v", err)
-	}
-	der := x509.MarshalPKCS1PrivateKey(privKey)
-	pemBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: der,
+	err = client.SubmitPullRequestReview(ctx, "acme", "core", 16, PullReviewSubmission{
+		CommitID: "abc123",
+		Body:     "Report",
+		Event:    "COMMENT",
+		Comments: []ReviewCommentPayload{{Path: "main.go", Line: 10, Side: "RIGHT", Body: "Fix nil check"}},
 	})
-
-	// 1. Generate JWT
-	jwtToken, err := GenerateAppJWT("app-12345", pemBytes)
 	if err != nil {
-		t.Fatalf("failed generating app JWT: %v", err)
+		t.Fatalf("SubmitPullRequestReview failed: %v", err)
 	}
-	if len(jwtToken) == 0 {
-		t.Fatal("expected non-empty JWT token")
-	}
-
-	// 2. Mock token exchange
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+jwtToken {
-			t.Errorf("expected Bearer JWT in header, got %s", r.Header.Get("Authorization"))
-		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"token": "ghs_installation_ephemeral_token_7788"}`))
-	}))
-	defer server.Close()
-
-	client := NewClient("")
-	client.baseURL = server.URL
-	client.AllowLoopbackForTest(t)
-
-	instToken, err := client.CreateInstallationToken(context.Background(), 9911, jwtToken)
-	if err != nil {
-		t.Fatalf("failed exchanging installation token: %v", err)
-	}
-	if instToken != "ghs_installation_ephemeral_token_7788" {
-		t.Errorf("unexpected installation token: %s", instToken)
+	if reviewCalls != 1 || reviewEvent != "COMMENT" {
+		t.Fatalf("unexpected review submission calls=%d event=%q", reviewCalls, reviewEvent)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/provenance/intoto"
+	"github.com/scandrix/backend/internal/queue/consumer"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/feedback"
 	"github.com/scandrix/backend/pkg/models"
@@ -39,13 +40,15 @@ type ReviewRepository interface {
 
 // ReviewController manages pull request review operations and findings.
 type ReviewController struct {
-	repo            ReviewRepository
-	orchestrator    *review.Orchestrator
-	streamHub       *review.StreamHub
-	feedbackService *feedback.SemanticFeedbackService
-	tokenRotator    *platformgithub.AppTokenRotator
-	httpClient      *http.Client
-	sem             chan struct{}
+	repo             ReviewRepository
+	orchestrator     *review.Orchestrator
+	streamHub        *review.StreamHub
+	feedbackService  *feedback.SemanticFeedbackService
+	tokenRotator     *platformgithub.AppTokenRotator
+	httpClient       *http.Client
+	githubAPIBaseURL string
+	gitlabAPIBaseURL string
+	sem              chan struct{}
 }
 
 // NewReviewController initializes the review controller.
@@ -54,11 +57,30 @@ func NewReviewController(repo ReviewRepository, orchestrator *review.Orchestrato
 		repo = nil
 	}
 	return &ReviewController{
-		repo:         repo,
-		orchestrator: orchestrator,
-		streamHub:    streamHub,
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		sem:          make(chan struct{}, 16),
+		repo:             repo,
+		orchestrator:     orchestrator,
+		streamHub:        streamHub,
+		httpClient:       &http.Client{Timeout: 15 * time.Second},
+		githubAPIBaseURL: "https://api.github.com",
+		gitlabAPIBaseURL: "https://gitlab.com/api/v4",
+		sem:              make(chan struct{}, 16),
+	}
+}
+
+// SetSCMEndpoints overrides upstream SCM API base URLs (intended for integration/unit tests).
+func (c *ReviewController) SetSCMEndpoints(githubBaseURL, gitlabBaseURL string) {
+	if strings.TrimSpace(githubBaseURL) != "" {
+		c.githubAPIBaseURL = strings.TrimRight(strings.TrimSpace(githubBaseURL), "/")
+	}
+	if strings.TrimSpace(gitlabBaseURL) != "" {
+		c.gitlabAPIBaseURL = strings.TrimRight(strings.TrimSpace(gitlabBaseURL), "/")
+	}
+}
+
+// SetHTTPClient sets the outbound HTTP client used for PR enrichment.
+func (c *ReviewController) SetHTTPClient(client *http.Client) {
+	if client != nil {
+		c.httpClient = client
 	}
 }
 
@@ -179,33 +201,80 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 	if matchedRepo != nil {
 		providerModel = matchedRepo.Provider
 	}
+	targetProvider := providerModel
+	if targetProvider == "" {
+		targetProvider = models.ProviderGitHub
+	}
 
 	if req.RawDiff == "" && req.PullNumber > 0 && c.repo != nil && repoNamespace != "api-triggered" && repoNamespace != "workspace/manual-review" {
 		if connReader, ok := c.repo.(interface {
 			GetIntegrationConnection(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (*models.IntegrationConnection, error)
 		}); ok {
-			targetProvider := providerModel
-			if targetProvider == "" {
-				targetProvider = models.ProviderGitHub
+			conn, connErr := connReader.GetIntegrationConnection(r.Context(), wsID, targetProvider)
+			if connErr != nil || conn == nil || !conn.IsConnected {
+				slog.Warn("SCM integration unavailable for manual PR review trigger", "workspace_id", wsID, "provider", targetProvider, "repo", repoNamespace, "pr", req.PullNumber, "error", connErr)
+				http.Error(w, `{"error":"SCM integration is not connected for this repository"}`, http.StatusUnprocessableEntity)
+				return
 			}
-			if conn, connErr := connReader.GetIntegrationConnection(r.Context(), wsID, targetProvider); connErr == nil && conn != nil && conn.IsConnected {
-				if targetProvider == models.ProviderGitHub {
-					installationID = conn.InstallationID
-					token := conn.AccessTokenEnc
-					if conn.AuthType == "app" && conn.InstallationID > 0 && c.tokenRotator != nil {
-						if minted, mintErr := c.tokenRotator.GetInstallationToken(r.Context(), conn.InstallationID); mintErr == nil {
-							token = minted
+
+			resolveDecryptedToken := func(p models.SCMProvider, fallbackEnc string) string {
+				if dec, ok := c.repo.(interface {
+					GetDecryptedIntegrationToken(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (string, error)
+				}); ok {
+					tok, decErr := dec.GetDecryptedIntegrationToken(r.Context(), wsID, p)
+					if decErr == nil && tok != "" {
+						return tok
+					}
+					return ""
+				}
+				return fallbackEnc
+			}
+
+			if targetProvider == models.ProviderGitHub {
+				installationID = conn.InstallationID
+				token := ""
+				if conn.AuthType == "app" && conn.InstallationID > 0 {
+					if c.tokenRotator != nil {
+						minted, mintErr := c.tokenRotator.GetInstallationToken(r.Context(), conn.InstallationID)
+						if mintErr != nil {
+							slog.Error("Failed minting GitHub App installation token for PR diff enrichment", "installation_id", conn.InstallationID, "error", mintErr)
+							http.Error(w, `{"error":"failed to authenticate GitHub App installation"}`, http.StatusBadGateway)
+							return
 						}
+						token = minted
 					}
-					if token != "" {
-						c.enrichGitHubPRDetails(r.Context(), token, repoNamespace, &req)
+				} else {
+					token = resolveDecryptedToken(models.ProviderGitHub, conn.AccessTokenEnc)
+				}
+
+				if token != "" {
+					if enrichErr := c.enrichGitHubPRDetails(r.Context(), token, repoNamespace, &req); enrichErr != nil {
+						slog.Warn("GitHub PR diff enrichment failed", "repo", repoNamespace, "pr", req.PullNumber, "error", enrichErr)
+						http.Error(w, `{"error":"failed to fetch pull request diff from GitHub"}`, http.StatusBadGateway)
+						return
 					}
-				} else if targetProvider == models.ProviderGitLab && conn.AccessTokenEnc != "" {
-					extID := req.RepositoryExternalID
-					if matchedRepo != nil && matchedRepo.ExternalID != "" {
-						extID = matchedRepo.ExternalID
+					if strings.TrimSpace(req.RawDiff) == "" {
+						http.Error(w, `{"error":"pull request diff is empty"}`, http.StatusUnprocessableEntity)
+						return
 					}
-					c.enrichGitLabMRDetails(r.Context(), conn.AccessTokenEnc, extID, &req)
+				} else if conn.AuthType != "app" || conn.InstallationID <= 0 {
+					http.Error(w, `{"error":"GitHub integration token could not be decrypted or is missing"}`, http.StatusUnprocessableEntity)
+					return
+				}
+			} else if targetProvider == models.ProviderGitLab {
+				token := resolveDecryptedToken(models.ProviderGitLab, conn.AccessTokenEnc)
+				if token == "" {
+					http.Error(w, `{"error":"GitLab integration token could not be decrypted or is missing"}`, http.StatusUnprocessableEntity)
+					return
+				}
+				extID := req.RepositoryExternalID
+				if matchedRepo != nil && matchedRepo.ExternalID != "" {
+					extID = matchedRepo.ExternalID
+				}
+				if enrichErr := c.enrichGitLabMRDetails(r.Context(), token, extID, &req); enrichErr != nil {
+					slog.Warn("GitLab MR diff enrichment failed", "repo", repoNamespace, "mr", req.PullNumber, "error", enrichErr)
+					http.Error(w, `{"error":"failed to fetch merge request diff from GitLab"}`, http.StatusBadGateway)
+					return
 				}
 			}
 		}
@@ -224,7 +293,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 		RawDiff:        req.RawDiff,
 		InstallationID: installationID,
 		Manual:         true,
-		Provider:       providerModel,
+		Provider:       targetProvider,
 	}
 
 	// Insert initial review record and durable Outbox Record atomically for worker persistence and audit trail
@@ -242,9 +311,31 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 			FindingsCount:  0,
 		}
 
-		taskPayload, _ := json.Marshal(task)
+		outboxTask := consumer.ReviewTaskPayload{
+			ID:                reviewID,
+			TaskID:            reviewID,
+			EventID:           reviewID,
+			WorkspaceID:       wsID,
+			Provider:          targetProvider,
+			RepoNamespace:     repoNamespace,
+			RepositoryID:      repoID,
+			PullRequestNumber: req.PullNumber,
+			InstallationID:    installationID,
+			HeadSHA:           req.HeadSHA,
+			BaseSHA:           req.BaseSHA,
+			Sender:            req.Author,
+			Title:             req.Title,
+			RawDiff:           req.RawDiff,
+			Manual:            true,
+			EnqueuedAt:        time.Now().UTC(),
+		}
+		taskPayload, marshalErr := json.Marshal(outboxTask)
+		if marshalErr != nil {
+			http.Error(w, `{"error":"failed to encode review outbox payload"}`, http.StatusInternalServerError)
+			return
+		}
 		outboxRec := &models.OutboxRecord{
-			ID:          uuid.New(),
+			ID:          reviewID,
 			WorkspaceID: wsID,
 			EventType:   "review.triggered",
 			Payload:     taskPayload,
@@ -579,55 +670,63 @@ func (c *ReviewController) handleVerifyAttestation(w http.ResponseWriter, r *htt
 	})
 }
 
-func (c *ReviewController) enrichGitHubPRDetails(ctx context.Context, token, repoFullName string, req *dtos.TriggerReviewRequest) {
+func (c *ReviewController) enrichGitHubPRDetails(ctx context.Context, token, repoFullName string, req *dtos.TriggerReviewRequest) error {
 	if c.httpClient == nil || token == "" || repoFullName == "" || req.PullNumber <= 0 {
-		return
+		return fmt.Errorf("missing required GitHub PR parameters")
 	}
-	metaURL := fmt.Sprintf("https://api.github.com/repos/%s/pulls/%d", repoFullName, req.PullNumber)
+	baseURL := strings.TrimRight(c.githubAPIBaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://api.github.com"
+	}
+	metaURL := fmt.Sprintf("%s/repos/%s/pulls/%d", baseURL, repoFullName, req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return
+		return fmt.Errorf("failed constructing GitHub metadata request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("User-Agent", "ScanDrix-Platform")
 
 	resp, err := c.httpClient.Do(httpReq)
-	if err == nil {
-		if resp.StatusCode == http.StatusOK {
-			var pr struct {
-				Title string `json:"title"`
-				User  struct {
-					Login string `json:"login"`
-				} `json:"user"`
-				Head struct {
-					SHA string `json:"sha"`
-				} `json:"head"`
-				Base struct {
-					SHA string `json:"sha"`
-				} `json:"base"`
-			}
-			if json.NewDecoder(resp.Body).Decode(&pr) == nil {
-				if req.Title == "" {
-					req.Title = pr.Title
-				}
-				if req.Author == "" {
-					req.Author = pr.User.Login
-				}
-				if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
-					req.HeadSHA = pr.Head.SHA
-				}
-				if req.BaseSHA == "" || req.BaseSHA == "main" {
-					req.BaseSHA = pr.Base.SHA
-				}
-			}
-		}
-		resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("GitHub PR metadata request failed: %w", err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return fmt.Errorf("GitHub PR metadata returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var pr struct {
+		Title string `json:"title"`
+		User  struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&pr) == nil {
+		if req.Title == "" {
+			req.Title = pr.Title
+		}
+		if req.Author == "" {
+			req.Author = pr.User.Login
+		}
+		if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
+			req.HeadSHA = pr.Head.SHA
+		}
+		if req.BaseSHA == "" || req.BaseSHA == "main" {
+			req.BaseSHA = pr.Base.SHA
+		}
+	}
+	resp.Body.Close()
 
 	diffReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return
+		return fmt.Errorf("failed constructing GitHub diff request: %w", err)
 	}
 	diffReq.Header.Set("Authorization", "Bearer "+token)
 	diffReq.Header.Set("Accept", "application/vnd.github.v3.diff")
@@ -635,23 +734,33 @@ func (c *ReviewController) enrichGitHubPRDetails(ctx context.Context, token, rep
 
 	diffResp, err := c.httpClient.Do(diffReq)
 	if err != nil {
-		return
+		return fmt.Errorf("GitHub PR diff request failed: %w", err)
 	}
 	defer diffResp.Body.Close()
-	if diffResp.StatusCode == http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(diffResp.Body, 512*1024))
-		req.RawDiff = string(body)
+	if diffResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(diffResp.Body, 4096))
+		return fmt.Errorf("GitHub PR diff returned HTTP %d: %s", diffResp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	body, readErr := io.ReadAll(io.LimitReader(diffResp.Body, 2*1024*1024))
+	if readErr != nil {
+		return fmt.Errorf("failed reading GitHub PR diff response: %w", readErr)
+	}
+	req.RawDiff = string(body)
+	return nil
 }
 
-func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, projectID string, req *dtos.TriggerReviewRequest) {
+func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, projectID string, req *dtos.TriggerReviewRequest) error {
 	if c.httpClient == nil || token == "" || projectID == "" || req.PullNumber <= 0 {
-		return
+		return fmt.Errorf("missing required GitLab MR parameters")
 	}
-	metaURL := fmt.Sprintf("https://gitlab.com/api/v4/projects/%s/merge_requests/%d", projectID, req.PullNumber)
+	baseURL := strings.TrimRight(c.gitlabAPIBaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://gitlab.com/api/v4"
+	}
+	metaURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d", baseURL, projectID, req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
-		return
+		return fmt.Errorf("failed constructing GitLab metadata request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("PRIVATE-TOKEN", token)
@@ -659,33 +768,76 @@ func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, pro
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return
+		return fmt.Errorf("GitLab MR metadata request failed: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		var mr struct {
-			Title    string `json:"title"`
-			DiffRefs struct {
-				HeadSHA string `json:"head_sha"`
-				BaseSHA string `json:"base_sha"`
-			} `json:"diff_refs"`
-			Author struct {
-				Username string `json:"username"`
-			} `json:"author"`
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return fmt.Errorf("GitLab MR metadata returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var mr struct {
+		Title    string `json:"title"`
+		DiffRefs struct {
+			HeadSHA string `json:"head_sha"`
+			BaseSHA string `json:"base_sha"`
+		} `json:"diff_refs"`
+		Author struct {
+			Username string `json:"username"`
+		} `json:"author"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&mr) == nil {
+		if req.Title == "" {
+			req.Title = mr.Title
 		}
-		if json.NewDecoder(resp.Body).Decode(&mr) == nil {
-			if req.Title == "" {
-				req.Title = mr.Title
-			}
-			if req.Author == "" {
-				req.Author = mr.Author.Username
-			}
-			if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
-				req.HeadSHA = mr.DiffRefs.HeadSHA
-			}
-			if req.BaseSHA == "" || req.BaseSHA == "main" {
-				req.BaseSHA = mr.DiffRefs.BaseSHA
-			}
+		if req.Author == "" {
+			req.Author = mr.Author.Username
+		}
+		if req.HeadSHA == "" || req.HeadSHA == "HEAD" {
+			req.HeadSHA = mr.DiffRefs.HeadSHA
+		}
+		if req.BaseSHA == "" || req.BaseSHA == "main" {
+			req.BaseSHA = mr.DiffRefs.BaseSHA
 		}
 	}
+	resp.Body.Close()
+
+	changesURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/changes", baseURL, projectID, req.PullNumber)
+	changesReq, err := http.NewRequestWithContext(ctx, http.MethodGet, changesURL, nil)
+	if err != nil {
+		return fmt.Errorf("failed constructing GitLab changes request: %w", err)
+	}
+	changesReq.Header.Set("Authorization", "Bearer "+token)
+	changesReq.Header.Set("PRIVATE-TOKEN", token)
+	changesReq.Header.Set("User-Agent", "ScanDrix-Platform")
+
+	changesResp, err := c.httpClient.Do(changesReq)
+	if err != nil {
+		return fmt.Errorf("GitLab MR changes request failed: %w", err)
+	}
+	defer changesResp.Body.Close()
+	if changesResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(changesResp.Body, 4096))
+		return fmt.Errorf("GitLab MR changes returned HTTP %d: %s", changesResp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var changesPayload struct {
+		Changes []struct {
+			OldPath string `json:"old_path"`
+			NewPath string `json:"new_path"`
+			Diff    string `json:"diff"`
+		} `json:"changes"`
+	}
+	if err := json.NewDecoder(changesResp.Body).Decode(&changesPayload); err != nil {
+		return fmt.Errorf("failed parsing GitLab MR changes: %w", err)
+	}
+
+	var diffBuf strings.Builder
+	for _, ch := range changesPayload.Changes {
+		if ch.Diff == "" {
+			continue
+		}
+		diffBuf.WriteString(fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s\n", ch.OldPath, ch.NewPath, ch.OldPath, ch.NewPath, ch.Diff))
+	}
+	req.RawDiff = diffBuf.String()
+	return nil
 }
