@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -215,9 +214,10 @@ func TestQueryPlan_ExplainAnalyzeRegressionGate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	client, err := database.NewClient(ctx, dbURL)
 	require.NoError(t, err)
-	defer pool.Close()
+	defer client.Close()
+	pool := client.Pool
 
 	wsID := uuid.New()
 	vec := make([]float32, 1536)

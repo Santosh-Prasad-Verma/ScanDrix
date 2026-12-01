@@ -3,6 +3,7 @@ package clireview
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -11,9 +12,11 @@ import (
 
 // SessionStore provides thread-safe storage for captures and events.
 type SessionStore struct {
-	mu       sync.RWMutex
-	captures map[string]*CliSessionCapture
-	events   map[string][]SessionEvent
+	mu           sync.RWMutex
+	postgresMode bool
+	exec         postgresTxExecutor
+	captures     map[string]*CliSessionCapture
+	events       map[string][]SessionEvent
 }
 
 // NewSessionStore creates an initialized session store.
@@ -26,6 +29,12 @@ func NewSessionStore() *SessionStore {
 
 // SaveCapture inserts or updates a session capture.
 func (ss *SessionStore) SaveCapture(capture *CliSessionCapture) {
+	if ss.postgresMode {
+		if err := ss.SaveCaptureContext(context.Background(), capture); err != nil {
+			slog.Error("failed saving CLI session capture to postgres", "error", err)
+		}
+		return
+	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	ss.captures[capture.CaptureID] = capture
@@ -33,6 +42,9 @@ func (ss *SessionStore) SaveCapture(capture *CliSessionCapture) {
 
 // GetCapture retrieves a session capture by ID.
 func (ss *SessionStore) GetCapture(captureID string) (*CliSessionCapture, bool) {
+	if ss.postgresMode {
+		return ss.getCapturePG(context.Background(), captureID)
+	}
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	c, ok := ss.captures[captureID]
@@ -41,6 +53,12 @@ func (ss *SessionStore) GetCapture(captureID string) (*CliSessionCapture, bool) 
 
 // AppendEvent stores a session telemetry event.
 func (ss *SessionStore) AppendEvent(event SessionEvent) {
+	if ss.postgresMode {
+		if err := ss.AppendEventContext(context.Background(), event); err != nil {
+			slog.Error("failed appending CLI session event to postgres", "error", err)
+		}
+		return
+	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	ss.events[event.SessionID] = append(ss.events[event.SessionID], event)
@@ -89,7 +107,9 @@ func (si *SessionIngester) IngestEvent(ctx context.Context, event SessionEvent) 
 		event.CreatedAt = time.Now().UTC()
 	}
 
-	si.store.AppendEvent(event)
+	if err := si.store.AppendEventContext(ctx, event); err != nil {
+		return nil, err
+	}
 
 	// Fetch or create capture
 	capture, exists := si.store.GetCapture(event.SessionID)
@@ -132,6 +152,8 @@ func (si *SessionIngester) IngestEvent(ctx context.Context, event SessionEvent) 
 		si.classifier.ClassifySession(ctx, capture)
 	}
 
-	si.store.SaveCapture(capture)
+	if err := si.store.SaveCaptureContext(ctx, capture); err != nil {
+		return nil, err
+	}
 	return capture, nil
 }

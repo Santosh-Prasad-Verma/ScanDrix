@@ -2,7 +2,11 @@ package sandbox
 
 import (
 	"github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/sandbox/null"
 )
+
+// ErrSandboxUnavailable indicates no isolated sandbox backend is configured or permitted.
+var ErrSandboxUnavailable = null.ErrSandboxUnavailable
 
 type (
 	SandboxTier         = contracts.SandboxTier

@@ -1,26 +1,59 @@
 package controllers
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/finetuning"
+	"github.com/scandrix/backend/internal/notifications/templates"
+)
+
+const (
+	defaultFineTuningExportLimit = 1000
+	maxFineTuningExportLimit     = 5000
 )
 
 // FineTuningController exposes HTTP endpoints to export training corpora from human review feedback.
 type FineTuningController struct {
-	repo *database.Repository
+	repo       finetuning.FinetuningRepository
+	ownerRepo  any
+	mailer     mailer.EmailSender
+	appBaseURL string
 }
 
 // NewFineTuningController instantiates the fine-tuning export controller.
 func NewFineTuningController(repo *database.Repository) *FineTuningController {
-	return &FineTuningController{repo: repo}
+	var store finetuning.FinetuningRepository
+	if repo != nil {
+		store = repo
+	}
+	return &FineTuningController{repo: store, ownerRepo: repo}
+}
+
+// SetMailer attaches transactional email delivery for dataset export readiness notifications.
+func (c *FineTuningController) SetMailer(sender mailer.EmailSender, ownerLookup any, appBaseURL string) {
+	if c != nil {
+		c.mailer = sender
+		if ownerLookup != nil {
+			c.ownerRepo = ownerLookup
+		}
+		c.appBaseURL = normalizeMailBaseURL(appBaseURL)
+	}
+}
+
+// NewFineTuningControllerWithStore instantiates the fine-tuning export controller with an explicit store.
+func NewFineTuningControllerWithStore(store finetuning.FinetuningRepository) *FineTuningController {
+	return &FineTuningController{repo: store}
 }
 
 // RegisterRoutes registers the export endpoints.
@@ -31,22 +64,26 @@ func (c *FineTuningController) RegisterRoutes(r chi.Router) {
 
 // HandleExportDataset streams the dataset in JSONL format for fine-tuning LoRA or foundation models.
 func (c *FineTuningController) HandleExportDataset(w http.ResponseWriter, r *http.Request) {
-	wsIDStr := chi.URLParam(r, "workspaceId")
-	var wsID uuid.UUID
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
 
-	if wsIDStr != "" {
+	if wsIDStr := chi.URLParam(r, "workspaceId"); wsIDStr != "" {
 		parsed, err := uuid.Parse(wsIDStr)
 		if err != nil {
 			http.Error(w, "Invalid workspace ID", http.StatusBadRequest)
 			return
 		}
-		wsID = parsed
-	} else if ctxWsID, ok := r.Context().Value(auth.WorkspaceContextKey).(uuid.UUID); ok && ctxWsID != uuid.Nil {
-		wsID = ctxWsID
+		if parsed != wsID {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 	}
 
-	if wsID == uuid.Nil {
-		http.Error(w, "Workspace ID is required", http.StatusBadRequest)
+	if c.repo == nil {
+		http.Error(w, "Fine-tuning export service is unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -66,11 +103,14 @@ func (c *FineTuningController) HandleExportDataset(w http.ResponseWriter, r *htt
 		includeDismissed, _ = strconv.ParseBool(inc)
 	}
 
-	limit := 1000
+	limit := defaultFineTuningExportLimit
 	if l := r.URL.Query().Get("limit"); l != "" {
 		if parsedLimit, err := strconv.Atoi(l); err == nil && parsedLimit > 0 {
 			limit = parsedLimit
 		}
+	}
+	if limit > maxFineTuningExportLimit {
+		limit = maxFineTuningExportLimit
 	}
 
 	opts := finetuning.ExportOptions{
@@ -80,14 +120,41 @@ func (c *FineTuningController) HandleExportDataset(w http.ResponseWriter, r *htt
 		Limit:            limit,
 	}
 
-	filename := fmt.Sprintf("scandrix-finetuning-%s-%s.jsonl", wsID.String()[:8], format)
-	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-
-	count, err := finetuning.ExportDataset(r.Context(), c.repo, opts, w)
+	var buf bytes.Buffer
+	count, err := finetuning.ExportDataset(r.Context(), c.repo, opts, &buf)
 	if err != nil {
-		// Log error if streaming already started or write header if not
+		slog.Error("failed exporting fine-tuning dataset",
+			"workspace_id", wsID,
+			"format", format,
+			"error", err,
+		)
+		http.Error(w, "Failed to export fine-tuning dataset", http.StatusInternalServerError)
 		return
 	}
-	_ = count
+	if c.mailer != nil && count > 0 {
+		recipient := actorEmailFromContext(r.Context())
+		recipientName, orgName := "", "your workspace"
+		if recipient == "" {
+			recipient, recipientName, orgName = resolveWorkspaceOwnerAndName(r.Context(), c.ownerRepo, wsID)
+		} else {
+			_, _, orgName = resolveWorkspaceOwnerAndName(r.Context(), c.ownerRepo, wsID)
+		}
+		if recipient != "" {
+			_ = c.mailer.SendDataExportReadyEmail(r.Context(), recipient, templates.DataExportReadyDetails{
+				RecipientName: recipientName,
+				OrgName:       orgName,
+				ExportType:    fmt.Sprintf("Fine-Tuning Dataset (%s)", format),
+				RecordCount:   count,
+				DownloadURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/audit-logs",
+				ExpiresAt:     time.Now().UTC().Add(24 * time.Hour),
+			})
+		}
+	}
+
+	filename := fmt.Sprintf("scandrix-finetuning-%s-%s.jsonl", wsID.String()[:8], format)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }

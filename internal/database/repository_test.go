@@ -167,7 +167,7 @@ func TestRepositoryNilClientGuards(t *testing.T) {
 	}
 
 	// 7. Outbox DLQ retry nil guards
-	requeued, err := repo.RetryDeadLetterOutboxEvents(ctx, 100)
+	requeued, err := repo.RetryDeadLetterOutboxEvents(ctx, wsID, 100)
 	if err != nil || requeued != 0 {
 		t.Fatalf("expected 0 requeued on nil client, got: %d, err: %v", requeued, err)
 	}

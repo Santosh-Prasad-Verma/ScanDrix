@@ -18,8 +18,8 @@ const (
 
 // VerifySlackSignature validates the incoming webhook request using Slack's HMAC-SHA256 protocol.
 func VerifySlackSignature(signingSecret string, headers http.Header, body []byte) error {
-	if signingSecret == "" {
-		return nil // Permissive when signing secret is not configured in development
+	if strings.TrimSpace(signingSecret) == "" {
+		return fmt.Errorf("slack signing secret is not configured")
 	}
 
 	sig := headers.Get(HeaderSlackSignature)

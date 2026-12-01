@@ -19,13 +19,20 @@ if [ -n "$SS_HOST" ]; then
     fi
 fi
 
-# Exclude private/reserved ranges
+# Exclude private/reserved and CGNAT/Alibaba metadata ranges
 iptables -t nat -A SHADOWSOCKS -d 0.0.0.0/8 -j RETURN 2>/dev/null || true
 iptables -t nat -A SHADOWSOCKS -d 10.0.0.0/8 -j RETURN 2>/dev/null || true
+iptables -t nat -A SHADOWSOCKS -d 100.64.0.0/10 -j RETURN 2>/dev/null || true
 iptables -t nat -A SHADOWSOCKS -d 127.0.0.0/8 -j RETURN 2>/dev/null || true
 iptables -t nat -A SHADOWSOCKS -d 169.254.0.0/16 -j RETURN 2>/dev/null || true
 iptables -t nat -A SHADOWSOCKS -d 172.16.0.0/12 -j RETURN 2>/dev/null || true
 iptables -t nat -A SHADOWSOCKS -d 192.168.0.0/16 -j RETURN 2>/dev/null || true
+
+# Exclude IPv6 loopback, ULA, and link-local/metadata ranges when ip6tables is active
+ip6tables -t nat -N SHADOWSOCKS6 2>/dev/null || ip6tables -t nat -F SHADOWSOCKS6 2>/dev/null || true
+ip6tables -t nat -A SHADOWSOCKS6 -d ::1/128 -j RETURN 2>/dev/null || true
+ip6tables -t nat -A SHADOWSOCKS6 -d fc00::/7 -j RETURN 2>/dev/null || true
+ip6tables -t nat -A SHADOWSOCKS6 -d fe80::/10 -j RETURN 2>/dev/null || true
 
 # Redirect all other outbound TCP to sslocal
 iptables -t nat -A SHADOWSOCKS -p tcp -j REDIRECT --to-ports 12345 2>/dev/null || true

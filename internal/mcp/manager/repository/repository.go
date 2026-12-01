@@ -30,6 +30,27 @@ func NewMCPRepository(pool *pgxpool.Pool) *MCPRepository {
 	return &MCPRepository{pool: pool}
 }
 
+func (r *MCPRepository) withOrgTx(ctx context.Context, orgID string, fn func(tx pgx.Tx) error) error {
+	if r.pool == nil {
+		return nil
+	}
+	if orgID == "" {
+		return errors.New("organization id is required")
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SELECT set_config('app.current_tenant_id', $1, true)", orgID); err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ═══════════════════════════════════════════════════════════════
 // CONNECTIONS REPOSITORY METHODS
 // ═══════════════════════════════════════════════════════════════
@@ -77,54 +98,61 @@ func (r *MCPRepository) GetConnections(
 		argIdx++
 	}
 
-	// 1. Count total
-	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "mcp-manager"."mcp_connections" %s`, baseFilter)
 	var total int64
-	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("failed counting mcp connections: %w", err)
-	}
+	var items []models.MCPConnectionEntity
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		// 1. Count total
+		countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "mcp-manager"."mcp_connections" %s`, baseFilter)
+		if err := tx.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
+			return fmt.Errorf("failed counting mcp connections: %w", err)
+		}
 
-	// 2. Query items (deterministic order by createdAt ASC)
-	selectQuery := fmt.Sprintf(`
-		SELECT "id", "organizationId", "integrationId", "provider", "status", "appName",
-		       "mcpUrl", "allowedTools", "metadata", "createdAt", "updatedAt", "deletedAt"
-		FROM "mcp-manager"."mcp_connections"
-		%s
-		ORDER BY "createdAt" ASC
-		LIMIT $%d OFFSET $%d`, baseFilter, argIdx, argIdx+1)
+		// 2. Query items (deterministic order by createdAt ASC)
+		selectQuery := fmt.Sprintf(`
+			SELECT "id", "organizationId", "integrationId", "provider", "status", "appName",
+			       "mcpUrl", "allowedTools", "metadata", "createdAt", "updatedAt", "deletedAt"
+			FROM "mcp-manager"."mcp_connections"
+			%s
+			ORDER BY "createdAt" ASC
+			LIMIT $%d OFFSET $%d`, baseFilter, argIdx, argIdx+1)
 
-	queryArgs := append(args, pageSize, offset)
-	rows, err := r.pool.Query(ctx, selectQuery, queryArgs...)
+		queryArgs := append(args, pageSize, offset)
+		rows, err := tx.Query(ctx, selectQuery, queryArgs...)
+		if err != nil {
+			return fmt.Errorf("failed querying mcp connections: %w", err)
+		}
+		defer rows.Close()
+
+		items = make([]models.MCPConnectionEntity, 0)
+		for rows.Next() {
+			var item models.MCPConnectionEntity
+			var allowedToolsRaw []byte
+			var metadataRaw []byte
+
+			if err := rows.Scan(
+				&item.ID, &item.OrganizationID, &item.IntegrationID, &item.Provider,
+				&item.Status, &item.AppName, &item.MCPURL, &allowedToolsRaw, &metadataRaw,
+				&item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
+			); err != nil {
+				return fmt.Errorf("failed scanning connection row: %w", err)
+			}
+
+			if len(allowedToolsRaw) > 0 {
+				_ = json.Unmarshal(allowedToolsRaw, &item.AllowedTools)
+			}
+			if item.AllowedTools == nil {
+				item.AllowedTools = []string{}
+			}
+			if len(metadataRaw) > 0 {
+				_ = json.Unmarshal(metadataRaw, &item.Metadata)
+			}
+
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed querying mcp connections: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]models.MCPConnectionEntity, 0)
-	for rows.Next() {
-		var item models.MCPConnectionEntity
-		var allowedToolsRaw []byte
-		var metadataRaw []byte
-
-		if err := rows.Scan(
-			&item.ID, &item.OrganizationID, &item.IntegrationID, &item.Provider,
-			&item.Status, &item.AppName, &item.MCPURL, &allowedToolsRaw, &metadataRaw,
-			&item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("failed scanning connection row: %w", err)
-		}
-
-		if len(allowedToolsRaw) > 0 {
-			_ = json.Unmarshal(allowedToolsRaw, &item.AllowedTools)
-		}
-		if item.AllowedTools == nil {
-			item.AllowedTools = []string{}
-		}
-		if len(metadataRaw) > 0 {
-			_ = json.Unmarshal(metadataRaw, &item.Metadata)
-		}
-
-		items = append(items, item)
+		return nil, 0, err
 	}
 
 	return items, total, nil
@@ -141,8 +169,13 @@ func (r *MCPRepository) GetConnectionByID(ctx context.Context, orgID, connection
 		FROM "mcp-manager"."mcp_connections"
 		WHERE "id" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL`
 
-	row := r.pool.QueryRow(ctx, query, connectionID, orgID)
-	return r.scanConnection(row)
+	var conn *models.MCPConnectionEntity
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		var sErr error
+		conn, sErr = r.scanConnection(tx.QueryRow(ctx, query, connectionID, orgID))
+		return sErr
+	})
+	return conn, err
 }
 
 // GetConnectionByIntegrationID returns a connection by integration ID scoped to the organization.
@@ -158,8 +191,13 @@ func (r *MCPRepository) GetConnectionByIntegrationID(ctx context.Context, orgID,
 		ORDER BY "createdAt" ASC
 		LIMIT 1`
 
-	row := r.pool.QueryRow(ctx, query, integrationID, orgID)
-	return r.scanConnection(row)
+	var conn *models.MCPConnectionEntity
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		var sErr error
+		conn, sErr = r.scanConnection(tx.QueryRow(ctx, query, integrationID, orgID))
+		return sErr
+	})
+	return conn, err
 }
 
 // GetConnectionByIDOrIntegrationID finds a connection by either UUID or integrationId safely.
@@ -185,36 +223,43 @@ func (r *MCPRepository) ListAllConnectionsForOrg(ctx context.Context, orgID stri
 		WHERE "organizationId" = $1 AND "deletedAt" IS NULL
 		ORDER BY "createdAt" ASC`
 
-	rows, err := r.pool.Query(ctx, query, orgID)
+	var items []models.MCPConnectionEntity
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, orgID)
+		if err != nil {
+			return fmt.Errorf("failed listing organization connections: %w", err)
+		}
+		defer rows.Close()
+
+		items = make([]models.MCPConnectionEntity, 0)
+		for rows.Next() {
+			var item models.MCPConnectionEntity
+			var allowedToolsRaw, metadataRaw []byte
+
+			if err := rows.Scan(
+				&item.ID, &item.OrganizationID, &item.IntegrationID, &item.Provider,
+				&item.Status, &item.AppName, &item.MCPURL, &allowedToolsRaw, &metadataRaw,
+				&item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
+			); err != nil {
+				return fmt.Errorf("failed scanning connection row: %w", err)
+			}
+
+			if len(allowedToolsRaw) > 0 {
+				_ = json.Unmarshal(allowedToolsRaw, &item.AllowedTools)
+			}
+			if item.AllowedTools == nil {
+				item.AllowedTools = []string{}
+			}
+			if len(metadataRaw) > 0 {
+				_ = json.Unmarshal(metadataRaw, &item.Metadata)
+			}
+
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed listing organization connections: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]models.MCPConnectionEntity, 0)
-	for rows.Next() {
-		var item models.MCPConnectionEntity
-		var allowedToolsRaw, metadataRaw []byte
-
-		if err := rows.Scan(
-			&item.ID, &item.OrganizationID, &item.IntegrationID, &item.Provider,
-			&item.Status, &item.AppName, &item.MCPURL, &allowedToolsRaw, &metadataRaw,
-			&item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning connection row: %w", err)
-		}
-
-		if len(allowedToolsRaw) > 0 {
-			_ = json.Unmarshal(allowedToolsRaw, &item.AllowedTools)
-		}
-		if item.AllowedTools == nil {
-			item.AllowedTools = []string{}
-		}
-		if len(metadataRaw) > 0 {
-			_ = json.Unmarshal(metadataRaw, &item.Metadata)
-		}
-
-		items = append(items, item)
+		return nil, err
 	}
 
 	return items, nil
@@ -237,37 +282,41 @@ func (r *MCPRepository) SaveConnection(ctx context.Context, conn *models.MCPConn
 
 	now := time.Now().UTC()
 
-	if conn.ID == "" {
-		insertQuery := `
-			INSERT INTO "mcp-manager"."mcp_connections" (
-				"organizationId", "integrationId", "provider", "status", "appName",
-				"mcpUrl", "allowedTools", "metadata", "createdAt", "updatedAt"
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
-			RETURNING "id", "createdAt", "updatedAt"`
+	err := r.withOrgTx(ctx, conn.OrganizationID, func(tx pgx.Tx) error {
+		if conn.ID == "" {
+			insertQuery := `
+				INSERT INTO "mcp-manager"."mcp_connections" (
+					"organizationId", "integrationId", "provider", "status", "appName",
+					"mcpUrl", "allowedTools", "metadata", "createdAt", "updatedAt"
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+				RETURNING "id", "createdAt", "updatedAt"`
 
-		err := r.pool.QueryRow(ctx, insertQuery,
-			conn.OrganizationID, conn.IntegrationID, conn.Provider, string(conn.Status),
-			conn.AppName, conn.MCPURL, allowedToolsJSON, metadataJSON, now,
-		).Scan(&conn.ID, &conn.CreatedAt, &conn.UpdatedAt)
-		if err != nil {
-			return nil, fmt.Errorf("failed inserting connection: %w", err)
+			if err := tx.QueryRow(ctx, insertQuery,
+				conn.OrganizationID, conn.IntegrationID, conn.Provider, string(conn.Status),
+				conn.AppName, conn.MCPURL, allowedToolsJSON, metadataJSON, now,
+			).Scan(&conn.ID, &conn.CreatedAt, &conn.UpdatedAt); err != nil {
+				return fmt.Errorf("failed inserting connection: %w", err)
+			}
+			return nil
 		}
-		return conn, nil
-	}
 
-	updateQuery := `
-		UPDATE "mcp-manager"."mcp_connections"
-		SET "status" = $1, "appName" = $2, "mcpUrl" = $3, "allowedTools" = $4,
-		    "metadata" = $5, "updatedAt" = $6
-		WHERE "id" = $7 AND "organizationId" = $8 AND "deletedAt" IS NULL
-		RETURNING "updatedAt"`
+		updateQuery := `
+			UPDATE "mcp-manager"."mcp_connections"
+			SET "status" = $1, "appName" = $2, "mcpUrl" = $3, "allowedTools" = $4,
+			    "metadata" = $5, "updatedAt" = $6
+			WHERE "id" = $7 AND "organizationId" = $8 AND "deletedAt" IS NULL
+			RETURNING "updatedAt"`
 
-	err := r.pool.QueryRow(ctx, updateQuery,
-		string(conn.Status), conn.AppName, conn.MCPURL, allowedToolsJSON,
-		metadataJSON, now, conn.ID, conn.OrganizationID,
-	).Scan(&conn.UpdatedAt)
+		if err := tx.QueryRow(ctx, updateQuery,
+			string(conn.Status), conn.AppName, conn.MCPURL, allowedToolsJSON,
+			metadataJSON, now, conn.ID, conn.OrganizationID,
+		).Scan(&conn.UpdatedAt); err != nil {
+			return fmt.Errorf("failed updating connection: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed updating connection: %w", err)
+		return nil, err
 	}
 
 	return conn, nil
@@ -279,8 +328,10 @@ func (r *MCPRepository) DeleteConnection(ctx context.Context, orgID, connectionI
 		return nil
 	}
 	query := `DELETE FROM "mcp-manager"."mcp_connections" WHERE "id" = $1 AND "organizationId" = $2`
-	_, err := r.pool.Exec(ctx, query, connectionID, orgID)
-	return err
+	return r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, connectionID, orgID)
+		return err
+	})
 }
 
 // UpdateAllowedTools updates the permitted tool slugs for an integration in an organization.
@@ -343,23 +394,30 @@ func (r *MCPRepository) GetCustomIntegrations(ctx context.Context, orgID string,
 		WHERE "organizationId" = $1 AND ($2 = false OR "active" = true) AND "deletedAt" IS NULL
 		ORDER BY "createdAt" ASC`
 
-	rows, err := r.pool.Query(ctx, query, orgID, activeOnly)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying custom integrations: %w", err)
-	}
-	defer rows.Close()
-
-	items := make([]models.MCPIntegrationEntity, 0)
-	for rows.Next() {
-		var item models.MCPIntegrationEntity
-		if err := rows.Scan(
-			&item.ID, &item.Active, &item.OrganizationID, &item.Protocol, &item.BaseURL,
-			&item.Name, &item.Description, &item.LogoURL, &item.AuthType, &item.Auth,
-			&item.Headers, &item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning custom integration: %w", err)
+	var items []models.MCPIntegrationEntity
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, orgID, activeOnly)
+		if err != nil {
+			return fmt.Errorf("failed querying custom integrations: %w", err)
 		}
-		items = append(items, item)
+		defer rows.Close()
+
+		items = make([]models.MCPIntegrationEntity, 0)
+		for rows.Next() {
+			var item models.MCPIntegrationEntity
+			if err := rows.Scan(
+				&item.ID, &item.Active, &item.OrganizationID, &item.Protocol, &item.BaseURL,
+				&item.Name, &item.Description, &item.LogoURL, &item.AuthType, &item.Auth,
+				&item.Headers, &item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
+			); err != nil {
+				return fmt.Errorf("failed scanning custom integration: %w", err)
+			}
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return items, nil
@@ -377,16 +435,27 @@ func (r *MCPRepository) GetCustomIntegrationByID(ctx context.Context, orgID, int
 		WHERE "id" = $1 AND "organizationId" = $2 AND ($3 = false OR "active" = true) AND "deletedAt" IS NULL`
 
 	var item models.MCPIntegrationEntity
-	err := r.pool.QueryRow(ctx, query, integrationID, orgID, activeOnly).Scan(
-		&item.ID, &item.Active, &item.OrganizationID, &item.Protocol, &item.BaseURL,
-		&item.Name, &item.Description, &item.LogoURL, &item.AuthType, &item.Auth,
-		&item.Headers, &item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+	var found bool
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		sErr := tx.QueryRow(ctx, query, integrationID, orgID, activeOnly).Scan(
+			&item.ID, &item.Active, &item.OrganizationID, &item.Protocol, &item.BaseURL,
+			&item.Name, &item.Description, &item.LogoURL, &item.AuthType, &item.Auth,
+			&item.Headers, &item.CreatedAt, &item.UpdatedAt, &item.DeletedAt,
+		)
+		if sErr != nil {
+			if errors.Is(sErr, pgx.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("failed querying custom integration: %w", sErr)
 		}
-		return nil, fmt.Errorf("failed querying custom integration: %w", err)
+		found = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
 	}
 
 	return &item, nil
@@ -399,40 +468,44 @@ func (r *MCPRepository) SaveCustomIntegration(ctx context.Context, entity *model
 	}
 	now := time.Now().UTC()
 
-	if entity.ID == "" {
-		query := `
-			INSERT INTO "mcp-manager"."mcp_integrations" (
-				"active", "organizationId", "protocol", "baseUrl", "name",
-				"description", "logoUrl", "authType", "auth", "headers", "createdAt", "updatedAt"
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
-			RETURNING "id", "createdAt", "updatedAt"`
+	err := r.withOrgTx(ctx, entity.OrganizationID, func(tx pgx.Tx) error {
+		if entity.ID == "" {
+			query := `
+				INSERT INTO "mcp-manager"."mcp_integrations" (
+					"active", "organizationId", "protocol", "baseUrl", "name",
+					"description", "logoUrl", "authType", "auth", "headers", "createdAt", "updatedAt"
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+				RETURNING "id", "createdAt", "updatedAt"`
 
-		err := r.pool.QueryRow(ctx, query,
-			entity.Active, entity.OrganizationID, string(entity.Protocol), entity.BaseURL,
-			entity.Name, entity.Description, entity.LogoURL, string(entity.AuthType),
-			entity.Auth, entity.Headers, now,
-		).Scan(&entity.ID, &entity.CreatedAt, &entity.UpdatedAt)
-		if err != nil {
-			return nil, fmt.Errorf("failed inserting custom integration: %w", err)
+			if err := tx.QueryRow(ctx, query,
+				entity.Active, entity.OrganizationID, string(entity.Protocol), entity.BaseURL,
+				entity.Name, entity.Description, entity.LogoURL, string(entity.AuthType),
+				entity.Auth, entity.Headers, now,
+			).Scan(&entity.ID, &entity.CreatedAt, &entity.UpdatedAt); err != nil {
+				return fmt.Errorf("failed inserting custom integration: %w", err)
+			}
+			return nil
 		}
-		return entity, nil
-	}
 
-	query := `
-		UPDATE "mcp-manager"."mcp_integrations"
-		SET "active" = $1, "protocol" = $2, "baseUrl" = $3, "name" = $4,
-		    "description" = $5, "logoUrl" = $6, "authType" = $7, "auth" = $8,
-		    "headers" = $9, "updatedAt" = $10
-		WHERE "id" = $11 AND "organizationId" = $12 AND "deletedAt" IS NULL
-		RETURNING "updatedAt"`
+		query := `
+			UPDATE "mcp-manager"."mcp_integrations"
+			SET "active" = $1, "protocol" = $2, "baseUrl" = $3, "name" = $4,
+			    "description" = $5, "logoUrl" = $6, "authType" = $7, "auth" = $8,
+			    "headers" = $9, "updatedAt" = $10
+			WHERE "id" = $11 AND "organizationId" = $12 AND "deletedAt" IS NULL
+			RETURNING "updatedAt"`
 
-	err := r.pool.QueryRow(ctx, query,
-		entity.Active, string(entity.Protocol), entity.BaseURL, entity.Name,
-		entity.Description, entity.LogoURL, string(entity.AuthType), entity.Auth,
-		entity.Headers, now, entity.ID, entity.OrganizationID,
-	).Scan(&entity.UpdatedAt)
+		if err := tx.QueryRow(ctx, query,
+			entity.Active, string(entity.Protocol), entity.BaseURL, entity.Name,
+			entity.Description, entity.LogoURL, string(entity.AuthType), entity.Auth,
+			entity.Headers, now, entity.ID, entity.OrganizationID,
+		).Scan(&entity.UpdatedAt); err != nil {
+			return fmt.Errorf("failed updating custom integration: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed updating custom integration: %w", err)
+		return nil, err
 	}
 
 	return entity, nil
@@ -444,8 +517,10 @@ func (r *MCPRepository) DeleteCustomIntegration(ctx context.Context, orgID, inte
 		return nil
 	}
 	query := `DELETE FROM "mcp-manager"."mcp_integrations" WHERE "id" = $1 AND "organizationId" = $2`
-	_, err := r.pool.Exec(ctx, query, integrationID, orgID)
-	return err
+	return r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, integrationID, orgID)
+		return err
+	})
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -463,15 +538,26 @@ func (r *MCPRepository) GetOAuthEntity(ctx context.Context, orgID, integrationID
 		WHERE "organizationId" = $1 AND "integrationId" = $2`
 
 	var item models.MCPIntegrationOAuthEntity
-	err := r.pool.QueryRow(ctx, query, orgID, integrationID).Scan(
-		&item.ID, &item.Status, &item.OrganizationID, &item.IntegrationID,
-		&item.Auth, &item.CreatedAt, &item.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+	var found bool
+	err := r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		sErr := tx.QueryRow(ctx, query, orgID, integrationID).Scan(
+			&item.ID, &item.Status, &item.OrganizationID, &item.IntegrationID,
+			&item.Auth, &item.CreatedAt, &item.UpdatedAt,
+		)
+		if sErr != nil {
+			if errors.Is(sErr, pgx.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("failed querying oauth entity: %w", sErr)
 		}
-		return nil, fmt.Errorf("failed querying oauth entity: %w", err)
+		found = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
 	}
 
 	return &item, nil
@@ -491,10 +577,12 @@ func (r *MCPRepository) SaveOAuthEntity(ctx context.Context, entity *models.MCPI
 		DO UPDATE SET "status" = EXCLUDED."status", "auth" = EXCLUDED."auth", "updatedAt" = EXCLUDED."updatedAt"
 		RETURNING "id", "createdAt", "updatedAt"`
 
-	return r.pool.QueryRow(ctx, query,
-		string(entity.Status), entity.OrganizationID, entity.IntegrationID,
-		entity.Auth, now,
-	).Scan(&entity.ID, &entity.CreatedAt, &entity.UpdatedAt)
+	return r.withOrgTx(ctx, entity.OrganizationID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query,
+			string(entity.Status), entity.OrganizationID, entity.IntegrationID,
+			entity.Auth, now,
+		).Scan(&entity.ID, &entity.CreatedAt, &entity.UpdatedAt)
+	})
 }
 
 // DeleteOAuthEntity purges OAuth/token credentials for an integration.
@@ -503,6 +591,8 @@ func (r *MCPRepository) DeleteOAuthEntity(ctx context.Context, orgID, integratio
 		return nil
 	}
 	query := `DELETE FROM "mcp-manager"."mcp_integration_oauth" WHERE "organizationId" = $1 AND "integrationId" = $2`
-	_, err := r.pool.Exec(ctx, query, orgID, integrationID)
-	return err
+	return r.withOrgTx(ctx, orgID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, orgID, integrationID)
+		return err
+	})
 }

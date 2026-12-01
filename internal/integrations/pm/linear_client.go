@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // LinearAdapter implements PMAdapter for Linear's GraphQL API.
@@ -21,9 +23,10 @@ func NewLinearAdapter(apiToken string) *LinearAdapter {
 	return &LinearAdapter{
 		endpoint: "https://api.linear.app/graphql",
 		apiToken: apiToken,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			AllowedHosts:         []string{"api.linear.app"},
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 

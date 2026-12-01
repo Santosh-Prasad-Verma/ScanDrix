@@ -31,6 +31,7 @@ import (
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -1023,26 +1024,48 @@ func (c *AuthController) handleForgotPassword(w http.ResponseWriter, r *http.Req
 	frontendBase := c.resolveFrontendURL(r)
 	resetURL := fmt.Sprintf("%s/reset-password?token=%s", frontendBase, token)
 
+	emailDomain := ""
+	if at := strings.LastIndex(user.Email, "@"); at != -1 && at+1 < len(user.Email) {
+		emailDomain = user.Email[at+1:]
+	}
 	slog.Info("auth.password_reset_link_generated",
-		"recipient", user.Email,
-		"reset_url", resetURL,
+		"user_id", user.UUID,
+		"email_domain", emailDomain,
+		"request_id", r.Header.Get("X-Request-Id"),
 	)
 
-	// Dispatch transactional email with reset link (Master Rule 1.7 — token never returned in API response)
+	// Dispatch transactional email with reset link and request context (Master Rule 1.7 — token/URL never logged or returned in API response)
 	if c.mailer != nil {
-		if mailErr := c.mailer.SendPasswordResetEmail(r.Context(), user.Email, resetURL); mailErr != nil {
+		clientIP := scandrixMiddleware.ExtractClientIP(r)
+		userAgent := strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 {
+				return ' '
+			}
+			return r
+		}, r.UserAgent())
+		userAgent = strings.TrimSpace(userAgent)
+		if len(userAgent) > 120 {
+			userAgent = userAgent[:120]
+		}
+		details := templates.PasswordResetDetails{
+			ResetURL:    resetURL,
+			Device:      userAgent,
+			IPAddress:   clientIP,
+			RequestedAt: time.Now().UTC(),
+		}
+		if mailErr := c.mailer.SendPasswordResetWithDetailsEmail(r.Context(), user.Email, details); mailErr != nil {
 			slog.Error("auth.email.password_reset_send_failed",
 				"event", "auth.email.password_reset_send_failed",
-				"recipient", user.Email,
+				"user_id", user.UUID,
 				"error", mailErr,
 			)
 		} else {
 			slog.Info("auth.email.password_reset_sent",
-				"recipient", user.Email,
+				"user_id", user.UUID,
 			)
 		}
 	} else {
-		slog.Warn("auth.email.mailer_not_configured", "recipient", user.Email)
+		slog.Warn("auth.email.mailer_not_configured", "user_id", user.UUID)
 	}
 
 	_, _ = w.Write([]byte(successMsg))
@@ -1157,6 +1180,19 @@ func (c *AuthController) handleResetPassword(w http.ResponseWriter, r *http.Requ
 
 	// Invalidate all existing refresh tokens (force re-login everywhere)
 	_ = c.repo.InvalidateAllUserRefreshTokens(r.Context(), claims.UserID)
+
+	if c.mailer != nil && strings.TrimSpace(claims.Email) != "" {
+		lockURL := normalizeMailBaseURL(c.resolveFrontendURL(r)) + "/settings/profile"
+		if mailErr := c.mailer.SendPasswordChangedEmail(r.Context(), claims.Email, templates.PasswordChangedDetails{
+			RecipientName:  emailLocalPart(claims.Email),
+			IPAddress:      scandrixMiddleware.ExtractClientIP(r),
+			Device:         sanitizeUserAgentHeader(r),
+			ChangedAt:      time.Now().UTC(),
+			LockAccountURL: lockURL,
+		}); mailErr != nil {
+			slog.Warn("auth.email.password_changed_failed", "user_id", claims.UserID, "error", mailErr)
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"password reset successful"}`))

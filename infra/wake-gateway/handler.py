@@ -11,6 +11,7 @@ Guarantees zero dropped webhooks and prevents GitHub 10s timeouts by:
 """
 
 import base64
+import binascii
 import concurrent.futures
 import gzip
 import hashlib
@@ -32,9 +33,11 @@ logger.setLevel(logging.INFO)
 # 1. Global Warm Initialization (Executed once per container cold start)
 # ---------------------------------------------------------------------------
 AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
-SQS_QUEUE_URL = os.environ.get("SQS_FIFO_QUEUE_URL", "")
-EC2_INSTANCE_ID = os.environ.get("BACKEND_EC2_INSTANCE_ID", os.environ.get("EC2_INSTANCE_ID", "i-07a8af27e8bc5380c"))
-WEBHOOK_SECRET = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+SQS_QUEUE_URL = os.environ.get("SQS_FIFO_QUEUE_URL", "").strip()
+EC2_INSTANCE_ID = os.environ.get(
+    "BACKEND_EC2_INSTANCE_ID", os.environ.get("EC2_INSTANCE_ID", "")
+).strip()
+WEBHOOK_SECRET = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
 WEBHOOK_SECRET_BYTES = WEBHOOK_SECRET.encode("utf-8") if WEBHOOK_SECRET else b""
 
 # Fast-fail botocore config with persistent TCP keep-alive
@@ -66,8 +69,8 @@ SQS_COMPRESS_THRESHOLD_BYTES: int = 200 * 1024
 # ---------------------------------------------------------------------------
 def verify_github_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
     if not WEBHOOK_SECRET_BYTES:
-        logger.warning("GITHUB_WEBHOOK_SECRET is not configured; skipping signature verification")
-        return True
+        logger.error("GITHUB_WEBHOOK_SECRET is not configured — refusing webhook")
+        return False
 
     if not signature_header or not signature_header.startswith("sha256="):
         return False
@@ -162,7 +165,10 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     # Decode raw bytes accurately for HMAC verification
     body_raw = event.get("body") or ""
     if event.get("isBase64Encoded", False):
-        raw_bytes = base64.b64decode(body_raw)
+        try:
+            raw_bytes = base64.b64decode(body_raw, validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            return _response(400, {"error": "Invalid base64 body"})
     else:
         raw_bytes = body_raw.encode("utf-8") if isinstance(body_raw, str) else body_raw
 
@@ -238,3 +244,6 @@ def _response(status_code: int, body: Dict[str, Any]) -> Dict[str, Any]:
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(body, separators=(",", ":")),
     }
+
+
+lambda_handler = handler

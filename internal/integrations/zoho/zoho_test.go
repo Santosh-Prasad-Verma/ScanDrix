@@ -103,6 +103,7 @@ func TestZohoClient_UpsertLead(t *testing.T) {
 		APIDomain:    apiServer.URL,
 		LeadSource:   "Test Suite",
 	})
+	client.AllowLoopbackForTest(t)
 
 	id, err := client.UpsertLead(context.Background(), Lead{
 		Email:    "dev@example.com",

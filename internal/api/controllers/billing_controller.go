@@ -1,12 +1,14 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -151,6 +153,10 @@ func (c *BillingController) Routes() chi.Router {
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
 	r.Get("/plan", c.handleGetPlan)
 	r.Get("/billing/plan", c.handleGetPlan)
+	r.Get("/invoices", c.handleListInvoices)
+	r.Get("/billing/invoices", c.handleListInvoices)
+	r.Get("/invoices/{id}/pdf", c.handleDownloadInvoicePDF)
+	r.Get("/billing/invoices/{id}/pdf", c.handleDownloadInvoicePDF)
 	r.Post("/", c.handleWebhook)
 	r.Post("/razorpay", c.handleWebhook)
 	r.Post("/webhooks/razorpay", c.handleWebhook)
@@ -186,6 +192,10 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
 	r.Get("/plan", c.handleGetPlan)
 	r.Get("/billing/plan", c.handleGetPlan)
+	r.Get("/invoices", c.handleListInvoices)
+	r.Get("/billing/invoices", c.handleListInvoices)
+	r.Get("/invoices/{id}/pdf", c.handleDownloadInvoicePDF)
+	r.Get("/billing/invoices/{id}/pdf", c.handleDownloadInvoicePDF)
 	r.Post("/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
@@ -918,4 +928,209 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+type billingInvoiceReader interface {
+	ListBillingInvoices(ctx context.Context, wsID uuid.UUID) ([]models.BillingTransaction, error)
+	GetBillingInvoice(ctx context.Context, wsID uuid.UUID, idOrOrder string) (*models.BillingTransaction, error)
+}
+
+type billingInvoiceDTO struct {
+	ID             string  `json:"id"`
+	InvoiceNumber  string  `json:"invoiceNumber"`
+	Date           string  `json:"date"`
+	PeriodStart    string  `json:"periodStart"`
+	PeriodEnd      string  `json:"periodEnd"`
+	Amount         float64 `json:"amount"`
+	Currency       string  `json:"currency"`
+	Status         string  `json:"status"`
+	TaxAmount      float64 `json:"taxAmount"`
+	TaxRatePercent float64 `json:"taxRatePercent"`
+	CustomerName   string  `json:"customerName"`
+	DownloadURL    string  `json:"downloadUrl"`
+}
+
+func mapBillingTxToInvoiceDTO(tx models.BillingTransaction, customerName string) billingInvoiceDTO {
+	curr := strings.ToUpper(strings.TrimSpace(tx.Currency))
+	if curr != "USD" {
+		curr = "INR"
+	}
+	majorAmount := math.Round(float64(tx.Amount)) / 100.0
+	taxRate := 0.0
+	taxAmount := 0.0
+	if curr == "INR" {
+		taxRate = 18.0
+		taxAmount = math.Round((majorAmount-(majorAmount/1.18))*100) / 100
+	}
+
+	status := strings.ToLower(strings.TrimSpace(tx.Status))
+	switch status {
+	case "paid", "captured":
+		status = "paid"
+	case "failed", "refunded", "disputed":
+		status = "failed"
+	default:
+		status = "pending"
+	}
+
+	invoiceNum := strings.TrimSpace(tx.Receipt)
+	if invoiceNum == "" {
+		suffix := tx.OrderID
+		if len(suffix) > 8 {
+			suffix = suffix[len(suffix)-8:]
+		}
+		if suffix == "" {
+			suffix = tx.ID.String()[:8]
+		}
+		invoiceNum = "INV-" + tx.CreatedAt.UTC().Format("2006") + "-" + strings.ToUpper(suffix)
+	}
+
+	periodStart := tx.CreatedAt.UTC()
+	periodEnd := periodStart.AddDate(0, 1, 0)
+	if strings.EqualFold(tx.BillingInterval, "annual") || strings.EqualFold(tx.BillingInterval, "yearly") {
+		periodEnd = periodStart.AddDate(1, 0, 0)
+	}
+
+	return billingInvoiceDTO{
+		ID:             tx.ID.String(),
+		InvoiceNumber:  invoiceNum,
+		Date:           periodStart.Format(time.RFC3339),
+		PeriodStart:    periodStart.Format(time.RFC3339),
+		PeriodEnd:      periodEnd.Format(time.RFC3339),
+		Amount:         majorAmount,
+		Currency:       curr,
+		Status:         status,
+		TaxAmount:      taxAmount,
+		TaxRatePercent: taxRate,
+		CustomerName:   customerName,
+		DownloadURL:    fmt.Sprintf("/api/v1/billing/invoices/%s/pdf", tx.ID.String()),
+	}
+}
+
+func (c *BillingController) handleListInvoices(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	reader, ok := c.repo.(billingInvoiceReader)
+	if !ok || reader == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	txs, err := reader.ListBillingInvoices(r.Context(), wsID)
+	if err != nil {
+		slog.Error("Failed listing billing invoices", "workspace_id", wsID, "error", err)
+		http.Error(w, `{"error":"failed loading invoices"}`, http.StatusInternalServerError)
+		return
+	}
+	_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+	out := make([]billingInvoiceDTO, 0, len(txs))
+	for _, tx := range txs {
+		out = append(out, mapBillingTxToInvoiceDTO(tx, orgName))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (c *BillingController) handleDownloadInvoicePDF(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	invID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if invID == "" {
+		http.Error(w, `{"error":"invoice id is required"}`, http.StatusBadRequest)
+		return
+	}
+	reader, ok := c.repo.(billingInvoiceReader)
+	if !ok || reader == nil {
+		http.Error(w, `{"error":"invoice storage unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	tx, err := reader.GetBillingInvoice(r.Context(), wsID, invID)
+	if err != nil {
+		slog.Error("Failed resolving billing invoice", "workspace_id", wsID, "invoice_id", invID, "error", err)
+		http.Error(w, `{"error":"failed resolving invoice"}`, http.StatusInternalServerError)
+		return
+	}
+	if tx == nil || tx.WorkspaceID != wsID {
+		http.Error(w, `{"error":"invoice not found"}`, http.StatusNotFound)
+		return
+	}
+
+	_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+	dto := mapBillingTxToInvoiceDTO(*tx, orgName)
+	pdfBytes := buildInvoicePDFBytes(dto, *tx)
+
+	safeNum := strings.Map(func(ch rune) rune {
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			return ch
+		}
+		return '-'
+	}, dto.InvoiceNumber)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="scandrix-%s.pdf"`, safeNum))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
+}
+
+func escapePDFText(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "(", `\(`)
+	s = strings.ReplaceAll(s, ")", `\)`)
+	return strings.Map(func(r rune) rune {
+		if r >= 32 && r <= 126 {
+			return r
+		}
+		return ' '
+	}, s)
+}
+
+func buildInvoicePDFBytes(dto billingInvoiceDTO, tx models.BillingTransaction) []byte {
+	lines := []string{
+		"ScanDrix AI - Tax Invoice & Billing Receipt",
+		"Invoice Number: " + dto.InvoiceNumber,
+		"Customer Workspace: " + dto.CustomerName,
+		"Plan Tier: " + tx.PlanTier + " (" + tx.BillingInterval + ")",
+		fmt.Sprintf("Total Amount: %.2f %s", dto.Amount, dto.Currency),
+		fmt.Sprintf("Included Tax (%.0f%% GST): %.2f %s", dto.TaxRatePercent, dto.TaxAmount, dto.Currency),
+		"Status: " + strings.ToUpper(dto.Status),
+		"Order Reference: " + tx.OrderID,
+		"Payment Reference: " + tx.PaymentID,
+		"Issued Date (UTC): " + tx.CreatedAt.UTC().Format("2006-01-02 15:04:05 UTC"),
+	}
+	var stream bytes.Buffer
+	stream.WriteString("BT\n/F1 12 Tf\n50 740 Td\n18 TL\n")
+	for _, line := range lines {
+		stream.WriteString(fmt.Sprintf("(%s) Tj T*\n", escapePDFText(line)))
+	}
+	stream.WriteString("ET\n")
+	streamData := stream.String()
+
+	objs := []string{
+		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+		fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(streamData), streamData),
+		"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+	}
+
+	var out bytes.Buffer
+	out.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs))
+	for i, obj := range objs {
+		offsets[i] = out.Len()
+		out.WriteString(obj)
+	}
+	xrefOffset := out.Len()
+	out.WriteString(fmt.Sprintf("xref\n0 %d\n0000000000 65535 f \n", len(objs)+1))
+	for _, off := range offsets {
+		out.WriteString(fmt.Sprintf("%010d 00000 n \n", off))
+	}
+	out.WriteString(fmt.Sprintf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xrefOffset))
+	return out.Bytes()
 }

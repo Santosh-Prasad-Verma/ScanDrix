@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -19,12 +20,23 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/scandrix/backend/internal/agentharness/contracts"
+	"github.com/scandrix/backend/internal/database"
 )
 
 const (
 	defaultTableName = "scandrix_agent_sessions"
 	defaultTenant    = "scandrix-agent-conversation"
 )
+
+var validConversationTableRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// SanitizeConversationTableName validates a SQL table identifier against strict snake_case rules.
+func SanitizeConversationTableName(name string) string {
+	if validConversationTableRe.MatchString(name) {
+		return name
+	}
+	return defaultTableName
+}
 
 // PgxExecutor defines the minimal query interface satisfied by *pgxpool.Pool and pgx.Tx.
 type PgxExecutor interface {
@@ -35,6 +47,7 @@ type PgxExecutor interface {
 // PostgresConversationStore persists conversation turns into PostgreSQL.
 // Provides sliding window history capping and tenant-indexed session persistence.
 type PostgresConversationStore struct {
+	client      *database.Client
 	pool        PgxExecutor
 	tableName   string
 	maxMessages int
@@ -48,39 +61,95 @@ type PersistedTurn struct {
 	Timestamp int64               `json:"ts"`
 }
 
-// NewPostgresConversationStore initializes the PostgreSQL conversation store.
-// Automatically reads SCANDRIX_AGENT_SESSIONS_TABLE and SCANDRIX_AGENT_MAX_HISTORY.
-func NewPostgresConversationStore(pool PgxExecutor) *PostgresConversationStore {
-	tableName := defaultTableName
+func resolveConversationStoreConfig() (tableName string, maxMsgs int, tenant string) {
+	tableName = defaultTableName
 	if envTable := os.Getenv("SCANDRIX_AGENT_SESSIONS_TABLE"); envTable != "" {
-		tableName = envTable
+		sanitized := SanitizeConversationTableName(envTable)
+		if sanitized != envTable {
+			slog.Warn("Ignoring invalid SCANDRIX_AGENT_SESSIONS_TABLE identifier; using default", "configured", envTable)
+		}
+		tableName = sanitized
 	}
 
-	maxMsgs := defaultMaxMessages
+	maxMsgs = defaultMaxMessages
 	if envMax := os.Getenv("SCANDRIX_AGENT_MAX_HISTORY"); envMax != "" {
 		if parsed, err := strconv.Atoi(envMax); err == nil && parsed > 0 {
 			maxMsgs = parsed
 		}
 	}
 
-	tenant := defaultTenant
+	tenant = defaultTenant
 	if envTenant := os.Getenv("SCANDRIX_AGENT_DEFAULT_TENANT"); envTenant != "" {
 		tenant = envTenant
 	}
+	return tableName, maxMsgs, tenant
+}
 
-	store := &PostgresConversationStore{
+// NewPostgresConversationStore initializes the PostgreSQL conversation store.
+// Automatically reads SCANDRIX_AGENT_SESSIONS_TABLE and SCANDRIX_AGENT_MAX_HISTORY.
+func NewPostgresConversationStore(pool PgxExecutor) *PostgresConversationStore {
+	tableName, maxMsgs, tenant := resolveConversationStoreConfig()
+	return &PostgresConversationStore{
 		pool:        pool,
 		tableName:   tableName,
 		maxMessages: maxMsgs,
 		tenantID:    tenant,
 	}
+}
 
-	return store
+// NewPostgresConversationStoreWithClient initializes a tenant-RLS-aware conversation store.
+func NewPostgresConversationStoreWithClient(client *database.Client) *PostgresConversationStore {
+	tableName, maxMsgs, tenant := resolveConversationStoreConfig()
+	var pool PgxExecutor
+	if client != nil && client.Pool != nil {
+		pool = client.Pool
+	}
+	return &PostgresConversationStore{
+		client:      client,
+		pool:        pool,
+		tableName:   tableName,
+		maxMessages: maxMsgs,
+		tenantID:    tenant,
+	}
+}
+
+// TableName returns the validated SQL table name in use.
+func (p *PostgresConversationStore) TableName() string {
+	return p.tableName
+}
+
+func (p *PostgresConversationStore) execSystem(ctx context.Context, fn func(ex PgxExecutor) error) error {
+	if p.client != nil {
+		return p.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			return fn(tx)
+		})
+	}
+	if p.pool == nil {
+		return fmt.Errorf("postgres pool executor is nil")
+	}
+	return fn(p.pool)
+}
+
+func (p *PostgresConversationStore) execForOrgOrSystem(ctx context.Context, orgID string, fn func(ex PgxExecutor) error) error {
+	if p.client != nil {
+		if parsedOrg, err := uuid.Parse(orgID); err == nil && parsedOrg != uuid.Nil {
+			return p.client.ExecWithTenant(ctx, parsedOrg, func(tx pgx.Tx) error {
+				return fn(tx)
+			})
+		}
+		return p.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			return fn(tx)
+		})
+	}
+	if p.pool == nil {
+		return fmt.Errorf("postgres pool executor is nil")
+	}
+	return fn(p.pool)
 }
 
 // AutoMigrate ensures the agent sessions table and indexes exist.
 func (p *PostgresConversationStore) AutoMigrate(ctx context.Context) error {
-	if p.pool == nil {
+	if p.pool == nil && p.client == nil {
 		return fmt.Errorf("postgres pool executor is nil")
 	}
 
@@ -103,20 +172,24 @@ CREATE TABLE IF NOT EXISTS %s (
 CREATE INDEX IF NOT EXISTS idx_%s_org_team ON %s(organization_id, team_id);
 `, p.tableName, p.tableName, p.tableName)
 
-	_, err := p.pool.Exec(ctx, query)
-	return err
+	return p.execSystem(ctx, func(ex PgxExecutor) error {
+		_, err := ex.Exec(ctx, query)
+		return err
+	})
 }
 
 // Load retrieves prior turns for a given thread, oldest first.
 // Best-effort: failures log a warning and return empty history without aborting turns.
 func (p *PostgresConversationStore) Load(ctx context.Context, threadID string) ([]contracts.ConversationMessage, error) {
-	if threadID == "" || p.pool == nil {
+	if threadID == "" || (p.pool == nil && p.client == nil) {
 		return []contracts.ConversationMessage{}, nil
 	}
 
 	query := fmt.Sprintf(`SELECT messages FROM %s WHERE thread_id = $1`, p.tableName)
 	var rawJSON []byte
-	err := p.pool.QueryRow(ctx, query, threadID).Scan(&rawJSON)
+	err := p.execSystem(ctx, func(ex PgxExecutor) error {
+		return ex.QueryRow(ctx, query, threadID).Scan(&rawJSON)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return []contracts.ConversationMessage{}, nil
@@ -156,7 +229,7 @@ func (p *PostgresConversationStore) Append(
 	turns []contracts.ConversationMessage,
 	meta *contracts.ConversationAppendMeta,
 ) error {
-	if threadID == "" || len(turns) == 0 || p.pool == nil {
+	if threadID == "" || len(turns) == 0 || (p.pool == nil && p.client == nil) {
 		return nil
 	}
 
@@ -234,20 +307,23 @@ ON CONFLICT (thread_id) DO UPDATE SET
     last_activity_at = EXCLUDED.last_activity_at;
 `, p.tableName, p.tableName, p.tableName, p.tableName, p.tableName, p.tableName, p.tableName, p.tableName)
 
-	_, execErr := p.pool.Exec(
-		ctx,
-		query,
-		threadID,
-		sessionID,
-		tenantID,
-		orgID,
-		teamID,
-		repoID,
-		channel,
-		messagesJSON,
-		correlationID,
-		now,
-	)
+	execErr := p.execForOrgOrSystem(ctx, orgID, func(ex PgxExecutor) error {
+		_, err := ex.Exec(
+			ctx,
+			query,
+			threadID,
+			sessionID,
+			tenantID,
+			orgID,
+			teamID,
+			repoID,
+			channel,
+			messagesJSON,
+			correlationID,
+			now,
+		)
+		return err
+	})
 
 	if execErr != nil {
 		slog.Warn("PostgresConversationStore.Append upsert failed",

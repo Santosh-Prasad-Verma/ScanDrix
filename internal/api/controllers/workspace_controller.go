@@ -69,8 +69,11 @@ func (c *WorkspaceController) handleCreateWorkspace(w http.ResponseWriter, r *ht
 	}
 
 	profile, hasProfile := auth.AccountProfileFromContext(r.Context())
-	if hasProfile && profile != nil && profile.ID != uuid.Nil {
-		if switcher, ok := c.repo.(WorkspaceSwitchCreator); ok {
+	if !hasProfile || profile == nil || profile.ID == uuid.Nil {
+		http.Error(w, `{"error":"authenticated user profile required"}`, http.StatusUnauthorized)
+		return
+	}
+	if switcher, ok := c.repo.(WorkspaceSwitchCreator); ok {
 			if err := switcher.CreateAndSwitchWorkspaceForUser(r.Context(), &ws, profile.ID, profile.Email); err != nil {
 				slog.Error("Failed creating workspace for user", "name", req.Name, "user_id", profile.ID, "error", err)
 				http.Error(w, `{"error":"failed creating workspace"}`, http.StatusInternalServerError)
@@ -87,23 +90,10 @@ func (c *WorkspaceController) handleCreateWorkspace(w http.ResponseWriter, r *ht
 			})
 			return
 		}
-	}
 
-	if err := c.repo.CreateWorkspace(r.Context(), &ws); err != nil {
-		slog.Error("Failed creating workspace", "name", req.Name, "error", err)
-		http.Error(w, `{"error":"failed creating workspace"}`, http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(dtos.WorkspaceResponse{
-		ID:        ws.ID,
-		Name:      ws.Name,
-		Slug:      ws.Slug,
-		Status:    ws.Status,
-		CreatedAt: ws.CreatedAt,
-	})
+	// Never create an unowned workspace when the repository lacks owner binding support.
+	slog.Error("Workspace creation unavailable: repository lacks owner binding support", "name", req.Name, "user_id", profile.ID)
+	http.Error(w, `{"error":"workspace creation unavailable"}`, http.StatusServiceUnavailable)
 }
 
 func (c *WorkspaceController) handleGetCurrentWorkspace(w http.ResponseWriter, r *http.Request) {

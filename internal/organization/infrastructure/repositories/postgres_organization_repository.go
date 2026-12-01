@@ -15,19 +15,22 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	orgdomain "github.com/scandrix/backend/internal/organization/domain/organization"
 )
 
 // PostgresOrganizationRepository implements IOrganizationRepository with PostgreSQL and in-memory fallback.
 type PostgresOrganizationRepository struct {
-	pool    *pgxpool.Pool
-	mu      sync.RWMutex
-	memory  map[uuid.UUID]*orgdomain.OrganizationEntity
+	client *database.Client
+	pool   *pgxpool.Pool
+	mu     sync.RWMutex
+	memory map[uuid.UUID]*orgdomain.OrganizationEntity
 }
 
 // NewPostgresOrganizationRepository instantiates a new repository.
 func NewPostgresOrganizationRepository(pool *pgxpool.Pool) *PostgresOrganizationRepository {
 	return &PostgresOrganizationRepository{
+		client: database.NewClientWithPool(pool),
 		pool:   pool,
 		memory: make(map[uuid.UUID]*orgdomain.OrganizationEntity),
 	}
@@ -69,32 +72,46 @@ func (r *PostgresOrganizationRepository) Find(ctx context.Context, filter orgdom
 	if filter.UUID != nil {
 		filterID = filter.UUID
 	}
-	rows, err := r.pool.Query(ctx, query, filterID, filter.Name, filter.TenantName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query workspaces: %w", err)
-	}
-	defer rows.Close()
 
 	var list []*orgdomain.OrganizationEntity
-	for rows.Next() {
-		var id uuid.UUID
-		var slug, name, statusStr string
-		var createdAt, updatedAt time.Time
-
-		if err := rows.Scan(&id, &slug, &name, &statusStr, &createdAt, &updatedAt); err != nil {
-			return nil, fmt.Errorf("failed to scan workspace: %w", err)
+	runner := func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, filterID, filter.Name, filter.TenantName)
+		if err != nil {
+			return fmt.Errorf("failed to query workspaces: %w", err)
 		}
-		list = append(list, &orgdomain.OrganizationEntity{
-			UUID:         id,
-			Name:         name,
-			TenantName:   slug,
-			Status:       statusStr == "ACTIVE",
-			Language:     "en",
-			Domain:       []string{},
-			ReleaseTrack: orgdomain.DefaultReleaseTrack,
-			CreatedAt:    createdAt,
-			UpdatedAt:    updatedAt,
-		})
+		defer rows.Close()
+
+		for rows.Next() {
+			var id uuid.UUID
+			var slug, name, statusStr string
+			var createdAt, updatedAt time.Time
+
+			if err := rows.Scan(&id, &slug, &name, &statusStr, &createdAt, &updatedAt); err != nil {
+				return fmt.Errorf("failed to scan workspace: %w", err)
+			}
+			list = append(list, &orgdomain.OrganizationEntity{
+				UUID:         id,
+				Name:         name,
+				TenantName:   slug,
+				Status:       statusStr == "ACTIVE",
+				Language:     "en",
+				Domain:       []string{},
+				ReleaseTrack: orgdomain.DefaultReleaseTrack,
+				CreatedAt:    createdAt,
+				UpdatedAt:    updatedAt,
+			})
+		}
+		return rows.Err()
+	}
+
+	var err error
+	if filter.UUID != nil && *filter.UUID != uuid.Nil {
+		err = r.client.ExecWithTenant(ctx, *filter.UUID, runner)
+	} else {
+		err = r.client.ExecAsSystem(ctx, runner)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -145,7 +162,9 @@ func (r *PostgresOrganizationRepository) FindByUserID(ctx context.Context, userI
 	var name, slug, statusStr string
 	var createdAt, updatedAt time.Time
 
-	err := r.pool.QueryRow(ctx, query, userID).Scan(&id, &name, &slug, &statusStr, &createdAt, &updatedAt)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, userID).Scan(&id, &name, &slug, &statusStr, &createdAt, &updatedAt)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -206,8 +225,10 @@ func (r *PostgresOrganizationRepository) Create(ctx context.Context, entity *org
 	var slug, name, resStatus string
 	var createdAt, updatedAt time.Time
 
-	err := r.pool.QueryRow(ctx, query, entity.UUID, entity.TenantName, entity.Name, statusStr, entity.CreatedAt, entity.UpdatedAt).
-		Scan(&id, &slug, &name, &resStatus, &createdAt, &updatedAt)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, entity.UUID, entity.TenantName, entity.Name, statusStr, entity.CreatedAt, entity.UpdatedAt).
+			Scan(&id, &slug, &name, &resStatus, &createdAt, &updatedAt)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert workspace: %w", err)
 	}
@@ -239,7 +260,10 @@ func (r *PostgresOrganizationRepository) Delete(ctx context.Context, id uuid.UUI
 	}
 
 	query := `DELETE FROM workspaces WHERE id = $1`
-	_, err := r.pool.Exec(ctx, query, id)
+	err := r.client.ExecWithTenant(ctx, id, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, id)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to delete workspace: %w", err)
 	}
@@ -290,7 +314,10 @@ func (r *PostgresOrganizationRepository) Update(ctx context.Context, filter orgd
 		statusStr = "SUSPENDED"
 	}
 
-	_, err = r.pool.Exec(ctx, query, existing.Name, existing.TenantName, statusStr, existing.UpdatedAt, existing.UUID)
+	err = r.client.ExecWithTenant(ctx, existing.UUID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, existing.Name, existing.TenantName, statusStr, existing.UpdatedAt, existing.UUID)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to update workspace: %w", err)
 	}

@@ -10,16 +10,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgGlobalParametersRepository manages system-wide dynamic flags and global parameters.
 type PgGlobalParametersRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewGlobalParametersRepository instantiates a new repository.
 func NewGlobalParametersRepository(pool *pgxpool.Pool) *PgGlobalParametersRepository {
-	return &PgGlobalParametersRepository{pool: pool}
+	return &PgGlobalParametersRepository{client: database.NewClientWithPool(pool)}
 }
 
 // Get retrieves a global parameter by its unique key.
@@ -31,10 +32,12 @@ func (r *PgGlobalParametersRepository) Get(ctx context.Context, paramKey string)
 		LIMIT 1
 	`
 	gp := &domain.GlobalParameters{}
-	err := r.pool.QueryRow(ctx, query, paramKey).Scan(
-		&gp.ID, &gp.CreatedAt, &gp.UpdatedAt, &gp.ParamKey, &gp.ParamValue,
-		&gp.ValueType, &gp.Description, &gp.IsPublic, &gp.RequiresRestart,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, paramKey).Scan(
+			&gp.ID, &gp.CreatedAt, &gp.UpdatedAt, &gp.ParamKey, &gp.ParamValue,
+			&gp.ValueType, &gp.Description, &gp.IsPublic, &gp.RequiresRestart,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -65,10 +68,13 @@ func (r *PgGlobalParametersRepository) Set(ctx context.Context, gp *domain.Globa
 	gp.CreatedAt = now
 	gp.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		gp.ID, gp.CreatedAt, gp.UpdatedAt, gp.ParamKey, gp.ParamValue,
-		gp.ValueType, gp.Description, gp.IsPublic, gp.RequiresRestart,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			gp.ID, gp.CreatedAt, gp.UpdatedAt, gp.ParamKey, gp.ParamValue,
+			gp.ValueType, gp.Description, gp.IsPublic, gp.RequiresRestart,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed upserting global parameter: %w", err)
 	}
@@ -82,34 +88,40 @@ func (r *PgGlobalParametersRepository) ListAll(ctx context.Context) ([]*domain.G
 		FROM global_parameters
 		ORDER BY param_key ASC
 	`
-	rows, err := r.pool.Query(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("failed listing global parameters: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.GlobalParameters, 0)
-	for rows.Next() {
-		gp := &domain.GlobalParameters{}
-		if err := rows.Scan(
-			&gp.ID, &gp.CreatedAt, &gp.UpdatedAt, &gp.ParamKey, &gp.ParamValue,
-			&gp.ValueType, &gp.Description, &gp.IsPublic, &gp.RequiresRestart,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning global parameter: %w", err)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query)
+		if err != nil {
+			return fmt.Errorf("failed listing global parameters: %w", err)
 		}
-		items = append(items, gp)
+		defer rows.Close()
+
+		for rows.Next() {
+			gp := &domain.GlobalParameters{}
+			if err := rows.Scan(
+				&gp.ID, &gp.CreatedAt, &gp.UpdatedAt, &gp.ParamKey, &gp.ParamValue,
+				&gp.ValueType, &gp.Description, &gp.IsPublic, &gp.RequiresRestart,
+			); err != nil {
+				return fmt.Errorf("failed scanning global parameter: %w", err)
+			}
+			items = append(items, gp)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
 
 // PgParametersPresetRepository manages pre-curated rule configurations.
 type PgParametersPresetRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewParametersPresetRepository instantiates a new repository.
 func NewParametersPresetRepository(pool *pgxpool.Pool) *PgParametersPresetRepository {
-	return &PgParametersPresetRepository{pool: pool}
+	return &PgParametersPresetRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindBySlug retrieves a preset by its slug (e.g. "strict-security", "owasp-top-10").
@@ -121,10 +133,12 @@ func (r *PgParametersPresetRepository) FindBySlug(ctx context.Context, slug stri
 		LIMIT 1
 	`
 	p := &domain.ParametersPreset{}
-	err := r.pool.QueryRow(ctx, query, slug).Scan(
-		&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.Slug, &p.Name,
-		&p.Description, &p.Category, &p.Configuration, &p.IsDefault,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, slug).Scan(
+			&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.Slug, &p.Name,
+			&p.Description, &p.Category, &p.Configuration, &p.IsDefault,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -141,22 +155,28 @@ func (r *PgParametersPresetRepository) ListAll(ctx context.Context) ([]*domain.P
 		FROM parameters_presets
 		ORDER BY category ASC, name ASC
 	`
-	rows, err := r.pool.Query(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("failed listing parameters presets: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.ParametersPreset, 0)
-	for rows.Next() {
-		p := &domain.ParametersPreset{}
-		if err := rows.Scan(
-			&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.Slug, &p.Name,
-			&p.Description, &p.Category, &p.Configuration, &p.IsDefault,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning parameters preset: %w", err)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query)
+		if err != nil {
+			return fmt.Errorf("failed listing parameters presets: %w", err)
 		}
-		items = append(items, p)
+		defer rows.Close()
+
+		for rows.Next() {
+			p := &domain.ParametersPreset{}
+			if err := rows.Scan(
+				&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.Slug, &p.Name,
+				&p.Description, &p.Category, &p.Configuration, &p.IsDefault,
+			); err != nil {
+				return fmt.Errorf("failed scanning parameters preset: %w", err)
+			}
+			items = append(items, p)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }

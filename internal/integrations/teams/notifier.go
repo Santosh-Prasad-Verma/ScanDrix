@@ -6,22 +6,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 // Notifier sends Adaptive Cards to Microsoft Teams channels.
 type Notifier struct {
-	webhookURL string
-	httpClient *http.Client
+	webhookURL    string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewNotifier initializes the Teams webhook client.
 func NewNotifier(webhookURL string) *Notifier {
 	return &Notifier{
 		webhookURL: webhookURL,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: netguard.NewClient(10, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 
@@ -42,6 +45,14 @@ func (n *Notifier) PostInteractiveReviewSummary(
 ) error {
 	if n.webhookURL == "" {
 		return nil
+	}
+
+	opts := netguard.Options{
+		AllowHTTPLoopback:    n.allowLoopback,
+		BlockPrivateNetworks: !n.allowLoopback,
+	}
+	if _, err := netguard.Validate(n.webhookURL, opts); err != nil {
+		return fmt.Errorf("teams webhook URL blocked by SSRF policy: %w", err)
 	}
 
 	payload := BuildInteractiveTeamsCard(repoName, prNumber, prTitle, dashboardURL, findings, workspaceID)

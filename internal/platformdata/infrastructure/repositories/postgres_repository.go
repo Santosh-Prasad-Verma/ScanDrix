@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/platformdata/domain/contracts"
 	"github.com/scandrix/backend/internal/platformdata/domain/enums"
 	"github.com/scandrix/backend/internal/platformdata/domain/models"
@@ -24,12 +25,23 @@ import (
 
 // PostgresPullRequestsRepository implements contracts.IPullRequestsRepository on PostgreSQL.
 type PostgresPullRequestsRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
+	pool   *pgxpool.Pool
 }
 
 // NewPostgresPullRequestsRepository initializes a PostgreSQL PR repository.
 func NewPostgresPullRequestsRepository(pool *pgxpool.Pool) *PostgresPullRequestsRepository {
-	return &PostgresPullRequestsRepository{pool: pool}
+	return &PostgresPullRequestsRepository{
+		client: database.NewClientWithPool(pool),
+		pool:   pool,
+	}
+}
+
+func (r *PostgresPullRequestsRepository) execForOrg(ctx context.Context, orgID string, fn func(tx pgx.Tx) error) error {
+	if wsUUID, err := uuid.Parse(strings.TrimSpace(orgID)); err == nil && wsUUID != uuid.Nil {
+		return r.client.ExecWithTenant(ctx, wsUUID, fn)
+	}
+	return r.client.ExecAsSystem(ctx, fn)
 }
 
 // Create persists a new pull request aggregate root with its sub-documents.
@@ -116,14 +128,15 @@ func (r *PostgresPullRequestsRepository) Create(ctx context.Context, pr *models.
 		}
 	}
 
-	err = r.pool.QueryRow(ctx, query,
-		pr.UUID, wsUUID, pr.Repository.ID, pr.Number, pr.Title, pr.Status, pr.Merged, pr.Heavy, pr.IsDraft,
-		pr.Provider, pr.URL, pr.BaseBranchRef, pr.HeadBranchRef, string(userDataBytes), string(repoDataBytes),
-		string(filesBytes), string(commitsBytes), string(suggestionsByPRBytes), string(prLevelSuggestionsBytes),
-		pr.TotalAdded, pr.TotalDeleted, pr.TotalChanges, pr.SyncedEmbeddedSuggestions, pr.SyncedWithIssues,
-		openedAt, closedAt, pr.CreatedAt, pr.UpdatedAt,
-	).Scan(&returnedID, &returnedCreated, &returnedUpdated)
-
+	err = r.client.ExecWithTenant(ctx, wsUUID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query,
+			pr.UUID, wsUUID, pr.Repository.ID, pr.Number, pr.Title, pr.Status, pr.Merged, pr.Heavy, pr.IsDraft,
+			pr.Provider, pr.URL, pr.BaseBranchRef, pr.HeadBranchRef, string(userDataBytes), string(repoDataBytes),
+			string(filesBytes), string(commitsBytes), string(suggestionsByPRBytes), string(prLevelSuggestionsBytes),
+			pr.TotalAdded, pr.TotalDeleted, pr.TotalChanges, pr.SyncedEmbeddedSuggestions, pr.SyncedWithIssues,
+			openedAt, closedAt, pr.CreatedAt, pr.UpdatedAt,
+		).Scan(&returnedID, &returnedCreated, &returnedUpdated)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed inserting platform pull request: %w", err)
 	}
@@ -149,8 +162,13 @@ func (r *PostgresPullRequestsRepository) FindByID(ctx context.Context, prUUID st
 		FROM platform_pull_requests
 		WHERE id = $1;
 	`
-	row := r.pool.QueryRow(ctx, query, prUUID)
-	return r.scanPullRequest(row)
+	var pr *models.PullRequest
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		var txErr error
+		pr, txErr = r.scanPullRequest(tx.QueryRow(ctx, query, prUUID))
+		return txErr
+	})
+	return pr, err
 }
 
 // FindOne finds a pull request by organization, repository id, and PR number.
@@ -174,8 +192,13 @@ func (r *PostgresPullRequestsRepository) FindByNumberAndRepositoryID(ctx context
 		WHERE repository_id = $1 AND number = $2
 		  AND (workspace_id = NULLIF($3, '')::uuid OR NULLIF($3, '') IS NULL);
 	`
-	row := r.pool.QueryRow(ctx, query, repoID, number, orgID)
-	return r.scanPullRequest(row)
+	var pr *models.PullRequest
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		var txErr error
+		pr, txErr = r.scanPullRequest(tx.QueryRow(ctx, query, repoID, number, orgID))
+		return txErr
+	})
+	return pr, err
 }
 
 // Find retrieves a paginated slice of PRs for a repository.
@@ -199,22 +222,28 @@ func (r *PostgresPullRequestsRepository) Find(ctx context.Context, orgID string,
 		ORDER BY number DESC
 		LIMIT $3 OFFSET $4;
 	`
-	rows, err := r.pool.Query(ctx, query, repoID, orgID, limit, offset)
+	var result []*models.PullRequest
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, repoID, orgID, limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			pr, err := r.scanPullRequest(rows)
+			if err != nil {
+				return fmt.Errorf("failed scanning pull request: %w", err)
+			}
+			result = append(result, pr)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("error reading pull request rows: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	var result []*models.PullRequest
-	for rows.Next() {
-		pr, err := r.scanPullRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("failed scanning pull request: %w", err)
-		}
-		result = append(result, pr)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error reading pull request rows: %w", err)
 	}
 	return result, nil
 }
@@ -245,24 +274,30 @@ func (r *PostgresPullRequestsRepository) FindPRNumbersByTitleAndOrganization(
 		args = append(args, repoIDs)
 	}
 
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var results []struct {
 		Number       int
 		RepositoryID string
 	}
-	for rows.Next() {
-		var item struct {
-			Number       int
-			RepositoryID string
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
 		}
-		if err := rows.Scan(&item.Number, &item.RepositoryID); err == nil {
-			results = append(results, item)
+		defer rows.Close()
+
+		for rows.Next() {
+			var item struct {
+				Number       int
+				RepositoryID string
+			}
+			if err := rows.Scan(&item.Number, &item.RepositoryID); err == nil {
+				results = append(results, item)
+			}
 		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return results, nil
 }
@@ -302,22 +337,28 @@ func (r *PostgresPullRequestsRepository) FindManyByNumbersAndRepositoryIDs(
 		  AND (%s);
 	`, strings.Join(clauses, " OR "))
 
-	rows, err := r.pool.Query(ctx, query, args...)
+	var result []*models.PullRequest
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			pr, err := r.scanPullRequest(rows)
+			if err != nil {
+				return fmt.Errorf("failed scanning pull request: %w", err)
+			}
+			result = append(result, pr)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("error reading pull request rows: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	var result []*models.PullRequest
-	for rows.Next() {
-		pr, err := r.scanPullRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("failed scanning pull request: %w", err)
-		}
-		result = append(result, pr)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error reading pull request rows: %w", err)
 	}
 	return result, nil
 }
@@ -338,27 +379,33 @@ func (r *PostgresPullRequestsRepository) FindManyByNumbers(
 		WHERE number = ANY($1)
 		  AND (workspace_id = NULLIF($2, '')::uuid OR NULLIF($2, '') IS NULL);
 	`
-	rows, err := r.pool.Query(ctx, query, prNumbers, orgID)
+	var results []models.PullRequestUserMapping
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, prNumbers, orgID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var number int
+			var userRaw []byte
+			var wsID uuid.UUID
+			if err := rows.Scan(&number, &userRaw, &wsID); err != nil {
+				continue
+			}
+			var user models.PullRequestUser
+			_ = json.Unmarshal(userRaw, &user)
+			results = append(results, models.PullRequestUserMapping{
+				Number:         number,
+				User:           user,
+				OrganizationID: wsID.String(),
+			})
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	var results []models.PullRequestUserMapping
-	for rows.Next() {
-		var number int
-		var userRaw []byte
-		var wsID uuid.UUID
-		if err := rows.Scan(&number, &userRaw, &wsID); err != nil {
-			continue
-		}
-		var user models.PullRequestUser
-		_ = json.Unmarshal(userRaw, &user)
-		results = append(results, models.PullRequestUserMapping{
-			Number:         number,
-			User:           user,
-			OrganizationID: wsID.String(),
-		})
 	}
 	return results, nil
 }
@@ -387,18 +434,24 @@ func (r *PostgresPullRequestsRepository) FindNumbersByRepositoryID(
 	}
 	query += ` ORDER BY number ASC;`
 
-	rows, err := r.pool.Query(ctx, query, args...)
+	var numbers []int
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var num int
+			if err := rows.Scan(&num); err == nil {
+				numbers = append(numbers, num)
+			}
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	var numbers []int
-	for rows.Next() {
-		var num int
-		if err := rows.Scan(&num); err == nil {
-			numbers = append(numbers, num)
-		}
 	}
 	return numbers, nil
 }
@@ -504,24 +557,30 @@ func (r *PostgresPullRequestsRepository) FindOpenPullRequestKeysOpenedSince(
 		args = append(args, repoIDs)
 	}
 
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var results []struct {
 		Number       int
 		RepositoryID string
 	}
-	for rows.Next() {
-		var item struct {
-			Number       int
-			RepositoryID string
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
 		}
-		if err := rows.Scan(&item.Number, &item.RepositoryID); err == nil {
-			results = append(results, item)
+		defer rows.Close()
+
+		for rows.Next() {
+			var item struct {
+				Number       int
+				RepositoryID string
+			}
+			if err := rows.Scan(&item.Number, &item.RepositoryID); err == nil {
+				results = append(results, item)
+			}
 		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return results, nil
 }
@@ -567,18 +626,24 @@ func (r *PostgresPullRequestsRepository) FindDistinctAuthorsByRepositoryIds(
 		LIMIT ` + fmt.Sprintf("$%d", argIdx)
 	args = append(args, limit)
 
-	rows, err := r.pool.Query(ctx, query, args...)
+	var suggestions []models.PullRequestAuthorSuggestion
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var s models.PullRequestAuthorSuggestion
+			if err := rows.Scan(&s.ID, &s.Name, &s.Username, &s.Count); err == nil {
+				suggestions = append(suggestions, s)
+			}
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	var suggestions []models.PullRequestAuthorSuggestion
-	for rows.Next() {
-		var s models.PullRequestAuthorSuggestion
-		if err := rows.Scan(&s.ID, &s.Name, &s.Username, &s.Count); err == nil {
-			suggestions = append(suggestions, s)
-		}
 	}
 	return suggestions, nil
 }
@@ -617,7 +682,9 @@ func (r *PostgresPullRequestsRepository) CountDeliveredPullRequests(
 	}
 
 	var count int
-	err := r.pool.QueryRow(ctx, query, args...).Scan(&count)
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, args...).Scan(&count)
+	})
 	return count, err
 }
 
@@ -800,14 +867,15 @@ func (r *PostgresPullRequestsRepository) Update(ctx context.Context, pr *models.
 		RETURNING updated_at;
 	`
 	var updatedAt time.Time
-	err := r.pool.QueryRow(ctx, query,
-		pr.Title, pr.Status, pr.Merged, pr.Heavy, pr.IsDraft,
-		pr.URL, pr.BaseBranchRef, pr.HeadBranchRef, string(userDataBytes), string(repoDataBytes),
-		string(filesBytes), string(commitsBytes), string(suggestionsByPRBytes), string(prLevelSuggestionsBytes),
-		pr.TotalAdded, pr.TotalDeleted, pr.TotalChanges, pr.SyncedEmbeddedSuggestions, pr.SyncedWithIssues,
-		pr.UUID,
-	).Scan(&updatedAt)
-
+	err := r.execForOrg(ctx, pr.OrganizationID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query,
+			pr.Title, pr.Status, pr.Merged, pr.Heavy, pr.IsDraft,
+			pr.URL, pr.BaseBranchRef, pr.HeadBranchRef, string(userDataBytes), string(repoDataBytes),
+			string(filesBytes), string(commitsBytes), string(suggestionsByPRBytes), string(prLevelSuggestionsBytes),
+			pr.TotalAdded, pr.TotalDeleted, pr.TotalChanges, pr.SyncedEmbeddedSuggestions, pr.SyncedWithIssues,
+			pr.UUID,
+		).Scan(&updatedAt)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed updating platform pull request: %w", err)
 	}
@@ -839,7 +907,9 @@ func (r *PostgresPullRequestsRepository) UpdateSuggestion(
 	})
 
 	var prUUID string
-	err := r.pool.QueryRow(ctx, queryFind, string(probeBytes), orgID).Scan(&prUUID)
+	err := r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, queryFind, string(probeBytes), orgID).Scan(&prUUID)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errors.New("suggestion not found in any pull request")
@@ -902,8 +972,10 @@ func (r *PostgresPullRequestsRepository) UpdateSyncedSuggestionsFlag(
 		WHERE repository_id = $2 AND number = ANY($3)
 		  AND (workspace_id = NULLIF($4, '')::uuid OR NULLIF($4, '') IS NULL);
 	`
-	_, err := r.pool.Exec(ctx, query, synced, repoID, prNumbers, orgID)
-	return err
+	return r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, synced, repoID, prNumbers, orgID)
+		return err
+	})
 }
 
 // UpdateSyncedWithIssuesFlag updates issues sync flag.
@@ -923,8 +995,10 @@ func (r *PostgresPullRequestsRepository) UpdateSyncedWithIssuesFlag(
 		WHERE repository_id = $2 AND number = $3
 		  AND (workspace_id = NULLIF($4, '')::uuid OR NULLIF($4, '') IS NULL);
 	`
-	_, err := r.pool.Exec(ctx, query, synced, repoID, prNumber, orgID)
-	return err
+	return r.execForOrg(ctx, orgID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, synced, repoID, prNumber, orgID)
+		return err
+	})
 }
 
 func (r *PostgresPullRequestsRepository) scanPullRequest(row interface{ Scan(dest ...any) error }) (*models.PullRequest, error) {

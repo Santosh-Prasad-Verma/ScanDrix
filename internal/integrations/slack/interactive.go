@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // InteractionPayload models Slack's block_actions payload.
@@ -86,12 +87,20 @@ func RespondToSlackURL(ctx context.Context, responseURL string, message map[stri
 		return nil
 	}
 
+	opts := netguard.Options{
+		AllowHostSuffix:      "slack.com",
+		BlockPrivateNetworks: true,
+	}
+	if _, err := netguard.Validate(responseURL, opts); err != nil {
+		return fmt.Errorf("slack response_url blocked by SSRF policy: %w", err)
+	}
+
 	data, err := json.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("failed to marshal response message: %w", err)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := netguard.NewClient(10, opts)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, responseURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create response request: %w", err)

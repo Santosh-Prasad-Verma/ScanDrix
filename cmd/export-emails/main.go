@@ -19,7 +19,7 @@ func main() {
 	}
 	outDirs := []string{
 		filepath.Join(repoRoot, "email_previews"),
-		filepath.Join(repoRoot, "scandrix-website/public/email-previews"),
+		filepath.Join(repoRoot, "ScanDrix-website/public/email-previews"),
 	}
 
 	for _, dir := range outDirs {
@@ -197,6 +197,122 @@ func main() {
 
 	sFail, hFail := templates.RenderPaymentFailed("Alex Rivera", "Acme Engineering", "Pro Team", "ord_99881122", "Card declined by issuing bank (insufficient funds)", "https://scandrix.dev/cockpit/billing?retry=1")
 	emails = append(emails, emailItem{"payment_failed", "Billing & Payments", "Payment Failed Alert", sFail, hFail})
+
+	sPwdChanged, hPwdChanged := templates.RenderPasswordChanged(templates.PasswordChangedDetails{
+		RecipientName:  "Alex Rivera",
+		IPAddress:      "198.51.100.42",
+		Device:         "macOS 15.3 · Chrome 124",
+		ChangedAt:      time.Now().UTC(),
+		LockAccountURL: "https://app.scandrix.dev/settings/profile",
+	})
+	emails = append(emails, emailItem{"password_changed", "Security & Auth", "Password Changed Alert", sPwdChanged, hPwdChanged})
+
+	sSSO, hSSO := templates.RenderSSOStatusChanged(templates.SSOStatusChangedDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Engineering",
+		Protocol:      "SAML 2.0",
+		Enabled:       true,
+		ActorEmail:    "alex@acmecorp.dev",
+		Domains:       []string{"acmecorp.dev"},
+		SecurityURL:   "https://app.scandrix.dev/organization/sso",
+	})
+	emails = append(emails, emailItem{"sso_status_changed", "Security & Auth", "SSO Status Changed", sSSO, hSSO})
+
+	sEmailChange, hEmailChange := templates.RenderEmailChangeVerification(templates.EmailChangeVerificationDetails{
+		RecipientName: "Alex Rivera",
+		OldEmail:      "alex@acmecorp.dev",
+		NewEmail:      "alex.rivera@acmecorp.dev",
+		VerifyURL:     "https://app.scandrix.dev/auth/confirm-email?token=demo",
+	})
+	emails = append(emails, emailItem{"email_change_verification", "Security & Auth", "Email Change Verification", sEmailChange, hEmailChange})
+
+	sRole, hRole := templates.RenderRoleOrMembershipChanged(templates.RoleOrMembershipChangedDetails{
+		RecipientName: "Sarah Chen",
+		OrgName:       "Acme Engineering",
+		Action:        "Role permissions updated",
+		PreviousRole:  "member",
+		NewRole:       "admin",
+		ActorEmail:    "alex@acmecorp.dev",
+		SettingsURL:   "https://app.scandrix.dev/organization/general",
+	})
+	emails = append(emails, emailItem{"role_or_membership_changed", "Account & Lifecycle", "Role / Membership Changed", sRole, hRole})
+
+	sInviteAcc, hInviteAcc := templates.RenderInvitationAccepted(templates.InvitationAcceptedDetails{
+		InviterName:  "Alex Rivera",
+		InviteeName:  "Sarah Chen",
+		InviteeEmail: "sarah@acmecorp.dev",
+		OrgName:      "Acme Engineering",
+		Role:         "member",
+		TeamURL:      "https://app.scandrix.dev/organization/general",
+	})
+	emails = append(emails, emailItem{"invitation_accepted", "Account & Lifecycle", "Invitation Accepted", sInviteAcc, hInviteAcc})
+
+	sDisc, hDisc := templates.RenderIntegrationDisconnected(templates.IntegrationDisconnectedDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Engineering",
+		Provider:      "GitHub",
+		ActorEmail:    "alex@acmecorp.dev",
+		Reason:        "Disconnected by workspace administrator",
+		ReconnectURL:  "https://app.scandrix.dev/integrations",
+	})
+	emails = append(emails, emailItem{"integration_disconnected", "Account & Lifecycle", "Integration Disconnected", sDisc, hDisc})
+
+	sSeat, hSeat := templates.RenderSeatReclaimed(templates.SeatReclaimedDetails{
+		RecipientName:  "Marcus Vance",
+		OrgName:        "Acme Engineering",
+		InactivityDays: 30,
+		SeatsURL:       "https://app.scandrix.dev/settings/subscription",
+	})
+	emails = append(emails, emailItem{"seat_reclaimed", "Account & Lifecycle", "Seat Reclaimed Notice", sSeat, hSeat})
+
+	sWsDel, hWsDel := templates.RenderWorkspaceDeleted(templates.WorkspaceDeletedDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Staging",
+		ActorEmail:    "alex@acmecorp.dev",
+		DeletedAt:     time.Now().UTC(),
+	})
+	emails = append(emails, emailItem{"workspace_deleted", "Account & Lifecycle", "Workspace Deleted", sWsDel, hWsDel})
+
+	sExport, hExport := templates.RenderDataExportReady(templates.DataExportReadyDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Engineering",
+		ExportType:    "Audit Warehouse Export",
+		RecordCount:   248,
+		DownloadURL:   "https://app.scandrix.dev/organization/audit-logs",
+		ExpiresAt:     time.Now().UTC().Add(24 * time.Hour),
+	})
+	emails = append(emails, emailItem{"data_export_ready", "Account & Lifecycle", "Data Export Ready", sExport, hExport})
+
+	sCancel, hCancel := templates.RenderSubscriptionCancelled(templates.SubscriptionCancelledDetails{
+		SubscriberName: "Alex Rivera",
+		OrgName:        "Acme Engineering",
+		PlanTier:       "PRO_TEAM",
+		EffectiveDate:  time.Now().UTC(),
+		Reason:         "Cancelled via billing portal",
+		BillingURL:     "https://app.scandrix.dev/billing",
+	})
+	emails = append(emails, emailItem{"subscription_cancelled", "Billing & Payments", "Subscription Cancelled", sCancel, hCancel})
+
+	sRefund, hRefund := templates.RenderRefundIssued(templates.RefundIssuedDetails{
+		SubscriberName:  "Alex Rivera",
+		OrgName:         "Acme Engineering",
+		AmountFormatted: "$49.00 USD",
+		PaymentID:       "pay_77334411",
+		OrderID:         "ord_99881122",
+		Reason:          "FULL_REFUND",
+		BillingURL:      "https://app.scandrix.dev/billing",
+	})
+	emails = append(emails, emailItem{"refund_issued", "Billing & Payments", "Refund Issued Receipt", sRefund, hRefund})
+
+	sLicExp, hLicExp := templates.RenderLicenseExpiring(templates.LicenseExpiringDetails{
+		RecipientName: "Alex Rivera",
+		OrgName:       "Acme Engineering",
+		PlanTier:      "ENTERPRISE",
+		DaysRemaining: 7,
+		ExpiresAt:     time.Now().UTC().AddDate(0, 0, 7),
+		RenewalURL:    "https://app.scandrix.dev/settings/subscription",
+	})
+	emails = append(emails, emailItem{"license_expiring", "Billing & Payments", "License Expiring Reminder", sLicExp, hLicExp})
 
 	for _, dir := range outDirs {
 		for _, e := range emails {

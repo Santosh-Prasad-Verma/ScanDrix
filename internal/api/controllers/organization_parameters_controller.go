@@ -230,7 +230,7 @@ func (c *OrganizationParametersController) handleFindByKey(w http.ResponseWriter
 
 	param, err := c.repo.GetOrganizationParameter(r.Context(), wsID, key)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed fetching parameter: %s"}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to fetch organization parameter", err)
 		return
 	}
 
@@ -354,14 +354,43 @@ var writableOrgParamKeys = map[string]bool{
 	string(models.OrgParamCategoryWorkitemTypes): true,
 }
 
+const maxOrgParamEnvelopeBytes = 128 * 1024
+
+func writeOrgParamPayloadTooLarge(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusRequestEntityTooLarge,
+		"error":      msg,
+	})
+}
+
+func decodeBoundedOrgJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, invalidMsg string) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeOrgParamPayloadTooLarge(w, "parameters payload exceeds maximum allowed size")
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusBadRequest,
+			"error":      invalidMsg,
+		})
+		return false
+	}
+	return true
+}
+
 func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Key         string `json:"key"`
 		ConfigValue any    `json:"configValue"`
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid parameters payload"}`, http.StatusBadRequest)
+	if !decodeBoundedOrgJSON(w, r, maxOrgParamEnvelopeBytes, &req, "invalid parameters payload") {
 		return
 	}
 
@@ -385,6 +414,16 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 	if err != nil {
 		http.Error(w, `{"error":"failed encoding configValue"}`, http.StatusBadRequest)
 		return
+	}
+	if len(valBytes) > models.MaxOrganizationParameterPayloadBytes {
+		writeOrgParamPayloadTooLarge(w, "configValue exceeds maximum 64 KB size limit")
+		return
+	}
+	if key == models.OrgParamKeyCockpitMetricsVisibility {
+		if _, pErr := models.ParseOrganizationCockpitConfig(valBytes); pErr != nil {
+			http.Error(w, `{"error":"invalid cockpit_metrics_visibility configValue"}`, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Referential integrity validation and secret encryption for BYOK
@@ -428,9 +467,12 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 				cred.APIKey = old.APIKey
 			} else if cred.APIKey != "" && !isMasked(cred.APIKey) {
 				enc, encErr := byok.EncryptKey(cred.APIKey)
-				if encErr == nil {
-					cred.APIKey = enc
+				if encErr != nil {
+					slog.Error("byok.encrypt_api_key_failed", "workspace_id", wsID, "credential_id", cred.ID, "error", encErr)
+					http.Error(w, `{"error":"encryption service unavailable: cannot persist credentials"}`, http.StatusServiceUnavailable)
+					return
 				}
+				cred.APIKey = enc
 			}
 
 			if cred.Settings != nil {
@@ -442,9 +484,13 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 									cred.Settings[k] = oldV
 								}
 							} else if strV != "" && !isMasked(strV) {
-								if enc, err := byok.EncryptKey(strV); err == nil {
-									cred.Settings[k] = enc
+								enc, encErr := byok.EncryptKey(strV)
+								if encErr != nil {
+									slog.Error("byok.encrypt_setting_failed", "workspace_id", wsID, "credential_id", cred.ID, "setting", k, "error", encErr)
+									http.Error(w, `{"error":"encryption service unavailable: cannot persist credentials"}`, http.StatusServiceUnavailable)
+									return
 								}
+								cred.Settings[k] = enc
 							}
 						}
 					}
@@ -457,7 +503,7 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 
 	if c.repo != nil {
 		if err := c.repo.SetOrganizationParameter(r.Context(), wsID, key, valBytes, req.Description); err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":"failed saving parameter: %s"}`, err.Error()), http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save organization parameter", err)
 			return
 		}
 
@@ -1037,14 +1083,31 @@ func (c *OrganizationParametersController) handleGetCockpitMetricsVisibility(w h
 		return
 	}
 
-	showMetrics := true
+	cfg := models.DefaultOrganizationCockpitConfig()
 	if c.repo != nil {
-		param, _ := c.repo.GetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyCockpitMetricsVisibility)
-		if param != nil && len(param.ConfigValue) > 0 {
-			var val map[string]any
-			if json.Unmarshal(param.ConfigValue, &val) == nil {
-				if sm, ok := val["showMetrics"].(bool); ok {
-					showMetrics = sm
+		loadedFromNormalized := false
+		if cockpitStore, ok := c.repo.(interface {
+			GetOrganizationCockpitConfig(ctx context.Context, wsID uuid.UUID) (*models.OrganizationCockpitConfig, error)
+		}); ok {
+			storedCfg, gErr := cockpitStore.GetOrganizationCockpitConfig(r.Context(), wsID)
+			if gErr != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, "Failed to load cockpit metrics configuration", gErr)
+				return
+			}
+			if storedCfg != nil {
+				cfg = *storedCfg
+				loadedFromNormalized = true
+			}
+		}
+		if !loadedFromNormalized {
+			param, pErr := c.repo.GetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyCockpitMetricsVisibility)
+			if pErr != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, "Failed to load cockpit metrics configuration", pErr)
+				return
+			}
+			if param != nil && len(param.ConfigValue) > 0 {
+				if parsed, parseErr := models.ParseOrganizationCockpitConfig(param.ConfigValue); parseErr == nil {
+					cfg = parsed
 				}
 			}
 		}
@@ -1054,7 +1117,19 @@ func (c *OrganizationParametersController) handleGetCockpitMetricsVisibility(w h
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
-			"showMetrics": showMetrics,
+			"showMetrics":          cfg.ShowMetrics,
+			"overallDoraMetrics":   cfg.OverallDORAMetrics,
+			"deploymentFrequency":  cfg.DeploymentFrequency,
+			"leadTimeForChanges":   cfg.LeadTimeForChanges,
+			"changeFailureRate":    cfg.ChangeFailureRate,
+			"timeToRestore":        cfg.TimeToRestore,
+			"prVelocity":           cfg.PRVelocity,
+			"prSizeMetrics":        cfg.PRSizeMetrics,
+			"drixyImpactMetrics":   cfg.DrixyImpactMetrics,
+			"botPatterns":          cfg.BotPatterns,
+			"excludedAuthors":      cfg.ExcludedAuthors,
+			"targetCycleTimeHours": cfg.TargetCycleTimeHours,
+			"configValue":          cfg,
 		},
 	})
 }
@@ -1067,14 +1142,29 @@ func (c *OrganizationParametersController) handleUpdateCockpitMetricsVisibility(
 	}
 
 	var req map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeBoundedOrgJSON(w, r, models.MaxOrganizationParameterPayloadBytes, &req, "invalid payload") {
+		return
+	}
+
+	valBytes, err := json.Marshal(req)
+	if err != nil {
 		http.Error(w, `{"error":"invalid payload"}`, http.StatusBadRequest)
+		return
+	}
+	if len(valBytes) > models.MaxOrganizationParameterPayloadBytes {
+		writeOrgParamPayloadTooLarge(w, "configValue exceeds maximum 64 KB size limit")
+		return
+	}
+	if _, pErr := models.ParseOrganizationCockpitConfig(valBytes); pErr != nil {
+		http.Error(w, `{"error":"invalid cockpit metrics visibility payload"}`, http.StatusBadRequest)
 		return
 	}
 
 	if c.repo != nil {
-		valBytes, _ := json.Marshal(req)
-		_ = c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyCockpitMetricsVisibility, valBytes, "Cockpit metrics visibility")
+		if err := c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyCockpitMetricsVisibility, valBytes, "Cockpit metrics visibility"); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save cockpit metrics visibility", err)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1092,14 +1182,25 @@ func (c *OrganizationParametersController) handleUpdateAutoLicenseAllowedUsers(w
 	}
 
 	var req any
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeBoundedOrgJSON(w, r, models.MaxOrganizationParameterPayloadBytes, &req, "invalid payload") {
+		return
+	}
+
+	valBytes, err := json.Marshal(req)
+	if err != nil {
 		http.Error(w, `{"error":"invalid payload"}`, http.StatusBadRequest)
+		return
+	}
+	if len(valBytes) > models.MaxOrganizationParameterPayloadBytes {
+		writeOrgParamPayloadTooLarge(w, "configValue exceeds maximum 64 KB size limit")
 		return
 	}
 
 	if c.repo != nil {
-		valBytes, _ := json.Marshal(req)
-		_ = c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyAutoLicenseAllowedUsers, valBytes, "Auto-license allowed users")
+		if err := c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyAutoLicenseAllowedUsers, valBytes, "Auto-license allowed users"); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save allowed users", err)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -36,6 +36,7 @@ func TestMigrateLegacyToV2_Idempotent(t *testing.T) {
 }
 
 func TestMigrateLegacyToV2_DedupCredentials(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-migrate-key-32-bytes!!!!")
 	// Encrypt a test key
 	encKey, err := EncryptKey("sk-test-secret-key")
 	if err != nil {
@@ -81,6 +82,7 @@ func TestMigrateLegacyToV2_DedupCredentials(t *testing.T) {
 }
 
 func TestMigrateLegacyToV2_PromoteFallback(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-migrate-key-32-bytes!!!!")
 	encKey, _ := EncryptKey("sk-fallback-only")
 
 	legacy := LegacyConfig{

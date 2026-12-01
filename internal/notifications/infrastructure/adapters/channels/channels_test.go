@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/notifications/domain/catalog"
 	"github.com/scandrix/backend/internal/notifications/domain/contracts"
 	"github.com/scandrix/backend/internal/notifications/domain/enums"
@@ -65,8 +66,12 @@ func TestSlackAndDiscordAndWebhookAdapters(t *testing.T) {
 		CorrelationID: "corr-xyz",
 	}
 
+	// Local test servers listen on 127.0.0.1 HTTP; pass explicit test-only netguard
+	// loopback allowance (production New* constructors default to BlockPrivateNetworks: true).
+	loopbackOpts := netguard.Options{AllowHTTPLoopback: true}
+
 	// 1. Slack
-	slackAdapter := channels.NewSlackChannelAdapter("")
+	slackAdapter := channels.NewSlackChannelAdapterWithOptions("", loopbackOpts)
 	if err := slackAdapter.Deliver(ctx, deliveryCtx); err != nil {
 		t.Fatalf("slack delivery failed: %v", err)
 	}
@@ -75,7 +80,7 @@ func TestSlackAndDiscordAndWebhookAdapters(t *testing.T) {
 	}
 
 	// 2. Discord
-	discordAdapter := channels.NewDiscordChannelAdapter("")
+	discordAdapter := channels.NewDiscordChannelAdapterWithOptions("", loopbackOpts)
 	if err := discordAdapter.Deliver(ctx, deliveryCtx); err != nil {
 		t.Fatalf("discord delivery failed: %v", err)
 	}
@@ -84,7 +89,7 @@ func TestSlackAndDiscordAndWebhookAdapters(t *testing.T) {
 	}
 
 	// 3. Webhook
-	webhookAdapter := channels.NewWebhookChannelAdapter("", "")
+	webhookAdapter := channels.NewWebhookChannelAdapterWithOptions("", "", loopbackOpts)
 	if err := webhookAdapter.Deliver(ctx, deliveryCtx); err != nil {
 		t.Fatalf("webhook delivery failed: %v", err)
 	}

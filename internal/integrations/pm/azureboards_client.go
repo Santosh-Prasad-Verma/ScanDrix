@@ -9,14 +9,17 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // AzureBoardsAdapter implements PMAdapter for Azure DevOps Work Item Tracking REST API v7.1.
 type AzureBoardsAdapter struct {
-	baseURL      string
-	organization string
-	patToken     string
-	httpClient   *http.Client
+	baseURL       string
+	organization  string
+	patToken      string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewAzureBoardsAdapter creates an authenticated Azure Boards client.
@@ -28,10 +31,20 @@ func NewAzureBoardsAdapter(baseURL, organization, patToken string) *AzureBoardsA
 		baseURL:      strings.TrimRight(baseURL, "/"),
 		organization: organization,
 		patToken:     patToken,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
+}
+
+func (a *AzureBoardsAdapter) validateURL(targetURL string) error {
+	if _, err := netguard.Validate(targetURL, netguard.Options{
+		AllowHTTPLoopback:    a.allowLoopback,
+		BlockPrivateNetworks: !a.allowLoopback,
+	}); err != nil {
+		return fmt.Errorf("azure boards baseURL blocked by SSRF policy: %w", err)
+	}
+	return nil
 }
 
 func (a *AzureBoardsAdapter) Platform() PMPlatform {
@@ -67,6 +80,9 @@ func (a *AzureBoardsAdapter) CreateIssue(ctx context.Context, req IssueCreationR
 	}
 
 	bodyBytes, _ := json.Marshal(patchOps)
+	if err := a.validateURL(url); err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
@@ -114,6 +130,9 @@ func (a *AzureBoardsAdapter) GetIssue(ctx context.Context, issueKey string) (*PM
 	cleanID := strings.TrimPrefix(issueKey, "AB#")
 	url := fmt.Sprintf("%s/%s/_apis/wit/workitems/%s?api-version=7.1-preview.3",
 		a.baseURL, a.organization, cleanID)
+	if err := a.validateURL(url); err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -163,6 +182,9 @@ func (a *AzureBoardsAdapter) AddComment(ctx context.Context, issueKey, comment s
 	}
 
 	bodyBytes, _ := json.Marshal(payload)
+	if err := a.validateURL(url); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
@@ -202,6 +224,9 @@ func (a *AzureBoardsAdapter) LinkPR(ctx context.Context, issueKey, prURL string)
 	}
 
 	bodyBytes, _ := json.Marshal(patchOps)
+	if err := a.validateURL(url); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // BillingTransaction models an enterprise billing charge or credit.
@@ -17,8 +18,8 @@ type BillingTransaction struct {
 	domain.TenantScopedEntity
 	AmountCents     int64   `json:"amount_cents" db:"amount_cents"`
 	Currency        string  `json:"currency" db:"currency"`
-	Provider        string  `json:"provider" db:"provider"`                 // "RAZORPAY", "MANUAL", "INVOICE"
-	TransactionType string  `json:"transaction_type" db:"transaction_type"` // "SUBSCRIPTION", "SEATS_ADDON", "USAGE_OVERAGE"
+	Provider        string  `json:"provider" db:"provider"`
+	TransactionType string  `json:"transaction_type" db:"transaction_type"`
 	Status          string  `json:"status" db:"status"`
 	InvoiceID       *string `json:"invoice_id,omitempty" db:"invoice_id"`
 	PaymentMethodID *string `json:"payment_method_id,omitempty" db:"payment_method_id"`
@@ -53,16 +54,16 @@ type OrganizationLicense struct {
 
 // PgBillingRepository manages billing transactions and plan configurations.
 type PgBillingRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewBillingRepository instantiates a new PgBillingRepository.
 func NewBillingRepository(pool *pgxpool.Pool) *PgBillingRepository {
-	return &PgBillingRepository{pool: pool}
+	return &PgBillingRepository{client: database.NewClientWithPool(pool)}
 }
 
 // RecordTransaction persists a new billing transaction.
-func (r *PgBillingRepository) RecordTransaction(ctx context.Context, tx *BillingTransaction) error {
+func (r *PgBillingRepository) RecordTransaction(ctx context.Context, txRecord *BillingTransaction) error {
 	query := `
 		INSERT INTO billing_transactions (
 			id, created_at, updated_at, workspace_id, amount_cents, currency,
@@ -70,16 +71,19 @@ func (r *PgBillingRepository) RecordTransaction(ctx context.Context, tx *Billing
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 	now := time.Now().UTC()
-	if tx.ID == uuid.Nil {
-		tx.ID = uuid.New()
+	if txRecord.ID == uuid.Nil {
+		txRecord.ID = uuid.New()
 	}
-	tx.CreatedAt = now
-	tx.UpdatedAt = now
+	txRecord.CreatedAt = now
+	txRecord.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		tx.ID, tx.CreatedAt, tx.UpdatedAt, tx.WorkspaceID, tx.AmountCents, tx.Currency,
-		tx.Provider, tx.TransactionType, tx.Status, tx.InvoiceID, tx.PaymentMethodID,
-	)
+	err := r.client.ExecWithTenant(ctx, txRecord.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			txRecord.ID, txRecord.CreatedAt, txRecord.UpdatedAt, txRecord.WorkspaceID, txRecord.AmountCents, txRecord.Currency,
+			txRecord.Provider, txRecord.TransactionType, txRecord.Status, txRecord.InvoiceID, txRecord.PaymentMethodID,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed recording billing transaction: %w", err)
 	}
@@ -99,22 +103,28 @@ func (r *PgBillingRepository) ListTransactionsByWorkspace(ctx context.Context, w
 		ORDER BY created_at DESC
 		LIMIT $2
 	`
-	rows, err := r.pool.Query(ctx, query, wsID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying billing transactions: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*BillingTransaction, 0, limit)
-	for rows.Next() {
-		tx := &BillingTransaction{}
-		if err := rows.Scan(
-			&tx.ID, &tx.CreatedAt, &tx.UpdatedAt, &tx.WorkspaceID, &tx.AmountCents, &tx.Currency,
-			&tx.Provider, &tx.TransactionType, &tx.Status, &tx.InvoiceID, &tx.PaymentMethodID,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning billing transaction: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID, limit)
+		if err != nil {
+			return fmt.Errorf("failed querying billing transactions: %w", err)
 		}
-		items = append(items, tx)
+		defer rows.Close()
+
+		for rows.Next() {
+			rec := &BillingTransaction{}
+			if err := rows.Scan(
+				&rec.ID, &rec.CreatedAt, &rec.UpdatedAt, &rec.WorkspaceID, &rec.AmountCents, &rec.Currency,
+				&rec.Provider, &rec.TransactionType, &rec.Status, &rec.InvoiceID, &rec.PaymentMethodID,
+			); err != nil {
+				return fmt.Errorf("failed scanning billing transaction: %w", err)
+			}
+			items = append(items, rec)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -130,12 +140,14 @@ func (r *PgBillingRepository) GetPlanConfig(ctx context.Context, tier string) (*
 		LIMIT 1
 	`
 	plan := &PlanConfiguration{}
-	err := r.pool.QueryRow(ctx, query, tier).Scan(
-		&plan.ID, &plan.CreatedAt, &plan.UpdatedAt, &plan.Tier, &plan.Name,
-		&plan.SeatPriceCents, &plan.IncludedSeats, &plan.IncludedReviewsPerMonth,
-		&plan.MaxRepos, &plan.SAMLIncluded, &plan.CustomRulesIncluded,
-		&plan.BYOKIncluded, &plan.IsActive,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, tier).Scan(
+			&plan.ID, &plan.CreatedAt, &plan.UpdatedAt, &plan.Tier, &plan.Name,
+			&plan.SeatPriceCents, &plan.IncludedSeats, &plan.IncludedReviewsPerMonth,
+			&plan.MaxRepos, &plan.SAMLIncluded, &plan.CustomRulesIncluded,
+			&plan.BYOKIncluded, &plan.IsActive,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -147,12 +159,12 @@ func (r *PgBillingRepository) GetPlanConfig(ctx context.Context, tier string) (*
 
 // PgLicenseRepository manages enterprise license keys.
 type PgLicenseRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewLicenseRepository instantiates a new PgLicenseRepository.
 func NewLicenseRepository(pool *pgxpool.Pool) *PgLicenseRepository {
-	return &PgLicenseRepository{pool: pool}
+	return &PgLicenseRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByWorkspace retrieves active license data for a workspace.
@@ -165,10 +177,12 @@ func (r *PgLicenseRepository) FindByWorkspace(ctx context.Context, wsID uuid.UUI
 		LIMIT 1
 	`
 	lic := &OrganizationLicense{}
-	err := r.pool.QueryRow(ctx, query, wsID).Scan(
-		&lic.ID, &lic.CreatedAt, &lic.UpdatedAt, &lic.WorkspaceID, &lic.LicenseKey, &lic.Tier,
-		&lic.SeatsAllocated, &lic.SeatsUsed, &lic.ValidFrom, &lic.ValidUntil, &lic.IsActive,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID).Scan(
+			&lic.ID, &lic.CreatedAt, &lic.UpdatedAt, &lic.WorkspaceID, &lic.LicenseKey, &lic.Tier,
+			&lic.SeatsAllocated, &lic.SeatsUsed, &lic.ValidFrom, &lic.ValidUntil, &lic.IsActive,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -177,11 +191,3 @@ func (r *PgLicenseRepository) FindByWorkspace(ctx context.Context, wsID uuid.UUI
 	}
 	return lic, nil
 }
-
-// PgCliAuthSessionRepository removed.
-//
-// Never constructed and had no callers. Like the identity copy it wrote
-// a different shape of cli_auth_sessions (session_code + workspace_id,
-// no device_code), and it was the only writer of that shape - so the
-// divergence was untested and unreachable. The live writer is
-// auth_repository.go. AUDIT_REMEDIATION.md F-37.

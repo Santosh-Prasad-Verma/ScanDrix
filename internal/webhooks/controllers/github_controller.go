@@ -72,6 +72,20 @@ func (c *GitHubController) HandleWebhook(w http.ResponseWriter, r *http.Request)
 	}
 	_ = json.Unmarshal(body, &raw)
 
+	// 3. Signature verification (must run before event filtering or PR cancellation side-effects)
+	repoNamespace := raw.Repository.FullName
+	if repoNamespace == "" {
+		repoNamespace, _ = ingestion.ExtractRepoNamespace(body)
+	}
+
+	secret, _ := c.enqueueSvc.Resolver().ResolveSecret(models.ProviderGitHub, repoNamespace)
+	sig := r.Header.Get("X-Hub-Signature-256")
+	if !c.enqueueSvc.Verifier().VerifyGitHub(sig, body, secret) {
+		slog.Warn("GitHub webhook signature verification failed", "repo", repoNamespace)
+		http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
+		return
+	}
+
 	if event == "pull_request" {
 		allowedActions := map[string]bool{
 			"opened":           true,
@@ -102,20 +116,6 @@ func (c *GitHubController) HandleWebhook(w http.ResponseWriter, r *http.Request)
 				raw.PullRequest.Head.SHA,
 			)
 		}
-	}
-
-	// 3. Signature verification
-	repoNamespace := raw.Repository.FullName
-	if repoNamespace == "" {
-		repoNamespace, _ = ingestion.ExtractRepoNamespace(body)
-	}
-
-	secret, _ := c.enqueueSvc.Resolver().ResolveSecret(models.ProviderGitHub, repoNamespace)
-	sig := r.Header.Get("X-Hub-Signature-256")
-	if !c.enqueueSvc.Verifier().VerifyGitHub(sig, body, secret) {
-		slog.Warn("GitHub webhook signature verification failed", "repo", repoNamespace)
-		http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
-		return
 	}
 
 	// 4. Enqueue to outbox / database

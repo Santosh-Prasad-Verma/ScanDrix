@@ -39,6 +39,7 @@ type BaseReviewCallParams struct {
 	Temperature          *float64
 	MaxOutputTokens      int
 	ProviderOptions      map[string]any
+	Sovereignty          *SovereigntyPolicy
 }
 
 // StructuredReviewCallParams extends BaseReviewCallParams for schema-enforced output.
@@ -91,6 +92,10 @@ func RunStructuredReviewCall(ctx context.Context, params StructuredReviewCallPar
 			return nil, errors.New("no active model slot or managed environment configuration available")
 		}
 		slot = *managed
+	}
+
+	if err := EnforceSovereigntyPolicy(&slot, params.Sovereignty); err != nil {
+		return nil, err
 	}
 
 	providerID := string(slot.Provider)
@@ -249,6 +254,10 @@ func RunTextReviewCall(ctx context.Context, params TextReviewCallParams) (*Revie
 			return nil, errors.New("no active model slot or managed environment configuration available")
 		}
 		slot = *managed
+	}
+
+	if err := EnforceSovereigntyPolicy(&slot, params.Sovereignty); err != nil {
+		return nil, err
 	}
 
 	providerID := string(slot.Provider)

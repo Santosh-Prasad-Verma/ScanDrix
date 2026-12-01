@@ -84,7 +84,7 @@ func RenderInfoTable(rows []InfoRow) string {
 					%s
 				</td>
 			</tr>
-		`, borderBottom, html.EscapeString(r.Label), borderBottom, r.Value))
+		`, borderBottom, html.EscapeString(r.Label), borderBottom, html.EscapeString(r.Value)))
 	}
 
 	sb.WriteString(`</table>`)

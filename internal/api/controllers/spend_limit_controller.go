@@ -117,7 +117,7 @@ func (c *SpendLimitController) resolveOrgAndTeam(r *http.Request) (string, strin
 func (c *SpendLimitController) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	orgID, teamID, status, err := c.resolveOrgAndTeam(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -175,7 +175,7 @@ func (c *SpendLimitController) handleGetStatus(w http.ResponseWriter, r *http.Re
 func (c *SpendLimitController) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	orgID, teamID, status, err := c.resolveOrgAndTeam(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -235,7 +235,7 @@ func (c *SpendLimitController) handleGetConfig(w http.ResponseWriter, r *http.Re
 func (c *SpendLimitController) handleConfigureSpendLimit(w http.ResponseWriter, r *http.Request) {
 	orgID, teamID, status, err := c.resolveOrgAndTeam(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 

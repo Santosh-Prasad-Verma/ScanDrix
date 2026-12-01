@@ -10,16 +10,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgAuthRepository manages password hashes, MFA credentials, and lockout mechanisms.
 type PgAuthRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewAuthRepository instantiates a new PgAuthRepository.
 func NewAuthRepository(pool *pgxpool.Pool) *PgAuthRepository {
-	return &PgAuthRepository{pool: pool}
+	return &PgAuthRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByUserID retrieves local authentication credentials for a user.
@@ -31,10 +32,12 @@ func (r *PgAuthRepository) FindByUserID(ctx context.Context, wsID, userID uuid.U
 		WHERE workspace_id = $1 AND user_id = $2
 	`
 	a := &domain.Auth{}
-	err := r.pool.QueryRow(ctx, query, wsID, userID).Scan(
-		&a.ID, &a.CreatedAt, &a.UpdatedAt, &a.WorkspaceID, &a.UserID, &a.PasswordHash,
-		&a.Salt, &a.MFASecret, &a.MFAEnabled, &a.FailedLoginAttempts, &a.LockedUntil, &a.PasswordChangedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, userID).Scan(
+			&a.ID, &a.CreatedAt, &a.UpdatedAt, &a.WorkspaceID, &a.UserID, &a.PasswordHash,
+			&a.Salt, &a.MFASecret, &a.MFAEnabled, &a.FailedLoginAttempts, &a.LockedUntil, &a.PasswordChangedAt,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -62,10 +65,13 @@ func (r *PgAuthRepository) Create(ctx context.Context, a *domain.Auth) error {
 		a.PasswordChangedAt = now
 	}
 
-	_, err := r.pool.Exec(ctx, query,
-		a.ID, a.CreatedAt, a.UpdatedAt, a.WorkspaceID, a.UserID, a.PasswordHash,
-		a.Salt, a.MFASecret, a.MFAEnabled, a.FailedLoginAttempts, a.LockedUntil, a.PasswordChangedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			a.ID, a.CreatedAt, a.UpdatedAt, a.WorkspaceID, a.UserID, a.PasswordHash,
+			a.Salt, a.MFASecret, a.MFAEnabled, a.FailedLoginAttempts, a.LockedUntil, a.PasswordChangedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating auth record: %w", err)
 	}
@@ -81,11 +87,19 @@ func (r *PgAuthRepository) UpdatePassword(ctx context.Context, wsID, userID uuid
 		    failed_login_attempts = 0, locked_until = NULL, updated_at = $5
 		WHERE workspace_id = $1 AND user_id = $2
 	`
-	cmd, err := r.pool.Exec(ctx, query, wsID, userID, hash, salt, now)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, userID, hash, salt, now)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating password: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -109,7 +123,9 @@ func (r *PgAuthRepository) RecordFailedAttempt(ctx context.Context, wsID, userID
 	var currentAttempts int
 	var currentLockedUntil *time.Time
 
-	err = r.pool.QueryRow(ctx, query, wsID, userID, maxAttempts, lockUntil, now).Scan(&currentAttempts, &currentLockedUntil)
+	err = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, userID, maxAttempts, lockUntil, now).Scan(&currentAttempts, &currentLockedUntil)
+	})
 	if err != nil {
 		return false, fmt.Errorf("failed recording login failure: %w", err)
 	}
@@ -123,18 +139,20 @@ func (r *PgAuthRepository) ResetFailedAttempts(ctx context.Context, wsID, userID
 		SET failed_login_attempts = 0, locked_until = NULL, updated_at = $3
 		WHERE workspace_id = $1 AND user_id = $2
 	`
-	_, err := r.pool.Exec(ctx, query, wsID, userID, time.Now().UTC())
-	return err
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, wsID, userID, time.Now().UTC())
+		return err
+	})
 }
 
 // PgAuthIntegrationRepository stores third-party OAuth provider connections.
 type PgAuthIntegrationRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewAuthIntegrationRepository instantiates a new repository.
 func NewAuthIntegrationRepository(pool *pgxpool.Pool) *PgAuthIntegrationRepository {
-	return &PgAuthIntegrationRepository{pool: pool}
+	return &PgAuthIntegrationRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByProvider locates an OAuth identity link for a user.
@@ -147,11 +165,13 @@ func (r *PgAuthIntegrationRepository) FindByProvider(ctx context.Context, wsID, 
 		WHERE workspace_id = $1 AND user_id = $2 AND provider = $3
 	`
 	ai := &domain.AuthIntegration{}
-	err := r.pool.QueryRow(ctx, query, wsID, userID, provider).Scan(
-		&ai.ID, &ai.CreatedAt, &ai.UpdatedAt, &ai.WorkspaceID, &ai.UserID, &ai.Provider,
-		&ai.ProviderAccountID, &ai.ProviderUsername, &ai.EncryptedAccessToken,
-		&ai.EncryptedRefreshToken, &ai.TokenExpiresAt, &ai.Scopes, &ai.ProfileData,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, userID, provider).Scan(
+			&ai.ID, &ai.CreatedAt, &ai.UpdatedAt, &ai.WorkspaceID, &ai.UserID, &ai.Provider,
+			&ai.ProviderAccountID, &ai.ProviderUsername, &ai.EncryptedAccessToken,
+			&ai.EncryptedRefreshToken, &ai.TokenExpiresAt, &ai.Scopes, &ai.ProfileData,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -186,11 +206,14 @@ func (r *PgAuthIntegrationRepository) Upsert(ctx context.Context, ai *domain.Aut
 	ai.CreatedAt = now
 	ai.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		ai.ID, ai.CreatedAt, ai.UpdatedAt, ai.WorkspaceID, ai.UserID, ai.Provider,
-		ai.ProviderAccountID, ai.ProviderUsername, ai.EncryptedAccessToken,
-		ai.EncryptedRefreshToken, ai.TokenExpiresAt, ai.Scopes, ai.ProfileData,
-	)
+	err := r.client.ExecWithTenant(ctx, ai.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			ai.ID, ai.CreatedAt, ai.UpdatedAt, ai.WorkspaceID, ai.UserID, ai.Provider,
+			ai.ProviderAccountID, ai.ProviderUsername, ai.EncryptedAccessToken,
+			ai.EncryptedRefreshToken, ai.TokenExpiresAt, ai.Scopes, ai.ProfileData,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed upserting auth integration: %w", err)
 	}
@@ -199,12 +222,12 @@ func (r *PgAuthIntegrationRepository) Upsert(ctx context.Context, ai *domain.Aut
 
 // PgSSOConfigRepository stores enterprise SAML 2.0 and OIDC settings.
 type PgSSOConfigRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewSSOConfigRepository instantiates a new PgSSOConfigRepository.
 func NewSSOConfigRepository(pool *pgxpool.Pool) *PgSSOConfigRepository {
-	return &PgSSOConfigRepository{pool: pool}
+	return &PgSSOConfigRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByOrganization retrieves SSO configuration for an enterprise tenant.
@@ -217,11 +240,13 @@ func (r *PgSSOConfigRepository) FindByOrganization(ctx context.Context, wsID, or
 		WHERE workspace_id = $1 AND organization_id = $2
 	`
 	sso := &domain.SSOConfig{}
-	err := r.pool.QueryRow(ctx, query, wsID, orgID).Scan(
-		&sso.ID, &sso.CreatedAt, &sso.UpdatedAt, &sso.WorkspaceID, &sso.OrganizationID, &sso.ProviderType,
-		&sso.IdpEntityID, &sso.IdpSSOURL, &sso.EncryptedCertificate, &sso.AttributeMapping,
-		&sso.AllowIdpInitiated, &sso.EnforceSSO, &sso.IsActive,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, orgID).Scan(
+			&sso.ID, &sso.CreatedAt, &sso.UpdatedAt, &sso.WorkspaceID, &sso.OrganizationID, &sso.ProviderType,
+			&sso.IdpEntityID, &sso.IdpSSOURL, &sso.EncryptedCertificate, &sso.AttributeMapping,
+			&sso.AllowIdpInitiated, &sso.EnforceSSO, &sso.IsActive,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -257,11 +282,14 @@ func (r *PgSSOConfigRepository) Upsert(ctx context.Context, sso *domain.SSOConfi
 	sso.CreatedAt = now
 	sso.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		sso.ID, sso.CreatedAt, sso.UpdatedAt, sso.WorkspaceID, sso.OrganizationID, sso.ProviderType,
-		sso.IdpEntityID, sso.IdpSSOURL, sso.EncryptedCertificate, sso.AttributeMapping,
-		sso.AllowIdpInitiated, sso.EnforceSSO, sso.IsActive,
-	)
+	err := r.client.ExecWithTenant(ctx, sso.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			sso.ID, sso.CreatedAt, sso.UpdatedAt, sso.WorkspaceID, sso.OrganizationID, sso.ProviderType,
+			sso.IdpEntityID, sso.IdpSSOURL, sso.EncryptedCertificate, sso.AttributeMapping,
+			sso.AllowIdpInitiated, sso.EnforceSSO, sso.IsActive,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed upserting sso config: %w", err)
 	}

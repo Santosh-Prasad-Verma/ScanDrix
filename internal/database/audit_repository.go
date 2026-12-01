@@ -266,9 +266,11 @@ func (r *Repository) ListTeamMembers(ctx context.Context, wsID, teamID uuid.UUID
 	}
 
 	query := `
-		SELECT tm.id, tm.team_id, tm.user_id, tm.email, tm.role, tm.created_at
+		SELECT tm.id, tm.team_id, tm.user_id, tm.email, tm.role, tm.created_at,
+		       COALESCE(NULLIF(tm.name, ''), ''), COALESCE(NULLIF(tm.avatar, ''), u.avatar_url, '')
 		FROM team_members tm
 		JOIN teams t ON t.id = tm.team_id
+		LEFT JOIN users u ON u.uuid = tm.user_id
 		WHERE tm.team_id = $1 AND t.workspace_id = $2
 		ORDER BY tm.created_at ASC;
 	`
@@ -283,7 +285,7 @@ func (r *Repository) ListTeamMembers(ctx context.Context, wsID, teamID uuid.UUID
 		defer rows.Close()
 		for rows.Next() {
 			var m models.TeamMember
-			if err := rows.Scan(&m.ID, &m.TeamID, &m.UserID, &m.Email, &m.Role, &m.CreatedAt); err != nil {
+			if err := rows.Scan(&m.ID, &m.TeamID, &m.UserID, &m.Email, &m.Role, &m.CreatedAt, &m.Name, &m.Avatar); err != nil {
 				return err
 			}
 			members = append(members, m)

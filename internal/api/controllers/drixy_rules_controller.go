@@ -162,13 +162,13 @@ func (c *DrixyRulesController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 
 	var dto dtos.CreateDrixyRuleDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid JSON payload: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid JSON payload", err)
 		return
 	}
 
 	res, err := c.useCases.CreateOrUpdateUseCase.Execute(r.Context(), dto, orgID, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -184,7 +184,7 @@ func (c *DrixyRulesController) handleFindByOrganizationID(w http.ResponseWriter,
 
 	res, err := c.useCases.FindByOrganizationIDUseCase.Execute(r.Context(), orgID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -201,7 +201,7 @@ func (c *DrixyRulesController) handleGetRulesLimitStatus(w http.ResponseWriter, 
 
 	res, err := c.useCases.GetRulesLimitStatusUseCase.Execute(r.Context(), orgID, teamID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -217,7 +217,7 @@ func (c *DrixyRulesController) handleCountRulesByRepository(w http.ResponseWrite
 
 	res, err := c.useCases.CountRulesByRepositoryUseCase.Execute(r.Context(), orgID, nil)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -234,7 +234,7 @@ func (c *DrixyRulesController) handleFindSuggestionsByRule(w http.ResponseWriter
 
 	res, err := c.useCases.FindSuggestionsByRuleUseCase.Execute(r.Context(), orgID, ruleID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -258,7 +258,7 @@ func (c *DrixyRulesController) handleFindRulesByFilter(w http.ResponseWriter, r 
 
 	res, err := c.useCases.FindRulesByFilterUseCase.Execute(r.Context(), orgID, filter, repoID, dirID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -281,7 +281,7 @@ func (c *DrixyRulesController) handleDeleteRuleInOrgByID(w http.ResponseWriter, 
 
 	deleted, err := c.useCases.DeleteRuleInOrgByIDUseCase.Execute(r.Context(), orgID, teamID, ruleID, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -303,7 +303,7 @@ func (c *DrixyRulesController) handleFindLibraryDrixyRules(w http.ResponseWriter
 
 	res, err := c.useCases.FindLibraryDrixyRulesUseCase.Execute(r.Context(), dto)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -336,7 +336,7 @@ func (c *DrixyRulesController) handleFindLibraryDrixyRulesWithFeedback(w http.Re
 	res, err := c.useCases.FindLibraryDrixyRulesWithFeedbackUC.Execute(
 		r.Context(), feedbackWorkspace.String(), filterDTO, userInfo.UserID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -346,7 +346,7 @@ func (c *DrixyRulesController) handleFindLibraryDrixyRulesWithFeedback(w http.Re
 func (c *DrixyRulesController) handleFindLibraryDrixyRulesBuckets(w http.ResponseWriter, r *http.Request) {
 	res, err := c.useCases.FindLibraryDrixyRulesBucketsUC.Execute(r.Context())
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -364,7 +364,7 @@ func (c *DrixyRulesController) handleFindRecommendedDrixyRules(w http.ResponseWr
 
 	res, err := c.useCases.FindRecommendedDrixyRulesUC.Execute(r.Context(), orgID, teamID, limit)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -380,13 +380,13 @@ func (c *DrixyRulesController) handleAddLibraryDrixyRules(w http.ResponseWriter,
 
 	var dto dtos.AddLibraryDrixyRulesDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.AddLibraryDrixyRulesUseCase.Execute(r.Context(), orgID, dto, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -402,13 +402,13 @@ func (c *DrixyRulesController) handleGenerateDrixyRules(w http.ResponseWriter, r
 
 	var dto usecases.GenerateDrixyRulesDTO
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.GenerateDrixyRulesUseCase.Execute(r.Context(), dto, orgID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -424,13 +424,13 @@ func (c *DrixyRulesController) handleChangeStatusDrixyRules(w http.ResponseWrite
 
 	var dto dtos.ChangeStatusDrixyRulesDTO
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.ChangeStatusDrixyRulesUseCase.Execute(r.Context(), orgID, dto)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -446,13 +446,13 @@ func (c *DrixyRulesController) handleApplyPendingDrixyRules(w http.ResponseWrite
 
 	var dto dtos.RuleIdsDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.ApplyPendingDrixyRulesUseCase.Execute(r.Context(), orgID, dto, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -468,7 +468,7 @@ func (c *DrixyRulesController) handleDiscardPendingDrixyRules(w http.ResponseWri
 
 	var dto dtos.RuleIdsDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
@@ -480,7 +480,7 @@ func (c *DrixyRulesController) handleDiscardPendingDrixyRules(w http.ResponseWri
 
 	res, err := c.useCases.ChangeStatusDrixyRulesUseCase.Execute(r.Context(), orgID, statusDTO)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -496,13 +496,13 @@ func (c *DrixyRulesController) handleConvertPendingUpdatesToNew(w http.ResponseW
 
 	var dto dtos.RuleIdsDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.ConvertPendingUpdatesToNewUseCase.Execute(r.Context(), orgID, dto, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -520,7 +520,7 @@ func (c *DrixyRulesController) handleCheckSyncStatus(w http.ResponseWriter, r *h
 
 	res, err := c.useCases.CheckSyncStatusUseCase.Execute(r.Context(), orgID, teamID, repoID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -539,7 +539,7 @@ func (c *DrixyRulesController) handleListPastReviewers(w http.ResponseWriter, r 
 
 	res, err := c.useCases.ListPastReviewersUseCase.Execute(r.Context(), orgID, teamID, repoID, months)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -555,13 +555,13 @@ func (c *DrixyRulesController) handleSyncIdeRules(w http.ResponseWriter, r *http
 
 	var params usecases.ResyncRulesFromIdeParams
 	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	err := c.useCases.ResyncRulesFromIdeUseCase.Execute(r.Context(), orgID, params)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -577,13 +577,13 @@ func (c *DrixyRulesController) handleFastSyncIdeRules(w http.ResponseWriter, r *
 
 	var params usecases.FastSyncIdeRulesParams
 	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.FastSyncIdeRulesUseCase.Execute(r.Context(), orgID, params)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -600,7 +600,7 @@ func (c *DrixyRulesController) handleGetGlobalSourceRepositories(w http.Response
 
 	res, err := c.useCases.GetGlobalRulesSourceRepositoriesUC.Execute(r.Context(), orgID, teamID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -617,7 +617,7 @@ func (c *DrixyRulesController) handleGetGlobalImportStatus(w http.ResponseWriter
 
 	res, err := c.useCases.GetGlobalRulesImportStatusUC.Execute(r.Context(), orgID, teamID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -636,13 +636,13 @@ func (c *DrixyRulesController) handleUpdateGlobalSourceRepositories(w http.Respo
 		Repositories []interfaces.GlobalRulesSourceRepository `json:"repositories"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.UpdateGlobalRulesSourceReposUC.Execute(r.Context(), orgID, body.TeamID, body.Repositories)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -659,7 +659,7 @@ func (c *DrixyRulesController) handleResyncGlobalRules(w http.ResponseWriter, r 
 
 	res, err := c.useCases.ResyncGlobalRulesUseCase.Execute(r.Context(), orgID, teamID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -676,7 +676,7 @@ func (c *DrixyRulesController) handleGetPendingDrixyRules(w http.ResponseWriter,
 
 	res, err := c.useCases.GetPendingDrixyRulesUseCase.Execute(r.Context(), orgID, repoID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -693,7 +693,7 @@ func (c *DrixyRulesController) handleGetPendingIdeRules(w http.ResponseWriter, r
 
 	res, err := c.useCases.GetPendingDrixyRulesUseCase.Execute(r.Context(), orgID, repoID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -709,13 +709,13 @@ func (c *DrixyRulesController) handleImportFastIdeRules(w http.ResponseWriter, r
 
 	var dto dtos.ImportFastDrixyRulesDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.ImportFastDrixyRulesUseCase.Execute(r.Context(), orgID, dto, userInfo)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -731,7 +731,7 @@ func (c *DrixyRulesController) handleReviewFastIdeRules(w http.ResponseWriter, r
 
 	var dto dtos.ReviewFastDrixyRulesDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
@@ -762,7 +762,7 @@ func (c *DrixyRulesController) handleGetInheritedRules(w http.ResponseWriter, r 
 
 	res, err := c.useCases.GetInheritedRulesUseCase.Execute(r.Context(), orgID, repoID, dirID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -778,13 +778,13 @@ func (c *DrixyRulesController) handleResyncIdeRules(w http.ResponseWriter, r *ht
 
 	var params usecases.ResyncRulesFromIdeParams
 	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	err := c.useCases.ResyncRulesFromIdeUseCase.Execute(r.Context(), orgID, params)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -801,13 +801,13 @@ func (c *DrixyRulesController) handleManageImportedDrixyRules(w http.ResponseWri
 
 	var dto dtos.ManageImportedDrixyRulesDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		c.jsonError(w, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
 
 	res, err := c.useCases.ManageImportedDrixyRulesUseCase.Execute(r.Context(), orgID, teamID, dto)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 
@@ -825,7 +825,7 @@ func (c *DrixyRulesController) handleCountImportedDrixyRules(w http.ResponseWrit
 
 	counts, err := c.useCases.ManageImportedDrixyRulesUseCase.Count(r.Context(), orgID, teamID, repoID)
 	if err != nil {
-		c.jsonError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
 		return
 	}
 

@@ -150,6 +150,12 @@ func TestOrgParams_CreateOrUpdate_ReferentialIntegrity(t *testing.T) {
 	ctrl := controllers.NewOrganizationParametersController(repo)
 	routes := ctrl.Routes()
 
+	// Guarantee encryption key is unset first to verify fail-closed secret handling,
+	// then set a test key for happy-path persistence.
+	for _, envVar := range []string{"SCANDRIX_ENCRYPTION_KEY", "BYOK_ENCRYPTION_KEY", "KMS_MASTER_KEY", "ALLOW_INSECURE_DEV_KEYS"} {
+		t.Setenv(envVar, "")
+	}
+
 	// 1. Submit BYOKConfig with a dangling credential reference -> must reject with 400
 	invalidPayload := map[string]any{
 		"key": "byok_config",
@@ -193,7 +199,19 @@ func TestOrgParams_CreateOrUpdate_ReferentialIntegrity(t *testing.T) {
 			},
 		},
 	}
+	// 2. Without configured master key, storing secret credentials must fail closed (503) rather than storing plaintext
 	bValid, _ := json.Marshal(validPayload)
+	reqFailClosed := httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader(bValid))
+	reqFailClosed.Header.Set("Content-Type", "application/json")
+	reqFailClosed = reqFailClosed.WithContext(auth.WithWorkspaceContext(reqFailClosed.Context(), wsID))
+	wFailClosed := httptest.NewRecorder()
+	routes.ServeHTTP(wFailClosed, reqFailClosed)
+	if wFailClosed.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable without encryption key, got %d: %s", wFailClosed.Code, wFailClosed.Body.String())
+	}
+
+	// 3. With encryption key configured, submit valid BYOKConfig -> must succeed and encrypt key in repo
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-encryption-key-32-bytes!!")
 	reqValid := httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader(bValid))
 	reqValid.Header.Set("Content-Type", "application/json")
 	reqValid = reqValid.WithContext(auth.WithWorkspaceContext(reqValid.Context(), wsID))
@@ -426,5 +444,100 @@ func TestOrgParams_TestBYOK_RejectsPrivateEndpoints(t *testing.T) {
 		if strings.Contains(rec.Body.String(), `"ok":true`) {
 			t.Fatalf("base %s: a blocked endpoint must never report success", base)
 		}
+	}
+}
+
+func TestOrgParams_CreateOrUpdate_Enforces64KBPayloadLimit(t *testing.T) {
+	wsID := uuid.New()
+	repo := newMockOrgParamRepo(wsID)
+	ctrl := controllers.NewOrganizationParametersController(repo)
+	routes := ctrl.Routes()
+
+	oversized := map[string]any{
+		"key": models.OrgParamKeyTimezoneConfig,
+		"configValue": map[string]any{
+			"timezone": "UTC",
+			"blob":     strings.Repeat("x", models.MaxOrganizationParameterPayloadBytes+1024),
+		},
+	}
+	body, _ := json.Marshal(oversized)
+	req := httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader(body))
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >64KB configValue, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	valid := map[string]any{
+		"key":         models.OrgParamKeyTimezoneConfig,
+		"configValue": map[string]any{"timezone": "Asia/Kolkata"},
+	}
+	okBody, _ := json.Marshal(valid)
+	okReq := httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader(okBody))
+	okReq = okReq.WithContext(auth.WithWorkspaceContext(okReq.Context(), wsID))
+	okRec := httptest.NewRecorder()
+	routes.ServeHTTP(okRec, okReq)
+
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for bounded configValue, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestOrgParams_CockpitMetricsVisibility_RoundTripAndPayloadCap(t *testing.T) {
+	wsID := uuid.New()
+	repo := newMockOrgParamRepo(wsID)
+	ctrl := controllers.NewOrganizationParametersController(repo)
+	routes := ctrl.Routes()
+
+	// Save filters through /create-or-update as scandrix-dashboard does
+	saveBody, _ := json.Marshal(map[string]any{
+		"key": models.OrgParamKeyCockpitMetricsVisibility,
+		"configValue": map[string]any{
+			"botPatterns":          []string{"dependabot[bot]"},
+			"excludedAuthors":      []string{"ci@example.com"},
+			"targetCycleTimeHours": 12,
+		},
+	})
+	saveReq := httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader(saveBody))
+	saveReq = saveReq.WithContext(auth.WithWorkspaceContext(saveReq.Context(), wsID))
+	saveRec := httptest.NewRecorder()
+	routes.ServeHTTP(saveRec, saveReq)
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving cockpit filters, got %d: %s", saveRec.Code, saveRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/cockpit-metrics-visibility", nil)
+	getReq = getReq.WithContext(auth.WithWorkspaceContext(getReq.Context(), wsID))
+	getRec := httptest.NewRecorder()
+	routes.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 getting cockpit visibility, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+
+	var parsed struct {
+		Data struct {
+			ShowMetrics bool                             `json:"showMetrics"`
+			ConfigValue models.OrganizationCockpitConfig `json:"configValue"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if !parsed.Data.ShowMetrics || len(parsed.Data.ConfigValue.BotPatterns) != 1 || parsed.Data.ConfigValue.BotPatterns[0] != "dependabot[bot]" {
+		t.Fatalf("unexpected cockpit config response: %+v", parsed.Data)
+	}
+
+	// Reject >64 KB payload on /cockpit-metrics-visibility as well
+	tooBig, _ := json.Marshal(map[string]any{
+		"botPatterns": []string{strings.Repeat("b", models.MaxOrganizationParameterPayloadBytes+512)},
+	})
+	bigReq := httptest.NewRequest(http.MethodPost, "/cockpit-metrics-visibility", bytes.NewReader(tooBig))
+	bigReq = bigReq.WithContext(auth.WithWorkspaceContext(bigReq.Context(), wsID))
+	bigRec := httptest.NewRecorder()
+	routes.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized /cockpit-metrics-visibility, got %d: %s", bigRec.Code, bigRec.Body.String())
 	}
 }

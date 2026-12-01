@@ -432,25 +432,220 @@ func (r *EmailTemplateRegistry) ResolveEmail(event catalog.Event, payload map[st
 			ReplyTo: replyTo,
 		}
 
-	case catalog.EventOrgMemberRemoved:
-		org := getStringDefault(payload, "organizationName", "the organization")
-		title := "Member removed from " + org
-		bodyHTML := fmt.Sprintf("<p>An account was removed from <strong>%s</strong>.</p>", html.EscapeString(org))
+	case catalog.EventAuthPasswordChanged:
+		subj, body := templates.RenderPasswordChanged(templates.PasswordChangedDetails{
+			RecipientName:  getStringDefault(payload, "recipientName", "there"),
+			IPAddress:      getString(payload, "ip"),
+			Device:         getString(payload, "device"),
+			ChangedAt:      time.Now().UTC(),
+			LockAccountURL: fmt.Sprintf("%s/settings", r.webURL),
+		})
 		return &ResolvedEmail{
 			From:    fromSecurity,
-			Subject: "Member removed from " + org,
-			HTML:    templates.RenderBrandLayout("Team membership update", title, bodyHTML, "View Organization", r.webURL+"/settings/team"),
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventAuthEmailChangeRequested:
+		noticeOnly, _ := payload["isSecurityNoticeForOldInbox"].(bool)
+		subj, body := templates.RenderEmailChangeVerification(templates.EmailChangeVerificationDetails{
+			RecipientName:               getStringDefault(payload, "recipientName", "there"),
+			OldEmail:                    getString(payload, "oldEmail"),
+			NewEmail:                    getString(payload, "newEmail"),
+			VerifyURL:                   getStringDefault(payload, "verifyUrl", fmt.Sprintf("%s/settings/profile", r.webURL)),
+			IsSecurityNoticeForOldInbox: noticeOnly,
+		})
+		return &ResolvedEmail{
+			From:    fromSecurity,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventSSOStatusChanged:
+		enabled, _ := payload["enabled"].(bool)
+		subj, body := templates.RenderSSOStatusChanged(templates.SSOStatusChangedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			Protocol:      getStringDefault(payload, "protocol", "SSO"),
+			Enabled:       enabled,
+			ActorEmail:    getString(payload, "actorEmail"),
+			Domains:       getStrings(payload, "domains"),
+			SecurityURL:   fmt.Sprintf("%s/organization/sso", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromSecurity,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventTeamInvitationAccepted:
+		subj, body := templates.RenderInvitationAccepted(templates.InvitationAcceptedDetails{
+			InviterName:  getStringDefault(payload, "inviterName", "there"),
+			InviteeName:  getString(payload, "inviteeName"),
+			InviteeEmail: getString(payload, "inviteeEmail"),
+			OrgName:      getStringDefault(payload, "organizationName", "your workspace"),
+			Role:         getStringDefault(payload, "role", "member"),
+			TeamURL:      fmt.Sprintf("%s/organization/general", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromDefault,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventIntegrationDisconnected:
+		subj, body := templates.RenderIntegrationDisconnected(templates.IntegrationDisconnectedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			Provider:      getStringDefault(payload, "provider", "SCM"),
+			ActorEmail:    getString(payload, "actorEmail"),
+			Reason:        getString(payload, "reason"),
+			ReconnectURL:  fmt.Sprintf("%s/integrations", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromSecurity,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingSubscriptionCancelled:
+		subj, body := templates.RenderSubscriptionCancelled(templates.SubscriptionCancelledDetails{
+			SubscriberName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:        getStringDefault(payload, "organizationName", "your workspace"),
+			PlanTier:       getStringDefault(payload, "planTier", "Pro"),
+			EffectiveDate:  time.Now().UTC(),
+			Reason:         getString(payload, "reason"),
+			BillingURL:     fmt.Sprintf("%s/billing", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingRefundIssued:
+		subj, body := templates.RenderRefundIssued(templates.RefundIssuedDetails{
+			SubscriberName:  getStringDefault(payload, "recipientName", "there"),
+			OrgName:         getStringDefault(payload, "organizationName", "your workspace"),
+			AmountFormatted: getString(payload, "amountFormatted"),
+			PaymentID:       getString(payload, "paymentId"),
+			OrderID:         getString(payload, "orderId"),
+			Reason:          getString(payload, "reason"),
+			BillingURL:      fmt.Sprintf("%s/billing", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingLicenseExpiring:
+		days := getInt(payload, "daysRemaining")
+		if days <= 0 {
+			days = 7
+		}
+		subj, body := templates.RenderLicenseExpiring(templates.LicenseExpiringDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			PlanTier:      getStringDefault(payload, "planTier", "Enterprise"),
+			DaysRemaining: days,
+			ExpiresAt:     time.Now().UTC().AddDate(0, 0, days),
+			RenewalURL:    fmt.Sprintf("%s/settings/subscription", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventBillingSeatReclaimed:
+		days := getInt(payload, "inactivityDays")
+		if days <= 0 {
+			days = 30
+		}
+		subj, body := templates.RenderSeatReclaimed(templates.SeatReclaimedDetails{
+			RecipientName:  getStringDefault(payload, "recipientName", "there"),
+			OrgName:        getStringDefault(payload, "organizationName", "your workspace"),
+			InactivityDays: days,
+			SeatsURL:       fmt.Sprintf("%s/settings/subscription", r.webURL),
+		})
+		return &ResolvedEmail{
+			From:    fromBilling,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventOrgWorkspaceDeleted:
+		subj, body := templates.RenderWorkspaceDeleted(templates.WorkspaceDeletedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			ActorEmail:    getString(payload, "actorEmail"),
+			DeletedAt:     time.Now().UTC(),
+		})
+		return &ResolvedEmail{
+			From:    fromSecurity,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventComplianceDataExportReady:
+		subj, body := templates.RenderDataExportReady(templates.DataExportReadyDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       getStringDefault(payload, "organizationName", "your workspace"),
+			ExportType:    getStringDefault(payload, "exportType", "Audit Export"),
+			RecordCount:   getInt(payload, "recordCount"),
+			DownloadURL:   getStringDefault(payload, "downloadUrl", fmt.Sprintf("%s/organization/audit-logs", r.webURL)),
+			ExpiresAt:     time.Now().UTC().Add(24 * time.Hour),
+		})
+		return &ResolvedEmail{
+			From:    fromDefault,
+			Subject: subj,
+			HTML:    body,
+			ReplyTo: replyTo,
+		}
+
+	case catalog.EventOrgMemberRemoved:
+		org := getStringDefault(payload, "organizationName", "your workspace")
+		subj, body := templates.RenderRoleOrMembershipChanged(templates.RoleOrMembershipChangedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       org,
+			Action:        "Removed from workspace",
+			PreviousRole:  getString(payload, "previousRole"),
+			ActorEmail:    getString(payload, "actorEmail"),
+			SettingsURL:   r.webURL + "/organization/general",
+		})
+		return &ResolvedEmail{
+			From:    fromSecurity,
+			Subject: subj,
+			HTML:    body,
 			ReplyTo: replyTo,
 		}
 
 	case catalog.EventOrgRoleChanged:
-		org := getStringDefault(payload, "organizationName", "the organization")
-		title := "Role changed in " + org
-		bodyHTML := fmt.Sprintf("<p>A team member's role permissions were updated in <strong>%s</strong>.</p>", html.EscapeString(org))
+		org := getStringDefault(payload, "organizationName", "your workspace")
+		subj, body := templates.RenderRoleOrMembershipChanged(templates.RoleOrMembershipChangedDetails{
+			RecipientName: getStringDefault(payload, "recipientName", "there"),
+			OrgName:       org,
+			Action:        "Role permissions updated",
+			PreviousRole:  getString(payload, "previousRole"),
+			NewRole:       getString(payload, "newRole"),
+			ActorEmail:    getString(payload, "actorEmail"),
+			SettingsURL:   r.webURL + "/organization/general",
+		})
 		return &ResolvedEmail{
 			From:    fromSecurity,
-			Subject: "Role changed in " + org,
-			HTML:    templates.RenderBrandLayout("Team role update", title, bodyHTML, "View Team", r.webURL+"/settings/team"),
+			Subject: subj,
+			HTML:    body,
 			ReplyTo: replyTo,
 		}
 

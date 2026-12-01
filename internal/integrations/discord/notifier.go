@@ -8,20 +8,25 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 // Notifier dispatches rich embed review summary cards to Discord webhooks.
 type Notifier struct {
-	webhookURL string
-	httpClient *http.Client
+	webhookURL    string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewNotifier initializes the Discord webhook notifier.
 func NewNotifier(webhookURL string) *Notifier {
 	return &Notifier{
 		webhookURL: webhookURL,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: netguard.NewClient(10, netguard.Options{
+			AllowedHosts:         []string{"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"},
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 
@@ -131,6 +136,17 @@ func (n *Notifier) PostReviewSummary(ctx context.Context, repoName string, prNum
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
+	}
+
+	opts := netguard.Options{
+		AllowHTTPLoopback:    n.allowLoopback,
+		BlockPrivateNetworks: !n.allowLoopback,
+	}
+	if !n.allowLoopback {
+		opts.AllowedHosts = []string{"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"}
+	}
+	if _, err := netguard.Validate(n.webhookURL, opts); err != nil {
+		return fmt.Errorf("discord webhook URL blocked by SSRF policy: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.webhookURL, bytes.NewReader(body))

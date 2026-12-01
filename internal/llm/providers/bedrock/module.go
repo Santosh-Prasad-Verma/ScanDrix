@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -248,7 +247,7 @@ func (m *Module) Execute(ctx context.Context, cfg byok.NormalizedModel, req kern
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := kernel.ReadBoundedBody(resp.Body, kernel.MaxProviderResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read bedrock response: %w", err)
 	}

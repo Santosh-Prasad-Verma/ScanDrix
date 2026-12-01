@@ -368,4 +368,64 @@ func TestRenderUsageThresholdWarning(t *testing.T) {
 	}
 }
 
+func TestEmailTemplatesEscapeUntrustedInputsAndIncludeUnsubscribe(t *testing.T) {
+	payload := `<script>alert("xss")</script>`
+
+	tableHTML := templates.RenderInfoTable([]templates.InfoRow{
+		{Label: payload, Value: payload},
+	})
+	if strings.Contains(tableHTML, "<script>") {
+		t.Fatalf("RenderInfoTable left unescaped script tag: %s", tableHTML)
+	}
+	if !strings.Contains(tableHTML, "&lt;script&gt;") {
+		t.Fatalf("expected HTML-escaped script string in RenderInfoTable")
+	}
+
+	layoutHTML := templates.RenderBrandLayoutWithFootnote("prev", "Title", "<p>Body</p>", "Go", "https://app.scandrix.dev", payload)
+	if strings.Contains(layoutHTML, "<script>") {
+		t.Fatalf("RenderBrandLayoutWithFootnote injected unescaped footnote HTML")
+	}
+
+	_, prHTML := templates.RenderPRReviewCompleted(templates.PRReviewCompletedDetails{
+		RepoName:  "org/repo",
+		PRNumber:  42,
+		PRTitle:   "Fix bug",
+		Verdict:   payload,
+		ReviewURL: "https://app.scandrix.dev/pr/42",
+	})
+	if strings.Contains(prHTML, "<script>") {
+		t.Fatalf("RenderPRReviewCompleted left Verdict unescaped in HTML")
+	}
+
+	// Non-mandatory notification & marketing templates must include preference/unsubscribe controls.
+	_, weeklyHTML := templates.RenderWeeklyScanDigest(templates.WeeklyScanDigestDetails{
+		RecipientName: "Alex",
+		OrgName:       "Acme",
+		DashboardURL:  "https://app.scandrix.dev",
+	})
+	_, refHTML := templates.RenderReferralInvite("Alice", "alice@acme.dev", "https://app.scandrix.dev/sign-up?ref=alice")
+	_, trialHTML := templates.RenderTrialExpiring(templates.TrialExpiringDetails{
+		RecipientName: "Alex",
+		OrgName:       "Acme",
+		UpgradeURL:    "https://app.scandrix.dev/billing",
+	})
+	_, usageHTML := templates.RenderUsageThresholdWarning(templates.UsageThresholdDetails{
+		RecipientName: "Alex",
+		OrgName:       "Acme",
+		UpgradeURL:    "https://app.scandrix.dev/billing",
+	})
+	for name, body := range map[string]string{
+		"weekly_digest":           weeklyHTML,
+		"referral_invite":         refHTML,
+		"trial_expiring":          trialHTML,
+		"usage_threshold_warning": usageHTML,
+	} {
+		lower := strings.ToLower(body)
+		if !strings.Contains(lower, "notification preferences") && !strings.Contains(lower, "unsubscribe") {
+			t.Errorf("%s email missing notification preferences / unsubscribe link", name)
+		}
+	}
+}
+
+
 

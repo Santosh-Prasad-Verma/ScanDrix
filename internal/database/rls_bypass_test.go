@@ -15,7 +15,7 @@ import (
 // with migrations; the audit below reads it from the live database when one is
 // reachable and falls back to this list otherwise.
 var RLS_TABLES = map[string]bool{
-	"account_profiles": true, "audit_logs": true, "auth": true,
+	"account_profiles": true, "analytics_pull_request_events": true, "audit_logs": true, "auth": true,
 	"automation_execution_logs": true,
 	"drixy_embedding_vectors":   true, "global_parameters": true,
 	"billing_transactions": true, "cli_devices": true,
@@ -23,22 +23,27 @@ var RLS_TABLES = map[string]bool{
 	"drixy_rule_likes": true, "drixy_rules": true,
 	"materialized_dora_daily_rollups": true,
 	"revoked_access_tokens":           true,
-	"finding_feedback":                true, "finding_tickets": true, "integration_connections": true,
-	"notification_channels": true,
-	"org_credit_ledger": true, "organization_billing_seats": true, "organization_licenses": true,
+	"cli_review_runs":                 true, "cli_session_captures": true, "cli_session_events": true,
+	"finding_feedback":                true, "finding_tickets": true, "inbox_records": true, "integration_connections": true,
+	"interaction_executions":          true, "onboarding_surveys": true,
+	"license_seat_assignments":        true,
+	"notification_channels":           true,
+	"org_credit_ledger": true, "organization_billing_seats": true, "organization_configs": true, "organization_licenses": true,
 	"organization_parameters": true, "outbox_events": true, "parameters": true,
-	"pentest_audit_reports": true, "platform_pull_requests": true, "pm_auto_ticket_configs": true,
-	"pull_request_reviews": true, "review_attestations": true, "review_rules": true, "review_stage_checkpoints": true,
-	"sandbox_leases": true, "scim_group_members": true, "scim_groups": true,
+	"pentest_audit_reports": true, "plan_configurations": true, "platform_pull_requests": true, "pm_auto_ticket_configs": true,
+	"pull_request_reviews": true, "razorpay_webhook_events": true, "review_attestations": true, "review_rules": true, "review_stage_checkpoints": true,
+	"sandbox_leases": true, "scandrix_agent_sessions": true, "scim_group_members": true, "scim_groups": true,
 	// AUDIT_REMEDIATION.md F-37: bound on the browser-approval leg, then
 	// covered by migration 042_cli_auth_sessions_rls.sql.
 	"cli_auth_sessions": true,
 	"security_memory":   true, "sso_configs": true, "team_cli_key": true,
-	"team_members": true, "teams": true, "token_usage_records": true,
+	"team_invitations": true, "team_members": true, "teams": true, "token_usage_records": true,
 	"user_repository_assignments": true,
 	"tracked_issues":              true, "tracked_repositories": true, "users": true,
 	"warehouse_domain_events": true, "workflow_automations": true,
+	"user_avatars": true, "user_referrals": true,
 	"workspace_parameters": true, "workspace_spend_limits": true, "workspaces": true,
+	"warehouse_configs": true, "warehouse_ingestion_runs": true,
 }
 
 var (
@@ -57,23 +62,9 @@ var (
 // scandrix_runtime and reading the errors, not by inspection.
 //
 // See docs/LEAST_PRIVILEGE_ROLLOUT.md section R3.
-var knownBypass = map[string]int{
-	"core/repositories/audit_automation_repository.go":                                        8,
-	"core/repositories/auth_sso_repository.go":                                                9,
-	"core/repositories/billing_license_repository.go":                                         7,
-	"core/repositories/drixy_rules_repository.go":                                             8,
-	"core/repositories/parameters_preset_repository.go":                                       5,
-	"core/repositories/repository_scm.go":                                                     18,
-	"core/repositories/team_access_repository.go":                                             8,
-	"core/repositories/tenancy_repository.go":                                                 16,
-	"organization/infrastructure/repositories/postgres_cli_device_repository.go":              5,
-	"organization/infrastructure/repositories/postgres_organization_parameters_repository.go": 5,
-	"organization/infrastructure/repositories/postgres_organization_repository.go":            5,
-	"organization/infrastructure/repositories/postgres_team_cli_key_repository.go":            6,
-	"organization/infrastructure/repositories/postgres_tracked_repository_reader.go":          1,
-	"organization/infrastructure/repositories/postgres_user_account_repository.go":            5,
-	"platformdata/infrastructure/repositories/postgres_repository.go":                         15,
-}
+// knownBypass is permanently empty: every repository touching an RLS-protected
+// table must execute through Client.ExecWithTenant / ExecWithUser / ExecAsSystem.
+var knownBypass = map[string]int{}
 
 // TestNoNewRLSBypass is the guard for the RLS rollout.
 //
@@ -126,7 +117,10 @@ func TestNoNewRLSBypass(t *testing.T) {
 		}
 	}
 
-	// Rule 1: nothing new outside the known inventory.
+	// Rule 1: knownBypass must remain permanently empty and zero bypasses may exist.
+	if len(knownBypass) != 0 {
+		t.Fatalf("knownBypass must remain empty, got %d entries: %v", len(knownBypass), knownBypass)
+	}
 	var added []string
 	for rel := range found {
 		if _, known := knownBypass[rel]; !known {

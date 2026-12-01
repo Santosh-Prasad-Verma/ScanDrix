@@ -153,9 +153,9 @@ func TestUpdateTargetUserEnforcesOwnership(t *testing.T) {
 		w := serveMountedUserRoute(t, ctrl, http.MethodPatch, "/user/"+self.String(),
 			`{"name":"me"}`, bearerFor(t, a, self, models.RoleMember))
 
-		// 501 is the honest answer: ownership passed, but no write exists.
-		if w.Code != http.StatusNotImplemented {
-			t.Fatalf("self-update: expected 501 (no persistence), got %d: %s", w.Code, w.Body.String())
+		// Without a wired repository, fail closed with 503 rather than lying with 200.
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("self-update: expected 503 (no persistence), got %d: %s", w.Code, w.Body.String())
 		}
 		if strings.Contains(w.Body.String(), `"updated":true`) {
 			t.Fatalf("self-update still claims a write happened: %s", w.Body.String())
@@ -166,8 +166,8 @@ func TestUpdateTargetUserEnforcesOwnership(t *testing.T) {
 		w := serveMountedUserRoute(t, ctrl, http.MethodPatch, "/user/"+victim.String(),
 			`{"name":"ok"}`, bearerFor(t, a, uuid.New(), models.RoleAdmin))
 
-		if w.Code != http.StatusNotImplemented {
-			t.Fatalf("admin updating another user: expected 501, got %d: %s", w.Code, w.Body.String())
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("admin updating another user: expected 503 (no persistence), got %d: %s", w.Code, w.Body.String())
 		}
 	})
 }
@@ -180,8 +180,8 @@ func TestMarketingSurveyDoesNotClaimPersistence(t *testing.T) {
 	w := serveMountedUserRoute(t, ctrl, http.MethodPatch, "/user/marketing-survey",
 		`{"nps":9}`, bearerFor(t, a, uuid.New(), models.RoleMember))
 
-	if w.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when repository is nil, got %d: %s", w.Code, w.Body.String())
 	}
 	if strings.Contains(w.Body.String(), `"success":true`) {
 		t.Fatalf("survey still claims success without persistence: %s", w.Body.String())

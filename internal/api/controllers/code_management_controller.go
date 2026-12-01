@@ -20,8 +20,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/auth/oauth"
 	"github.com/scandrix/backend/internal/codeanalysis/graph"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -49,6 +51,16 @@ type CodeManagementController struct {
 	webhookBaseURL string
 	githubAPIBase  string
 	httpClient     *http.Client
+	mailer         mailer.EmailSender
+	appBaseURL     string
+}
+
+// SetMailer attaches transactional email delivery for integration security alerts.
+func (c *CodeManagementController) SetMailer(sender mailer.EmailSender, appBaseURL string) {
+	if c != nil {
+		c.mailer = sender
+		c.appBaseURL = normalizeMailBaseURL(appBaseURL)
+	}
 }
 
 // NewCodeManagementController initializes the repository management controller with repository persistence.
@@ -734,6 +746,24 @@ func (c *CodeManagementController) handleDeleteIntegration(w http.ResponseWriter
 	); auditErr != nil {
 		// The disconnect already succeeded; record the gap rather than undoing it.
 		slog.Warn("audit log write failed for integration disconnect", "connectionId", connection.ID, "error", auditErr)
+	}
+
+	if c.mailer != nil {
+		ownerEmail, ownerName, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+		actorEmail := actorEmailFromContext(r.Context())
+		if ownerEmail == "" {
+			ownerEmail = actorEmail
+		}
+		if ownerEmail != "" {
+			_ = c.mailer.SendIntegrationDisconnectedEmail(r.Context(), ownerEmail, templates.IntegrationDisconnectedDetails{
+				RecipientName: ownerName,
+				OrgName:       orgName,
+				Provider:      string(connection.Provider),
+				ActorEmail:    actorEmail,
+				Reason:        "Disconnected via workspace settings",
+				ReconnectURL:  normalizeMailBaseURL(c.appBaseURL) + "/integrations",
+			})
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -12,6 +12,31 @@ import (
 	sandbox "github.com/scandrix/backend/internal/sandbox/contracts"
 )
 
+// ErrSandboxUnavailable indicates no isolated sandbox backend is available for execution.
+var ErrSandboxUnavailable = errors.New("sandbox unavailable")
+
+// UnavailableSandboxProvider fails closed whenever sandbox execution is attempted without
+// an isolated provider (e.g. missing E2B_API_KEY outside explicit local dev opt-in).
+type UnavailableSandboxProvider struct {
+	reason string
+}
+
+// NewUnavailableSandboxProvider returns a fail-closed provider that refuses sandbox creation.
+func NewUnavailableSandboxProvider(reason string) *UnavailableSandboxProvider {
+	if strings.TrimSpace(reason) == "" {
+		reason = "no isolated sandbox provider configured"
+	}
+	return &UnavailableSandboxProvider{reason: reason}
+}
+
+func (p *UnavailableSandboxProvider) IsAvailable() bool {
+	return false
+}
+
+func (p *UnavailableSandboxProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.CreateSandboxParams) (sandbox.SandboxInstance, error) {
+	return nil, fmt.Errorf("%w: %s", ErrSandboxUnavailable, p.reason)
+}
+
 // NullSandboxProvider implements sandbox.ISandboxProvider as an in-memory test double.
 type NullSandboxProvider struct{}
 

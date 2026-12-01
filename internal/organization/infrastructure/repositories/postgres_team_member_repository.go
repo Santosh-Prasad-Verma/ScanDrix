@@ -75,12 +75,13 @@ func (r *PostgresTeamMemberRepository) Find(ctx context.Context, filter memberdo
 
 	query := `
 		SELECT tm.id, tm.team_id, tm.user_id, COALESCE(tm.email, ''), tm.role, tm.created_at, t.workspace_id,
-		       COALESCE(tm.name, tm.email, ''), COALESCE(tm.avatar, ''), COALESCE(tm.status, true),
+		       COALESCE(NULLIF(tm.name, ''), tm.email, ''), COALESCE(NULLIF(tm.avatar, ''), u.avatar_url, ''), COALESCE(tm.status, true),
 		       COALESCE(tm.code_management, '{}'::jsonb), COALESCE(tm.communication, '{}'::jsonb),
 		       COALESCE(tm.project_management, '{}'::jsonb), COALESCE(tm.communication_id, ''),
 		       COALESCE(tm.review_count, 0)
 		FROM team_members tm
 		JOIN teams t ON t.id = tm.team_id
+		LEFT JOIN users u ON u.uuid = tm.user_id
 		WHERE ($1::uuid IS NULL OR tm.id = $1)
 		  AND ($2::uuid IS NULL OR tm.team_id = $2)
 		  AND ($3::uuid IS NULL OR tm.user_id = $3)

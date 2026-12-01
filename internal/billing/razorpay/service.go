@@ -525,12 +525,14 @@ type WebhookEvent struct {
 	Payload   struct {
 		Payment struct {
 			Entity struct {
-				ID       string            `json:"id"`
-				OrderID  string            `json:"order_id"`
-				Amount   int64             `json:"amount"`
-				Currency string            `json:"currency"`
-				Status   string            `json:"status"`
-				Notes    map[string]string `json:"notes"`
+				ID               string            `json:"id"`
+				OrderID          string            `json:"order_id"`
+				Amount           int64             `json:"amount"`
+				Currency         string            `json:"currency"`
+				Status           string            `json:"status"`
+				ErrorDescription string            `json:"error_description"`
+				ErrorReason      string            `json:"error_reason"`
+				Notes            map[string]string `json:"notes"`
 			} `json:"entity"`
 		} `json:"payment"`
 		Order struct {
@@ -753,9 +755,11 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		orderID := event.Payload.Payment.Entity.OrderID
 		paymentID := event.Payload.Payment.Entity.ID
 		var wsID uuid.UUID
+		var failedTx *models.BillingTransaction
 		if s.repo != nil && orderID != "" {
 			if tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); err == nil && tx != nil {
 				wsID = tx.WorkspaceID
+				failedTx = tx
 			}
 		}
 		if wsID != uuid.Nil {
@@ -763,15 +767,23 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				_ = s.repo.UpdateBillingTransactionStatus(ctx, wsID, orderID, paymentID, "", "failed")
 			}
 			if s.mailer != nil {
-				recipientEmail := ""
-				recipientName := "Valued Customer"
+				var reader paymentFailureMetadataReader
 				if s.repo != nil {
-					recipientEmail, recipientName, _ = s.repo.GetWorkspaceOwner(ctx, wsID)
+					reader = s.repo
 				}
-				if recipientEmail != "" {
-					retryURL := s.appBaseURL + "/billing"
-					if mailErr := s.mailer.SendPaymentFailedEmail(ctx, recipientEmail, recipientName, "Workspace", "Pro Team", orderID, "Transaction declined by issuing bank", retryURL); mailErr != nil {
-						slog.Error("billing.email.payment_failed_notification_failed", "recipient", recipientEmail, "error", mailErr)
+				notice := resolvePaymentFailedNotice(ctx, reader, wsID, failedTx, event, s.appBaseURL)
+				if notice.RecipientEmail != "" {
+					if mailErr := s.mailer.SendPaymentFailedEmail(
+						ctx,
+						notice.RecipientEmail,
+						notice.RecipientName,
+						notice.OrgName,
+						notice.PlanTier,
+						orderID,
+						notice.FailureReason,
+						notice.RetryURL,
+					); mailErr != nil {
+						slog.Error("billing.email.payment_failed_notification_failed", "recipient", notice.RecipientEmail, "error", mailErr)
 					}
 				}
 			}
@@ -784,15 +796,18 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		}
 		orderID := event.Payload.Payment.Entity.OrderID
 		var wsID uuid.UUID
+		var matchedTx *models.BillingTransaction
 		if s.repo != nil && orderID != "" {
 			if tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); err == nil && tx != nil {
 				wsID = tx.WorkspaceID
+				matchedTx = tx
 			}
 		}
 		if wsID == uuid.Nil && s.repo != nil && paymentID != "" {
 			if tx, err := s.repo.LookupBillingTransactionByPaymentID(ctx, paymentID); err == nil && tx != nil {
 				wsID = tx.WorkspaceID
 				orderID = tx.OrderID
+				matchedTx = tx
 			}
 		}
 		if wsID != uuid.Nil && s.repo != nil {
@@ -802,6 +817,23 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				reason = "FULL_REFUND"
 			}
 			_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, reason, 1000)
+			if s.mailer != nil {
+				notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, matchedTx, event, s.appBaseURL)
+				if notice.RecipientEmail != "" {
+					amtFormatted := formatRefundAmount(refundAmount, matchedTx, event.Payload.Payment.Entity.Currency)
+					if mailErr := s.mailer.SendRefundIssuedEmail(ctx, notice.RecipientEmail, templates.RefundIssuedDetails{
+						SubscriberName:  notice.RecipientName,
+						OrgName:         notice.OrgName,
+						AmountFormatted: amtFormatted,
+						PaymentID:       paymentID,
+						OrderID:         orderID,
+						Reason:          reason,
+						BillingURL:      notice.RetryURL,
+					}); mailErr != nil {
+						slog.Error("billing.email.refund_issued_failed", "recipient", notice.RecipientEmail, "error", mailErr)
+					}
+				}
+			}
 			slog.Warn("Razorpay refund processed and credits revoked", "workspace_id", wsID, "payment_id", paymentID, "reason", reason)
 		}
 
@@ -899,6 +931,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		notes := event.Payload.Subscription.Entity.Notes
 		wsID, _ := uuid.Parse(notes["workspace_id"])
 		if wsID != uuid.Nil && s.repo != nil {
+			notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, event, s.appBaseURL)
 			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
 				if err != nil {
@@ -907,6 +940,18 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				_, err = pgTx.Exec(ctx, `UPDATE organization_billing_seats SET tier = 'FREE', max_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
 				return err
 			})
+			if s.mailer != nil && notice.RecipientEmail != "" {
+				if mailErr := s.mailer.SendSubscriptionCancelledEmail(ctx, notice.RecipientEmail, templates.SubscriptionCancelledDetails{
+					SubscriberName: notice.RecipientName,
+					OrgName:        notice.OrgName,
+					PlanTier:       notice.PlanTier,
+					EffectiveDate:  time.Now().UTC(),
+					Reason:         "Subscription retries exhausted (halted)",
+					BillingURL:     notice.RetryURL,
+				}); mailErr != nil {
+					slog.Error("billing.email.subscription_halted_failed", "recipient", notice.RecipientEmail, "error", mailErr)
+				}
+			}
 			slog.Warn("Subscription halted: workspace downgraded cleanly to FREE", "subscription_id", subID, "workspace_id", wsID)
 		}
 
@@ -915,10 +960,23 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		notes := event.Payload.Subscription.Entity.Notes
 		wsID, _ := uuid.Parse(notes["workspace_id"])
 		if wsID != uuid.Nil && s.repo != nil {
+			notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, nil, event, s.appBaseURL)
 			_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 				_, err := pgTx.Exec(ctx, `UPDATE organization_licenses SET plan_tier = 'FREE', total_seats = 1, updated_at = NOW() WHERE workspace_id = $1`, wsID)
 				return err
 			})
+			if s.mailer != nil && notice.RecipientEmail != "" {
+				if mailErr := s.mailer.SendSubscriptionCancelledEmail(ctx, notice.RecipientEmail, templates.SubscriptionCancelledDetails{
+					SubscriberName: notice.RecipientName,
+					OrgName:        notice.OrgName,
+					PlanTier:       notice.PlanTier,
+					EffectiveDate:  time.Now().UTC(),
+					Reason:         "Subscription cancelled",
+					BillingURL:     notice.RetryURL,
+				}); mailErr != nil {
+					slog.Error("billing.email.subscription_cancelled_failed", "recipient", notice.RecipientEmail, "error", mailErr)
+				}
+			}
 			slog.Info("Subscription cancelled", "subscription_id", subID, "workspace_id", wsID)
 		}
 
@@ -946,4 +1004,100 @@ func (s *BillingService) ProcessWebhook(ctx context.Context, payload []byte, sig
 		return errors.New("unauthorized webhook: invalid razorpay signature or secret unconfigured")
 	}
 	return s.ProcessVerifiedWebhook(ctx, payload)
+}
+
+type paymentFailureMetadataReader interface {
+	GetWorkspaceByID(ctx context.Context, id uuid.UUID) (*models.Workspace, error)
+	GetActiveLicense(ctx context.Context, wsID uuid.UUID) (*models.OrganizationLicense, error)
+	GetWorkspaceOwner(ctx context.Context, wsID uuid.UUID) (email, displayName string, err error)
+}
+
+type paymentFailedNotice struct {
+	RecipientEmail string
+	RecipientName  string
+	OrgName        string
+	PlanTier       string
+	FailureReason  string
+	RetryURL       string
+}
+
+func resolvePaymentFailedNotice(
+	ctx context.Context,
+	reader paymentFailureMetadataReader,
+	wsID uuid.UUID,
+	failedTx *models.BillingTransaction,
+	event WebhookEvent,
+	appBaseURL string,
+) paymentFailedNotice {
+	baseURL := strings.TrimRight(strings.TrimSpace(appBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+
+	notice := paymentFailedNotice{
+		RecipientName: "Subscriber",
+		OrgName:       "Your ScanDrix Workspace",
+		PlanTier:      "Active Subscription",
+		FailureReason: "Transaction could not be completed by your payment method",
+		RetryURL:      baseURL + "/billing",
+	}
+
+	if failedTx != nil && strings.TrimSpace(failedTx.PlanTier) != "" {
+		notice.PlanTier = strings.TrimSpace(failedTx.PlanTier)
+	} else if notePlan := strings.TrimSpace(event.Payload.Payment.Entity.Notes["plan_tier"]); notePlan != "" {
+		notice.PlanTier = notePlan
+	}
+
+	if desc := strings.TrimSpace(event.Payload.Payment.Entity.ErrorDescription); desc != "" {
+		notice.FailureReason = desc
+	} else if reason := strings.TrimSpace(event.Payload.Payment.Entity.ErrorReason); reason != "" {
+		notice.FailureReason = reason
+	}
+
+	if reader == nil {
+		return notice
+	}
+
+	if email, name, err := reader.GetWorkspaceOwner(ctx, wsID); err == nil {
+		notice.RecipientEmail = strings.TrimSpace(email)
+		if strings.TrimSpace(name) != "" {
+			notice.RecipientName = strings.TrimSpace(name)
+		}
+	}
+
+	if ws, err := reader.GetWorkspaceByID(ctx, wsID); err == nil && ws != nil && strings.TrimSpace(ws.Name) != "" {
+		notice.OrgName = strings.TrimSpace(ws.Name)
+	}
+
+	if lic, err := reader.GetActiveLicense(ctx, wsID); err == nil && lic != nil {
+		if notice.OrgName == "Your ScanDrix Workspace" && strings.TrimSpace(lic.OrganizationName) != "" {
+			notice.OrgName = strings.TrimSpace(lic.OrganizationName)
+		}
+		if notice.PlanTier == "Active Subscription" && strings.TrimSpace(lic.PlanTier) != "" {
+			notice.PlanTier = strings.TrimSpace(lic.PlanTier)
+		}
+	}
+
+	return notice
+}
+
+func formatRefundAmount(refundSmallestUnit int64, tx *models.BillingTransaction, payloadCurrency string) string {
+	curr := strings.ToUpper(strings.TrimSpace(payloadCurrency))
+	if curr == "" && tx != nil {
+		curr = strings.ToUpper(strings.TrimSpace(tx.Currency))
+	}
+	if curr == "" {
+		curr = "INR"
+	}
+	amt := refundSmallestUnit
+	if amt <= 0 && tx != nil {
+		amt = tx.Amount
+	}
+	if amt <= 0 {
+		return "Full payment refund"
+	}
+	if curr == "USD" {
+		return fmt.Sprintf("$%.2f USD", float64(amt)/100.0)
+	}
+	return fmt.Sprintf("₹%.2f %s", float64(amt)/100.0, curr)
 }

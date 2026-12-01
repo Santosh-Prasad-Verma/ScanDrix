@@ -2,13 +2,16 @@ package controllers
 
 import (
 	"encoding/json"
-	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
+	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/clireview"
 	"github.com/scandrix/backend/internal/try"
 )
@@ -20,8 +23,15 @@ type CliReviewController struct {
 	trialLimiter     *clireview.TrialRateLimiter
 	ingester         *clireview.SessionIngester
 	sessionStore     *clireview.SessionStore
+	dashboardStore   *clireview.DashboardStore
 	publicService    *clireview.PublicPrService
 	featuredRegistry *try.FeaturedRegistry
+}
+
+// WithDashboardStore attaches a persistent DashboardStore for recording completed CLI reviews.
+func (c *CliReviewController) WithDashboardStore(ds *clireview.DashboardStore) *CliReviewController {
+	c.dashboardStore = ds
+	return c
 }
 
 // NewCliReviewController creates an initialized CLI review controller.
@@ -147,12 +157,55 @@ func (c *CliReviewController) authenticate(r *http.Request) *clireview.ValidateC
 	return nil
 }
 
+type cliCallerIdentity struct {
+	orgID  string
+	teamID string
+	email  string
+}
+
+func (c *CliReviewController) resolveCaller(r *http.Request) *cliCallerIdentity {
+	if wsID, err := auth.WorkspaceFromContext(r.Context()); err == nil && wsID != uuid.Nil {
+		orgID := wsID.String()
+		email := ""
+		if acct, ok := auth.AccountProfileFromContext(r.Context()); ok && acct != nil {
+			email = acct.Email
+		}
+		return &cliCallerIdentity{
+			orgID:  orgID,
+			teamID: "org:" + orgID,
+			email:  email,
+		}
+	}
+
+	authRes := c.authenticate(r)
+	if authRes == nil || authRes.OrganizationID == nil {
+		return nil
+	}
+	orgID := strings.TrimSpace(*authRes.OrganizationID)
+	if orgID == "" {
+		return nil
+	}
+	teamID := "org:" + orgID
+	if authRes.TeamID != nil && strings.TrimSpace(*authRes.TeamID) != "" {
+		teamID = strings.TrimSpace(*authRes.TeamID)
+	}
+	email := strings.TrimSpace(authRes.Email)
+	if email == "" {
+		email = strings.TrimSpace(authRes.UserEmail)
+	}
+	return &cliCallerIdentity{
+		orgID:  orgID,
+		teamID: teamID,
+		email:  email,
+	}
+}
+
 func (c *CliReviewController) handleReview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// 1. Authenticate caller (team key or personal JWT)
-	authRes := c.authenticate(r)
-	if authRes == nil {
+	// 1. Authenticate caller (middleware context, team key, or CLI JWT)
+	caller := c.resolveCaller(r)
+	if caller == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"statusCode": http.StatusUnauthorized,
@@ -162,6 +215,7 @@ func (c *CliReviewController) handleReview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 5<<20)
 	var req clireview.CliReviewInput
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -175,47 +229,62 @@ func (c *CliReviewController) handleReview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Check fast mode: if fast mode requested or diff is small, run synchronously
+	// Check fast mode: enforce org scoping and team concurrency limiter identical to async mode.
 	isFast := req.Config != nil && req.Config.Fast
 	if isFast {
-		res, err := c.engine.ExecuteReview(r.Context(), req)
+		res, err := c.engine.ExecuteScopedFastReview(r.Context(), caller.orgID, caller.teamID, req)
 		if err != nil {
+			if errors.Is(err, clireview.ErrRateLimited) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":   "rate_limited",
+					"message": "Team maximum concurrent reviews reached",
+				})
+				return
+			}
+			slog.Error("CLI fast review failed", "organization_id", caller.orgID, "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Fast review execution failed"})
 			return
+		}
+		if c.dashboardStore != nil {
+			_ = c.dashboardStore.RecordReviewContext(r.Context(), clireview.CliReviewSummary{
+				ID:             uuid.NewString(),
+				OrganizationID: caller.orgID,
+				CorrelationID:  uuid.NewString(),
+				Summary:        res.Summary,
+				IssuesCount:    len(res.Issues),
+				FilesAnalyzed:  res.FilesAnalyzed,
+				Duration:       res.Duration,
+				Status:         "COMPLETED",
+				CreatedAt:      time.Now().UTC(),
+				UserEmail:      caller.email,
+			})
 		}
 		_ = json.NewEncoder(w).Encode(res)
 		return
 	}
 
 	// Otherwise enqueue asynchronously
-	teamID := ""
-	if authRes.TeamID != nil {
-		teamID = *authRes.TeamID
-	}
-	orgID := ""
-	if authRes.OrganizationID != nil {
-		orgID = *authRes.OrganizationID
-	}
-
 	enqueueRes, err := c.engine.EnqueueReview(r.Context(), clireview.EnqueueCliReviewInput{
-		OrganizationID: orgID,
-		TeamID:         teamID,
+		OrganizationID: caller.orgID,
+		TeamID:         caller.teamID,
 		Input:          req,
 		IsTrialMode:    false,
-		UserEmail:      authRes.Email,
+		UserEmail:      caller.email,
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "rate_limited") {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"error":   "rate_limited",
-				"message": err.Error(),
+				"message": "Team maximum concurrent reviews reached",
 			})
 			return
 		}
+		slog.Error("CLI review enqueue failed", "organization_id", caller.orgID, "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Failed to enqueue review"})
 		return
 	}
 
@@ -238,8 +307,8 @@ func (c *CliReviewController) handleReview(w http.ResponseWriter, r *http.Reques
 func (c *CliReviewController) handleGetJobStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	authResult := c.authenticate(r)
-	if authResult == nil {
+	caller := c.resolveCaller(r)
+	if caller == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Authentication required"})
 		return
@@ -269,15 +338,8 @@ func (c *CliReviewController) handleGetJobStatus(w http.ResponseWriter, r *http.
 	// Tenant boundary. A trial job has no owning organization, so it is not
 	// readable here either -- it is served by the public handler below, which
 	// has its own trial-only gate.
-	//
-	// OrganizationID is a pointer on the validated key: a key with no
-	// organization cannot be used to prove ownership, so a missing value denies
-	// rather than allows.
 	jobOrg := strings.TrimSpace(rec.Input.OrganizationID)
-	callerOrg := ""
-	if authResult.OrganizationID != nil {
-		callerOrg = strings.TrimSpace(*authResult.OrganizationID)
-	}
+	callerOrg := caller.orgID
 	if jobOrg == "" || callerOrg == "" || !strings.EqualFold(jobOrg, callerOrg) {
 		// 404, not 403: confirming that a job exists in another tenant is itself
 		// a disclosure.
@@ -342,17 +404,14 @@ func (c *CliReviewController) handleGetPublicJobStatus(w http.ResponseWriter, r 
 func (c *CliReviewController) handleTrialStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	fingerprint := r.URL.Query().Get("fingerprint")
-	if fingerprint == "" {
-		fingerprint = r.Header.Get("X-Fingerprint")
-	}
-	if fingerprint == "" {
+	clientIP := scandrixMiddleware.ExtractClientIP(r)
+	if clientIP == "" {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "fingerprint query parameter or header is required"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "client address could not be determined for rate limiting"})
 		return
 	}
 
-	limitRes := c.trialLimiter.InspectRateLimit(fingerprint)
+	limitRes := c.trialLimiter.InspectRateLimit(clientIP)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"allowed":   limitRes.Allowed,
 		"remaining": limitRes.Remaining,
@@ -364,6 +423,7 @@ func (c *CliReviewController) handleTrialStatus(w http.ResponseWriter, r *http.R
 func (c *CliReviewController) handleTrialReview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var body struct {
 		clireview.CliReviewInput
 		Fingerprint string `json:"fingerprint"`
@@ -374,16 +434,14 @@ func (c *CliReviewController) handleTrialReview(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if body.Fingerprint == "" {
-		body.Fingerprint = r.Header.Get("X-Fingerprint")
-	}
-	if body.Fingerprint == "" {
+	clientIP := scandrixMiddleware.ExtractClientIP(r)
+	if clientIP == "" {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "fingerprint is required for trial review"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "client address could not be determined for rate limiting"})
 		return
 	}
 
-	limitRes := c.trialLimiter.CheckRateLimit(body.Fingerprint)
+	limitRes := c.trialLimiter.CheckRateLimit(clientIP)
 	rateLimitMeta := &clireview.RateLimitMetadata{
 		Remaining: limitRes.Remaining,
 		Limit:     limitRes.Limit,
@@ -409,8 +467,9 @@ func (c *CliReviewController) handleTrialReview(w http.ResponseWriter, r *http.R
 
 	res, err := c.engine.ExecuteReview(r.Context(), body.CliReviewInput)
 	if err != nil {
+		slog.Error("CLI trial review failed", "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Trial review execution failed"})
 		return
 	}
 
@@ -500,6 +559,14 @@ func (c *CliReviewController) handleGetFeaturedReviewBySlug(w http.ResponseWrite
 func (c *CliReviewController) handleSessionEvent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	caller := c.resolveCaller(r)
+	if caller == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Authentication required"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var event clireview.SessionEvent
 	if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -513,10 +580,30 @@ func (c *CliReviewController) handleSessionEvent(w http.ResponseWriter, r *http.
 		return
 	}
 
+	if c.sessionStore != nil {
+		if existing, exists := c.sessionStore.GetCapture(event.SessionID); exists && existing != nil &&
+			existing.OrganizationID != "" && !strings.EqualFold(existing.OrganizationID, caller.orgID) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: session belongs to another organization"})
+			return
+		}
+	}
+
+	// Override any client-supplied tenant metadata with the authenticated caller's scope.
+	event.OrganizationID = caller.orgID
+	event.TeamID = caller.teamID
+
+	if c.ingester == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Session ingester unavailable"})
+		return
+	}
+
 	capture, err := c.ingester.IngestEvent(r.Context(), event)
 	if err != nil {
+		slog.Error("Failed ingesting CLI session event", "organization_id", caller.orgID, "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Failed to ingest session event"})
 		return
 	}
 
@@ -530,6 +617,14 @@ func (c *CliReviewController) handleSessionEvent(w http.ResponseWriter, r *http.
 func (c *CliReviewController) handleMemoryCapture(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	caller := c.resolveCaller(r)
+	if caller == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Authentication required"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var capture clireview.CliSessionCapture
 	if err := json.NewDecoder(r.Body).Decode(&capture); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -537,11 +632,35 @@ func (c *CliReviewController) handleMemoryCapture(w http.ResponseWriter, r *http
 		return
 	}
 
-	if capture.CaptureID == "" {
-		capture.CaptureID = uuid.New().String()
+	if c.sessionStore == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Session store unavailable"})
+		return
 	}
 
-	c.sessionStore.SaveCapture(&capture)
+	if capture.CaptureID == "" {
+		capture.CaptureID = uuid.New().String()
+	} else if existing, exists := c.sessionStore.GetCapture(capture.CaptureID); exists && existing != nil &&
+		existing.OrganizationID != "" && !strings.EqualFold(existing.OrganizationID, caller.orgID) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: capture belongs to another organization"})
+		return
+	}
+
+	// Override any client-supplied tenant metadata with the authenticated caller's scope.
+	capture.OrganizationID = caller.orgID
+	capture.TeamID = caller.teamID
+
+	if err := c.sessionStore.SaveCaptureContext(r.Context(), &capture); err != nil {
+		slog.Error("Failed saving CLI memory capture", "organization_id", caller.orgID, "error", err)
+		status := http.StatusInternalServerError
+		if errors.Is(err, clireview.ErrPostgresStoreUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Failed to persist memory capture"})
+		return
+	}
 
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{

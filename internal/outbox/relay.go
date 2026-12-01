@@ -184,10 +184,20 @@ func (r *Relay) ProcessNextBatch(parentCtx context.Context) (int, error) {
 	}
 
 	rows, err := tx.Query(ctx, `
-		SELECT id, tenant_id, provider, delivery_id, routing_key, headers_json, payload, attempts, max_attempts
+		SELECT id,
+		       COALESCE(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid),
+		       COALESCE(provider, ''),
+		       COALESCE(delivery_id, ''),
+		       COALESCE(routing_key, ''),
+		       COALESCE(headers_json, '{}'::jsonb),
+		       COALESCE(payload, ''::bytea),
+		       COALESCE(attempts, 0),
+		       COALESCE(max_attempts, 10)
 		FROM public.outbox_events
 		WHERE dead_lettered_at IS NULL
 		  AND next_attempt_at <= NOW()
+		  AND provider IS NOT NULL
+		  AND routing_key IS NOT NULL
 		ORDER BY next_attempt_at ASC, id ASC
 		LIMIT $1
 		FOR UPDATE SKIP LOCKED

@@ -9,14 +9,17 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // JiraAdapter implements PMAdapter for Jira Cloud REST API v3.
 type JiraAdapter struct {
-	baseURL    string
-	email      string
-	apiToken   string
-	httpClient *http.Client
+	baseURL       string
+	email         string
+	apiToken      string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewJiraAdapter creates an authenticated Jira API client.
@@ -25,10 +28,20 @@ func NewJiraAdapter(baseURL, email, apiToken string) *JiraAdapter {
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		email:    email,
 		apiToken: apiToken,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
+}
+
+func (j *JiraAdapter) validateURL(targetURL string) error {
+	if _, err := netguard.Validate(targetURL, netguard.Options{
+		AllowHTTPLoopback:    j.allowLoopback,
+		BlockPrivateNetworks: !j.allowLoopback,
+	}); err != nil {
+		return fmt.Errorf("jira baseURL blocked by SSRF policy: %w", err)
+	}
+	return nil
 }
 
 func (j *JiraAdapter) Platform() PMPlatform {
@@ -64,6 +77,9 @@ func (j *JiraAdapter) CreateIssue(ctx context.Context, req IssueCreationRequest)
 	}
 
 	bodyBytes, _ := json.Marshal(payload)
+	if err := j.validateURL(url); err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
@@ -102,6 +118,9 @@ func (j *JiraAdapter) CreateIssue(ctx context.Context, req IssueCreationRequest)
 
 func (j *JiraAdapter) GetIssue(ctx context.Context, issueKey string) (*PMIssue, error) {
 	url := fmt.Sprintf("%s/rest/api/3/issue/%s", j.baseURL, issueKey)
+	if err := j.validateURL(url); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -162,6 +181,9 @@ func (j *JiraAdapter) AddComment(ctx context.Context, issueKey, comment string) 
 	}
 
 	bodyBytes, _ := json.Marshal(payload)
+	if err := j.validateURL(url); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
@@ -190,6 +212,9 @@ func (j *JiraAdapter) LinkPR(ctx context.Context, issueKey, prURL string) error 
 	}
 
 	bodyBytes, _ := json.Marshal(payload)
+	if err := j.validateURL(url); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err

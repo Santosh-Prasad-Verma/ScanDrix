@@ -32,10 +32,10 @@ func RenderPRReviewCompleted(d PRReviewCompletedDetails) (subject, htmlBody stri
 	safeRepo := html.EscapeString(d.RepoName)
 	safeTitle := html.EscapeString(d.PRTitle)
 
-	subject = fmt.Sprintf("Drixy Review: %s on %s #%d", d.Verdict, safeRepo, d.PRNumber)
-	preview := fmt.Sprintf("Drixy completed code review for PR #%d (%s) on %s: %s", d.PRNumber, safeTitle, safeRepo, d.Verdict)
+	subject = fmt.Sprintf("Drixy Review: %s on %s #%d", html.EscapeString(d.Verdict), safeRepo, d.PRNumber)
+	preview := fmt.Sprintf("Drixy completed code review for PR #%d (%s) on %s: %s", d.PRNumber, safeTitle, safeRepo, html.EscapeString(d.Verdict))
 
-	verdictUpper := strings.ToUpper(d.Verdict)
+	verdictUpper := html.EscapeString(strings.ToUpper(d.Verdict))
 
 	var notesHTML string
 	if d.DrixyNotes != "" {

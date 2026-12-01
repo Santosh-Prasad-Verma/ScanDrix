@@ -19,6 +19,7 @@ import (
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 	"github.com/scandrix/backend/internal/llm/tokens"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/prompts"
 	"github.com/scandrix/backend/internal/scandrix/agentfirewall"
 	"github.com/scandrix/backend/pkg/models"
@@ -44,6 +45,7 @@ type ReviewRequest struct {
 	BYOKGeminiKey      string
 	BYOKDeepSeekKey    string
 	BYOKCustomEndpoint string
+	Sovereignty        *SovereigntyPolicy
 }
 
 // ReviewResponse contains structured findings returned by the AI provider.
@@ -270,9 +272,9 @@ func NewGateway(anthropicKey, openAIKey, geminiKey, localEndpoint string, opts .
 		geminiKey:     geminiKey,
 		localEndpoint: localEndpoint,
 		openAIBaseURL: openAIBaseURL,
-		httpClient: &http.Client{
-			Timeout: 120 * time.Second,
-		},
+		httpClient: netguard.NewClient(120, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 		breakers:         breakers,
 		circuitBreaker:   breakers.GetOrCreate("default"),
 		maxContextTokens: 128_000,
@@ -449,6 +451,21 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 		slot.Model = req.Model
 	}
 
+	// Enforce regional data sovereignty and VPC constraints before sending any diff externally.
+	if slot == nil {
+		res := byok.ResolveManagedSlot(req.Model, byok.ByokModelOptions{})
+		slot = res.SlotFromResolution()
+	}
+	pol := req.Sovereignty
+	if err := EnforceSovereigntyPolicy(slot, pol); err != nil {
+		return nil, err
+	}
+	if pol != nil && pol.ZeroDiffRetention {
+		defer func() {
+			req.DiffContent = ""
+		}()
+	}
+
 	startTime := time.Now()
 	var reviewResp ReviewResponse
 	userPrompt := fmt.Sprintf("Pull Request Title: %s\nRepository: %s\n\nDiff Content:\n%s", req.PullTitle, req.RepoNamespace, req.DiffContent)
@@ -460,6 +477,7 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 			User:           userPrompt,
 			RunName:        "scandrix-diff-analysis",
 			OrganizationID: req.WorkspaceID.String(),
+			Sovereignty:    pol,
 		},
 		Target: &reviewResp,
 	})

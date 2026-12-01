@@ -3,14 +3,18 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	orgusecases "github.com/scandrix/backend/internal/organization/application/usecases/organization"
 	orgdomain "github.com/scandrix/backend/internal/organization/domain/organization"
 	orgparamdomain "github.com/scandrix/backend/internal/organization/domain/organizationparameters"
@@ -38,11 +42,20 @@ type WorkspaceDeleter interface {
 type OrganizationController struct {
 	repo              OrganizationRepository
 	cache             *cache.Client
+	mailer            mailer.EmailSender
 	getNameUC         *orgusecases.GetOrganizationNameUseCase
 	getLanguageUC     *orgusecases.GetOrganizationLanguageUseCase
 	getDomainUC       *orgusecases.GetOrganizationsByDomainUseCase
 	getReleaseTrackUC *orgusecases.GetReleaseTrackUseCase
 	updateInfosUC     *orgusecases.UpdateInfosUseCase
+}
+
+// WithMailer attaches transactional email delivery for workspace deletion notices.
+func (c *OrganizationController) WithMailer(sender mailer.EmailSender) *OrganizationController {
+	if c != nil {
+		c.mailer = sender
+	}
+	return c
 }
 
 // SetCacheClient attaches a Redis cache client for organization metadata invalidation.
@@ -385,12 +398,33 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 	}
 
 	var actorID uuid.UUID
+	actorEmail := ""
 	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
 		actorID = profile.ID
+		actorEmail = strings.TrimSpace(profile.Email)
 	}
+	ownerEmail, ownerName, _ := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 	if err := deleter.DeleteWorkspace(r.Context(), wsID, actorID); err != nil {
 		http.Error(w, `{"error":"failed deleting workspace"}`, http.StatusInternalServerError)
 		return
+	}
+	if c.mailer != nil {
+		deletedAt := time.Now().UTC()
+		recipient := ownerEmail
+		recipientName := ownerName
+		if recipient == "" {
+			recipient = actorEmail
+		}
+		if recipient != "" {
+			if mailErr := c.mailer.SendWorkspaceDeletedEmail(r.Context(), recipient, templates.WorkspaceDeletedDetails{
+				RecipientName: recipientName,
+				OrgName:       ws.Name,
+				ActorEmail:    actorEmail,
+				DeletedAt:     deletedAt,
+			}); mailErr != nil {
+				slog.Warn("org.email.workspace_deleted_failed", "workspace_id", wsID, "error", mailErr)
+			}
+		}
 	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"

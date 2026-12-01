@@ -11,12 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strings"
-	"time"
 	"unicode"
+
+	"github.com/scandrix/backend/internal/llm/providers/kernel"
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // VectorDimension is the standard dimension for pgvector security memory embeddings.
@@ -38,6 +39,7 @@ type OpenAIEmbedder struct {
 	apiKey     string
 	model      string
 	httpClient *http.Client
+	guardURL   bool
 }
 
 // NewOpenAIEmbedder creates a provider embedder with configured timeout and model.
@@ -49,14 +51,19 @@ func NewOpenAIEmbedder(apiKey, baseURL, model string, client *http.Client) *Open
 	if model == "" {
 		model = "text-embedding-3-small"
 	}
+	guardURL := false
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = netguard.NewClient(10, netguard.Options{
+			BlockPrivateNetworks: true,
+		})
+		guardURL = true
 	}
 	return &OpenAIEmbedder{
 		baseURL:    baseURL,
 		apiKey:     apiKey,
 		model:      model,
 		httpClient: client,
+		guardURL:   guardURL,
 	}
 }
 
@@ -96,8 +103,15 @@ func (e *OpenAIEmbedder) EmbedText(ctx context.Context, text string) ([]float32,
 		return nil, fmt.Errorf("failed encoding embedding request: %w", err)
 	}
 
-	url := e.baseURL + "/embeddings"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+	targetURL := e.baseURL + "/embeddings"
+	if e.guardURL {
+		if _, err := netguard.Validate(targetURL, netguard.Options{
+			BlockPrivateNetworks: true,
+		}); err != nil {
+			return nil, fmt.Errorf("blocked unsafe embedding URL: %w", err)
+		}
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed creating http request: %w", err)
 	}
@@ -111,7 +125,7 @@ func (e *OpenAIEmbedder) EmbedText(ctx context.Context, text string) ([]float32,
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := kernel.ReadBoundedBody(resp.Body, kernel.MaxEmbeddingResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed reading embedding response: %w", err)
 	}

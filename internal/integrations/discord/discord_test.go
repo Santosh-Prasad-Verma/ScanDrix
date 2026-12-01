@@ -40,7 +40,7 @@ func TestPostReviewSummarySuccess(t *testing.T) {
 	defer server.Close()
 
 	n := discord.NewNotifier(server.URL)
-	n.SetHTTPClient(server.Client())
+	n.AllowLoopbackForTest(t)
 
 	findings := []models.CodeFinding{
 		{Severity: models.SeverityCritical, FilePath: "main.go", StartLine: 42, Title: "SQL injection vulnerability"},
@@ -87,7 +87,7 @@ func TestPostReviewSummaryErrorStatus(t *testing.T) {
 	defer server.Close()
 
 	n := discord.NewNotifier(server.URL)
-	n.SetHTTPClient(server.Client())
+	n.AllowLoopbackForTest(t)
 
 	err := n.PostReviewSummary(context.Background(), "test/repo", 1, "test", nil)
 	if err == nil {

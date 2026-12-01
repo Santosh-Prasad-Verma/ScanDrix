@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -197,7 +196,7 @@ func (c *PermissionsController) handleAssignRepositories(w http.ResponseWriter, 
 
 	assignment, err := c.repoAccessCtrl.AssignRepositories(r.Context(), wsID, userID, req.RepoIDs, assignedBy)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
 
@@ -222,7 +221,7 @@ func (c *PermissionsController) handleGetAssignedRepositories(w http.ResponseWri
 
 	repoIDs, err := c.repoAccessCtrl.GetAssignedRepositories(r.Context(), wsID, userID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
 
@@ -257,7 +256,7 @@ func (c *PermissionsController) handleRevokeRepository(w http.ResponseWriter, r 
 
 	assignment, err := c.repoAccessCtrl.RevokeRepository(r.Context(), wsID, userID, repoID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
 
@@ -285,7 +284,7 @@ func (c *PermissionsController) handleAssignRepositoriesLegacy(w http.ResponseWr
 
 	assignment, err := c.repoAccessCtrl.AssignRepositories(r.Context(), wsID, uid, req.RepoIDs, "admin")
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
 
@@ -311,7 +310,7 @@ func (c *PermissionsController) handleGetAssignedRepositoriesLegacy(w http.Respo
 
 	repoIDs, err := c.repoAccessCtrl.GetAssignedRepositories(r.Context(), wsID, uid)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
 

@@ -14,12 +14,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	clikey "github.com/scandrix/backend/internal/organization/domain/teamclikey"
 )
 
 // PostgresTeamCliKeyRepository implements ITeamCliKeyRepository.
 type PostgresTeamCliKeyRepository struct {
+	client *database.Client
 	pool   *pgxpool.Pool
 	mu     sync.RWMutex
 	memory map[uuid.UUID]*clikey.TeamCliKeyEntity
@@ -28,6 +31,7 @@ type PostgresTeamCliKeyRepository struct {
 // NewPostgresTeamCliKeyRepository creates a new repository.
 func NewPostgresTeamCliKeyRepository(pool *pgxpool.Pool) *PostgresTeamCliKeyRepository {
 	return &PostgresTeamCliKeyRepository{
+		client: database.NewClientWithPool(pool),
 		pool:   pool,
 		memory: make(map[uuid.UUID]*clikey.TeamCliKeyEntity),
 	}
@@ -63,10 +67,13 @@ func (r *PostgresTeamCliKeyRepository) Create(ctx context.Context, entity *clike
 		INSERT INTO team_cli_key (uuid, workspace_id, team_id, name, "keyHash", "keyPrefix", active, config, "lastUsedAt", "expiresAt", "createdAt", "updatedAt")
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`
-	_, err := r.pool.Exec(ctx, query,
-		entity.UUID, entity.WorkspaceID, entity.TeamID, entity.Name, entity.KeyHash, entity.KeyPrefix,
-		entity.Active, configBytes, entity.LastUsedAt, entity.ExpiresAt, entity.CreatedAt, entity.UpdatedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, entity.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			entity.UUID, entity.WorkspaceID, entity.TeamID, entity.Name, entity.KeyHash, entity.KeyPrefix,
+			entity.Active, configBytes, entity.LastUsedAt, entity.ExpiresAt, entity.CreatedAt, entity.UpdatedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to insert team_cli_key: %w", err)
 	}
@@ -94,10 +101,12 @@ func (r *PostgresTeamCliKeyRepository) FindByKeyPrefix(ctx context.Context, pref
 	`
 	var k clikey.TeamCliKeyEntity
 	var configBytes []byte
-	err := r.pool.QueryRow(ctx, query, prefix).Scan(
-		&k.UUID, &k.WorkspaceID, &k.TeamID, &k.Name, &k.KeyHash, &k.KeyPrefix,
-		&k.Active, &configBytes, &k.LastUsedAt, &k.ExpiresAt, &k.CreatedAt, &k.UpdatedAt,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, prefix).Scan(
+			&k.UUID, &k.WorkspaceID, &k.TeamID, &k.Name, &k.KeyHash, &k.KeyPrefix,
+			&k.Active, &configBytes, &k.LastUsedAt, &k.ExpiresAt, &k.CreatedAt, &k.UpdatedAt,
+		)
+	})
 	if err != nil {
 		return nil, nil
 	}
@@ -125,24 +134,30 @@ func (r *PostgresTeamCliKeyRepository) ListByWorkspace(ctx context.Context, wsID
 		WHERE workspace_id = $1
 		ORDER BY "createdAt" DESC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query team_cli_key: %w", err)
-	}
-	defer rows.Close()
-
 	var list []*clikey.TeamCliKeyEntity
-	for rows.Next() {
-		var k clikey.TeamCliKeyEntity
-		var configBytes []byte
-		if err := rows.Scan(
-			&k.UUID, &k.WorkspaceID, &k.TeamID, &k.Name, &k.KeyHash, &k.KeyPrefix,
-			&k.Active, &configBytes, &k.LastUsedAt, &k.ExpiresAt, &k.CreatedAt, &k.UpdatedAt,
-		); err != nil {
-			return nil, err
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID)
+		if err != nil {
+			return fmt.Errorf("failed to query team_cli_key: %w", err)
 		}
-		k.Config = configBytes
-		list = append(list, &k)
+		defer rows.Close()
+
+		for rows.Next() {
+			var k clikey.TeamCliKeyEntity
+			var configBytes []byte
+			if err := rows.Scan(
+				&k.UUID, &k.WorkspaceID, &k.TeamID, &k.Name, &k.KeyHash, &k.KeyPrefix,
+				&k.Active, &configBytes, &k.LastUsedAt, &k.ExpiresAt, &k.CreatedAt, &k.UpdatedAt,
+			); err != nil {
+				return err
+			}
+			k.Config = configBytes
+			list = append(list, &k)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -161,8 +176,10 @@ func (r *PostgresTeamCliKeyRepository) UpdateLastUsed(ctx context.Context, id uu
 	}
 
 	query := `UPDATE team_cli_key SET "lastUsedAt" = $1, "updatedAt" = $1 WHERE uuid = $2`
-	_, err := r.pool.Exec(ctx, query, now, id)
-	return err
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, now, id)
+		return err
+	})
 }
 
 // UpdateConfig updates the key's JSON configuration.
@@ -183,8 +200,10 @@ func (r *PostgresTeamCliKeyRepository) UpdateConfig(ctx context.Context, wsID, k
 	}
 
 	query := `UPDATE team_cli_key SET config = $1, "updatedAt" = $2 WHERE uuid = $3 AND workspace_id = $4`
-	_, err := r.pool.Exec(ctx, query, config, now, keyID, wsID)
-	return err
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, config, now, keyID, wsID)
+		return err
+	})
 }
 
 // Revoke deactivates a CLI key.
@@ -201,6 +220,8 @@ func (r *PostgresTeamCliKeyRepository) Revoke(ctx context.Context, wsID, keyID u
 	}
 
 	query := `UPDATE team_cli_key SET active = false, "updatedAt" = $1 WHERE uuid = $2 AND workspace_id = $3`
-	_, err := r.pool.Exec(ctx, query, now, keyID, wsID)
-	return err
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, now, keyID, wsID)
+		return err
+	})
 }

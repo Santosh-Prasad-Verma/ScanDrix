@@ -606,31 +606,122 @@ func (r *Repository) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID
 	return details, nil
 }
 
+// ReclaimedSeatRecipient identifies an inactive member downgraded during license seat pruning.
+type ReclaimedSeatRecipient struct {
+	WorkspaceID   uuid.UUID
+	WorkspaceName string
+	Email         string
+	DisplayName   string
+}
+
+// ExpiringLicenseNotice identifies a workspace whose paid license expires soon.
+type ExpiringLicenseNotice struct {
+	WorkspaceID   uuid.UUID
+	WorkspaceName string
+	PlanTier      string
+	ExpiresAt     time.Time
+	DaysRemaining int
+	OwnerEmail    string
+	OwnerName     string
+}
+
 // PruneInactiveLicenseSeats downgrades inactive members to VIEWER to reclaim allocated seats.
 func (r *Repository) PruneInactiveLicenseSeats(ctx context.Context, inactivityDays int) (int64, error) {
+	reclaimed, err := r.PruneInactiveLicenseSeatsWithDetails(ctx, inactivityDays)
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(reclaimed)), nil
+}
+
+// PruneInactiveLicenseSeatsWithDetails downgrades inactive members to VIEWER and returns recipient details.
+func (r *Repository) PruneInactiveLicenseSeatsWithDetails(ctx context.Context, inactivityDays int) ([]ReclaimedSeatRecipient, error) {
 	if r == nil || r.client == nil {
-		return 0, nil
+		return nil, nil
 	}
 
 	query := `
-		UPDATE account_profiles
-		SET role = 'VIEWER', updated_at = NOW()
-		WHERE UPPER(role) NOT IN ('OWNER', 'ADMIN', 'VIEWER')
-		  AND COALESCE(last_active_at, updated_at) < NOW() - ($1 || ' days')::interval;
+		WITH updated AS (
+			UPDATE account_profiles
+			SET role = 'VIEWER', updated_at = NOW()
+			WHERE UPPER(role) NOT IN ('OWNER', 'ADMIN', 'VIEWER')
+			  AND COALESCE(last_active_at, updated_at) < NOW() - ($1 || ' days')::interval
+			RETURNING workspace_id, email, COALESCE(display_name, '') AS display_name
+		)
+		SELECT u.workspace_id, COALESCE(w.name, 'Your Workspace'), u.email, u.display_name
+		FROM updated u
+		LEFT JOIN workspaces w ON w.id = u.workspace_id;
 	`
-	var rowsAffected int64
+	var results []ReclaimedSeatRecipient
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, query, fmt.Sprintf("%d", inactivityDays))
+		rows, err := tx.Query(ctx, query, fmt.Sprintf("%d", inactivityDays))
 		if err != nil {
 			return err
 		}
-		rowsAffected = tag.RowsAffected()
-		return nil
+		defer rows.Close()
+		for rows.Next() {
+			var item ReclaimedSeatRecipient
+			if scanErr := rows.Scan(&item.WorkspaceID, &item.WorkspaceName, &item.Email, &item.DisplayName); scanErr != nil {
+				return scanErr
+			}
+			results = append(results, item)
+		}
+		return rows.Err()
 	})
 	if err != nil {
-		return 0, fmt.Errorf("failed pruning inactive license seats: %w", err)
+		return nil, fmt.Errorf("failed pruning inactive license seats: %w", err)
 	}
-	return rowsAffected, nil
+	return results, nil
+}
+
+// ListExpiringLicenses lists paid licenses expiring within withinDays for proactive renewal notifications.
+func (r *Repository) ListExpiringLicenses(ctx context.Context, withinDays int) ([]ExpiringLicenseNotice, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || withinDays <= 0 {
+		return nil, nil
+	}
+	query := `
+		SELECT DISTINCT ON (ol.workspace_id)
+			ol.workspace_id,
+			COALESCE(w.name, ol.organization_name, 'Your Workspace') AS workspace_name,
+			ol.plan_tier,
+			ol.expires_at,
+			GREATEST(0, CEIL(EXTRACT(EPOCH FROM (ol.expires_at - NOW())) / 86400)::int) AS days_remaining,
+			COALESCE(ap.email, ''),
+			COALESCE(ap.display_name, '')
+		FROM organization_licenses ol
+		LEFT JOIN workspaces w ON w.id = ol.workspace_id
+		LEFT JOIN LATERAL (
+			SELECT email, display_name
+			FROM account_profiles
+			WHERE workspace_id = ol.workspace_id
+			ORDER BY CASE WHEN UPPER(role) = 'OWNER' THEN 1 WHEN UPPER(role) = 'ADMIN' THEN 2 ELSE 3 END, created_at ASC
+			LIMIT 1
+		) ap ON true
+		WHERE UPPER(ol.plan_tier) <> 'FREE'
+		  AND ol.expires_at > NOW()
+		  AND ol.expires_at <= NOW() + ($1 || ' days')::interval
+		ORDER BY ol.workspace_id, ol.activated_at DESC;
+	`
+	var notices []ExpiringLicenseNotice
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, fmt.Sprintf("%d", withinDays))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var n ExpiringLicenseNotice
+			if scanErr := rows.Scan(&n.WorkspaceID, &n.WorkspaceName, &n.PlanTier, &n.ExpiresAt, &n.DaysRemaining, &n.OwnerEmail, &n.OwnerName); scanErr != nil {
+				return scanErr
+			}
+			notices = append(notices, n)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return notices, nil
 }
 
 // GetBillingTransaction retrieves a billing transaction record by workspace and order ID.
@@ -1203,5 +1294,189 @@ func (r *Repository) UpdateSeatCapacity(ctx context.Context, wsID uuid.UUID, new
 		`, wsID, newSeats)
 		return err
 	})
+}
+
+// ListBillingInvoices returns persisted billing transactions for a workspace ordered newest first.
+func (r *Repository) ListBillingInvoices(ctx context.Context, wsID uuid.UUID) ([]models.BillingTransaction, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return []models.BillingTransaction{}, nil
+	}
+	query := `
+		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''),
+		       created_at, updated_at
+		FROM billing_transactions
+		WHERE workspace_id = $1
+		ORDER BY created_at DESC
+		LIMIT 100;
+	`
+	out := []models.BillingTransaction{}
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		rows, err := pgTx.Query(ctx, query, wsID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tx models.BillingTransaction
+			if scanErr := rows.Scan(
+				&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
+				&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt,
+				&tx.CreatedAt, &tx.UpdatedAt,
+			); scanErr != nil {
+				return scanErr
+			}
+			out = append(out, tx)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// GetBillingInvoice resolves a single workspace-scoped billing transaction by UUID or order_id.
+func (r *Repository) GetBillingInvoice(ctx context.Context, wsID uuid.UUID, idOrOrder string) (*models.BillingTransaction, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(idOrOrder)
+	if trimmed == "" {
+		return nil, nil
+	}
+	query := `
+		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), status, COALESCE(receipt, ''),
+		       created_at, updated_at
+		FROM billing_transactions
+		WHERE workspace_id = $1 AND (id::text = $2 OR order_id = $2)
+		LIMIT 1;
+	`
+	var tx models.BillingTransaction
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		return pgTx.QueryRow(ctx, query, wsID, trimmed).Scan(
+			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Status, &tx.Receipt,
+			&tx.CreatedAt, &tx.UpdatedAt,
+		)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &tx, nil
+}
+
+// ListLicenseSeatAssignments returns normalized developer Git ID seat assignments for a workspace.
+func (r *Repository) ListLicenseSeatAssignments(ctx context.Context, wsID uuid.UUID) ([]models.LicenseSeatAssignment, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return []models.LicenseSeatAssignment{}, nil
+	}
+	query := `
+		SELECT id, workspace_id, git_id, git_tool, license_status, auto_retain, assigned_at, last_activity_at, created_at, updated_at
+		FROM license_seat_assignments
+		WHERE workspace_id = $1
+		ORDER BY assigned_at DESC;
+	`
+	out := []models.LicenseSeatAssignment{}
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		rows, err := pgTx.Query(ctx, query, wsID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s models.LicenseSeatAssignment
+			if scanErr := rows.Scan(
+				&s.ID, &s.WorkspaceID, &s.GitID, &s.GitTool, &s.LicenseStatus, &s.AutoRetain,
+				&s.AssignedAt, &s.LastActivityAt, &s.CreatedAt, &s.UpdatedAt,
+			); scanErr != nil {
+				return scanErr
+			}
+			out = append(out, s)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// UpsertLicenseSeatAssignment persists a normalized developer seat assignment and updates workspace allocated seat count.
+func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, a models.LicenseSeatAssignment) error {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return nil
+	}
+	id := a.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
+	tool := strings.ToLower(strings.TrimSpace(a.GitTool))
+	if tool == "" {
+		tool = "github"
+	}
+	status := strings.ToLower(strings.TrimSpace(a.LicenseStatus))
+	if status != "inactive" {
+		status = "active"
+	}
+	assignedAt := a.AssignedAt
+	if assignedAt.IsZero() {
+		assignedAt = time.Now().UTC()
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		_, err := pgTx.Exec(ctx, `
+			INSERT INTO license_seat_assignments (
+				id, workspace_id, git_id, git_tool, license_status, auto_retain, assigned_at, last_activity_at, created_at, updated_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+			ON CONFLICT (workspace_id, git_tool, git_id) DO UPDATE SET
+				license_status = EXCLUDED.license_status,
+				auto_retain = EXCLUDED.auto_retain,
+				last_activity_at = COALESCE(EXCLUDED.last_activity_at, license_seat_assignments.last_activity_at),
+				updated_at = now();
+		`, id, wsID, strings.TrimSpace(a.GitID), tool, status, a.AutoRetain, assignedAt, a.LastActivityAt)
+		if err != nil {
+			return err
+		}
+		return syncAllocatedSeatsCountTx(ctx, pgTx, wsID)
+	})
+}
+
+// RevokeLicenseSeatAssignment removes a normalized developer seat assignment by ID or git_id inside tenant RLS.
+func (r *Repository) RevokeLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, idOrGitID string) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return false, nil
+	}
+	target := strings.TrimSpace(idOrGitID)
+	if target == "" {
+		return false, nil
+	}
+	var removed bool
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		tag, err := pgTx.Exec(ctx, `
+			DELETE FROM license_seat_assignments
+			WHERE workspace_id = $1 AND (id::text = $2 OR LOWER(git_id) = LOWER($2));
+		`, wsID, target)
+		if err != nil {
+			return err
+		}
+		removed = tag.RowsAffected() > 0
+		if removed {
+			return syncAllocatedSeatsCountTx(ctx, pgTx, wsID)
+		}
+		return nil
+	})
+	return removed, err
+}
+
+func syncAllocatedSeatsCountTx(ctx context.Context, pgTx pgx.Tx, wsID uuid.UUID) error {
+	var count int
+	if err := pgTx.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM license_seat_assignments
+		WHERE workspace_id = $1 AND license_status = 'active';
+	`, wsID).Scan(&count); err != nil {
+		return err
+	}
+	_, _ = pgTx.Exec(ctx, `UPDATE organization_licenses SET allocated_seats = $2, updated_at = NOW() WHERE workspace_id = $1;`, wsID, count)
+	_, _ = pgTx.Exec(ctx, `UPDATE organization_billing_seats SET allocated_seats = $2, updated_at = NOW() WHERE workspace_id = $1;`, wsID, count)
+	return nil
 }
 

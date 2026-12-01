@@ -4,14 +4,19 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/notifications/templates"
 )
 
-// LicenseSeatPruner reclaims license seats from inactive organization members.
+// LicenseSeatPruner reclaims license seats from inactive organization members and alerts on expiring licenses.
 type LicenseSeatPruner struct {
 	repo           *database.Repository
+	mailer         mailer.EmailSender
+	appBaseURL     string
 	interval       time.Duration
 	inactivityDays int
 }
@@ -31,6 +36,15 @@ func NewLicenseSeatPruner(repo *database.Repository, interval time.Duration, ina
 	}
 }
 
+// WithMailer configures email notifications for reclaimed seats and expiring workspace licenses.
+func (p *LicenseSeatPruner) WithMailer(sender mailer.EmailSender, appBaseURL string) *LicenseSeatPruner {
+	if p != nil {
+		p.mailer = sender
+		p.appBaseURL = strings.TrimRight(strings.TrimSpace(appBaseURL), "/")
+	}
+	return p
+}
+
 func (p *LicenseSeatPruner) Name() string {
 	return "LicenseSeatPruner"
 }
@@ -44,13 +58,49 @@ func (p *LicenseSeatPruner) Run(ctx context.Context) error {
 		return nil
 	}
 
-	pruned, err := p.repo.PruneInactiveLicenseSeats(ctx, p.inactivityDays)
+	reclaimed, err := p.repo.PruneInactiveLicenseSeatsWithDetails(ctx, p.inactivityDays)
 	if err != nil {
 		return fmt.Errorf("license seat pruner failed: %w", err)
 	}
 
-	if pruned > 0 {
-		slog.Info("Inactive license seats pruned and reclaimed", "pruned_count", pruned, "inactivity_days", p.inactivityDays)
+	baseURL := p.appBaseURL
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+
+	if len(reclaimed) > 0 {
+		slog.Info("Inactive license seats pruned and reclaimed", "pruned_count", len(reclaimed), "inactivity_days", p.inactivityDays)
+		if p.mailer != nil {
+			for _, rec := range reclaimed {
+				if strings.TrimSpace(rec.Email) == "" {
+					continue
+				}
+				_ = p.mailer.SendSeatReclaimedEmail(ctx, rec.Email, templates.SeatReclaimedDetails{
+					RecipientName:  rec.DisplayName,
+					OrgName:        rec.WorkspaceName,
+					InactivityDays: p.inactivityDays,
+					SeatsURL:       baseURL + "/settings/subscription",
+				})
+			}
+		}
+	}
+
+	if p.mailer != nil {
+		if expiring, expErr := p.repo.ListExpiringLicenses(ctx, 7); expErr == nil {
+			for _, notice := range expiring {
+				if strings.TrimSpace(notice.OwnerEmail) == "" {
+					continue
+				}
+				_ = p.mailer.SendLicenseExpiringEmail(ctx, notice.OwnerEmail, templates.LicenseExpiringDetails{
+					RecipientName: notice.OwnerName,
+					OrgName:       notice.WorkspaceName,
+					PlanTier:      notice.PlanTier,
+					DaysRemaining: notice.DaysRemaining,
+					ExpiresAt:     notice.ExpiresAt,
+					RenewalURL:    baseURL + "/settings/subscription",
+				})
+			}
+		}
 	}
 	return nil
 }

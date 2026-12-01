@@ -31,7 +31,7 @@ type ReferralInviteRecord struct {
 	CreatedAt    time.Time `json:"createdAt"`
 }
 
-// SaveUserAvatar persists a re-encoded profile image and updates users.avatar_url.
+// SaveUserAvatar persists a re-encoded profile image under user-scoped RLS and updates users.avatar_url.
 func (r *Repository) SaveUserAvatar(ctx context.Context, userID uuid.UUID, contentType string, data []byte) (string, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return "", errors.New("database repository unavailable")
@@ -44,8 +44,8 @@ func (r *Repository) SaveUserAvatar(ctx context.Context, userID uuid.UUID, conte
 	}
 	avatarURL := fmt.Sprintf("/api/v1/user/avatar/%s?v=%s", userID.String(), versionTag)
 
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+	if err := r.client.ExecWithUser(ctx, userID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
 			INSERT INTO user_avatars (user_id, content_type, image_data, sha256_hash, updated_at)
 			VALUES ($1, $2, $3, $4, now())
 			ON CONFLICT (user_id) DO UPDATE
@@ -53,14 +53,19 @@ func (r *Repository) SaveUserAvatar(ctx context.Context, userID uuid.UUID, conte
 			    image_data   = EXCLUDED.image_data,
 			    sha256_hash  = EXCLUDED.sha256_hash,
 			    updated_at   = now();
-		`, userID, contentType, data, hashHex); err != nil {
+		`, userID, contentType, data, hashHex)
+		return err
+	}); err != nil {
+		return "", fmt.Errorf("failed saving user avatar: %w", err)
+	}
+	if err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE users SET avatar_url = $1, "updatedAt" = now() WHERE uuid = $2;`, avatarURL, userID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE users SET avatar_url = $1, "updatedAt" = now() WHERE uuid = $2;`, avatarURL, userID)
-		return err
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed saving user avatar: %w", err)
+		_, _ = tx.Exec(ctx, `UPDATE team_members SET avatar = $1 WHERE user_id = $2;`, avatarURL, userID)
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("failed updating user avatar url: %w", err)
 	}
 	return avatarURL, nil
 }
@@ -85,17 +90,23 @@ func (r *Repository) GetUserAvatar(ctx context.Context, userID uuid.UUID) (*User
 	return &rec, nil
 }
 
-// DeleteUserAvatar removes any stored avatar image and resets users.avatar_url.
+// DeleteUserAvatar removes any stored avatar image under user-scoped RLS and resets users.avatar_url.
 func (r *Repository) DeleteUserAvatar(ctx context.Context, userID uuid.UUID) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return errors.New("database repository unavailable")
 	}
+	if err := r.client.ExecWithUser(ctx, userID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM user_avatars WHERE user_id = $1;`, userID)
+		return err
+	}); err != nil {
+		return err
+	}
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM user_avatars WHERE user_id = $1;`, userID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE users SET avatar_url = NULL, "updatedAt" = now() WHERE uuid = $1;`, userID); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE users SET avatar_url = NULL, "updatedAt" = now() WHERE uuid = $1;`, userID)
-		return err
+		_, _ = tx.Exec(ctx, `UPDATE team_members SET avatar = '' WHERE user_id = $1;`, userID)
+		return nil
 	})
 }
 
@@ -111,13 +122,13 @@ func (r *Repository) GetUserAvatarURL(ctx context.Context, userID uuid.UUID) str
 	return strings.TrimSpace(url)
 }
 
-// RecordReferralInvite stores or updates a referral invitation sent by a user.
+// RecordReferralInvite stores or updates a referral invitation sent by a user under user-scoped RLS.
 func (r *Repository) RecordReferralInvite(ctx context.Context, referrerID uuid.UUID, wsID *uuid.UUID, code, inviteeEmail string) (*ReferralInviteRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, errors.New("database repository unavailable")
 	}
 	var rec ReferralInviteRecord
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+	err := r.client.ExecWithUser(ctx, referrerID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			INSERT INTO user_referrals (id, referrer_user_id, workspace_id, referral_code, invitee_email, status, created_at)
 			VALUES ($1, $2, $3, $4, LOWER($5), 'sent', now())
@@ -134,13 +145,13 @@ func (r *Repository) RecordReferralInvite(ctx context.Context, referrerID uuid.U
 	return &rec, nil
 }
 
-// ListUserReferrals lists tracked referral invites dispatched by the user.
+// ListUserReferrals lists tracked referral invites dispatched by the user under user-scoped RLS.
 func (r *Repository) ListUserReferrals(ctx context.Context, referrerID uuid.UUID) ([]ReferralInviteRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, errors.New("database repository unavailable")
 	}
 	var out []ReferralInviteRecord
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+	err := r.client.ExecWithUser(ctx, referrerID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT id, referral_code, invitee_email, status, created_at
 			FROM user_referrals
@@ -170,14 +181,14 @@ func (r *Repository) ListUserReferrals(ctx context.Context, referrerID uuid.UUID
 	return out, nil
 }
 
-// CountRecentReferrals counts how many referral invites the user sent within window.
+// CountRecentReferrals counts how many referral invites the user sent within window under user-scoped RLS.
 func (r *Repository) CountRecentReferrals(ctx context.Context, referrerID uuid.UUID, window time.Duration) (int, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return 0, errors.New("database repository unavailable")
 	}
 	since := time.Now().UTC().Add(-window)
 	var count int
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+	err := r.client.ExecWithUser(ctx, referrerID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT COUNT(*)::int FROM user_referrals
 			WHERE referrer_user_id = $1 AND created_at >= $2;

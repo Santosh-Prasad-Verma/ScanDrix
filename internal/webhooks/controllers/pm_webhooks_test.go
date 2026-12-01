@@ -38,19 +38,11 @@ func TestPMWebhooksController_Jira_SecretVerification(t *testing.T) {
 	ctrl.HandleJiraWebhook(rr, req)
 	assert.Equal(t, http.StatusUnauthorized, rr.Code)
 
-	// 2. Query param secret -> 200 OK
+	// 2. Query param secret -> 401 Unauthorized (secrets in URLs rejected)
 	reqWithQuery, _ := http.NewRequest(http.MethodPost, "/jira?secret="+secret, bytes.NewReader(payload))
 	rr2 := httptest.NewRecorder()
 	ctrl.HandleJiraWebhook(rr2, reqWithQuery)
-	assert.Equal(t, http.StatusOK, rr2.Code)
-
-	var resp map[string]any
-	err := json.Unmarshal(rr2.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	assert.Equal(t, "processed", resp["status"])
-	assert.Equal(t, "jira", resp["platform"])
-	assert.Equal(t, "SCA-101", resp["ticket_key"])
-	assert.Equal(t, "RESOLVED", resp["target_status"])
+	assert.Equal(t, http.StatusUnauthorized, rr2.Code)
 
 	// 3. Header secret -> 200 OK
 	reqWithHeader, _ := http.NewRequest(http.MethodPost, "/jira", bytes.NewReader(payload))
@@ -58,10 +50,19 @@ func TestPMWebhooksController_Jira_SecretVerification(t *testing.T) {
 	rr3 := httptest.NewRecorder()
 	ctrl.HandleJiraWebhook(rr3, reqWithHeader)
 	assert.Equal(t, http.StatusOK, rr3.Code)
+
+	var resp map[string]any
+	err := json.Unmarshal(rr3.Body.Bytes(), &resp)
+	require.NoError(t, err)
+	assert.Equal(t, "processed", resp["status"])
+	assert.Equal(t, "jira", resp["platform"])
+	assert.Equal(t, "SCA-101", resp["ticket_key"])
+	assert.Equal(t, "RESOLVED", resp["target_status"])
 }
 
 func TestPMWebhooksController_Jira_WontFix_Dismissed(t *testing.T) {
-	ctrl := controllers.NewPMWebhooksController(nil, "", "")
+	jiraSec := "test-jira-wontfix-secret"
+	ctrl := controllers.NewPMWebhooksController(nil, jiraSec, "test-linear-sec")
 
 	payload := []byte(`{
 		"webhookEvent": "jira:issue_updated",
@@ -80,6 +81,7 @@ func TestPMWebhooksController_Jira_WontFix_Dismissed(t *testing.T) {
 	}`)
 
 	req, _ := http.NewRequest(http.MethodPost, "/jira", bytes.NewReader(payload))
+	req.Header.Set("X-Atlassian-Webhook-Identifier", jiraSec)
 	rr := httptest.NewRecorder()
 	ctrl.HandleJiraWebhook(rr, req)
 	assert.Equal(t, http.StatusOK, rr.Code)
@@ -142,7 +144,8 @@ func TestPMWebhooksController_Linear_HMAC_Verification(t *testing.T) {
 }
 
 func TestPMWebhooksController_Linear_Canceled(t *testing.T) {
-	ctrl := controllers.NewPMWebhooksController(nil, "", "")
+	linearSec := "test-linear-canceled-secret"
+	ctrl := controllers.NewPMWebhooksController(nil, "test-jira-sec", linearSec)
 
 	payload := []byte(`{
 		"action": "update",
@@ -156,7 +159,12 @@ func TestPMWebhooksController_Linear_Canceled(t *testing.T) {
 		}
 	}`)
 
+	mac := hmac.New(sha256.New, []byte(linearSec))
+	mac.Write(payload)
+	sig := hex.EncodeToString(mac.Sum(nil))
+
 	req, _ := http.NewRequest(http.MethodPost, "/linear", bytes.NewReader(payload))
+	req.Header.Set("Linear-Signature", sig)
 	rr := httptest.NewRecorder()
 	ctrl.HandleLinearWebhook(rr, req)
 	assert.Equal(t, http.StatusOK, rr.Code)

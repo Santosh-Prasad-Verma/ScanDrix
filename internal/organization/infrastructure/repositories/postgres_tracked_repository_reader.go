@@ -10,18 +10,24 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 // PostgresTrackedRepositoryReader implements TrackedRepositoryReader using live Postgres storage.
 type PostgresTrackedRepositoryReader struct {
-	pool *pgxpool.Pool
+	client *database.Client
+	pool   *pgxpool.Pool
 }
 
 // NewPostgresTrackedRepositoryReader instantiates a PostgresTrackedRepositoryReader.
 func NewPostgresTrackedRepositoryReader(pool *pgxpool.Pool) *PostgresTrackedRepositoryReader {
-	return &PostgresTrackedRepositoryReader{pool: pool}
+	return &PostgresTrackedRepositoryReader{
+		client: database.NewClientWithPool(pool),
+		pool:   pool,
+	}
 }
 
 // ListTrackedRepositories queries active tracked repositories for a workspace.
@@ -36,24 +42,29 @@ func (r *PostgresTrackedRepositoryReader) ListTrackedRepositories(ctx context.Co
 		WHERE workspace_id = $1 AND is_active = true
 		ORDER BY updated_at DESC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying tracked_repositories: %w", err)
-	}
-	defer rows.Close()
-
 	var repos []models.TrackedRepository
-	for rows.Next() {
-		var repo models.TrackedRepository
-		if err := rows.Scan(
-			&repo.ID, &repo.WorkspaceID, &repo.Provider, &repo.ExternalID,
-			&repo.NamespacePath, &repo.DefaultBranch, &repo.IsActive,
-			&repo.CreatedAt, &repo.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning tracked repository: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID)
+		if err != nil {
+			return fmt.Errorf("failed querying tracked_repositories: %w", err)
 		}
-		repos = append(repos, repo)
-	}
+		defer rows.Close()
 
+		for rows.Next() {
+			var repo models.TrackedRepository
+			if err := rows.Scan(
+				&repo.ID, &repo.WorkspaceID, &repo.Provider, &repo.ExternalID,
+				&repo.NamespacePath, &repo.DefaultBranch, &repo.IsActive,
+				&repo.CreatedAt, &repo.UpdatedAt,
+			); err != nil {
+				return fmt.Errorf("failed scanning tracked repository: %w", err)
+			}
+			repos = append(repos, repo)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
 	return repos, nil
 }

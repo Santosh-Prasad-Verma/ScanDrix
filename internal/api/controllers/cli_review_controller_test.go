@@ -160,7 +160,7 @@ func TestCliReviewController_TrialReview(t *testing.T) {
 	trialRouter := cliCtrl.TrialRoutes()
 
 	// 1. Check status
-	reqStatus, _ := http.NewRequest("GET", "/status?fingerprint=fp-test-1", nil)
+	reqStatus := httptest.NewRequest("GET", "/status?fingerprint=fp-test-1", nil)
 	recStatus := httptest.NewRecorder()
 	trialRouter.ServeHTTP(recStatus, reqStatus)
 
@@ -169,7 +169,7 @@ func TestCliReviewController_TrialReview(t *testing.T) {
 	}
 
 	// 2. Perform 1st trial review
-	trialReq1, _ := http.NewRequest("POST", "/review", bytes.NewBufferString(`{
+	trialReq1 := httptest.NewRequest("POST", "/review", bytes.NewBufferString(`{
 		"diff": "diff --git a/a.go b/a.go\n+var x = 1",
 		"fingerprint": "fp-test-1"
 	}`))
@@ -181,7 +181,7 @@ func TestCliReviewController_TrialReview(t *testing.T) {
 	}
 
 	// 3. Perform 2nd trial review
-	trialReq2, _ := http.NewRequest("POST", "/review", bytes.NewBufferString(`{
+	trialReq2 := httptest.NewRequest("POST", "/review", bytes.NewBufferString(`{
 		"diff": "diff --git a/a.go b/a.go\n+var x = 2",
 		"fingerprint": "fp-test-1"
 	}`))
@@ -193,7 +193,7 @@ func TestCliReviewController_TrialReview(t *testing.T) {
 	}
 
 	// 4. 3rd review should be rate limited (429)
-	trialReq3, _ := http.NewRequest("POST", "/review", bytes.NewBufferString(`{
+	trialReq3 := httptest.NewRequest("POST", "/review", bytes.NewBufferString(`{
 		"diff": "diff --git a/a.go b/a.go\n+var x = 3",
 		"fingerprint": "fp-test-1"
 	}`))
@@ -254,7 +254,15 @@ func TestCliReviewController_SessionsEventsAndMemory(t *testing.T) {
 	sessionRouter := cliCtrl.SessionsRoutes()
 	memoryRouter := cliCtrl.MemoryRoutes()
 
-	// Ingest telemetry event
+	// Unauthenticated telemetry / memory writes must fail closed with 401
+	unauthEvent, _ := http.NewRequest("POST", "/events", bytes.NewBufferString(`{"sessionId":"sess-test-1","eventType":"stop"}`))
+	recUnauthEv := httptest.NewRecorder()
+	sessionRouter.ServeHTTP(recUnauthEv, unauthEvent)
+	if recUnauthEv.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated session event, got %d", recUnauthEv.Code)
+	}
+
+	// Authenticated telemetry event ingestion
 	reqEvent, _ := http.NewRequest("POST", "/events", bytes.NewBufferString(`{
 		"sessionId": "sess-test-1",
 		"eventType": "stop",
@@ -262,6 +270,7 @@ func TestCliReviewController_SessionsEventsAndMemory(t *testing.T) {
 			"summary": "Decided to adopt Chi router for high performance HTTP routing"
 		}
 	}`))
+	reqEvent.Header.Set("X-Team-Key", "scandrix_team_test_123")
 	recEvent := httptest.NewRecorder()
 	sessionRouter.ServeHTTP(recEvent, reqEvent)
 
@@ -269,11 +278,12 @@ func TestCliReviewController_SessionsEventsAndMemory(t *testing.T) {
 		t.Fatalf("expected 201 Created for session event, got %d: %s", recEvent.Code, recEvent.Body.String())
 	}
 
-	// Ingest memory capture
+	// Authenticated memory capture ingestion
 	reqMem, _ := http.NewRequest("POST", "/captures", bytes.NewBufferString(`{
 		"captureId": "cap-test-1",
 		"summary": "Architecture decisions recorded"
 	}`))
+	reqMem.Header.Set("X-Team-Key", "scandrix_team_test_123")
 	recMem := httptest.NewRecorder()
 	memoryRouter.ServeHTTP(recMem, reqMem)
 

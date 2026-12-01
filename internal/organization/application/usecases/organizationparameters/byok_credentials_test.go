@@ -13,6 +13,7 @@ import (
 )
 
 func TestEncryptDecryptSecret(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-orgparam-encryption-key-32b!!")
 	secret := "sk-ant-api03-very-secret-token-value-12345"
 
 	encrypted, err := orgparamusecases.EncryptSecret(secret)

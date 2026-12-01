@@ -281,6 +281,8 @@ type TeamMember struct {
 	TeamID    uuid.UUID `json:"team_id" db:"team_id"`
 	UserID    uuid.UUID `json:"user_id" db:"user_id"`
 	Email     string    `json:"email" db:"email"`
+	Name      string    `json:"name,omitempty" db:"name"`
+	Avatar    string    `json:"avatar,omitempty" db:"avatar"`
 	Role      string    `json:"role" db:"role"`
 	CreatedAt time.Time `json:"created_at" db:"created_at"`
 }
@@ -365,6 +367,20 @@ type OrganizationLicense struct {
 	FeaturesEnabled  []string  `json:"features_enabled"`
 	ActivatedAt      time.Time `json:"activated_at" db:"activated_at"`
 	UpdatedAt        time.Time `json:"updated_at" db:"updated_at"`
+}
+
+// LicenseSeatAssignment represents an allocated developer seat bound to an SCM author identity.
+type LicenseSeatAssignment struct {
+	ID             uuid.UUID  `json:"id" db:"id"`
+	WorkspaceID    uuid.UUID  `json:"workspace_id" db:"workspace_id"`
+	GitID          string     `json:"gitId" db:"git_id"`
+	GitTool        string     `json:"gitTool" db:"git_tool"`
+	LicenseStatus  string     `json:"licenseStatus" db:"license_status"`
+	AutoRetain     bool       `json:"autoRetain" db:"auto_retain"`
+	AssignedAt     time.Time  `json:"assignedAt" db:"assigned_at"`
+	LastActivityAt *time.Time `json:"lastActivityAt,omitempty" db:"last_activity_at"`
+	CreatedAt      time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at" db:"updated_at"`
 }
 
 // BillingTransaction represents a payment or subscription transaction in PostgreSQL.

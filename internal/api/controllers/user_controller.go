@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -28,6 +29,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	onboardingusecases "github.com/scandrix/backend/internal/organization/application/usecases/onboarding"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -280,7 +282,7 @@ func (c *UserController) handleJoinOrganization(w http.ResponseWriter, r *http.R
 		InvitationCode: req.InvitationCode,
 	})
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Failed to join organization", err)
 		return
 	}
 
@@ -288,53 +290,63 @@ func (c *UserController) handleJoinOrganization(w http.ResponseWriter, r *http.R
 	_ = json.NewEncoder(w).Encode(res)
 }
 
-// handleSaveMarketingSurvey acknowledges the payload.
-//
-// This endpoint has no persistence layer. It previously answered
-// {"success":true,"message":"Survey recorded"} without storing anything, which
-// told the client its telemetry was captured when it was discarded
-// (AUDIT_REMEDIATION.md, AGENTS.md §2.2). It now says so explicitly rather
-// than reporting a write that never happened.
+type userMarketingSurveyStore interface {
+	SaveMarketingSurvey(ctx context.Context, wsID, userID uuid.UUID, surveyJSON []byte) error
+}
+
+type userProfileUpdater interface {
+	UpdateUserProfile(ctx context.Context, wsID, targetUserID uuid.UUID, updates database.UserProfileUpdate) (*database.UpdatedUserProfile, error)
+}
+
+// handleSaveMarketingSurvey validates and persists onboarding profile survey answers under tenant RLS.
 func (c *UserController) handleSaveMarketingSurvey(w http.ResponseWriter, r *http.Request) {
 	profile, ok := authenticatedProfile(w, r)
 	if !ok {
 		return
 	}
-
-	var req map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+	if profile.WorkspaceID == uuid.Nil {
+		http.Error(w, `{"error":"workspace context required before submitting survey","persisted":false}`, http.StatusBadRequest)
 		return
 	}
 
-	slog.Info("marketing_survey.received",
-		"event", "marketing_survey.received",
-		"user_id", profile.ID,
-		"field_count", len(req),
-		"persisted", false,
-	)
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid JSON request body","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+	if len(req) == 0 {
+		http.Error(w, `{"error":"survey payload must not be empty","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+
+	store, ok := c.repo.(userMarketingSurveyStore)
+	if !ok || store == nil {
+		http.Error(w, `{"status":"unavailable","error":"marketing survey persistence unavailable","persisted":false}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	rawJSON, err := json.Marshal(req)
+	if err != nil {
+		http.Error(w, `{"error":"failed serializing survey payload","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+	if err := store.SaveMarketingSurvey(r.Context(), profile.WorkspaceID, profile.ID, rawJSON); err != nil {
+		slog.Error("marketing_survey.save_failed", "user_id", profile.ID, "workspace_id", profile.WorkspaceID, "error", err)
+		http.Error(w, `{"error":"failed saving survey response","persisted":false}`, http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	// 202: accepted and read, but deliberately not persisted. Distinguishable
-	// from 200 so a client can tell the difference.
-	w.WriteHeader(http.StatusAccepted)
+	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":    "received_not_persisted",
-		"persisted": false,
-		"message":   "Survey payload accepted but not stored; no persistence layer is implemented",
+		"status":    "saved",
+		"persisted": true,
+		"survey":    req,
 	})
 }
 
-// handleUpdateTargetUser updates a user profile.
-//
-// Two defects are fixed here (AUDIT_REMEDIATION.md F-02):
-//  1. there was no ownership check, so any authenticated caller could name any
-//     target user id;
-//  2. it answered {"updated":true} without performing any write.
-//
-// It still performs no write — there is no profile-update repository on this
-// controller — so it reports 501 honestly instead of a false success. Callers
-// must not treat a 2xx here as "the profile changed".
+// handleUpdateTargetUser validates self-or-admin ownership and persists displayName/email updates.
 func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.Request) {
 	profile, ok := authenticatedProfile(w, r)
 	if !ok {
@@ -357,16 +369,94 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 	// administrative role; fail closed when the role cannot be determined.
 	isSelf := targetID == profile.ID
 	isAdmin := profile.Role == models.RoleOwner || profile.Role == models.RoleAdmin
-
 	if !isSelf && !isAdmin {
 		http.Error(w, `{"error":"forbidden: you may only update your own profile"}`, http.StatusForbidden)
 		return
 	}
 
-	http.Error(w,
-		`{"error":"profile updates are not implemented on this endpoint","persisted":false}`,
-		http.StatusNotImplemented,
-	)
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var req struct {
+		Name        string `json:"name"`
+		DisplayName string `json:"displayName"`
+		FullName    string `json:"fullName"`
+		Email       string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid JSON request body","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+
+	nextName := strings.TrimSpace(req.DisplayName)
+	if nextName == "" {
+		nextName = strings.TrimSpace(req.FullName)
+	}
+	if nextName == "" {
+		nextName = strings.TrimSpace(req.Name)
+	}
+	nextEmail := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Email, "\r", ""), "\n", ""))
+	if nextEmail != "" {
+		parsed, err := mail.ParseAddress(nextEmail)
+		if err != nil || parsed == nil || !strings.Contains(parsed.Address, "@") {
+			http.Error(w, `{"error":"valid email address is required","persisted":false}`, http.StatusBadRequest)
+			return
+		}
+		nextEmail = strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
+	if nextName == "" && nextEmail == "" {
+		http.Error(w, `{"error":"displayName or email is required","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+	if len(nextName) > 120 {
+		http.Error(w, `{"error":"displayName exceeds 120 character maximum","persisted":false}`, http.StatusBadRequest)
+		return
+	}
+
+	updater, ok := c.repo.(userProfileUpdater)
+	if !ok || updater == nil {
+		http.Error(w, `{"error":"user profile persistence unavailable","persisted":false}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	updated, err := updater.UpdateUserProfile(r.Context(), profile.WorkspaceID, targetID, database.UserProfileUpdate{
+		DisplayName: nextName,
+		Email:       nextEmail,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrUserNotFoundInWorkspace):
+			http.Error(w, `{"error":"user not found in active workspace","persisted":false}`, http.StatusNotFound)
+		case errors.Is(err, database.ErrEmailAlreadyInUse):
+			http.Error(w, `{"error":"email address is already in use","persisted":false}`, http.StatusConflict)
+		default:
+			slog.Error("user.profile_update_failed", "target_user_id", targetID, "workspace_id", profile.WorkspaceID, "error", err)
+			http.Error(w, `{"error":"failed updating user profile","persisted":false}`, http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if updated.PreviousEmail != "" && !strings.EqualFold(updated.PreviousEmail, updated.Email) && c.mailer != nil {
+		recipientName := updated.DisplayName
+		if recipientName == "" {
+			recipientName = emailLocalPart(updated.Email)
+		}
+		go func(oldEmail, newEmail, recName string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = c.mailer.SendEmailChangeVerificationEmail(ctx, newEmail, templates.EmailChangeVerificationDetails{
+				RecipientName: recName,
+				OldEmail:      oldEmail,
+				NewEmail:      newEmail,
+				VerifyURL:     normalizeMailBaseURL(c.appBaseURL) + "/settings/profile",
+			})
+		}(updated.PreviousEmail, updated.Email, recipientName)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"updated":   true,
+		"persisted": true,
+		"user":      updated,
+	})
 }
 
 type userAvatarStore interface {

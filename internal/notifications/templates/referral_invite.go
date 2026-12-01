@@ -35,6 +35,10 @@ func RenderReferralInvite(referrerName, referrerEmail, referralURL string) (subj
 		</p>
 	`, safeSender, emailNote)
 
-	htmlBody = RenderBrandLayoutWithHero(preview, "Try ScanDrix AI Code Review", content, "Accept Referral Invite", referralURL, "", DrixyMascotWavingHello, "Drixy")
+	htmlBody = RenderBrandLayoutWithOptions(preview, "Try ScanDrix AI Code Review", content, "Accept Referral Invite", referralURL, "", EmailLayoutOptions{
+		DrixyImage:      DrixyMascotWavingHello,
+		DrixyAlt:        "Drixy",
+		ShowUnsubscribe: true,
+	})
 	return subject, htmlBody
 }

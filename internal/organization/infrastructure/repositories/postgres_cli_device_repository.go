@@ -15,11 +15,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	clidevicedomain "github.com/scandrix/backend/internal/organization/domain/clidevice"
 )
 
 // PostgresCliDeviceRepository implements ICliDeviceRepository.
 type PostgresCliDeviceRepository struct {
+	client *database.Client
 	pool   *pgxpool.Pool
 	mu     sync.RWMutex
 	memory map[string]*clidevicedomain.CliDeviceEntity // key: wsID:deviceID
@@ -28,6 +30,7 @@ type PostgresCliDeviceRepository struct {
 // NewPostgresCliDeviceRepository creates a new repository.
 func NewPostgresCliDeviceRepository(pool *pgxpool.Pool) *PostgresCliDeviceRepository {
 	return &PostgresCliDeviceRepository{
+		client: database.NewClientWithPool(pool),
 		pool:   pool,
 		memory: make(map[string]*clidevicedomain.CliDeviceEntity),
 	}
@@ -58,10 +61,12 @@ func (r *PostgresCliDeviceRepository) FindOne(ctx context.Context, wsID uuid.UUI
 	var userAgent *string
 	var userID *uuid.UUID
 
-	err := r.pool.QueryRow(ctx, query, wsID, deviceID).Scan(
-		&dev.UUID, &dev.WorkspaceID, &userID, &dev.DeviceID, &dev.DeviceTokenHash,
-		&userAgent, &dev.LastSeenAt, &dev.CreatedAt, &dev.UpdatedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, deviceID).Scan(
+			&dev.UUID, &dev.WorkspaceID, &userID, &dev.DeviceID, &dev.DeviceTokenHash,
+			&userAgent, &dev.LastSeenAt, &dev.CreatedAt, &dev.UpdatedAt,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -91,7 +96,9 @@ func (r *PostgresCliDeviceRepository) CountByWorkspaceID(ctx context.Context, ws
 
 	query := `SELECT count(*) FROM cli_devices WHERE workspace_id = $1`
 	var count int
-	err := r.pool.QueryRow(ctx, query, wsID).Scan(&count)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID).Scan(&count)
+	})
 	if err != nil {
 		return 0, fmt.Errorf("failed to count devices: %w", err)
 	}
@@ -130,10 +137,13 @@ func (r *PostgresCliDeviceRepository) Create(ctx context.Context, entity *clidev
 			last_seen_at = EXCLUDED.last_seen_at,
 			updated_at = EXCLUDED.updated_at
 	`
-	_, err := r.pool.Exec(ctx, query,
-		entity.UUID, entity.WorkspaceID, entity.UserID, entity.DeviceID, entity.DeviceTokenHash,
-		entity.UserAgent, entity.LastSeenAt, entity.CreatedAt, entity.UpdatedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, entity.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			entity.UUID, entity.WorkspaceID, entity.UserID, entity.DeviceID, entity.DeviceTokenHash,
+			entity.UserAgent, entity.LastSeenAt, entity.CreatedAt, entity.UpdatedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to insert cli_device: %w", err)
 	}
@@ -160,8 +170,10 @@ func (r *PostgresCliDeviceRepository) UpdateLastSeen(ctx context.Context, id uui
 	}
 
 	query := `UPDATE cli_devices SET last_seen_at = $1, user_agent = CASE WHEN $2 != '' THEN $2 ELSE user_agent END, updated_at = $1 WHERE uuid = $3`
-	_, err := r.pool.Exec(ctx, query, now, userAgent, id)
-	return err
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, now, userAgent, id)
+		return err
+	})
 }
 
 // UpdateTokenHash updates the hashed device token.
@@ -185,6 +197,8 @@ func (r *PostgresCliDeviceRepository) UpdateTokenHash(ctx context.Context, id uu
 	}
 
 	query := `UPDATE cli_devices SET device_token_hash = $1, last_seen_at = $2, user_agent = CASE WHEN $3 != '' THEN $3 ELSE user_agent END, updated_at = $2 WHERE uuid = $4`
-	_, err := r.pool.Exec(ctx, query, tokenHash, now, userAgent, id)
-	return err
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, tokenHash, now, userAgent, id)
+		return err
+	})
 }

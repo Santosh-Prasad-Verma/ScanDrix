@@ -15,21 +15,24 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	onboardingusecases "github.com/scandrix/backend/internal/organization/application/usecases/onboarding"
 )
 
 // PostgresUserAccountRepository persists user account data for organization onboarding.
 type PostgresUserAccountRepository struct {
-	pool *pgxpool.Pool
-	mu   sync.RWMutex
-	mem  map[uuid.UUID]*onboardingusecases.UserAccount
+	client *database.Client
+	pool   *pgxpool.Pool
+	mu     sync.RWMutex
+	mem    map[uuid.UUID]*onboardingusecases.UserAccount
 }
 
 // NewPostgresUserAccountRepository instantiates a user account repository.
 func NewPostgresUserAccountRepository(pool *pgxpool.Pool) *PostgresUserAccountRepository {
 	return &PostgresUserAccountRepository{
-		pool: pool,
-		mem:  make(map[uuid.UUID]*onboardingusecases.UserAccount),
+		client: database.NewClientWithPool(pool),
+		pool:   pool,
+		mem:    make(map[uuid.UUID]*onboardingusecases.UserAccount),
 	}
 }
 
@@ -53,9 +56,11 @@ func (r *PostgresUserAccountRepository) FindByID(ctx context.Context, id uuid.UU
 		LIMIT 1;
 	`
 	var u onboardingusecases.UserAccount
-	err := r.pool.QueryRow(ctx, query, id).Scan(
-		&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, id).Scan(
+			&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, errors.New("user not found")
@@ -86,20 +91,26 @@ func (r *PostgresUserAccountRepository) FindByWorkspaceID(ctx context.Context, w
 		FROM users
 		WHERE organization_id = $1;
 	`
-	rows, err := r.pool.Query(ctx, query, wsID)
-	if err != nil {
-		return nil, fmt.Errorf("failed fetching users by workspace id: %w", err)
-	}
-	defer rows.Close()
-
 	var res []*onboardingusecases.UserAccount
-	for rows.Next() {
-		var u onboardingusecases.UserAccount
-		if err := rows.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status); err != nil {
-			return nil, fmt.Errorf("failed scanning user row: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID)
+		if err != nil {
+			return fmt.Errorf("failed fetching users by workspace id: %w", err)
 		}
-		u.DisplayName = u.Email
-		res = append(res, &u)
+		defer rows.Close()
+
+		for rows.Next() {
+			var u onboardingusecases.UserAccount
+			if err := rows.Scan(&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status); err != nil {
+				return fmt.Errorf("failed scanning user row: %w", err)
+			}
+			u.DisplayName = u.Email
+			res = append(res, &u)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return res, nil
 }
@@ -128,9 +139,11 @@ func (r *PostgresUserAccountRepository) UpdateWorkspaceAndRole(ctx context.Conte
 		RETURNING uuid, organization_id, email, role, status;
 	`
 	var u onboardingusecases.UserAccount
-	err := r.pool.QueryRow(ctx, query, newWsID, role, status, userID).Scan(
-		&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, newWsID, role, status, userID).Scan(
+			&u.ID, &u.WorkspaceID, &u.Email, &u.Role, &u.Status,
+		)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed updating user workspace and role: %w", err)
 	}
@@ -148,8 +161,10 @@ func (r *PostgresUserAccountRepository) DeleteUser(ctx context.Context, userID u
 	}
 
 	query := `DELETE FROM users WHERE uuid = $1;`
-	_, err := r.pool.Exec(ctx, query, userID)
-	return err
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, userID)
+		return err
+	})
 }
 
 // CheckUserInOtherOrganization checks if an email belongs to a user registered in a different workspace.
@@ -176,7 +191,9 @@ func (r *PostgresUserAccountRepository) CheckUserInOtherOrganization(ctx context
 		LIMIT 1;
 	`
 	var existingWS uuid.UUID
-	err := r.pool.QueryRow(ctx, query, normEmail, wsID).Scan(&existingWS)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, normEmail, wsID).Scan(&existingWS)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil, nil
@@ -185,4 +202,3 @@ func (r *PostgresUserAccountRepository) CheckUserInOtherOrganization(ctx context
 	}
 	return true, &existingWS, nil
 }
-

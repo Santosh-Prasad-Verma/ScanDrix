@@ -43,6 +43,9 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Errorf("expected CSP frame-ancestors 'none', got %s", w.Header().Get("Content-Security-Policy"))
 	}
+	if strings.Contains(w.Header().Get("Content-Security-Policy"), "'unsafe-inline'") {
+		t.Errorf("API SecurityHeaders CSP must not allow 'unsafe-inline', got %s", w.Header().Get("Content-Security-Policy"))
+	}
 }
 
 func TestCORSMiddlewarePreflightAndOrigin(t *testing.T) {
@@ -500,6 +503,78 @@ func TestTierRateLimitCachesCommunityTier(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), req)
 	if resolver.calls != 2 {
 		t.Fatalf("expected resolver to refresh once after Invalidate, got %d lookups", resolver.calls)
+	}
+}
+
+func TestCORSEmptyAllowlistFailsClosed(t *testing.T) {
+	handler := middleware.CORS(middleware.CORSConfig{
+		AllowedOrigins:   nil,
+		AllowedMethods:   []string{"GET", "POST"},
+		AllowedHeaders:   []string{"Content-Type", "Authorization"},
+		AllowCredentials: true,
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/workspaces", nil)
+	req.Header.Set("Origin", "https://evil.test")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("empty CORS AllowedOrigins must NEVER reflect Origin %q, got %q", "https://evil.test", acao)
+	}
+	if acac := rec.Header().Get("Access-Control-Allow-Credentials"); acac != "" {
+		t.Fatalf("empty CORS AllowedOrigins must NEVER set Allow-Credentials, got %q", acac)
+	}
+}
+
+func TestCSRFRejectsArbitraryVercelPreviewOrigin(t *testing.T) {
+	csrf := middleware.CSRFProtection([]string{"https://app.scandrix.dev"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Attacker preview hosted on vercel.app MUST be rejected with 403
+	reqEvil := httptest.NewRequest(http.MethodPost, "/api/v1/rules", nil)
+	reqEvil.Host = "api.scandrix.dev"
+	reqEvil.Header.Set("Origin", "https://attacker-preview.vercel.app")
+	recEvil := httptest.NewRecorder()
+	csrf.ServeHTTP(recEvil, reqEvil)
+	if recEvil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for untrusted .vercel.app origin, got %d", recEvil.Code)
+	}
+
+	// Plaintext http://evil.scandrix.dev MUST also be rejected
+	reqHTTPSub := httptest.NewRequest(http.MethodPost, "/api/v1/rules", nil)
+	reqHTTPSub.Host = "api.scandrix.dev"
+	reqHTTPSub.Header.Set("Origin", "http://evil.scandrix.dev")
+	recHTTPSub := httptest.NewRecorder()
+	csrf.ServeHTTP(recHTTPSub, reqHTTPSub)
+	if recHTTPSub.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-HTTPS .scandrix.dev subdomain origin, got %d", recHTTPSub.Code)
+	}
+
+	// Empty allowedOrigins MUST still reject arbitrary cross-origin POSTs
+	csrfEmpty := middleware.CSRFProtection(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	reqCross := httptest.NewRequest(http.MethodPost, "/api/v1/rules", nil)
+	reqCross.Host = "api.scandrix.dev"
+	reqCross.Header.Set("Origin", "https://evil.example")
+	recCross := httptest.NewRecorder()
+	csrfEmpty.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when allowedOrigins is empty on cross-origin POST, got %d", recCross.Code)
+	}
+
+	// Exact configured origin still allowed
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/rules", nil)
+	reqOK.Host = "api.scandrix.dev"
+	reqOK.Header.Set("Origin", "https://app.scandrix.dev")
+	recOK := httptest.NewRecorder()
+	csrf.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for exact allowed origin, got %d", recOK.Code)
 	}
 }
 

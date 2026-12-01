@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -16,19 +16,22 @@ var jiraKeyRegex = regexp.MustCompile(`([A-Z][A-Z0-9]+-\d+)`)
 
 // Client manages communication with Jira REST API v3.
 type Client struct {
-	baseURL    string
-	username   string
-	apiToken   string
-	httpClient *http.Client
+	baseURL       string
+	username      string
+	apiToken      string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewClient initializes the Jira integration client.
 func NewClient(baseURL, username, apiToken string) *Client {
 	return &Client{
-		baseURL:    baseURL,
-		username:   username,
-		apiToken:   apiToken,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		baseURL:  baseURL,
+		username: username,
+		apiToken: apiToken,
+		httpClient: netguard.NewClient(15, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 
@@ -85,7 +88,15 @@ func (c *Client) CreateFindingIssue(ctx context.Context, projectKey string, find
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/rest/api/3/issue", bytes.NewReader(body))
+	targetURL := c.baseURL + "/rest/api/3/issue"
+	if _, err := netguard.Validate(targetURL, netguard.Options{
+		AllowHTTPLoopback:    c.allowLoopback,
+		BlockPrivateNetworks: !c.allowLoopback,
+	}); err != nil {
+		return "", fmt.Errorf("jira baseURL blocked by SSRF policy: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}

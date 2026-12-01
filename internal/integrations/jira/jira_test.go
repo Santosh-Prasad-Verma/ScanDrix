@@ -31,6 +31,7 @@ func TestCreateFindingIssue(t *testing.T) {
 	defer server.Close()
 
 	client := jira.NewClient(server.URL, "user@test.com", "token123")
+	client.AllowLoopbackForTest(t)
 	key, err := client.CreateFindingIssue(context.Background(), "SEC", models.CodeFinding{
 		Title:       "SQL Injection",
 		Severity:    models.SeverityCritical,

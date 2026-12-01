@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/review/domain"
 )
 
@@ -28,6 +29,22 @@ const (
 	PlatformAzureDevOps SCMPlatformType = "azure_devops"
 	PlatformBitbucket   SCMPlatformType = "bitbucket"
 )
+
+const (
+	maxSCMErrorBodyBytes    = 64 << 10 // 64 KiB cap for upstream error bodies
+	maxSCMResponseBodyBytes = 4 << 20  // 4 MiB cap for SCM JSON responses
+)
+
+func readSCMErrorBody(r io.Reader) []byte {
+	data, err := io.ReadAll(io.LimitReader(r, maxSCMErrorBodyBytes+1))
+	if int64(len(data)) > maxSCMErrorBodyBytes {
+		return append(data[:maxSCMErrorBodyBytes:maxSCMErrorBodyBytes], "... (truncated)"...)
+	}
+	if err != nil && len(data) == 0 {
+		return fmt.Appendf(nil, "<unreadable error body: %v>", err)
+	}
+	return data
+}
 
 
 
@@ -81,6 +98,7 @@ type SCMThreadPublisherConfig struct {
 type SCMThreadPublisher struct {
 	cfg        SCMThreadPublisherConfig
 	httpClient *http.Client
+	guardURL   bool
 	mu         sync.Mutex
 	postedKeys map[string]PublishedThreadResult
 	rateLimits RateLimitInfo
@@ -88,8 +106,12 @@ type SCMThreadPublisher struct {
 
 // NewSCMThreadPublisher constructs a thread publisher with default retry limits.
 func NewSCMThreadPublisher(cfg SCMThreadPublisherConfig, httpClient *http.Client) *SCMThreadPublisher {
+	guardURL := false
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		})
+		guardURL = true
 	}
 	if cfg.MaxRetries <= 0 {
 		cfg.MaxRetries = 4
@@ -104,9 +126,21 @@ func NewSCMThreadPublisher(cfg SCMThreadPublisherConfig, httpClient *http.Client
 	return &SCMThreadPublisher{
 		cfg:        cfg,
 		httpClient: httpClient,
+		guardURL:   guardURL,
 		postedKeys: make(map[string]PublishedThreadResult),
 		rateLimits: RateLimitInfo{Remaining: 1000, Limit: 1000},
 	}
+}
+
+func (p *SCMThreadPublisher) doRequest(req *http.Request) (*http.Response, error) {
+	if p.guardURL && req != nil && req.URL != nil {
+		if _, err := netguard.Validate(req.URL.String(), netguard.Options{
+			BlockPrivateNetworks: true,
+		}); err != nil {
+			return nil, fmt.Errorf("blocked unsafe SCM publisher URL: %w", err)
+		}
+	}
+	return p.httpClient.Do(req)
 }
 
 // GenerateIdempotencyKey creates a stable hash preventing duplicate comment posting.
@@ -246,7 +280,7 @@ func (p *SCMThreadPublisher) postGitHubReviewComment(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return PublishedThreadResult{}, err
 	}
@@ -255,8 +289,7 @@ func (p *SCMThreadPublisher) postGitHubReviewComment(
 	p.extractRateLimitHeaders(resp.Header)
 
 	if resp.StatusCode >= 400 {
-		respData, _ := io.ReadAll(resp.Body)
-		return PublishedThreadResult{}, fmt.Errorf("github api error (status %d): %s", resp.StatusCode, string(respData))
+		return PublishedThreadResult{}, fmt.Errorf("github api error (status %d): %s", resp.StatusCode, readSCMErrorBody(resp.Body))
 	}
 
 	var parsed struct {
@@ -264,7 +297,7 @@ func (p *SCMThreadPublisher) postGitHubReviewComment(
 		HTMLURL string `json:"html_url"`
 		NodeID  string `json:"node_id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSCMResponseBodyBytes)).Decode(&parsed); err != nil {
 		return PublishedThreadResult{}, err
 	}
 
@@ -362,14 +395,14 @@ func (p *SCMThreadPublisher) postGitLabDiscussion(
 	req.Header.Set("PRIVATE-TOKEN", p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return PublishedThreadResult{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respData, _ := io.ReadAll(resp.Body)
+		respData := readSCMErrorBody(resp.Body)
 		return PublishedThreadResult{}, fmt.Errorf("gitlab api error (status %d): %s", resp.StatusCode, string(respData))
 	}
 
@@ -380,7 +413,7 @@ func (p *SCMThreadPublisher) postGitLabDiscussion(
 			Note string `json:"body"`
 		} `json:"notes"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSCMResponseBodyBytes)).Decode(&parsed); err != nil {
 		return PublishedThreadResult{}, err
 	}
 
@@ -499,14 +532,14 @@ func (p *SCMThreadPublisher) postAzureDevOpsThread(
 	req.Header.Set("Authorization", "Basic "+p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return PublishedThreadResult{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respData, _ := io.ReadAll(resp.Body)
+		respData := readSCMErrorBody(resp.Body)
 		return PublishedThreadResult{}, fmt.Errorf("azure devops api error (status %d): %s", resp.StatusCode, string(respData))
 	}
 
@@ -516,7 +549,7 @@ func (p *SCMThreadPublisher) postAzureDevOpsThread(
 			ID int `json:"id"`
 		} `json:"comments"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSCMResponseBodyBytes)).Decode(&parsed); err != nil {
 		return PublishedThreadResult{}, err
 	}
 
@@ -609,14 +642,14 @@ func (p *SCMThreadPublisher) postBitbucketComment(
 	req.Header.Set("Authorization", "Bearer "+p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return PublishedThreadResult{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respData, _ := io.ReadAll(resp.Body)
+		respData := readSCMErrorBody(resp.Body)
 		return PublishedThreadResult{}, fmt.Errorf("bitbucket api error (status %d): %s", resp.StatusCode, string(respData))
 	}
 
@@ -628,7 +661,7 @@ func (p *SCMThreadPublisher) postBitbucketComment(
 			} `json:"html"`
 		} `json:"links"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxSCMResponseBodyBytes)).Decode(&parsed); err != nil {
 		return PublishedThreadResult{}, err
 	}
 
@@ -705,14 +738,14 @@ func (p *SCMThreadPublisher) MinimizeComment(ctx context.Context, commentNodeID 
 	req.Header.Set("Authorization", "Bearer "+p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		data, _ := io.ReadAll(resp.Body)
+		data := readSCMErrorBody(resp.Body)
 		return fmt.Errorf("minimizeComment failed (status %d): %s", resp.StatusCode, string(data))
 	}
 
@@ -756,14 +789,14 @@ func (p *SCMThreadPublisher) resolveGitHubThreadGraphQL(ctx context.Context, thr
 	req.Header.Set("Authorization", "Bearer "+p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		data, _ := io.ReadAll(resp.Body)
+		data := readSCMErrorBody(resp.Body)
 		return fmt.Errorf("resolveReviewThread failed (status %d): %s", resp.StatusCode, string(data))
 	}
 
@@ -784,14 +817,14 @@ func (p *SCMThreadPublisher) resolveGitLabDiscussion(ctx context.Context, projec
 	}
 	req.Header.Set("PRIVATE-TOKEN", p.cfg.Token)
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		data, _ := io.ReadAll(resp.Body)
+		data := readSCMErrorBody(resp.Body)
 		return fmt.Errorf("resolve gitlab discussion failed (status %d): %s", resp.StatusCode, string(data))
 	}
 	return nil
@@ -819,14 +852,14 @@ func (p *SCMThreadPublisher) updateAzureDevOpsThreadStatus(ctx context.Context, 
 	req.Header.Set("Authorization", "Basic "+p.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.doRequest(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		data, _ := io.ReadAll(resp.Body)
+		data := readSCMErrorBody(resp.Body)
 		return fmt.Errorf("update azure devops thread status failed (status %d): %s", resp.StatusCode, string(data))
 	}
 	return nil

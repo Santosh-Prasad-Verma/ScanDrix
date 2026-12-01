@@ -116,10 +116,14 @@ func (r *Repository) FetchPendingOutboxEvents(ctx context.Context, limit int) ([
 	return r.fetchPendingOutboxEventsWhere(ctx, limit, "")
 }
 
-// FetchPendingInProcessOutboxEvents claims pending sandbox invalidation and SCM lifecycle
-// events so single-node workers can process them in-process when RabbitMQ is offline.
+// FetchPendingInProcessOutboxEvents claims pending sandbox invalidation, SCM lifecycle,
+// and notification outbox events so workers can process them in-process when RabbitMQ is offline.
 func (r *Repository) FetchPendingInProcessOutboxEvents(ctx context.Context, limit int) ([]models.OutboxRecord, error) {
-	return r.fetchPendingOutboxEventsWhere(ctx, limit, ` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.lifecycle.%')`)
+	return r.fetchPendingOutboxEventsWhere(
+		ctx,
+		limit,
+		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
+	)
 }
 
 func (r *Repository) fetchPendingOutboxEventsWhere(ctx context.Context, limit int, extraCondition string) ([]models.OutboxRecord, error) {
@@ -210,33 +214,50 @@ func (r *Repository) MarkOutboxEventFailed(ctx context.Context, eventID uuid.UUI
 	})
 }
 
-// RetryDeadLetterOutboxEvents resets failed or DLQ outbox events back to PENDING status.
-func (r *Repository) RetryDeadLetterOutboxEvents(ctx context.Context, limit int) (int, error) {
+// RetryDeadLetterOutboxEvents resets failed or DLQ outbox events strictly within wsID back to PENDING status.
+func (r *Repository) RetryDeadLetterOutboxEvents(ctx context.Context, wsID uuid.UUID, limit int) (int, error) {
 	if r == nil || r.client == nil {
 		return 0, nil
 	}
-	query := `
-		UPDATE outbox_events
-		SET status = 'PENDING', retry_count = 0, last_error = NULL
-		WHERE id IN (
-			SELECT id FROM outbox_events
-			WHERE status IN ('FAILED', 'DEAD_LETTER', 'RETRYING')
-			LIMIT $1
-		)
-	`
+	if wsID == uuid.Nil {
+		return 0, fmt.Errorf("workspace id is required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
 	var count int
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		cmdTag, err := tx.Exec(ctx, query, limit)
-		if err != nil {
-			return err
-		}
-		count = int(cmdTag.RowsAffected())
-		return nil
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var txErr error
+		count, txErr = retryDeadLetterOutboxEventsTx(ctx, tx, wsID, limit)
+		return txErr
 	})
 	if err != nil {
 		return 0, err
 	}
 	return count, nil
+}
+
+func retryDeadLetterOutboxEventsTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, limit int) (int, error) {
+	query := `
+		UPDATE outbox_events
+		SET status = 'PENDING', retry_count = 0, last_error = NULL
+		WHERE workspace_id = $1
+		  AND id IN (
+			SELECT id FROM outbox_events
+			WHERE workspace_id = $1
+			  AND status IN ('FAILED', 'DEAD_LETTER', 'RETRYING')
+			LIMIT $2
+		)
+	`
+	cmdTag, err := tx.Exec(ctx, query, wsID, limit)
+	if err != nil {
+		return 0, err
+	}
+	return int(cmdTag.RowsAffected()), nil
 }
 
 // GetOutboxMetrics queries delivery stats from outbox_events.

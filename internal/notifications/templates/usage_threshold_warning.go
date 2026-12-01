@@ -65,6 +65,10 @@ func RenderUsageThresholdWarning(d UsageThresholdDetails) (subject, htmlBody str
 		<p style="margin: 0; font-size: 13px; color: #94a3b8; line-height: 1.5;">Upgrade your plan or adjust quota settings to ensure continuous code reviews.</p>
 	`, safeName, safeOrg, statusText, html.EscapeString(resetStr))
 
-	htmlBody = RenderBrandLayoutWithHero(preview, fmt.Sprintf("%d%% Quota Notice", percent), content, "Manage Plan & Add Quota", d.UpgradeURL, "", DrixyMascotPointingGuide, "Drixy Usage Guide")
+	htmlBody = RenderBrandLayoutWithOptions(preview, fmt.Sprintf("%d%% Quota Notice", percent), content, "Manage Plan & Add Quota", d.UpgradeURL, "", EmailLayoutOptions{
+		DrixyImage:      DrixyMascotPointingGuide,
+		DrixyAlt:        "Drixy Usage Guide",
+		ShowUnsubscribe: true,
+	})
 	return subject, htmlBody
 }

@@ -9,7 +9,8 @@ import (
 )
 
 const scopedReviewsSQL = `WITH reviews AS (
-	SELECT * FROM pull_request_reviews
+	SELECT id, workspace_id, repository_id, pull_number, title, state, created_at, completed_at
+	FROM pull_request_reviews
 	WHERE workspace_id = $1 AND ($2::uuid IS NULL OR repository_id = $2)
 	AND created_at >= $3 AND created_at < $4
 ) `

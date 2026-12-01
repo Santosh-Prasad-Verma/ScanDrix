@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -126,12 +127,43 @@ func RedirectPolicy(opts Options, maxHops int) func(req *http.Request, via []*ht
 }
 
 // NewClient returns an http.Client that applies opts to the initial request and
-// to every redirect hop.
+// to every redirect hop. When BlockPrivateNetworks is set, it also installs a
+// dial-time Control hook to prevent DNS rebinding against private/metadata IPs.
 func NewClient(timeoutSeconds int, opts Options) *http.Client {
-	return &http.Client{
+	client := &http.Client{
 		Timeout:       time.Duration(timeoutSeconds) * time.Second,
 		CheckRedirect: RedirectPolicy(opts, 3),
 	}
+	if opts.BlockPrivateNetworks {
+		dialer := &net.Dialer{
+			Timeout:   time.Duration(timeoutSeconds) * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				host, _, err := net.SplitHostPort(address)
+				if err != nil {
+					host = address
+				}
+				ip := net.ParseIP(host)
+				if ip == nil {
+					return fmt.Errorf("ssrf guard: invalid dial address %q", address)
+				}
+				if v4 := ip.To4(); v4 != nil {
+					ip = v4
+				}
+				if isPrivateOrLocalIP(ip) || ip.String() == "100.100.100.200" {
+					return fmt.Errorf("ssrf guard: dial to private, loopback, or metadata IP %s blocked", ip.String())
+				}
+				return nil
+			},
+		}
+		client.Transport = &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+	}
+	return client
 }
 
 func isLoopback(host string) bool {

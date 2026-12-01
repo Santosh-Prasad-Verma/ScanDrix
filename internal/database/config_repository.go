@@ -7,6 +7,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -529,37 +530,24 @@ func (r *Repository) UpsertIntegrationConnectionWithSecret(ctx context.Context, 
 
 	tokenEnc := tokenPlain
 	secretEnc := secretPlain
-	tenantKey := deriveTenantIntegrationKey(wsID)
-
-	// 2-tier KMS Envelope Encryption with ephemeral DEKs (NIST SP 800-57)
-	if tokenPlain != "" {
-		if kmsEnvelopeEngine != nil {
-			if enc, err := kmsEnvelopeEngine.EncryptString(ctx, "workspace:"+wsID.String(), tokenPlain); err == nil {
-				tokenEnc = enc
+	if tokenPlain != "" || secretPlain != "" {
+		tenantKey, err := deriveTenantIntegrationKeyStrict(wsID)
+		if err != nil {
+			return fmt.Errorf("cryptographic failure: %w", err)
+		}
+		if tokenPlain != "" {
+			enc, err := crypto.EncryptStringAESGCM(tenantKey, tokenPlain)
+			if err != nil || enc == "" || enc == tokenPlain {
+				return fmt.Errorf("cryptographic failure: cannot persist integration connection with unencrypted access token")
 			}
+			tokenEnc = enc
 		}
-		if tokenEnc == tokenPlain {
-			if enc, err := crypto.EncryptStringAESGCM(tenantKey, tokenPlain); err == nil {
-				tokenEnc = enc
+		if secretPlain != "" {
+			enc, err := crypto.EncryptStringAESGCM(tenantKey, secretPlain)
+			if err != nil || enc == "" || enc == secretPlain {
+				return fmt.Errorf("cryptographic failure: cannot persist integration connection with unencrypted webhook secret")
 			}
-		}
-		if tokenEnc == tokenPlain {
-			return fmt.Errorf("cryptographic failure: cannot persist integration connection with unencrypted access token")
-		}
-	}
-	if secretPlain != "" {
-		if kmsEnvelopeEngine != nil {
-			if enc, err := kmsEnvelopeEngine.EncryptString(ctx, "workspace:"+wsID.String(), secretPlain); err == nil {
-				secretEnc = enc
-			}
-		}
-		if secretEnc == secretPlain {
-			if enc, err := crypto.EncryptStringAESGCM(tenantKey, secretPlain); err == nil {
-				secretEnc = enc
-			}
-		}
-		if secretEnc == secretPlain {
-			return fmt.Errorf("cryptographic failure: cannot persist integration connection with unencrypted webhook secret")
+			secretEnc = enc
 		}
 	}
 
@@ -673,10 +661,135 @@ func (r *Repository) GetDecryptedIntegrationToken(ctx context.Context, wsID uuid
 	return "", nil
 }
 
+// GetOrganizationCockpitConfigTx loads normalized cockpit preferences from organization_configs inside an existing tx.
+func GetOrganizationCockpitConfigTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*models.OrganizationCockpitConfig, uuid.UUID, time.Time, time.Time, error) {
+	const query = `
+		SELECT id, show_metrics, overall_dora_metrics, deployment_frequency, lead_time_for_changes,
+		       change_failure_rate, time_to_restore, pr_velocity, pr_size_metrics, drixy_impact_metrics,
+		       bot_patterns, excluded_authors, target_cycle_time_hours, created_at, updated_at
+		FROM organization_configs
+		WHERE workspace_id = $1
+		LIMIT 1;
+	`
+	var id uuid.UUID
+	var cfg models.OrganizationCockpitConfig
+	var createdAt, updatedAt time.Time
+	err := tx.QueryRow(ctx, query, wsID).Scan(
+		&id, &cfg.ShowMetrics, &cfg.OverallDORAMetrics, &cfg.DeploymentFrequency, &cfg.LeadTimeForChanges,
+		&cfg.ChangeFailureRate, &cfg.TimeToRestore, &cfg.PRVelocity, &cfg.PRSizeMetrics, &cfg.DrixyImpactMetrics,
+		&cfg.BotPatterns, &cfg.ExcludedAuthors, &cfg.TargetCycleTimeHours, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, uuid.Nil, time.Time{}, time.Time{}, nil
+		}
+		return nil, uuid.Nil, time.Time{}, time.Time{}, fmt.Errorf("failed fetching normalized organization config: %w", err)
+	}
+	if cfg.BotPatterns == nil {
+		cfg.BotPatterns = []string{}
+	}
+	if cfg.ExcludedAuthors == nil {
+		cfg.ExcludedAuthors = []string{}
+	}
+	return &cfg, id, createdAt, updatedAt, nil
+}
+
+// UpsertOrganizationCockpitConfigTx writes normalized cockpit preferences into organization_configs inside an existing tx.
+func UpsertOrganizationCockpitConfigTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID, cfg models.OrganizationCockpitConfig, createdAt, updatedAt time.Time) error {
+	if cfg.BotPatterns == nil {
+		cfg.BotPatterns = []string{}
+	}
+	if cfg.ExcludedAuthors == nil {
+		cfg.ExcludedAuthors = []string{}
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO organization_configs (
+			workspace_id, show_metrics, overall_dora_metrics, deployment_frequency,
+			lead_time_for_changes, change_failure_rate, time_to_restore, pr_velocity,
+			pr_size_metrics, drixy_impact_metrics, bot_patterns, excluded_authors,
+			target_cycle_time_hours, created_at, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		ON CONFLICT (workspace_id) DO UPDATE SET
+			show_metrics = EXCLUDED.show_metrics,
+			overall_dora_metrics = EXCLUDED.overall_dora_metrics,
+			deployment_frequency = EXCLUDED.deployment_frequency,
+			lead_time_for_changes = EXCLUDED.lead_time_for_changes,
+			change_failure_rate = EXCLUDED.change_failure_rate,
+			time_to_restore = EXCLUDED.time_to_restore,
+			pr_velocity = EXCLUDED.pr_velocity,
+			pr_size_metrics = EXCLUDED.pr_size_metrics,
+			drixy_impact_metrics = EXCLUDED.drixy_impact_metrics,
+			bot_patterns = EXCLUDED.bot_patterns,
+			excluded_authors = EXCLUDED.excluded_authors,
+			target_cycle_time_hours = EXCLUDED.target_cycle_time_hours,
+			updated_at = EXCLUDED.updated_at;
+	`, wsID, cfg.ShowMetrics, cfg.OverallDORAMetrics, cfg.DeploymentFrequency,
+		cfg.LeadTimeForChanges, cfg.ChangeFailureRate, cfg.TimeToRestore, cfg.PRVelocity,
+		cfg.PRSizeMetrics, cfg.DrixyImpactMetrics, cfg.BotPatterns, cfg.ExcludedAuthors,
+		cfg.TargetCycleTimeHours, createdAt, updatedAt,
+	)
+	return err
+}
+
+// GetOrganizationCockpitConfig loads normalized cockpit preferences from organization_configs.
+func (r *Repository) GetOrganizationCockpitConfig(ctx context.Context, wsID uuid.UUID) (*models.OrganizationCockpitConfig, error) {
+	if r == nil || r.client == nil {
+		return nil, nil
+	}
+
+	var out *models.OrganizationCockpitConfig
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cfg, _, _, _, gErr := GetOrganizationCockpitConfigTx(ctx, tx, wsID)
+		if gErr != nil {
+			return gErr
+		}
+		out = cfg
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpsertOrganizationCockpitConfig persists normalized cockpit preferences to organization_configs.
+func (r *Repository) UpsertOrganizationCockpitConfig(ctx context.Context, wsID uuid.UUID, cfg models.OrganizationCockpitConfig) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	now := time.Now().UTC()
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return UpsertOrganizationCockpitConfigTx(ctx, tx, wsID, cfg, now, now)
+	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+models.OrgParamKeyCockpitMetricsVisibility)
+	}
+	return err
+}
+
 // GetOrganizationParameter loads a single organization parameter by key for a workspace.
 func (r *Repository) GetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error) {
 	if r == nil || r.client == nil {
 		return nil, nil
+	}
+
+	if key == models.OrgParamKeyCockpitMetricsVisibility {
+		if normalized, err := r.GetOrganizationCockpitConfig(ctx, wsID); err != nil {
+			return nil, err
+		} else if normalized != nil {
+			raw, mErr := json.Marshal(normalized)
+			if mErr != nil {
+				return nil, fmt.Errorf("failed marshaling normalized cockpit config: %w", mErr)
+			}
+			return &models.OrganizationParameter{
+				WorkspaceID: wsID,
+				ConfigKey:   key,
+				ConfigValue: raw,
+				Description: "Cockpit metrics visibility",
+				IsActive:    true,
+			}, nil
+		}
 	}
 
 	query := `
@@ -711,6 +824,31 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 	if len(val) == 0 {
 		val = []byte("{}")
 	}
+	if len(val) > models.MaxOrganizationParameterPayloadBytes {
+		return fmt.Errorf("organization parameter %s payload exceeds %d bytes", key, models.MaxOrganizationParameterPayloadBytes)
+	}
+
+	var cockpitCfg *models.OrganizationCockpitConfig
+	if key == models.OrgParamKeyCockpitMetricsVisibility {
+		base := models.DefaultOrganizationCockpitConfig()
+		if existing, err := r.GetOrganizationCockpitConfig(ctx, wsID); err != nil {
+			return err
+		} else if existing != nil {
+			base = *existing
+		} else if legacyParam, _ := r.getRawOrganizationParameter(ctx, wsID, key); legacyParam != nil && len(legacyParam.ConfigValue) > 0 {
+			if parsed, pErr := models.ParseOrganizationCockpitConfig(legacyParam.ConfigValue); pErr == nil {
+				base = parsed
+			}
+		}
+		merged, err := models.MergeOrganizationCockpitConfig(base, val)
+		if err != nil {
+			return err
+		}
+		cockpitCfg = &merged
+		if normalizedBytes, mErr := json.Marshal(merged); mErr == nil {
+			val = normalizedBytes
+		}
+	}
 
 	query := `
 		INSERT INTO organization_parameters (id, workspace_id, config_key, config_value, description, is_active, created_at, updated_at)
@@ -722,13 +860,41 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		    updated_at = now();
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, uuid.New(), wsID, key, val, desc)
-		return err
+		if _, err := tx.Exec(ctx, query, uuid.New(), wsID, key, val, desc); err != nil {
+			return err
+		}
+		if cockpitCfg != nil {
+			now := time.Now().UTC()
+			if err := UpsertOrganizationCockpitConfigTx(ctx, tx, wsID, *cockpitCfg, now, now); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err == nil {
 		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")
 	}
 	return err
+}
+
+func (r *Repository) getRawOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error) {
+	query := `
+		SELECT id, workspace_id, config_key, config_value, description, is_active, created_at, updated_at
+		FROM organization_parameters
+		WHERE workspace_id = $1 AND config_key = $2 AND is_active = true;
+	`
+	var param models.OrganizationParameter
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, key).Scan(
+			&param.ID, &param.WorkspaceID, &param.ConfigKey,
+			&param.ConfigValue, &param.Description, &param.IsActive,
+			&param.CreatedAt, &param.UpdatedAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &param, nil
 }
 
 // DeleteOrganizationParameter soft or hard deletes an organization parameter for a workspace.
@@ -739,8 +905,15 @@ func (r *Repository) DeleteOrganizationParameter(ctx context.Context, wsID uuid.
 
 	query := `DELETE FROM organization_parameters WHERE workspace_id = $1 AND config_key = $2;`
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, query, wsID, key)
-		return err
+		if _, err := tx.Exec(ctx, query, wsID, key); err != nil {
+			return err
+		}
+		if key == models.OrgParamKeyCockpitMetricsVisibility {
+			if _, err := tx.Exec(ctx, `DELETE FROM organization_configs WHERE workspace_id = $1;`, wsID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err == nil {
 		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")

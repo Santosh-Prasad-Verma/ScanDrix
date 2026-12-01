@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -119,7 +118,7 @@ func (c *AgentController) handleConversation(w http.ResponseWriter, r *http.Requ
 
 	resp, err := c.conversationProvider.Execute(r.Context(), req)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed to process conversation: %v"}`, err), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process conversation", err)
 		return
 	}
 
@@ -173,7 +172,7 @@ func (c *AgentController) handleBusinessRulesValidation(w http.ResponseWriter, r
 
 	result, err := c.businessRules.Execute(r.Context(), bctx)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed to evaluate business rules: %v"}`, err), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to evaluate business rules", err)
 		return
 	}
 

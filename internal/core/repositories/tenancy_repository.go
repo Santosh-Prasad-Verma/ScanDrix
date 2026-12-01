@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // Common database query errors.
@@ -20,12 +21,12 @@ var (
 
 // PgWorkspaceRepository implements domain.WorkspaceRepository using PostgreSQL 17.
 type PgWorkspaceRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewWorkspaceRepository instantiates a new PgWorkspaceRepository.
 func NewWorkspaceRepository(pool *pgxpool.Pool) *PgWorkspaceRepository {
-	return &PgWorkspaceRepository{pool: pool}
+	return &PgWorkspaceRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a workspace by its primary UUID.
@@ -38,11 +39,13 @@ func (r *PgWorkspaceRepository) FindByID(ctx context.Context, id uuid.UUID) (*do
 		WHERE id = $1
 	`
 	ws := &domain.Workspace{}
-	err := r.pool.QueryRow(ctx, query, id).Scan(
-		&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
-		&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
-		&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
-	)
+	err := r.client.ExecWithTenant(ctx, id, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, id).Scan(
+			&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
+			&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
+			&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -62,11 +65,13 @@ func (r *PgWorkspaceRepository) FindBySlug(ctx context.Context, slug string) (*d
 		WHERE slug = $1
 	`
 	ws := &domain.Workspace{}
-	err := r.pool.QueryRow(ctx, query, slug).Scan(
-		&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
-		&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
-		&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, slug).Scan(
+			&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
+			&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
+			&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -92,11 +97,14 @@ func (r *PgWorkspaceRepository) Create(ctx context.Context, ws *domain.Workspace
 	ws.CreatedAt = now
 	ws.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		ws.ID, ws.CreatedAt, ws.UpdatedAt, ws.Slug, ws.Name, ws.Status, ws.Tier,
-		ws.SpendLimitUSD, ws.CurrentMonthSpendUSD, ws.EnforceSpendLimit,
-		ws.TrialEndsAt, ws.CustomDomain, ws.SAMLRequired, ws.AllowedEmailDomains, ws.Metadata,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			ws.ID, ws.CreatedAt, ws.UpdatedAt, ws.Slug, ws.Name, ws.Status, ws.Tier,
+			ws.SpendLimitUSD, ws.CurrentMonthSpendUSD, ws.EnforceSpendLimit,
+			ws.TrialEndsAt, ws.CustomDomain, ws.SAMLRequired, ws.AllowedEmailDomains, ws.Metadata,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating workspace: %w", err)
 	}
@@ -113,15 +121,23 @@ func (r *PgWorkspaceRepository) Update(ctx context.Context, ws *domain.Workspace
 		WHERE id = $1
 	`
 	ws.UpdatedAt = time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query,
-		ws.ID, ws.UpdatedAt, ws.Name, ws.Status, ws.Tier,
-		ws.SpendLimitUSD, ws.CurrentMonthSpendUSD, ws.EnforceSpendLimit,
-		ws.CustomDomain, ws.SAMLRequired, ws.AllowedEmailDomains, ws.Metadata,
-	)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, ws.ID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query,
+			ws.ID, ws.UpdatedAt, ws.Name, ws.Status, ws.Tier,
+			ws.SpendLimitUSD, ws.CurrentMonthSpendUSD, ws.EnforceSpendLimit,
+			ws.CustomDomain, ws.SAMLRequired, ws.AllowedEmailDomains, ws.Metadata,
+		)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating workspace: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -132,11 +148,6 @@ func (r *PgWorkspaceRepository) List(ctx context.Context, pq domain.PaginationQu
 	pq.EnsureDefaults()
 
 	var total int64
-	countQuery := `SELECT count(*) FROM workspaces`
-	if err := r.pool.QueryRow(ctx, countQuery).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed counting workspaces: %w", err)
-	}
-
 	offset := (pq.Page - 1) * pq.PageSize
 
 	allowedWorkspaceSortColumns := map[string]string{
@@ -156,32 +167,43 @@ func (r *PgWorkspaceRepository) List(ctx context.Context, pq domain.PaginationQu
 		sortDir = "ASC"
 	}
 
-	query := fmt.Sprintf(`
-		SELECT id, created_at, updated_at, slug, name, status, tier,
-		       spend_limit_usd, current_month_spend_usd, enforce_spend_limit,
-		       trial_ends_at, custom_domain, saml_required, allowed_email_domains, metadata
-		FROM workspaces
-		ORDER BY %s %s
-		LIMIT $1 OFFSET $2
-	`, sortCol, sortDir)
-
-	rows, err := r.pool.Query(ctx, query, pq.PageSize, offset)
-	if err != nil {
-		return nil, fmt.Errorf("failed listing workspaces: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.Workspace, 0, pq.PageSize)
-	for rows.Next() {
-		ws := &domain.Workspace{}
-		if err := rows.Scan(
-			&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
-			&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
-			&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning workspace row: %w", err)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		countQuery := `SELECT count(*) FROM workspaces`
+		if err := tx.QueryRow(ctx, countQuery).Scan(&total); err != nil {
+			return fmt.Errorf("failed counting workspaces: %w", err)
 		}
-		items = append(items, ws)
+
+		query := fmt.Sprintf(`
+			SELECT id, created_at, updated_at, slug, name, status, tier,
+			       spend_limit_usd, current_month_spend_usd, enforce_spend_limit,
+			       trial_ends_at, custom_domain, saml_required, allowed_email_domains, metadata
+			FROM workspaces
+			ORDER BY %s %s
+			LIMIT $1 OFFSET $2
+		`, sortCol, sortDir)
+
+		rows, err := tx.Query(ctx, query, pq.PageSize, offset)
+		if err != nil {
+			return fmt.Errorf("failed listing workspaces: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			ws := &domain.Workspace{}
+			if err := rows.Scan(
+				&ws.ID, &ws.CreatedAt, &ws.UpdatedAt, &ws.Slug, &ws.Name, &ws.Status, &ws.Tier,
+				&ws.SpendLimitUSD, &ws.CurrentMonthSpendUSD, &ws.EnforceSpendLimit,
+				&ws.TrialEndsAt, &ws.CustomDomain, &ws.SAMLRequired, &ws.AllowedEmailDomains, &ws.Metadata,
+			); err != nil {
+				return fmt.Errorf("failed scanning workspace row: %w", err)
+			}
+			items = append(items, ws)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	totalPages := int(total) / pq.PageSize
@@ -201,12 +223,12 @@ func (r *PgWorkspaceRepository) List(ctx context.Context, pq domain.PaginationQu
 
 // PgUserRepository implements domain.UserRepository.
 type PgUserRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewUserRepository instantiates a new PgUserRepository.
 func NewUserRepository(pool *pgxpool.Pool) *PgUserRepository {
-	return &PgUserRepository{pool: pool}
+	return &PgUserRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a user within a workspace boundary.
@@ -218,10 +240,12 @@ func (r *PgUserRepository) FindByID(ctx context.Context, wsID, userID uuid.UUID)
 		WHERE workspace_id = $1 AND id = $2
 	`
 	user := &domain.User{}
-	err := r.pool.QueryRow(ctx, query, wsID, userID).Scan(
-		&user.ID, &user.CreatedAt, &user.UpdatedAt, &user.WorkspaceID, &user.Email, &user.FullName,
-		&user.AvatarURL, &user.IsActive, &user.IsSuperAdmin, &user.EmailVerified, &user.LastLoginAt,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, userID).Scan(
+			&user.ID, &user.CreatedAt, &user.UpdatedAt, &user.WorkspaceID, &user.Email, &user.FullName,
+			&user.AvatarURL, &user.IsActive, &user.IsSuperAdmin, &user.EmailVerified, &user.LastLoginAt,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -241,10 +265,12 @@ func (r *PgUserRepository) FindByEmail(ctx context.Context, email string) (*doma
 		LIMIT 1
 	`
 	user := &domain.User{}
-	err := r.pool.QueryRow(ctx, query, email).Scan(
-		&user.ID, &user.CreatedAt, &user.UpdatedAt, &user.WorkspaceID, &user.Email, &user.FullName,
-		&user.AvatarURL, &user.IsActive, &user.IsSuperAdmin, &user.EmailVerified, &user.LastLoginAt,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, email).Scan(
+			&user.ID, &user.CreatedAt, &user.UpdatedAt, &user.WorkspaceID, &user.Email, &user.FullName,
+			&user.AvatarURL, &user.IsActive, &user.IsSuperAdmin, &user.EmailVerified, &user.LastLoginAt,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -269,10 +295,13 @@ func (r *PgUserRepository) Create(ctx context.Context, user *domain.User) error 
 	user.CreatedAt = now
 	user.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		user.ID, user.CreatedAt, user.UpdatedAt, user.WorkspaceID, user.Email, user.FullName,
-		user.AvatarURL, user.IsActive, user.IsSuperAdmin, user.EmailVerified, user.LastLoginAt,
-	)
+	err := r.client.ExecWithTenant(ctx, user.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			user.ID, user.CreatedAt, user.UpdatedAt, user.WorkspaceID, user.Email, user.FullName,
+			user.AvatarURL, user.IsActive, user.IsSuperAdmin, user.EmailVerified, user.LastLoginAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating user: %w", err)
 	}
@@ -288,14 +317,22 @@ func (r *PgUserRepository) Update(ctx context.Context, user *domain.User) error 
 		WHERE workspace_id = $1 AND id = $2
 	`
 	user.UpdatedAt = time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query,
-		user.WorkspaceID, user.ID, user.UpdatedAt, user.FullName, user.AvatarURL,
-		user.IsActive, user.EmailVerified, user.LastLoginAt,
-	)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, user.WorkspaceID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query,
+			user.WorkspaceID, user.ID, user.UpdatedAt, user.FullName, user.AvatarURL,
+			user.IsActive, user.EmailVerified, user.LastLoginAt,
+		)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating user: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -308,11 +345,19 @@ func (r *PgUserRepository) Delete(ctx context.Context, wsID, userID uuid.UUID) e
 		SET is_active = false, updated_at = $3
 		WHERE workspace_id = $1 AND id = $2
 	`
-	cmd, err := r.pool.Exec(ctx, query, wsID, userID, time.Now().UTC())
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, userID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed soft-deleting user: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil

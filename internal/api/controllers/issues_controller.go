@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -17,7 +18,7 @@ import (
 
 // IssuesRepository defines the data contract for issue tracking (Clean Architecture).
 type IssuesRepository interface {
-	ListTrackedIssues(ctx context.Context, wsID uuid.UUID, status issues.IssueStatus) ([]issues.TrackedIssue, error)
+	ListTrackedIssues(ctx context.Context, wsID uuid.UUID, status issues.IssueStatus, limit, offset int) ([]issues.TrackedIssue, int, error)
 	CountTrackedIssues(ctx context.Context, wsID uuid.UUID, status issues.IssueStatus) (int, error)
 	GetTrackedIssue(ctx context.Context, wsID, issueID uuid.UUID) (*issues.TrackedIssue, error)
 	UpdateTrackedIssueStatus(ctx context.Context, wsID, issueID uuid.UUID, status issues.IssueStatus) error
@@ -51,17 +52,41 @@ func (c *IssuesController) Routes() chi.Router {
 func (c *IssuesController) handleListIssues(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
+	}
+
+	limit := 50
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		if parsed, convErr := strconv.Atoi(rawLimit); convErr == nil {
+			limit = parsed
+		}
+	}
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 200 {
+		limit = 200
+	}
+
+	offset := 0
+	if rawOffset := r.URL.Query().Get("offset"); rawOffset != "" {
+		if parsed, convErr := strconv.Atoi(rawOffset); convErr == nil && parsed >= 0 {
+			offset = parsed
+		}
+	} else if rawPage := r.URL.Query().Get("page"); rawPage != "" {
+		if page, convErr := strconv.Atoi(rawPage); convErr == nil && page > 1 {
+			offset = (page - 1) * limit
+		}
 	}
 
 	statusFilter := issues.IssueStatus(r.URL.Query().Get("status"))
 	var list []issues.TrackedIssue
+	var total int
 	if c.repo != nil {
 		var queryErr error
-		list, queryErr = c.repo.ListTrackedIssues(r.Context(), wsID, statusFilter)
+		list, total, queryErr = c.repo.ListTrackedIssues(r.Context(), wsID, statusFilter, limit, offset)
 		if queryErr != nil {
-			http.Error(w, `{"error":"failed querying issues"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying issues", queryErr)
 			return
 		}
 	}
@@ -72,8 +97,10 @@ func (c *IssuesController) handleListIssues(w http.ResponseWriter, r *http.Reque
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"data":  list,
-		"total": len(list),
+		"data":   list,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
 	})
 }
 

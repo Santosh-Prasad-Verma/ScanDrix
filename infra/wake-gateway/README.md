@@ -1,6 +1,6 @@
 # ScanDrix Wake-on-Request Serverless Proxy Gateway
 
-This solution implements **True Scale-to-Zero** for the ScanDrix AWS EC2 backend (`i-07a8af27e8bc5380c` in `ap-southeast-2`), saving ~95% of your AWS monthly credit burn.
+This solution implements **True Scale-to-Zero** for the ScanDrix AWS EC2 backend (`<BACKEND_EC2_INSTANCE_ID>` in `ap-southeast-2`), saving ~95% of your AWS monthly credit burn.
 
 ## How It Works
 
@@ -54,8 +54,12 @@ This solution implements **True Scale-to-Zero** for the ScanDrix AWS EC2 backend
 
 ## Quick Deployment
 
-Run once from any terminal configured with AWS CLI:
+Run once from any terminal configured with AWS CLI after exporting the required deployment variables:
 ```bash
+export BACKEND_EC2_INSTANCE_ID="<your-ec2-instance-id>"
+export EC2_HOST="<your-ec2-host>"
+export SQS_FIFO_QUEUE_URL="<your-sqs-fifo-queue-url>"
+export GITHUB_WEBHOOK_SECRET="<your-github-webhook-secret>"
 ./infra/wake-gateway/deploy.sh
 ```
 Use the output Function URL as the target for your GitHub webhook and dashboard API proxy.

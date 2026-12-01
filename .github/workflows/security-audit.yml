@@ -77,6 +77,32 @@ jobs:
         with:
           sarif_file: gosec-results.sarif
 
+  repo-hygiene:
+    name: "Tracked Secrets & Dockerignore Check"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Reject Tracked Keys, PEMs, or Env Files
+        run: |
+          set -euo pipefail
+          tracked=$(git ls-files '*.pem' '*.key' '.env*' | grep -v -E '^\.env\.(example|production\.template|sample)$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::Untracked-only credential files are committed in git:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - name: Verify .dockerignore Excludes Env and Private Keys
+        run: |
+          set -euo pipefail
+          test -f .dockerignore
+          grep -Fqx '**/.env' .dockerignore
+          grep -Fqx '**/.env.*' .dockerignore
+          grep -Fqx '**/*.pem' .dockerignore
+          grep -Fqx '**/*.key' .dockerignore
+
   # There is deliberately no frontend dependency-audit job in this workflow.
   # The dashboard and the website are separate repositories, each with its own
   # CI that runs `npm audit` against its own lockfile. The job that used to

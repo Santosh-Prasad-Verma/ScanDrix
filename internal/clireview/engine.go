@@ -3,6 +3,7 @@ package clireview
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +11,9 @@ import (
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/internal/try"
 )
+
+// ErrRateLimited indicates that the caller's team has reached its concurrency limit.
+var ErrRateLimited = errors.New("rate_limited: team maximum concurrent reviews reached")
 
 // JobRecord tracks asynchronous CLI review jobs.
 type JobRecord struct {
@@ -30,6 +34,14 @@ type Engine struct {
 	authLimiter    *AuthenticatedRateLimiter
 	jobs           map[uuid.UUID]*JobRecord
 	mu             sync.RWMutex
+	onComplete     func(CliReviewSummary)
+}
+
+// SetCompletionRecorder registers a callback invoked whenever an async CLI review finishes.
+func (e *Engine) SetCompletionRecorder(fn func(CliReviewSummary)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onComplete = fn
 }
 
 // NewEngine creates an initialized CLI review engine.
@@ -65,6 +77,25 @@ func (e *Engine) ExecuteReview(ctx context.Context, input CliReviewInput) (*CliR
 	// 3. Format CLI response
 	res := FormatCliOutput(issues, len(files), startTime)
 	return &res, nil
+}
+
+// ExecuteScopedFastReview validates tenant scope and enforces team concurrency
+// rate limiting before synchronously executing a fast CLI review.
+func (e *Engine) ExecuteScopedFastReview(ctx context.Context, orgID, teamID string, input CliReviewInput) (*CliReviewResponse, error) {
+	if strings.TrimSpace(orgID) == "" {
+		return nil, errors.New("organization scope required for fast review")
+	}
+	limitKey := strings.TrimSpace(teamID)
+	if limitKey == "" {
+		limitKey = "org:" + strings.TrimSpace(orgID)
+	}
+	if e.authLimiter != nil {
+		if !e.authLimiter.Acquire(limitKey) {
+			return nil, ErrRateLimited
+		}
+		defer e.authLimiter.Release(limitKey)
+	}
+	return e.ExecuteReview(ctx, input)
 }
 
 // EnqueueReview submits a CLI review for background execution.
@@ -112,15 +143,36 @@ func (e *Engine) EnqueueReview(ctx context.Context, input EnqueueCliReviewInput)
 
 		finishTime := time.Now().UTC()
 		e.mu.Lock()
-		defer e.mu.Unlock()
-
 		record.CompletedAt = &finishTime
 		if err != nil {
 			record.Status = "FAILED"
 			record.Error = err.Error()
-		} else {
-			record.Status = "COMPLETED"
-			record.Result = res
+			e.mu.Unlock()
+			return
+		}
+		record.Status = "COMPLETED"
+		record.Result = res
+		recorder := e.onComplete
+		e.mu.Unlock()
+
+		if recorder != nil && res != nil && !input.IsTrialMode && strings.TrimSpace(input.OrganizationID) != "" {
+			branch := ""
+			if input.GitContext != nil {
+				branch = input.GitContext.Branch
+			}
+			recorder(CliReviewSummary{
+				ID:             jobID.String(),
+				OrganizationID: strings.TrimSpace(input.OrganizationID),
+				CorrelationID:  correlationID,
+				Summary:        res.Summary,
+				IssuesCount:    len(res.Issues),
+				FilesAnalyzed:  res.FilesAnalyzed,
+				Duration:       res.Duration,
+				Status:         "COMPLETED",
+				CreatedAt:      finishTime,
+				UserEmail:      input.UserEmail,
+				Branch:         branch,
+			})
 		}
 	}()
 
@@ -139,7 +191,11 @@ func (e *Engine) GetJobRecord(jobID uuid.UUID) (*JobRecord, bool) {
 	defer e.mu.RUnlock()
 
 	rec, ok := e.jobs[jobID]
-	return rec, ok
+	if !ok || rec == nil {
+		return nil, false
+	}
+	recCopy := *rec
+	return &recCopy, true
 }
 
 // GetJobStatus retrieves current status and results for a job.
@@ -219,17 +275,20 @@ func (e *Engine) WaitForJob(ctx context.Context, jobID uuid.UUID, pollInterval t
 		case <-ticker.C:
 			e.mu.RLock()
 			rec, ok := e.jobs[jobID]
-			e.mu.RUnlock()
-
 			if !ok {
+				e.mu.RUnlock()
 				return nil, errors.New("job not found")
 			}
+			status := rec.Status
+			res := rec.Result
+			errMsg := rec.Error
+			e.mu.RUnlock()
 
-			if rec.Status == "COMPLETED" {
-				return rec.Result, nil
+			if status == "COMPLETED" {
+				return res, nil
 			}
-			if rec.Status == "FAILED" {
-				return nil, errors.New(rec.Error)
+			if status == "FAILED" {
+				return nil, errors.New(errMsg)
 			}
 		}
 	}

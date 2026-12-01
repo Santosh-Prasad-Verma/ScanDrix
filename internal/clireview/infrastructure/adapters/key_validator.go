@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/clireview/domain"
 )
 
@@ -197,6 +196,12 @@ func (kv *KeyValidator) validateAuth(input domain.ValidateCliKeyInput) domain.Va
 
 		email, _ := claims["email"].(string)
 		orgID, _ := claims["organizationId"].(string)
+		if strings.TrimSpace(orgID) == "" {
+			orgID, _ = claims["workspaceId"].(string)
+		}
+		if strings.TrimSpace(orgID) == "" {
+			return buildInvalid("JWT token missing organization context")
+		}
 		teamID, _ := claims["teamId"].(string)
 		teamName, _ := claims["teamName"].(string)
 		orgName, _ := claims["organizationName"].(string)
@@ -205,7 +210,7 @@ func (kv *KeyValidator) validateAuth(input domain.ValidateCliKeyInput) domain.Va
 			if input.QueryTeamID != "" {
 				teamID = input.QueryTeamID
 			} else {
-				teamID = uuid.New().String()
+				teamID = "org:" + orgID
 			}
 		}
 

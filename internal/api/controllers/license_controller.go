@@ -372,6 +372,13 @@ type licenseOrgParamStore interface {
 	SetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string, val []byte, desc string) error
 }
 
+// SeatAssignmentStore persists developer Git ID license seats in normalized relational rows.
+type SeatAssignmentStore interface {
+	ListLicenseSeatAssignments(ctx context.Context, wsID uuid.UUID) ([]models.LicenseSeatAssignment, error)
+	UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, a models.LicenseSeatAssignment) error
+	RevokeLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, idOrGitID string) (bool, error)
+}
+
 type persistedSeatAssignment struct {
 	ID             string `json:"id"`
 	GitID          string `json:"gitId"`
@@ -400,6 +407,30 @@ func normalizeGitHandle(raw string) string {
 }
 
 func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUID) ([]persistedSeatAssignment, error) {
+	if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
+		rows, err := seatStore.ListLicenseSeatAssignments(ctx, wsID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]persistedSeatAssignment, 0, len(rows))
+		for _, row := range rows {
+			lastAct := ""
+			if row.LastActivityAt != nil {
+				lastAct = row.LastActivityAt.UTC().Format(time.RFC3339)
+			}
+			out = append(out, persistedSeatAssignment{
+				ID:             row.ID.String(),
+				GitID:          row.GitID,
+				GitTool:        row.GitTool,
+				LicenseStatus:  row.LicenseStatus,
+				AutoRetain:     row.AutoRetain,
+				AssignedAt:     row.AssignedAt.UTC().Format(time.RFC3339),
+				LastActivityAt: lastAct,
+			})
+		}
+		return out, nil
+	}
+
 	store, ok := c.repo.(licenseOrgParamStore)
 	if !ok || store == nil {
 		return []persistedSeatAssignment{}, nil
@@ -416,6 +447,36 @@ func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUI
 }
 
 func (c *LicenseController) saveAssignedSeats(ctx context.Context, wsID uuid.UUID, seats []persistedSeatAssignment) error {
+	if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
+		for _, s := range seats {
+			parsedID, err := uuid.Parse(s.ID)
+			if err != nil || parsedID == uuid.Nil {
+				parsedID = uuid.New()
+			}
+			assignedAt := time.Now().UTC()
+			if t, err := time.Parse(time.RFC3339, s.AssignedAt); err == nil {
+				assignedAt = t
+			}
+			var lastAct *time.Time
+			if t, err := time.Parse(time.RFC3339, s.LastActivityAt); err == nil {
+				lastAct = &t
+			}
+			if err := seatStore.UpsertLicenseSeatAssignment(ctx, wsID, models.LicenseSeatAssignment{
+				ID:             parsedID,
+				WorkspaceID:    wsID,
+				GitID:          s.GitID,
+				GitTool:        s.GitTool,
+				LicenseStatus:  s.LicenseStatus,
+				AutoRetain:     s.AutoRetain,
+				AssignedAt:     assignedAt,
+				LastActivityAt: lastAct,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	store, ok := c.repo.(licenseOrgParamStore)
 	if !ok || store == nil {
 		return nil
@@ -534,6 +595,22 @@ func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r 
 		http.Error(w, `{"error":"seat identifier is required"}`, http.StatusBadRequest)
 		return
 	}
+	if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
+		removed, err := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, target)
+		if err != nil {
+			http.Error(w, `{"error":"failed removing seat assignment"}`, http.StatusInternalServerError)
+			return
+		}
+		if !removed {
+			http.Error(w, `{"error":"assigned seat not found"}`, http.StatusNotFound)
+			return
+		}
+		c.invalidateLicenseCache(r.Context(), wsID)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "removed": target})
+		return
+	}
+
 	existing, err := c.loadAssignedSeats(r.Context(), wsID)
 	if err != nil {
 		http.Error(w, `{"error":"failed reading assigned seats"}`, http.StatusInternalServerError)
@@ -632,23 +709,36 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 
 	pruned := 0
 	if len(req.GitIDs) > 0 {
-		removeSet := make(map[string]bool, len(req.GitIDs))
-		for _, id := range req.GitIDs {
-			removeSet[strings.ToLower(normalizeGitHandle(id))] = true
-			removeSet[strings.ToLower(strings.TrimSpace(id))] = true
-		}
-		existing, _ := c.loadAssignedSeats(r.Context(), wsID)
-		next := make([]persistedSeatAssignment, 0, len(existing))
-		for _, s := range existing {
-			if removeSet[strings.ToLower(s.GitID)] || removeSet[strings.ToLower(s.ID)] {
-				pruned++
-				continue
+		if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
+			for _, id := range req.GitIDs {
+				if removed, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, normalizeGitHandle(id)); removed {
+					pruned++
+				} else if removed, _ := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, strings.TrimSpace(id)); removed {
+					pruned++
+				}
 			}
-			next = append(next, s)
-		}
-		if pruned > 0 {
-			_ = c.saveAssignedSeats(r.Context(), wsID, next)
-			c.invalidateLicenseCache(r.Context(), wsID)
+			if pruned > 0 {
+				c.invalidateLicenseCache(r.Context(), wsID)
+			}
+		} else {
+			removeSet := make(map[string]bool, len(req.GitIDs))
+			for _, id := range req.GitIDs {
+				removeSet[strings.ToLower(normalizeGitHandle(id))] = true
+				removeSet[strings.ToLower(strings.TrimSpace(id))] = true
+			}
+			existing, _ := c.loadAssignedSeats(r.Context(), wsID)
+			next := make([]persistedSeatAssignment, 0, len(existing))
+			for _, s := range existing {
+				if removeSet[strings.ToLower(s.GitID)] || removeSet[strings.ToLower(s.ID)] {
+					pruned++
+					continue
+				}
+				next = append(next, s)
+			}
+			if pruned > 0 {
+				_ = c.saveAssignedSeats(r.Context(), wsID, next)
+				c.invalidateLicenseCache(r.Context(), wsID)
+			}
 		}
 	}
 

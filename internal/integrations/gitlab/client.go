@@ -8,14 +8,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // Client interacts with GitLab REST API v4.
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL       string
+	token         string
+	httpClient    *http.Client
+	allowLoopback bool
 }
 
 // NewClient initializes a GitLab API client.
@@ -26,18 +28,31 @@ func NewClient(baseURL, token string) *Client {
 	return &Client{
 		baseURL: baseURL,
 		token:   token,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
+}
+
+func (c *Client) validateURL(targetURL string) error {
+	if _, err := netguard.Validate(targetURL, netguard.Options{
+		AllowHTTPLoopback:    c.allowLoopback,
+		BlockPrivateNetworks: !c.allowLoopback,
+	}); err != nil {
+		return fmt.Errorf("gitlab baseURL blocked by SSRF policy: %w", err)
+	}
+	return nil
 }
 
 // FetchMergeRequestDiff retrieves raw diff for a GitLab Merge Request.
 func (c *Client) FetchMergeRequestDiff(ctx context.Context, projectPath string, mrIID int) (string, error) {
 	encodedProject := url.PathEscape(projectPath)
-	url := fmt.Sprintf("%s/projects/%s/merge_requests/%d/raw_diff", c.baseURL, encodedProject, mrIID)
+	targetURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/raw_diff", c.baseURL, encodedProject, mrIID)
+	if err := c.validateURL(targetURL); err != nil {
+		return "", err
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -67,7 +82,10 @@ func (c *Client) FetchMergeRequestDiff(ctx context.Context, projectPath string, 
 // PostDiscussion creates a line discussion on a GitLab Merge Request.
 func (c *Client) PostDiscussion(ctx context.Context, projectPath string, mrIID int, noteBody string) error {
 	encodedProject := url.PathEscape(projectPath)
-	url := fmt.Sprintf("%s/projects/%s/merge_requests/%d/discussions", c.baseURL, encodedProject, mrIID)
+	targetURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/discussions", c.baseURL, encodedProject, mrIID)
+	if err := c.validateURL(targetURL); err != nil {
+		return err
+	}
 
 	payload := map[string]string{"body": noteBody}
 	jsonBytes, err := json.Marshal(payload)
@@ -75,7 +93,7 @@ func (c *Client) PostDiscussion(ctx context.Context, projectPath string, mrIID i
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(jsonBytes))
 	if err != nil {
 		return err
 	}

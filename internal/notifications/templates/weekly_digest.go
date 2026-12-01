@@ -62,6 +62,10 @@ func RenderWeeklyScanDigest(d WeeklyScanDigestDetails) (subject, htmlBody string
 		%s
 	`, safeName, safeOrg, safeDateRange, d.TotalPRsReviewed, d.VulnerabilitiesBlocked, d.CriticalBlocked, d.HealthScore, d.HoursSaved, topReposStr)
 
-	htmlBody = RenderBrandLayoutWithHero(preview, "Weekly Security & Review Digest", content, "View Weekly Dashboard", d.DashboardURL, "", DrixyMascotCoffeeBreak, "Drixy Coffee Break")
+	htmlBody = RenderBrandLayoutWithOptions(preview, "Weekly Security & Review Digest", content, "View Weekly Dashboard", d.DashboardURL, "", EmailLayoutOptions{
+		DrixyImage:      DrixyMascotCoffeeBreak,
+		DrixyAlt:        "Drixy Coffee Break",
+		ShowUnsubscribe: true,
+	})
 	return subject, htmlBody
 }

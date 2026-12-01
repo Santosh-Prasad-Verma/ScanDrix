@@ -17,7 +17,7 @@ import (
 // WebhookHealthRepository defines the data access contract for webhook delivery and outbox metrics (Clean Architecture).
 type WebhookHealthRepository interface {
 	GetOutboxMetrics(ctx context.Context, wsID uuid.UUID) (totalDelivered, pending, retrying, dlq int64, lastEventAt *time.Time, err error)
-	RetryDeadLetterOutboxEvents(ctx context.Context, limit int) (int, error)
+	RetryDeadLetterOutboxEvents(ctx context.Context, wsID uuid.UUID, limit int) (int, error)
 	ListOutboxEvents(ctx context.Context, wsID uuid.UUID, limit int, status string) ([]models.OutboxRecord, error)
 	RetrySingleOutboxEvent(ctx context.Context, wsID, eventID uuid.UUID) (bool, error)
 }
@@ -123,11 +123,20 @@ func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *h
 }
 
 func (c *WebhookHealthController) handleRetryDLQ(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
 	requeued := 0
 	if c.repo != nil {
-		if count, err := c.repo.RetryDeadLetterOutboxEvents(r.Context(), 100); err == nil {
-			requeued = count
+		count, err := c.repo.RetryDeadLetterOutboxEvents(r.Context(), wsID, 100)
+		if err != nil {
+			http.Error(w, `{"error":"failed retrying dead-letter events"}`, http.StatusInternalServerError)
+			return
 		}
+		requeued = count
 	}
 
 	w.Header().Set("Content-Type", "application/json")

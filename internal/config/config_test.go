@@ -56,14 +56,15 @@ func TestConfigLoadProductionValidation(t *testing.T) {
 // genuinely load-bearing and are asserted separately.
 func TestProductionBootsWithoutAppwrite(t *testing.T) {
 	for k, v := range map[string]string{
-		"APP_ENV":             "production",
-		"DATABASE_URL":        "postgres://localhost:5432/db",
-		"JWT_SECRET":          "a-sufficiently-long-test-secret-value",
-		"SMTP_HOST":           "smtp.example.test",
-		"RABBITMQ_URL":        "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
-		"ANTHROPIC_API_KEY":   "sk-test",
-		"APPWRITE_PROJECT_ID": "",
-		"APPWRITE_API_KEY":    "",
+		"APP_ENV":                 "production",
+		"DATABASE_URL":            "postgres://localhost:5432/db",
+		"JWT_SECRET":              "a-sufficiently-long-test-secret-value",
+		"SMTP_HOST":               "smtp.example.test",
+		"RABBITMQ_URL":            "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
+		"ANTHROPIC_API_KEY":       "sk-test",
+		"SCANDRIX_ENCRYPTION_KEY": "prod-test-encryption-key-32-bytes!!",
+		"APPWRITE_PROJECT_ID":     "",
+		"APPWRITE_API_KEY":        "",
 	} {
 		t.Setenv(k, v)
 	}
@@ -83,14 +84,15 @@ func TestProductionBootsWithoutAppwrite(t *testing.T) {
 // so demoting Appwrite did not weaken the block it lives in.
 func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 	base := map[string]string{
-		"APP_ENV":           "production",
-		"DATABASE_URL":      "postgres://localhost:5432/db",
-		"JWT_SECRET":        "a-sufficiently-long-test-secret-value",
-		"SMTP_HOST":         "smtp.example.test",
-		"RABBITMQ_URL":      "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
-		"ANTHROPIC_API_KEY": "sk-test",
+		"APP_ENV":                 "production",
+		"DATABASE_URL":            "postgres://localhost:5432/db",
+		"JWT_SECRET":              "a-sufficiently-long-test-secret-value",
+		"SMTP_HOST":               "smtp.example.test",
+		"RABBITMQ_URL":            "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
+		"ANTHROPIC_API_KEY":       "sk-test",
+		"SCANDRIX_ENCRYPTION_KEY": "prod-test-encryption-key-32-bytes!!",
 	}
-	for _, missing := range []string{"DATABASE_URL", "JWT_SECRET", "SMTP_HOST", "RABBITMQ_URL"} {
+	for _, missing := range []string{"DATABASE_URL", "JWT_SECRET", "SMTP_HOST", "RABBITMQ_URL", "SCANDRIX_ENCRYPTION_KEY"} {
 		t.Run("missing "+missing, func(t *testing.T) {
 			for k, v := range base {
 				t.Setenv(k, v)
@@ -122,6 +124,7 @@ func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
 	t.Setenv("RESEND_API_KEY", "re_test_key_12345")
 	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "prod-test-encryption-key-32-bytes!!")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -148,6 +151,7 @@ func TestBrevoFallbackForSMTP(t *testing.T) {
 	t.Setenv("BREVO_SMTP_PASSWORD", "brevo_master_key_999")
 	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "prod-test-encryption-key-32-bytes!!")
 
 	cfg, err := config.Load()
 	if err != nil {

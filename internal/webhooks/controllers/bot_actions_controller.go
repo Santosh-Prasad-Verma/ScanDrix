@@ -3,9 +3,10 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -15,6 +16,21 @@ import (
 	"github.com/scandrix/backend/internal/integrations/teams"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+const maxBotActionBodyBytes int64 = 2 << 20 // 2 MiB max payload for interactive bot callbacks
+
+func readBoundedBotPayload(w http.ResponseWriter, r *http.Request) ([]byte, int, string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBotActionBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, http.StatusRequestEntityTooLarge, "Request body too large"
+		}
+		return nil, http.StatusBadRequest, "Failed reading request body"
+	}
+	return rawBody, 0, ""
+}
 
 // BotActionsController handles inbound interactive button callbacks from Slack Block Kit and MS Teams Adaptive Cards.
 type BotActionsController struct {
@@ -38,24 +54,24 @@ func NewBotActionsController(
 
 // HandleSlackActions processes interactive button clicks (e.g. [Approve PR], [Request Changes]).
 func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http.Request) {
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed reading request body", http.StatusBadRequest)
+	rawBody, statusCode, errMsg := readBoundedBotPayload(w, r)
+	if statusCode != 0 {
+		http.Error(w, errMsg, statusCode)
 		return
 	}
 
-	// 1. Cryptographic HMAC-SHA256 signature verification
+	// 1. Cryptographic HMAC-SHA256 signature verification (fail-closed)
 	if err := slack.VerifySlackSignature(c.slackSigningSecret, r.Header, rawBody); err != nil {
-		log.Printf("[BotActions] Slack signature verification failed: %v", err)
-		http.Error(w, fmt.Sprintf("Unauthorized: %v", err), http.StatusUnauthorized)
+		slog.Warn("Slack bot signature verification failed", "reason", err.Error())
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	// 2. Parse interaction payload
 	payload, err := slack.ParseInteractionPayload(r, rawBody)
 	if err != nil {
-		log.Printf("[BotActions] Error parsing Slack payload: %v", err)
-		http.Error(w, fmt.Sprintf("Bad Request: %v", err), http.StatusBadRequest)
+		slog.Warn("Invalid Slack bot interaction payload", "error", err)
+		http.Error(w, "Invalid interaction payload", http.StatusBadRequest)
 		return
 	}
 
@@ -99,12 +115,16 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
 		if c.repo != nil {
-			_ = c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
 				EventType:   "pr.review.approved",
 				Payload:     eventPayload,
-			})
+			}); err != nil {
+				slog.Error("Failed recording Slack approval outbox event", "workspace_id", wsUUID, "pr_number", actionVal.PRNumber, "error", err)
+				http.Error(w, "Failed processing action", http.StatusInternalServerError)
+				return
+			}
 		}
 
 		resp := slack.BuildResolutionResponse(actionVal.Repo, actionVal.PRNumber, "approve_pr", actor)
@@ -123,12 +143,16 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
 		if c.repo != nil {
-			_ = c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
 				EventType:   "pr.review.changes_requested",
 				Payload:     eventPayload,
-			})
+			}); err != nil {
+				slog.Error("Failed recording Slack changes_requested outbox event", "workspace_id", wsUUID, "pr_number", actionVal.PRNumber, "error", err)
+				http.Error(w, "Failed processing action", http.StatusInternalServerError)
+				return
+			}
 		}
 
 		resp := slack.BuildResolutionResponse(actionVal.Repo, actionVal.PRNumber, "request_changes", actor)
@@ -139,7 +163,11 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 	case "resolve_finding":
 		findingKey := actionVal.FindingID
 		if findingKey != "" && c.repo != nil {
-			_, _ = c.repo.ResolveFindingByTicketKey(ctx, "slack", findingKey, "RESOLVED", "Resolved via Slack Bot action")
+			if _, err := c.repo.ResolveFindingByTicketKey(ctx, "slack", findingKey, "RESOLVED", "Resolved via Slack Bot action"); err != nil {
+				slog.Error("Failed resolving finding via Slack action", "finding_key", findingKey, "error", err)
+				http.Error(w, "Failed processing action", http.StatusInternalServerError)
+				return
+			}
 		}
 		resp := map[string]any{
 			"response_type": "ephemeral",
@@ -156,24 +184,24 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 
 // HandleTeamsActions processes Microsoft Teams Adaptive Card button clicks.
 func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http.Request) {
-	rawBody, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed reading request body", http.StatusBadRequest)
+	rawBody, statusCode, errMsg := readBoundedBotPayload(w, r)
+	if statusCode != 0 {
+		http.Error(w, errMsg, statusCode)
 		return
 	}
 
-	// 1. Validate authorization
+	// 1. Validate authorization (fail-closed)
 	if err := teams.VerifyTeamsAuth(c.teamsWebhookSecret, r.Header.Get("Authorization"), rawBody); err != nil {
-		log.Printf("[BotActions] Teams auth verification failed: %v", err)
-		http.Error(w, fmt.Sprintf("Unauthorized: %v", err), http.StatusUnauthorized)
+		slog.Warn("Teams bot authorization verification failed", "reason", err.Error())
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	// 2. Parse Teams Action Invoke
 	invoke, err := teams.ParseTeamsAction(r, rawBody)
 	if err != nil {
-		log.Printf("[BotActions] Error parsing Teams payload: %v", err)
-		http.Error(w, fmt.Sprintf("Bad Request: %v", err), http.StatusBadRequest)
+		slog.Warn("Invalid Teams bot action payload", "error", err)
+		http.Error(w, "Invalid action payload", http.StatusBadRequest)
 		return
 	}
 
@@ -203,12 +231,16 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
 		if c.repo != nil {
-			_ = c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
 				EventType:   "pr.review.approved",
 				Payload:     eventPayload,
-			})
+			}); err != nil {
+				slog.Error("Failed recording Teams approval outbox event", "workspace_id", wsUUID, "pr_number", invoke.Value.PRNumber, "error", err)
+				http.Error(w, "Failed processing action", http.StatusInternalServerError)
+				return
+			}
 		}
 
 		card := teams.BuildResolutionCard(invoke.Value.Repo, invoke.Value.PRNumber, "approve_pr", actor)
@@ -227,12 +259,16 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
 		if c.repo != nil {
-			_ = c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
 				EventType:   "pr.review.changes_requested",
 				Payload:     eventPayload,
-			})
+			}); err != nil {
+				slog.Error("Failed recording Teams changes_requested outbox event", "workspace_id", wsUUID, "pr_number", invoke.Value.PRNumber, "error", err)
+				http.Error(w, "Failed processing action", http.StatusInternalServerError)
+				return
+			}
 		}
 
 		card := teams.BuildResolutionCard(invoke.Value.Repo, invoke.Value.PRNumber, "request_changes", actor)

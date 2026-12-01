@@ -28,6 +28,7 @@ import (
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/enterprise/scim"
 	"github.com/scandrix/backend/internal/llm"
+	"github.com/scandrix/backend/internal/llm/byok"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/rules"
@@ -49,6 +50,15 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("Configuration error", "error", err)
+		os.Exit(1)
+	}
+
+	if err := database.ValidateStartupEncryption(cfg.Environment == config.EnvDevelopment); err != nil {
+		slog.Error("Integration encryption configuration error", "error", err)
+		os.Exit(1)
+	}
+	if err := byok.ValidateEncryptionConfig(); err != nil {
+		slog.Error("BYOK encryption configuration error", "error", err)
 		os.Exit(1)
 	}
 

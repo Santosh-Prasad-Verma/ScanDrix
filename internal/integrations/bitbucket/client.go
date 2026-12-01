@@ -7,7 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // Client interacts with Bitbucket Cloud REST API 2.0.
@@ -24,9 +25,10 @@ func NewClient(username, appPassword string) *Client {
 		baseURL:     "https://api.bitbucket.org/2.0",
 		username:    username,
 		appPassword: appPassword,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			AllowedHosts:         []string{"api.bitbucket.org"},
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 

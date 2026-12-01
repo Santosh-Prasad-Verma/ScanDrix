@@ -22,6 +22,7 @@ func TestPostReviewSummary(t *testing.T) {
 	defer server.Close()
 
 	notifier := slack.NewNotifier(server.URL)
+	notifier.AllowLoopbackForTest(t)
 	findings := []models.CodeFinding{
 		{
 			Title:     "Hardcoded Secret",
@@ -51,6 +52,7 @@ func TestPostInteractiveReviewSummary(t *testing.T) {
 	defer server.Close()
 
 	notifier := slack.NewNotifier(server.URL)
+	notifier.AllowLoopbackForTest(t)
 	findings := []models.CodeFinding{
 		{
 			Title:     "SQL Injection in Search query",

@@ -164,11 +164,28 @@ func TestBigQueryDriver_DDL_And_Formatting(t *testing.T) {
 }
 
 func TestWarehouseSyncer_EndToEnd(t *testing.T) {
-	syncer := NewWarehouseSyncer(nil)
+	store := newPersistentMemWarehouseStore()
+	syncer := NewWarehouseSyncerWithStore(store)
 	wsID := uuid.New()
 	ctx := context.Background()
 
-	// 1. Get default config
+	store.batches[wsID] = &WarehouseBatch{
+		WorkspaceID: wsID,
+		PRs: []PRRecord{
+			{
+				ID:          "pr-301",
+				WorkspaceID: wsID.String(),
+				RepoID:      "repo-core",
+				PRNumber:    17,
+				Title:       "Enforce tenant warehouse sync",
+				Author:      "eng@scandrix.dev",
+				State:       "MERGED",
+				CreatedAt:   time.Now().UTC(),
+			},
+		},
+	}
+
+	// 1. Get default config when unconfigured
 	cfg, err := syncer.GetConfig(ctx, wsID)
 	require.NoError(t, err)
 	assert.False(t, cfg.Enabled)
@@ -185,7 +202,7 @@ func TestWarehouseSyncer_EndToEnd(t *testing.T) {
 	saved, err := syncer.SaveConfig(ctx, cfg)
 	require.NoError(t, err)
 	assert.True(t, saved.Enabled)
-	assert.Equal(t, "••••••••••••••••", saved.SnowflakePassword)
+	assert.Equal(t, WarehouseSecretMask, saved.SnowflakePassword)
 
 	// 3. Test Connection
 	testRes, err := syncer.TestConnection(ctx, saved)
@@ -193,11 +210,11 @@ func TestWarehouseSyncer_EndToEnd(t *testing.T) {
 	assert.True(t, testRes.Success)
 	assert.Contains(t, testRes.Message, "Configuration validated for Snowflake")
 
-	// 4. Trigger Sync
+	// 4. Trigger Sync (uses seeded workspace batch, no synthetic baseline rows)
 	run, err := syncer.TriggerSync(ctx, wsID, true)
 	require.NoError(t, err)
 	assert.Equal(t, "SUCCESS", run.Status)
-	assert.Greater(t, run.TotalRecords, 0)
+	assert.Equal(t, 1, run.TotalRecords)
 	assert.Greater(t, run.PayloadBytes, int64(0))
 
 	// 5. Get History

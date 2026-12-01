@@ -14,9 +14,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	teamusecases "github.com/scandrix/backend/internal/organization/application/usecases/team"
 	memberusecases "github.com/scandrix/backend/internal/organization/application/usecases/teammembers"
 	teamclikeydomain "github.com/scandrix/backend/internal/organization/domain/teamclikey"
@@ -37,9 +39,21 @@ type TeamRepository interface {
 	RevokeAPIKey(ctx context.Context, workspaceID, keyID uuid.UUID) error
 }
 
+// TeamInvitationStore defines invitation lookup and acceptance persistence.
+type TeamInvitationStore interface {
+	GetTeamInvitation(ctx context.Context, invID uuid.UUID) (*database.TeamInvitationRecord, error)
+	AcceptTeamInvitation(ctx context.Context, invID, callerUserID uuid.UUID, callerEmail string) (*database.TeamInvitationRecord, error)
+	DeclineTeamInvitation(ctx context.Context, invID uuid.UUID, callerEmail string) (*database.TeamInvitationRecord, error)
+}
+
+type teamInvitationWriter interface {
+	CreateOrRefreshTeamInvitation(ctx context.Context, inv database.TeamInvitationRecord) error
+}
+
 // TeamController manages developer teams, member assignments, and CLI access keys via Clean Architecture.
 type TeamController struct {
 	repo                        TeamRepository
+	invitationStore             TeamInvitationStore
 	cache                       *cache.Client
 	createTeamUC                *teamusecases.CreateTeamUseCase
 	listTeamsUC                 *teamusecases.ListTeamsUseCase
@@ -49,6 +63,8 @@ type TeamController struct {
 	getMembersUC                *memberusecases.GetTeamMembersUseCase
 	cliKeyService               teamclikeydomain.ITeamCliKeyService
 	entitlementResolver         *license.Resolver
+	mailer                      mailer.EmailSender
+	appBaseURL                  string
 }
 
 // NewTeamController initializes the team controller with repository persistence.
@@ -56,7 +72,28 @@ func NewTeamController(repo TeamRepository) *TeamController {
 	if isNilInterface(repo) {
 		repo = nil
 	}
-	return &TeamController{repo: repo}
+	var invStore TeamInvitationStore
+	if s, ok := repo.(TeamInvitationStore); ok && !isNilInterface(s) {
+		invStore = s
+	}
+	return &TeamController{repo: repo, invitationStore: invStore}
+}
+
+// WithInvitationStore attaches persistent team invitation storage.
+func (c *TeamController) WithInvitationStore(store TeamInvitationStore) *TeamController {
+	if c != nil && !isNilInterface(store) {
+		c.invitationStore = store
+	}
+	return c
+}
+
+// WithMailer attaches transactional email delivery for role and membership updates.
+func (c *TeamController) WithMailer(sender mailer.EmailSender, appBaseURL string) *TeamController {
+	if c != nil {
+		c.mailer = sender
+		c.appBaseURL = normalizeMailBaseURL(appBaseURL)
+	}
+	return c
 }
 
 // SetCacheClient attaches a Redis cache client to cache team listings and invalidate on writes.
@@ -406,6 +443,22 @@ func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *ht
 		http.Error(w, `{"error":"team member not found"}`, http.StatusNotFound)
 		return
 	}
+	if c.mailer != nil {
+		targetEmail, targetName := resolveMemberEmailAndName(r.Context(), c.repo, wsID, teamID, userID)
+		if targetEmail != "" {
+			_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+			if mailErr := c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
+				RecipientName: targetName,
+				OrgName:       orgName,
+				Action:        "Role permissions updated",
+				NewRole:       normRole,
+				ActorEmail:    actorEmailFromContext(r.Context()),
+				SettingsURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/general",
+			}); mailErr != nil {
+				slog.Warn("team.email.role_changed_failed", "workspace_id", wsID, "user_id", userID, "error", mailErr)
+			}
+		}
+	}
 	c.invalidateTeamCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "role": normRole})
@@ -546,12 +599,17 @@ func (c *TeamController) handleListTeamMembers(w http.ResponseWriter, r *http.Re
 		}
 		res := make([]dtos.TeamMemberResponse, 0, len(members))
 		for _, m := range members {
+			displayName := strings.TrimSpace(m.Name)
+			if displayName == "" {
+				displayName = m.Email
+			}
 			res = append(res, dtos.TeamMemberResponse{
 				ID:          m.UUID,
 				TeamID:      m.TeamID,
 				UserID:      m.UserID,
 				Email:       m.Email,
-				DisplayName: m.Email,
+				DisplayName: displayName,
+				Avatar:      m.Avatar,
 				Role:        models.UserRole(m.Role),
 				JoinedAt:    m.JoinedAt,
 			})
@@ -574,12 +632,17 @@ func (c *TeamController) handleListTeamMembers(w http.ResponseWriter, r *http.Re
 
 	res := make([]dtos.TeamMemberResponse, 0, len(members))
 	for _, m := range members {
+		displayName := strings.TrimSpace(m.Name)
+		if displayName == "" {
+			displayName = m.Email
+		}
 		res = append(res, dtos.TeamMemberResponse{
 			ID:          m.ID,
 			TeamID:      m.TeamID,
 			UserID:      m.UserID,
 			Email:       m.Email,
-			DisplayName: m.Email,
+			DisplayName: displayName,
+			Avatar:      m.Avatar,
 			Role:        models.UserRole(m.Role),
 			JoinedAt:    m.CreatedAt,
 		})
@@ -650,6 +713,7 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 			if res.UUID != nil && *res.UUID != uuid.Nil {
 				memberID = *res.UUID
 			}
+			c.recordInvitationMetadata(r.Context(), wsID, teamID, memberID, res.Email, string(req.Role), inviterEmail)
 			c.invalidateTeamCache(r.Context(), wsID)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -714,11 +778,26 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	targetEmail, targetName := "", ""
+	if c.mailer != nil {
+		targetEmail, targetName = resolveMemberEmailAndName(r.Context(), c.repo, wsID, teamID, userID)
+	}
+
 	if c.deleteMemberUC != nil && wsID != uuid.Nil {
 		if err := c.deleteMemberUC.ExecuteByID(r.Context(), wsID, teamID, userID); err != nil {
 			slog.Error("Failed to delete team member", "workspace_id", wsID, "team_id", teamID, "user_id", userID, "error", err)
 			http.Error(w, `{"error":"failed to delete team member"}`, http.StatusInternalServerError)
 			return
+		}
+		if c.mailer != nil && targetEmail != "" {
+			_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+			_ = c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
+				RecipientName: targetName,
+				OrgName:       orgName,
+				Action:        "Removed from team",
+				ActorEmail:    actorEmailFromContext(r.Context()),
+				SettingsURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/general",
+			})
 		}
 		c.invalidateTeamCache(r.Context(), wsID)
 		w.WriteHeader(http.StatusNoContent)
@@ -736,6 +815,16 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 	if err := c.repo.RemoveTeamMember(r.Context(), wsID, teamID, userID); err != nil {
 		http.Error(w, `{"error":"failed removing team member"}`, http.StatusInternalServerError)
 		return
+	}
+	if c.mailer != nil && targetEmail != "" {
+		_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+		_ = c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
+			RecipientName: targetName,
+			OrgName:       orgName,
+			Action:        "Removed from team",
+			ActorEmail:    actorEmailFromContext(r.Context()),
+			SettingsURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/general",
+		})
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
 
@@ -903,10 +992,28 @@ func (c *TeamController) handleDeleteTeamMemberGeneric(w http.ResponseWriter, r 
 	}
 
 	if c.deleteMemberUC != nil && wsID != uuid.Nil {
+		targetEmail, targetName := "", ""
+		if c.mailer != nil {
+			targetEmail, targetName = resolveMemberEmailAndName(r.Context(), c.repo, wsID, uuid.Nil, memberUUID)
+		}
 		otherTeams, err := c.deleteMemberUC.Execute(r.Context(), wsID, memberUUID, actorUserID, removeAll)
 		if err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return
+		}
+		if c.mailer != nil && targetEmail != "" {
+			_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+			actionLabel := "Removed from team"
+			if removeAll {
+				actionLabel = "Removed from workspace"
+			}
+			_ = c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
+				RecipientName: targetName,
+				OrgName:       orgName,
+				Action:        actionLabel,
+				ActorEmail:    actorEmailFromContext(r.Context()),
+				SettingsURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/general",
+			})
 		}
 		if len(otherTeams) > 0 {
 			w.Header().Set("Content-Type", "application/json")
@@ -1184,4 +1291,199 @@ func writeSeatError(w http.ResponseWriter, err error) {
 	}
 
 	http.Error(w, `{"error":"failed processing member request"}`, http.StatusInternalServerError)
+}
+
+func (c *TeamController) recordInvitationMetadata(ctx context.Context, wsID, teamID, memberID uuid.UUID, email, role, inviterEmail string) {
+	writer, ok := c.invitationStore.(teamInvitationWriter)
+	if (!ok || writer == nil) && c.repo != nil {
+		writer, ok = c.repo.(teamInvitationWriter)
+	}
+	if !ok || writer == nil || wsID == uuid.Nil || teamID == uuid.Nil || strings.TrimSpace(email) == "" {
+		return
+	}
+	_ = writer.CreateOrRefreshTeamInvitation(ctx, database.TeamInvitationRecord{
+		ID:           memberID,
+		WorkspaceID:  wsID,
+		TeamID:       teamID,
+		TeamMemberID: &memberID,
+		Email:        email,
+		Role:         role,
+		InviterEmail: inviterEmail,
+		ExpiresAt:    time.Now().UTC().Add(7 * 24 * time.Hour),
+	})
+}
+
+// InvitationRoutes mounts /invitations endpoints for authenticated recipients.
+func (c *TeamController) InvitationRoutes() chi.Router {
+	r := chi.NewRouter()
+	r.Get("/{id}", c.handleGetInvitation)
+	r.Post("/{id}/accept", c.handleAcceptInvitation)
+	r.Post("/{id}/decline", c.handleDeclineInvitation)
+	return r
+}
+
+func (c *TeamController) resolveInvitationStore() TeamInvitationStore {
+	if c.invitationStore != nil {
+		return c.invitationStore
+	}
+	if s, ok := c.repo.(TeamInvitationStore); ok && !isNilInterface(s) {
+		return s
+	}
+	return nil
+}
+
+func writeInvitationStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, database.ErrInvitationNotFound):
+		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+	case errors.Is(err, database.ErrInvitationForbidden):
+		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+	case errors.Is(err, database.ErrInvitationExpired):
+		http.Error(w, `{"error":"this invitation has expired"}`, http.StatusGone)
+	case errors.Is(err, database.ErrInvitationAlreadyProcessed):
+		http.Error(w, `{"error":"this invitation has already been processed"}`, http.StatusConflict)
+	default:
+		http.Error(w, `{"error":"failed processing invitation"}`, http.StatusInternalServerError)
+	}
+}
+
+func (c *TeamController) handleGetInvitation(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		return
+	}
+	store := c.resolveInvitationStore()
+	if store == nil {
+		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	inv, err := store.GetTeamInvitation(r.Context(), invID)
+	if err != nil {
+		writeInvitationStoreError(w, err)
+		return
+	}
+	if inv == nil {
+		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(profile.Email), strings.TrimSpace(inv.Email)) {
+		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(inv)
+}
+
+func (c *TeamController) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		return
+	}
+	store := c.resolveInvitationStore()
+	if store == nil {
+		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	inv, err := store.GetTeamInvitation(r.Context(), invID)
+	if err != nil {
+		writeInvitationStoreError(w, err)
+		return
+	}
+	if inv == nil {
+		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(profile.Email), strings.TrimSpace(inv.Email)) {
+		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		return
+	}
+
+	accepted, err := store.AcceptTeamInvitation(r.Context(), invID, profile.ID, profile.Email)
+	if err != nil {
+		writeInvitationStoreError(w, err)
+		return
+	}
+	if accepted != nil {
+		c.invalidateTeamCache(r.Context(), accepted.WorkspaceID)
+		if c.mailer != nil {
+			notifyEmail := strings.TrimSpace(accepted.InviterEmail)
+			notifyName := emailLocalPart(notifyEmail)
+			if notifyEmail == "" {
+				notifyEmail, notifyName, _ = resolveWorkspaceOwnerAndName(r.Context(), c.repo, accepted.WorkspaceID)
+			}
+			if notifyEmail != "" {
+				_ = c.mailer.SendInvitationAcceptedEmail(r.Context(), notifyEmail, templates.InvitationAcceptedDetails{
+					InviterName:  notifyName,
+					InviteeName:  firstNonEmptyString(profile.DisplayName, emailLocalPart(profile.Email)),
+					InviteeEmail: profile.Email,
+					OrgName:      accepted.OrganizationName,
+					Role:         accepted.Role,
+					TeamURL:      normalizeMailBaseURL(c.appBaseURL) + "/organization/general",
+				})
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(accepted)
+}
+
+func (c *TeamController) handleDeclineInvitation(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
+	if err != nil {
+		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		return
+	}
+	store := c.resolveInvitationStore()
+	if store == nil {
+		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	inv, err := store.GetTeamInvitation(r.Context(), invID)
+	if err != nil {
+		writeInvitationStoreError(w, err)
+		return
+	}
+	if inv == nil {
+		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(profile.Email), strings.TrimSpace(inv.Email)) {
+		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		return
+	}
+
+	declined, err := store.DeclineTeamInvitation(r.Context(), invID, profile.Email)
+	if err != nil {
+		writeInvitationStoreError(w, err)
+		return
+	}
+	if declined != nil {
+		c.invalidateTeamCache(r.Context(), declined.WorkspaceID)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(declined)
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }

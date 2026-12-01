@@ -11,16 +11,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgTrackedRepositoryRepository implements domain.TrackedRepositoryRepository.
 type PgTrackedRepositoryRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewTrackedRepositoryRepository instantiates a new PgTrackedRepositoryRepository.
 func NewTrackedRepositoryRepository(pool *pgxpool.Pool) *PgTrackedRepositoryRepository {
-	return &PgTrackedRepositoryRepository{pool: pool}
+	return &PgTrackedRepositoryRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a repository by its UUID within a workspace.
@@ -33,12 +34,14 @@ func (r *PgTrackedRepositoryRepository) FindByID(ctx context.Context, wsID, repo
 		WHERE workspace_id = $1 AND id = $2
 	`
 	repo := &domain.TrackedRepository{}
-	err := r.pool.QueryRow(ctx, query, wsID, repoID).Scan(
-		&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
-		&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
-		&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
-		&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, repoID).Scan(
+			&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
+			&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
+			&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
+			&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -59,12 +62,14 @@ func (r *PgTrackedRepositoryRepository) FindByFullName(ctx context.Context, wsID
 		LIMIT 1
 	`
 	repo := &domain.TrackedRepository{}
-	err := r.pool.QueryRow(ctx, query, wsID, provider, fullName).Scan(
-		&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
-		&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
-		&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
-		&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, provider, fullName).Scan(
+			&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
+			&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
+			&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
+			&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -90,12 +95,15 @@ func (r *PgTrackedRepositoryRepository) Create(ctx context.Context, repo *domain
 	repo.CreatedAt = now
 	repo.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		repo.ID, repo.CreatedAt, repo.UpdatedAt, repo.WorkspaceID, repo.OrganizationID,
-		repo.SCMProvider, repo.ExternalRepoID, repo.FullName, repo.DefaultBranch,
-		repo.IsPrivate, repo.IsActive, repo.WebhooksEnabled, repo.LastScannedAt,
-		repo.ConfigFilePath, repo.CustomPrompt, repo.Settings,
-	)
+	err := r.client.ExecWithTenant(ctx, repo.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			repo.ID, repo.CreatedAt, repo.UpdatedAt, repo.WorkspaceID, repo.OrganizationID,
+			repo.SCMProvider, repo.ExternalRepoID, repo.FullName, repo.DefaultBranch,
+			repo.IsPrivate, repo.IsActive, repo.WebhooksEnabled, repo.LastScannedAt,
+			repo.ConfigFilePath, repo.CustomPrompt, repo.Settings,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating tracked repository: %w", err)
 	}
@@ -112,15 +120,23 @@ func (r *PgTrackedRepositoryRepository) Update(ctx context.Context, repo *domain
 		WHERE workspace_id = $1 AND id = $2
 	`
 	repo.UpdatedAt = time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query,
-		repo.WorkspaceID, repo.ID, repo.UpdatedAt, repo.DefaultBranch, repo.IsPrivate,
-		repo.IsActive, repo.WebhooksEnabled, repo.LastScannedAt, repo.ConfigFilePath,
-		repo.CustomPrompt, repo.Settings,
-	)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, repo.WorkspaceID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query,
+			repo.WorkspaceID, repo.ID, repo.UpdatedAt, repo.DefaultBranch, repo.IsPrivate,
+			repo.IsActive, repo.WebhooksEnabled, repo.LastScannedAt, repo.ConfigFilePath,
+			repo.CustomPrompt, repo.Settings,
+		)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating tracked repository: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -136,36 +152,42 @@ func (r *PgTrackedRepositoryRepository) ListByOrganization(ctx context.Context, 
 		WHERE workspace_id = $1 AND organization_id = $2
 		ORDER BY full_name ASC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying organization repositories: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.TrackedRepository, 0)
-	for rows.Next() {
-		repo := &domain.TrackedRepository{}
-		if err := rows.Scan(
-			&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
-			&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
-			&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
-			&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning repository row: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID, orgID)
+		if err != nil {
+			return fmt.Errorf("failed querying organization repositories: %w", err)
 		}
-		items = append(items, repo)
+		defer rows.Close()
+
+		for rows.Next() {
+			repo := &domain.TrackedRepository{}
+			if err := rows.Scan(
+				&repo.ID, &repo.CreatedAt, &repo.UpdatedAt, &repo.WorkspaceID, &repo.OrganizationID,
+				&repo.SCMProvider, &repo.ExternalRepoID, &repo.FullName, &repo.DefaultBranch,
+				&repo.IsPrivate, &repo.IsActive, &repo.WebhooksEnabled, &repo.LastScannedAt,
+				&repo.ConfigFilePath, &repo.CustomPrompt, &repo.Settings,
+			); err != nil {
+				return fmt.Errorf("failed scanning repository row: %w", err)
+			}
+			items = append(items, repo)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
 
 // PgPullRequestReviewRepository implements domain.PullRequestReviewRepository.
 type PgPullRequestReviewRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewPullRequestReviewRepository instantiates a new PgPullRequestReviewRepository.
 func NewPullRequestReviewRepository(pool *pgxpool.Pool) *PgPullRequestReviewRepository {
-	return &PgPullRequestReviewRepository{pool: pool}
+	return &PgPullRequestReviewRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a pull request review execution run.
@@ -179,12 +201,14 @@ func (r *PgPullRequestReviewRepository) FindByID(ctx context.Context, wsID, revi
 		WHERE workspace_id = $1 AND id = $2
 	`
 	rev := &domain.PullRequestReview{}
-	err := r.pool.QueryRow(ctx, query, wsID, reviewID).Scan(
-		&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
-		&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
-		&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
-		&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, reviewID).Scan(
+			&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
+			&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
+			&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
+			&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -207,12 +231,14 @@ func (r *PgPullRequestReviewRepository) FindLatestByPR(ctx context.Context, wsID
 		LIMIT 1
 	`
 	rev := &domain.PullRequestReview{}
-	err := r.pool.QueryRow(ctx, query, wsID, repoID, pullNumber).Scan(
-		&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
-		&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
-		&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
-		&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, repoID, pullNumber).Scan(
+			&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
+			&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
+			&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
+			&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -239,12 +265,15 @@ func (r *PgPullRequestReviewRepository) Create(ctx context.Context, review *doma
 	review.CreatedAt = now
 	review.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		review.ID, review.CreatedAt, review.UpdatedAt, review.WorkspaceID, review.RepositoryID, review.PullNumber,
-		review.Title, review.HeadSHA, review.BaseSHA, review.AuthorUsername, review.State, review.FindingsCount,
-		review.DurationMs, review.PromptTokens, review.CompletionTokens, review.ModelID,
-		review.EstimatedCostUSD, review.CheckRunID, review.SummaryMarkdown, review.FailureReason,
-	)
+	err := r.client.ExecWithTenant(ctx, review.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			review.ID, review.CreatedAt, review.UpdatedAt, review.WorkspaceID, review.RepositoryID, review.PullNumber,
+			review.Title, review.HeadSHA, review.BaseSHA, review.AuthorUsername, review.State, review.FindingsCount,
+			review.DurationMs, review.PromptTokens, review.CompletionTokens, review.ModelID,
+			review.EstimatedCostUSD, review.CheckRunID, review.SummaryMarkdown, review.FailureReason,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating review record: %w", err)
 	}
@@ -261,15 +290,23 @@ func (r *PgPullRequestReviewRepository) Update(ctx context.Context, review *doma
 		WHERE workspace_id = $1 AND id = $2
 	`
 	review.UpdatedAt = time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query,
-		review.WorkspaceID, review.ID, review.UpdatedAt, review.State, review.FindingsCount, review.DurationMs,
-		review.PromptTokens, review.CompletionTokens, review.EstimatedCostUSD,
-		review.CheckRunID, review.SummaryMarkdown, review.FailureReason,
-	)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, review.WorkspaceID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query,
+			review.WorkspaceID, review.ID, review.UpdatedAt, review.State, review.FindingsCount, review.DurationMs,
+			review.PromptTokens, review.CompletionTokens, review.EstimatedCostUSD,
+			review.CheckRunID, review.SummaryMarkdown, review.FailureReason,
+		)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating review: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -310,14 +347,7 @@ func (r *PgPullRequestReviewRepository) Query(ctx context.Context, filter domain
 
 	whereClause := strings.Join(conditions, " AND ")
 
-	var total int64
-	countSQL := fmt.Sprintf("SELECT count(*) FROM pull_request_reviews WHERE %s", whereClause)
-	if err := r.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed counting reviews: %w", err)
-	}
-
 	offset := (filter.Page - 1) * filter.PageSize
-
 	allowedReviewSortColumns := map[string]string{
 		"created_at":     "created_at",
 		"updated_at":     "updated_at",
@@ -335,36 +365,49 @@ func (r *PgPullRequestReviewRepository) Query(ctx context.Context, filter domain
 		sortDir = "ASC"
 	}
 
-	querySQL := fmt.Sprintf(`
-		SELECT id, created_at, updated_at, workspace_id, repository_id, pull_number,
-		       title, head_sha, base_sha, author_username, state, findings_count,
-		       duration_ms, prompt_tokens, completion_tokens, model_id,
-		       estimated_cost_usd, check_run_id, summary_markdown, failure_reason
-		FROM pull_request_reviews
-		WHERE %s
-		ORDER BY %s %s
-		LIMIT $%d OFFSET $%d
-	`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
-
-	args = append(args, filter.PageSize, offset)
-	rows, err := r.pool.Query(ctx, querySQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying reviews: %w", err)
-	}
-	defer rows.Close()
-
+	var total int64
 	items := make([]*domain.PullRequestReview, 0, filter.PageSize)
-	for rows.Next() {
-		rev := &domain.PullRequestReview{}
-		if err := rows.Scan(
-			&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
-			&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
-			&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
-			&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning review row: %w", err)
+
+	err := r.client.ExecWithTenant(ctx, filter.WorkspaceID, func(tx pgx.Tx) error {
+		countSQL := fmt.Sprintf("SELECT count(*) FROM pull_request_reviews WHERE %s", whereClause)
+		if err := tx.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+			return fmt.Errorf("failed counting reviews: %w", err)
 		}
-		items = append(items, rev)
+
+		querySQL := fmt.Sprintf(`
+			SELECT id, created_at, updated_at, workspace_id, repository_id, pull_number,
+			       title, head_sha, base_sha, author_username, state, findings_count,
+			       duration_ms, prompt_tokens, completion_tokens, model_id,
+			       estimated_cost_usd, check_run_id, summary_markdown, failure_reason
+			FROM pull_request_reviews
+			WHERE %s
+			ORDER BY %s %s
+			LIMIT $%d OFFSET $%d
+		`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
+
+		queryArgs := append(append([]any{}, args...), filter.PageSize, offset)
+		rows, err := tx.Query(ctx, querySQL, queryArgs...)
+		if err != nil {
+			return fmt.Errorf("failed querying reviews: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			rev := &domain.PullRequestReview{}
+			if err := rows.Scan(
+				&rev.ID, &rev.CreatedAt, &rev.UpdatedAt, &rev.WorkspaceID, &rev.RepositoryID, &rev.PullNumber,
+				&rev.Title, &rev.HeadSHA, &rev.BaseSHA, &rev.AuthorUsername, &rev.State, &rev.FindingsCount,
+				&rev.DurationMs, &rev.PromptTokens, &rev.CompletionTokens, &rev.ModelID,
+				&rev.EstimatedCostUSD, &rev.CheckRunID, &rev.SummaryMarkdown, &rev.FailureReason,
+			); err != nil {
+				return fmt.Errorf("failed scanning review row: %w", err)
+			}
+			items = append(items, rev)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	totalPages := int(total) / filter.PageSize
@@ -384,12 +427,12 @@ func (r *PgPullRequestReviewRepository) Query(ctx context.Context, filter domain
 
 // PgCodeFindingRepository implements domain.CodeFindingRepository.
 type PgCodeFindingRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewCodeFindingRepository instantiates a new PgCodeFindingRepository.
 func NewCodeFindingRepository(pool *pgxpool.Pool) *PgCodeFindingRepository {
-	return &PgCodeFindingRepository{pool: pool}
+	return &PgCodeFindingRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a code finding by its UUID.
@@ -403,12 +446,14 @@ func (r *PgCodeFindingRepository) FindByID(ctx context.Context, wsID, findingID 
 		WHERE workspace_id = $1 AND id = $2
 	`
 	f := &domain.CodeFinding{}
-	err := r.pool.QueryRow(ctx, query, wsID, findingID).Scan(
-		&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.WorkspaceID, &f.ReviewID, &f.RepositoryID,
-		&f.RuleID, &f.Category, &f.Severity, &f.FilePath, &f.LineStart, &f.LineEnd,
-		&f.Message, &f.CodeSnippet, &f.SuggestedFix, &f.DiffHunk, &f.CWE, &f.OWASP,
-		&f.ConfidenceScore, &f.IsResolved, &f.CommentID,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, findingID).Scan(
+			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.WorkspaceID, &f.ReviewID, &f.RepositoryID,
+			&f.RuleID, &f.Category, &f.Severity, &f.FilePath, &f.LineStart, &f.LineEnd,
+			&f.Message, &f.CodeSnippet, &f.SuggestedFix, &f.DiffHunk, &f.CWE, &f.OWASP,
+			&f.ConfidenceScore, &f.IsResolved, &f.CommentID,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -418,11 +463,12 @@ func (r *PgCodeFindingRepository) FindByID(ctx context.Context, wsID, findingID 
 	return f, nil
 }
 
-// CreateBatch performs high-speed batch insertion of review findings.
+// CreateBatch performs high-speed batch insertion of review findings inside a tenant transaction.
 func (r *PgCodeFindingRepository) CreateBatch(ctx context.Context, findings []*domain.CodeFinding) error {
 	if len(findings) == 0 {
 		return nil
 	}
+	wsID := findings[0].WorkspaceID
 	now := time.Now().UTC()
 	batch := &pgx.Batch{}
 
@@ -435,6 +481,9 @@ func (r *PgCodeFindingRepository) CreateBatch(ctx context.Context, findings []*d
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 	`
 	for _, f := range findings {
+		if f.WorkspaceID != wsID {
+			return fmt.Errorf("mixed workspace_id in code findings batch: expected %s, got %s", wsID, f.WorkspaceID)
+		}
 		if f.ID == uuid.Nil {
 			f.ID = uuid.New()
 		}
@@ -449,15 +498,17 @@ func (r *PgCodeFindingRepository) CreateBatch(ctx context.Context, findings []*d
 		)
 	}
 
-	br := r.pool.SendBatch(ctx, batch)
-	defer br.Close()
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		br := tx.SendBatch(ctx, batch)
+		defer br.Close()
 
-	for range findings {
-		if _, err := br.Exec(); err != nil {
-			return fmt.Errorf("batch insert finding failed: %w", err)
+		for range findings {
+			if _, err := br.Exec(); err != nil {
+				return fmt.Errorf("batch insert finding failed: %w", err)
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // Query retrieves code findings with filtering on category, severity, OWASP, and resolution status.
@@ -499,13 +550,6 @@ func (r *PgCodeFindingRepository) Query(ctx context.Context, filter domain.CodeF
 	}
 
 	whereClause := strings.Join(conditions, " AND ")
-
-	var total int64
-	countSQL := fmt.Sprintf("SELECT count(*) FROM code_findings WHERE %s", whereClause)
-	if err := r.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed counting findings: %w", err)
-	}
-
 	offset := (filter.Page - 1) * filter.PageSize
 
 	allowedFindingSortColumns := map[string]string{
@@ -525,36 +569,49 @@ func (r *PgCodeFindingRepository) Query(ctx context.Context, filter domain.CodeF
 		sortDir = "ASC"
 	}
 
-	querySQL := fmt.Sprintf(`
-		SELECT id, created_at, updated_at, workspace_id, review_id, repository_id,
-		       rule_id, category, severity, file_path, line_start, line_end,
-		       message, code_snippet, suggested_fix, diff_hunk, cwe, owasp,
-		       confidence_score, is_resolved, comment_id
-		FROM code_findings
-		WHERE %s
-		ORDER BY %s %s
-		LIMIT $%d OFFSET $%d
-	`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
-
-	args = append(args, filter.PageSize, offset)
-	rows, err := r.pool.Query(ctx, querySQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying findings: %w", err)
-	}
-	defer rows.Close()
-
+	var total int64
 	items := make([]*domain.CodeFinding, 0, filter.PageSize)
-	for rows.Next() {
-		f := &domain.CodeFinding{}
-		if err := rows.Scan(
-			&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.WorkspaceID, &f.ReviewID, &f.RepositoryID,
-			&f.RuleID, &f.Category, &f.Severity, &f.FilePath, &f.LineStart, &f.LineEnd,
-			&f.Message, &f.CodeSnippet, &f.SuggestedFix, &f.DiffHunk, &f.CWE, &f.OWASP,
-			&f.ConfidenceScore, &f.IsResolved, &f.CommentID,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning finding row: %w", err)
+
+	err := r.client.ExecWithTenant(ctx, filter.WorkspaceID, func(tx pgx.Tx) error {
+		countSQL := fmt.Sprintf("SELECT count(*) FROM code_findings WHERE %s", whereClause)
+		if err := tx.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+			return fmt.Errorf("failed counting findings: %w", err)
 		}
-		items = append(items, f)
+
+		querySQL := fmt.Sprintf(`
+			SELECT id, created_at, updated_at, workspace_id, review_id, repository_id,
+			       rule_id, category, severity, file_path, line_start, line_end,
+			       message, code_snippet, suggested_fix, diff_hunk, cwe, owasp,
+			       confidence_score, is_resolved, comment_id
+			FROM code_findings
+			WHERE %s
+			ORDER BY %s %s
+			LIMIT $%d OFFSET $%d
+		`, whereClause, sortCol, sortDir, argIdx, argIdx+1)
+
+		queryArgs := append(append([]any{}, args...), filter.PageSize, offset)
+		rows, err := tx.Query(ctx, querySQL, queryArgs...)
+		if err != nil {
+			return fmt.Errorf("failed querying findings: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			f := &domain.CodeFinding{}
+			if err := rows.Scan(
+				&f.ID, &f.CreatedAt, &f.UpdatedAt, &f.WorkspaceID, &f.ReviewID, &f.RepositoryID,
+				&f.RuleID, &f.Category, &f.Severity, &f.FilePath, &f.LineStart, &f.LineEnd,
+				&f.Message, &f.CodeSnippet, &f.SuggestedFix, &f.DiffHunk, &f.CWE, &f.OWASP,
+				&f.ConfidenceScore, &f.IsResolved, &f.CommentID,
+			); err != nil {
+				return fmt.Errorf("failed scanning finding row: %w", err)
+			}
+			items = append(items, f)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	totalPages := int(total) / filter.PageSize
@@ -579,11 +636,19 @@ func (r *PgCodeFindingRepository) MarkResolved(ctx context.Context, wsID, findin
 		SET is_resolved = true, updated_at = $3
 		WHERE workspace_id = $1 AND id = $2
 	`
-	cmd, err := r.pool.Exec(ctx, query, wsID, findingID, time.Now().UTC())
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, findingID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed marking finding resolved: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -591,12 +656,12 @@ func (r *PgCodeFindingRepository) MarkResolved(ctx context.Context, wsID, findin
 
 // PgFindingFeedbackRepository implements domain.FindingFeedbackRepository.
 type PgFindingFeedbackRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewFindingFeedbackRepository instantiates a new PgFindingFeedbackRepository.
 func NewFindingFeedbackRepository(pool *pgxpool.Pool) *PgFindingFeedbackRepository {
-	return &PgFindingFeedbackRepository{pool: pool}
+	return &PgFindingFeedbackRepository{client: database.NewClientWithPool(pool)}
 }
 
 // Create records engineer feedback on an automated finding.
@@ -613,10 +678,13 @@ func (r *PgFindingFeedbackRepository) Create(ctx context.Context, fb *domain.Fin
 	fb.CreatedAt = now
 	fb.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		fb.ID, fb.CreatedAt, fb.UpdatedAt, fb.WorkspaceID, fb.FindingID, fb.UserID,
-		fb.Reaction, fb.Comment, fb.IsActioned,
-	)
+	err := r.client.ExecWithTenant(ctx, fb.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			fb.ID, fb.CreatedAt, fb.UpdatedAt, fb.WorkspaceID, fb.FindingID, fb.UserID,
+			fb.Reaction, fb.Comment, fb.IsActioned,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed inserting feedback: %w", err)
 	}
@@ -631,22 +699,28 @@ func (r *PgFindingFeedbackRepository) ListByFinding(ctx context.Context, wsID, f
 		WHERE workspace_id = $1 AND finding_id = $2
 		ORDER BY created_at ASC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID, findingID)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying finding feedback: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.FindingFeedback, 0)
-	for rows.Next() {
-		fb := &domain.FindingFeedback{}
-		if err := rows.Scan(
-			&fb.ID, &fb.CreatedAt, &fb.UpdatedAt, &fb.WorkspaceID, &fb.FindingID, &fb.UserID,
-			&fb.Reaction, &fb.Comment, &fb.IsActioned,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning feedback row: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID, findingID)
+		if err != nil {
+			return fmt.Errorf("failed querying finding feedback: %w", err)
 		}
-		items = append(items, fb)
+		defer rows.Close()
+
+		for rows.Next() {
+			fb := &domain.FindingFeedback{}
+			if err := rows.Scan(
+				&fb.ID, &fb.CreatedAt, &fb.UpdatedAt, &fb.WorkspaceID, &fb.FindingID, &fb.UserID,
+				&fb.Reaction, &fb.Comment, &fb.IsActioned,
+			); err != nil {
+				return fmt.Errorf("failed scanning feedback row: %w", err)
+			}
+			items = append(items, fb)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }

@@ -14,12 +14,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	orgparamdomain "github.com/scandrix/backend/internal/organization/domain/organizationparameters"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 // PostgresOrganizationParametersRepository implements IOrganizationParametersRepository with PostgreSQL and in-memory fallback.
 type PostgresOrganizationParametersRepository struct {
+	client *database.Client
 	pool   *pgxpool.Pool
 	mu     sync.RWMutex
 	memory map[string]*orgparamdomain.OrganizationParametersEntity // key: wsID:configKey
@@ -28,6 +32,7 @@ type PostgresOrganizationParametersRepository struct {
 // NewPostgresOrganizationParametersRepository instantiates a new repository.
 func NewPostgresOrganizationParametersRepository(pool *pgxpool.Pool) *PostgresOrganizationParametersRepository {
 	return &PostgresOrganizationParametersRepository{
+		client: database.NewClientWithPool(pool),
 		pool:   pool,
 		memory: make(map[string]*orgparamdomain.OrganizationParametersEntity),
 	}
@@ -83,34 +88,47 @@ func (r *PostgresOrganizationParametersRepository) Find(ctx context.Context, fil
 		keyStr = &k
 	}
 
-	rows, err := r.pool.Query(ctx, query, filterID, filterWsID, keyStr, filter.IsActive)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query organization_parameters: %w", err)
-	}
-	defer rows.Close()
-
 	var list []*orgparamdomain.OrganizationParametersEntity
-	for rows.Next() {
-		var id, wsID uuid.UUID
-		var configKey, description string
-		var configValueRaw []byte
-		var isActive bool
-		var createdAt, updatedAt time.Time
-
-		if err := rows.Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt); err != nil {
-			return nil, fmt.Errorf("failed to scan organization_parameters: %w", err)
+	runner := func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, filterID, filterWsID, keyStr, filter.IsActive)
+		if err != nil {
+			return fmt.Errorf("failed to query organization_parameters: %w", err)
 		}
+		defer rows.Close()
 
-		list = append(list, &orgparamdomain.OrganizationParametersEntity{
-			UUID:        id,
-			WorkspaceID: wsID,
-			ConfigKey:   orgparamdomain.ParameterKey(configKey),
-			ConfigValue: configValueRaw,
-			Description: description,
-			IsActive:    isActive,
-			CreatedAt:   createdAt,
-			UpdatedAt:   updatedAt,
-		})
+		for rows.Next() {
+			var id, wsID uuid.UUID
+			var configKey, description string
+			var configValueRaw []byte
+			var isActive bool
+			var createdAt, updatedAt time.Time
+
+			if err := rows.Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt); err != nil {
+				return fmt.Errorf("failed to scan organization_parameters: %w", err)
+			}
+
+			list = append(list, &orgparamdomain.OrganizationParametersEntity{
+				UUID:        id,
+				WorkspaceID: wsID,
+				ConfigKey:   orgparamdomain.ParameterKey(configKey),
+				ConfigValue: configValueRaw,
+				Description: description,
+				IsActive:    isActive,
+				CreatedAt:   createdAt,
+				UpdatedAt:   updatedAt,
+			})
+		}
+		return rows.Err()
+	}
+
+	var err error
+	if filter.WorkspaceID != nil && *filter.WorkspaceID != uuid.Nil {
+		err = r.client.ExecWithTenant(ctx, *filter.WorkspaceID, runner)
+	} else {
+		err = r.client.ExecAsSystem(ctx, runner)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -136,6 +154,35 @@ func (r *PostgresOrganizationParametersRepository) FindByID(ctx context.Context,
 func (r *PostgresOrganizationParametersRepository) FindByKey(ctx context.Context, wsID uuid.UUID, key orgparamdomain.ParameterKey) (*orgparamdomain.OrganizationParametersEntity, error) {
 	if wsID == uuid.Nil || key == "" {
 		return nil, errors.New("workspace ID and config key are required")
+	}
+	if key == orgparamdomain.KeyCockpitMetricsVisibility && r.pool != nil {
+		var id uuid.UUID
+		var cfg *models.OrganizationCockpitConfig
+		var createdAt, updatedAt time.Time
+		err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+			var gErr error
+			cfg, id, createdAt, updatedAt, gErr = database.GetOrganizationCockpitConfigTx(ctx, tx, wsID)
+			return gErr
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to query organization_configs: %w", err)
+		}
+		if cfg != nil {
+			raw, mErr := json.Marshal(cfg)
+			if mErr != nil {
+				return nil, fmt.Errorf("failed marshaling normalized organization config: %w", mErr)
+			}
+			return &orgparamdomain.OrganizationParametersEntity{
+				UUID:        id,
+				WorkspaceID: wsID,
+				ConfigKey:   key,
+				ConfigValue: raw,
+				Description: "Cockpit metrics visibility",
+				IsActive:    true,
+				CreatedAt:   createdAt,
+				UpdatedAt:   updatedAt,
+			}, nil
+		}
 	}
 	isActive := true
 	return r.FindOne(ctx, orgparamdomain.OrganizationParametersFilter{
@@ -184,7 +231,9 @@ func (r *PostgresOrganizationParametersRepository) FindByOrganizationName(ctx co
 	var isActive bool
 	var createdAt, updatedAt time.Time
 
-	err = r.pool.QueryRow(ctx, query, jsonBytes).Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt)
+	err = r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, jsonBytes).Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt)
+	})
 	if err != nil {
 		return nil, nil
 	}
@@ -234,34 +283,41 @@ func (r *PostgresOrganizationParametersRepository) FindByKeyAndValueFuzzy(ctx co
 		FROM organization_parameters
 		WHERE config_key = $1 AND is_active = true AND config_value %s $2::jsonb
 	`, operator)
-	rows, err := r.pool.Query(ctx, query, string(key), jsonBytes)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 
 	var list []*orgparamdomain.OrganizationParametersEntity
-	for rows.Next() {
-		var id, wsID uuid.UUID
-		var configKey, description string
-		var configValueRaw []byte
-		var isActive bool
-		var createdAt, updatedAt time.Time
-
-		if err := rows.Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt); err != nil {
-			return nil, err
+	err = r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, string(key), jsonBytes)
+		if err != nil {
+			return err
 		}
+		defer rows.Close()
 
-		list = append(list, &orgparamdomain.OrganizationParametersEntity{
-			UUID:        id,
-			WorkspaceID: wsID,
-			ConfigKey:   orgparamdomain.ParameterKey(configKey),
-			ConfigValue: configValueRaw,
-			Description: description,
-			IsActive:    isActive,
-			CreatedAt:   createdAt,
-			UpdatedAt:   updatedAt,
-		})
+		for rows.Next() {
+			var id, wsID uuid.UUID
+			var configKey, description string
+			var configValueRaw []byte
+			var isActive bool
+			var createdAt, updatedAt time.Time
+
+			if err := rows.Scan(&id, &wsID, &configKey, &configValueRaw, &description, &isActive, &createdAt, &updatedAt); err != nil {
+				return err
+			}
+
+			list = append(list, &orgparamdomain.OrganizationParametersEntity{
+				UUID:        id,
+				WorkspaceID: wsID,
+				ConfigKey:   orgparamdomain.ParameterKey(configKey),
+				ConfigValue: configValueRaw,
+				Description: description,
+				IsActive:    isActive,
+				CreatedAt:   createdAt,
+				UpdatedAt:   updatedAt,
+			})
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -287,6 +343,18 @@ func (r *PostgresOrganizationParametersRepository) Create(ctx context.Context, e
 		return entity, nil
 	}
 
+	var cockpitCfg *models.OrganizationCockpitConfig
+	if entity.ConfigKey == orgparamdomain.KeyCockpitMetricsVisibility {
+		parsed, pErr := models.ParseOrganizationCockpitConfig(entity.ConfigValue)
+		if pErr != nil {
+			return nil, pErr
+		}
+		cockpitCfg = &parsed
+		if normalizedBytes, mErr := json.Marshal(parsed); mErr == nil {
+			entity.ConfigValue = normalizedBytes
+		}
+	}
+
 	query := `
 		INSERT INTO organization_parameters (id, workspace_id, config_key, config_value, description, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -300,9 +368,19 @@ func (r *PostgresOrganizationParametersRepository) Create(ctx context.Context, e
 
 	var id uuid.UUID
 	var createdAt, updatedAt time.Time
-	err := r.pool.QueryRow(ctx, query,
-		entity.UUID, entity.WorkspaceID, string(entity.ConfigKey), entity.ConfigValue, entity.Description, entity.IsActive, entity.CreatedAt, entity.UpdatedAt,
-	).Scan(&id, &createdAt, &updatedAt)
+	err := r.client.ExecWithTenant(ctx, entity.WorkspaceID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, query,
+			entity.UUID, entity.WorkspaceID, string(entity.ConfigKey), entity.ConfigValue, entity.Description, entity.IsActive, entity.CreatedAt, entity.UpdatedAt,
+		).Scan(&id, &createdAt, &updatedAt); err != nil {
+			return err
+		}
+		if cockpitCfg != nil {
+			if err := database.UpsertOrganizationCockpitConfigTx(ctx, tx, entity.WorkspaceID, *cockpitCfg, entity.CreatedAt, entity.UpdatedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to upsert organization_parameters: %w", err)
 	}
@@ -341,7 +419,10 @@ func (r *PostgresOrganizationParametersRepository) Delete(ctx context.Context, w
 	}
 
 	query := `DELETE FROM organization_parameters WHERE workspace_id = $1 AND config_key = $2`
-	_, err := r.pool.Exec(ctx, query, wsID, string(key))
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, wsID, string(key))
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to delete organization parameter: %w", err)
 	}

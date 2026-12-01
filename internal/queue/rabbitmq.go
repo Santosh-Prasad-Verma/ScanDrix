@@ -350,6 +350,49 @@ func (b *Broker) IsConnected() bool {
 	return b.conn != nil && !b.conn.IsClosed() && b.channel != nil && !b.channel.IsClosed() && !b.isClosing
 }
 
+// AMQPConnection returns the active underlying RabbitMQ connection (or nil if disconnected).
+func (b *Broker) AMQPConnection() *amqp.Connection {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conn == nil || b.conn.IsClosed() || b.isClosing {
+		return nil
+	}
+	return b.conn
+}
+
+// PublishExchange declares a durable topic exchange if needed and publishes a message by routing key.
+func (b *Broker) PublishExchange(ctx context.Context, exchange, routingKey string, payload []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.channel == nil || b.channel.IsClosed() {
+		if b.isClosing {
+			return fmt.Errorf("broker is closing")
+		}
+		if err := b.connectLocked(); err != nil {
+			return fmt.Errorf("broker connection is closed: %w", err)
+		}
+	}
+
+	if err := b.channel.ExchangeDeclare(exchange, "topic", true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare exchange %s: %w", exchange, err)
+	}
+
+	return b.channel.PublishWithContext(
+		ctx,
+		exchange,
+		routingKey,
+		false,
+		false,
+		amqp.Publishing{
+			DeliveryMode: amqp.Persistent,
+			ContentType:  "application/json",
+			Timestamp:    time.Now().UTC(),
+			Body:         payload,
+		},
+	)
+}
+
 // Close cleanly shuts down RabbitMQ connections.
 func (b *Broker) Close() {
 	b.mu.Lock()

@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -123,21 +124,29 @@ func (c *NotificationConsumer) Start(ctx context.Context) error {
 	return nil
 }
 
-func (c *NotificationConsumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) {
-	var notifMsg application.NotificationMessage
-	if err := json.Unmarshal(delivery.Body, &notifMsg); err != nil {
-		log.Printf("[NotificationConsumer] Failed to unmarshal message: %v", err)
-		_ = delivery.Reject(false) // Don't requeue malformed JSON
-		return
+// ProcessNotificationBytes unmarshals and dispatches one serialized NotificationMessage.
+func (c *NotificationConsumer) ProcessNotificationBytes(ctx context.Context, body []byte) error {
+	if c.dispatcher == nil {
+		return fmt.Errorf("notification dispatcher is nil")
 	}
-
+	var notifMsg application.NotificationMessage
+	if err := json.Unmarshal(body, &notifMsg); err != nil {
+		return fmt.Errorf("failed to unmarshal notification message: %w", err)
+	}
 	msgCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	return c.dispatcher.Dispatch(msgCtx, notifMsg)
+}
 
-	err := c.dispatcher.Dispatch(msgCtx, notifMsg)
-	if err != nil {
-		log.Printf("[NotificationConsumer] Unhandled error dispatching event %s: %v", notifMsg.Event, err)
-		// Nack and requeue for transient recovery
+func (c *NotificationConsumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) {
+	if err := c.ProcessNotificationBytes(ctx, delivery.Body); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) || !json.Valid(delivery.Body) {
+			log.Printf("[NotificationConsumer] Failed to unmarshal message: %v", err)
+			_ = delivery.Reject(false)
+			return
+		}
+		log.Printf("[NotificationConsumer] Unhandled error dispatching notification: %v", err)
 		_ = delivery.Nack(false, true)
 		return
 	}

@@ -436,7 +436,7 @@ type mockWorkflowQueueRepo struct {
 	metrics *models.WorkflowQueueMetricsRecord
 }
 
-func (m *mockWorkflowQueueRepo) GetReviewJob(ctx context.Context, jobID uuid.UUID) (*models.WorkflowJobRecord, error) {
+func (m *mockWorkflowQueueRepo) GetReviewJob(ctx context.Context, _ uuid.UUID, jobID uuid.UUID) (*models.WorkflowJobRecord, error) {
 	if m.jobs != nil {
 		if j, ok := m.jobs[jobID]; ok {
 			return j, nil
@@ -445,7 +445,7 @@ func (m *mockWorkflowQueueRepo) GetReviewJob(ctx context.Context, jobID uuid.UUI
 	return nil, nil
 }
 
-func (m *mockWorkflowQueueRepo) GetReviewJobDetail(ctx context.Context, jobID uuid.UUID) (*models.WorkflowJobDetailRecord, error) {
+func (m *mockWorkflowQueueRepo) GetReviewJobDetail(ctx context.Context, _ uuid.UUID, jobID uuid.UUID) (*models.WorkflowJobDetailRecord, error) {
 	if m.details != nil {
 		if d, ok := m.details[jobID]; ok {
 			return d, nil
@@ -454,7 +454,7 @@ func (m *mockWorkflowQueueRepo) GetReviewJobDetail(ctx context.Context, jobID uu
 	return nil, nil
 }
 
-func (m *mockWorkflowQueueRepo) GetQueueMetrics(ctx context.Context) (*models.WorkflowQueueMetricsRecord, error) {
+func (m *mockWorkflowQueueRepo) GetQueueMetrics(ctx context.Context, _ uuid.UUID) (*models.WorkflowQueueMetricsRecord, error) {
 	if m.metrics != nil {
 		return m.metrics, nil
 	}
@@ -462,16 +462,18 @@ func (m *mockWorkflowQueueRepo) GetQueueMetrics(ctx context.Context) (*models.Wo
 }
 
 func TestWorkflowQueueController(t *testing.T) {
+	wsID := uuid.New()
+
 	t.Run("nil repository returns 503 service unavailable", func(t *testing.T) {
 		ctrl := controllers.NewWorkflowQueueController(nil)
 		router := ctrl.Routes()
 
-		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil).WithContext(auth.WithWorkspaceContext(context.Background(), wsID))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 
-		reqJob := httptest.NewRequest(http.MethodGet, "/jobs/"+uuid.NewString(), nil)
+		reqJob := httptest.NewRequest(http.MethodGet, "/jobs/"+uuid.NewString(), nil).WithContext(auth.WithWorkspaceContext(context.Background(), wsID))
 		recJob := httptest.NewRecorder()
 		router.ServeHTTP(recJob, reqJob)
 		assert.Equal(t, http.StatusServiceUnavailable, recJob.Code)
@@ -485,7 +487,7 @@ func TestWorkflowQueueController(t *testing.T) {
 		router := ctrl.Routes()
 
 		jobID := uuid.New().String()
-		req := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID, nil)
+		req := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID, nil).WithContext(auth.WithWorkspaceContext(context.Background(), wsID))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 
@@ -506,7 +508,7 @@ func TestWorkflowQueueController(t *testing.T) {
 		ctrl := controllers.NewWorkflowQueueController(repo)
 		router := ctrl.Routes()
 
-		req := httptest.NewRequest(http.MethodGet, "/jobs/"+knownID.String(), nil)
+		req := httptest.NewRequest(http.MethodGet, "/jobs/"+knownID.String(), nil).WithContext(auth.WithWorkspaceContext(context.Background(), wsID))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 
@@ -528,7 +530,7 @@ func TestWorkflowQueueController(t *testing.T) {
 		ctrl := controllers.NewWorkflowQueueController(repo)
 		router := ctrl.Routes()
 
-		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil).WithContext(auth.WithWorkspaceContext(context.Background(), wsID))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 

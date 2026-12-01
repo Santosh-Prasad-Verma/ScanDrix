@@ -171,9 +171,21 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func resolveEncryptionKey() ([]byte, error) {
-	keyStr := strings.TrimSpace(os.Getenv("SCANDRIX_ENCRYPTION_KEY"))
+	var keyStr string
+	for _, envName := range []string{
+		"SCANDRIX_ENCRYPTION_KEY",
+		"APP_ENCRYPTION_KEY",
+		"SCANDRIX_MASTER_ENCRYPTION_KEY",
+		"INTEGRATION_ENCRYPTION_KEY",
+		"KMS_MASTER_KEY",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			keyStr = v
+			break
+		}
+	}
 	if keyStr == "" {
-		keyStr = strings.TrimSpace(os.Getenv("APP_ENCRYPTION_KEY"))
+		return nil, errors.New("SCANDRIX_ENCRYPTION_KEY or APP_ENCRYPTION_KEY must be configured")
 	}
 	if len(keyStr) == 64 {
 		decoded, err := hex.DecodeString(keyStr)
@@ -184,12 +196,7 @@ func resolveEncryptionKey() ([]byte, error) {
 	if len(keyStr) == 32 {
 		return []byte(keyStr), nil
 	}
-	if keyStr != "" {
-		h := sha256.Sum256([]byte(keyStr))
-		return h[:], nil
-	}
-	// Deterministic derivation for test environments ensuring exact 32-byte requirement
-	h := sha256.Sum256([]byte("scandrix-test-master-key-seed-32"))
+	h := sha256.Sum256([]byte(keyStr))
 	return h[:], nil
 }
 

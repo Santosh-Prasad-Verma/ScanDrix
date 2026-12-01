@@ -4,12 +4,17 @@ Description: 'ScanDrix Wake-on-Request Serverless Proxy Gateway'
 Parameters:
   Ec2InstanceId:
     Type: String
-    Default: 'i-07a8af27e8bc5380c'
     Description: 'ID of the ScanDrix backend EC2 instance to wake and proxy'
   Ec2Host:
     Type: String
-    Default: '3.107.153.4'
-    Description: 'Public IP of the ScanDrix backend EC2 instance'
+    Description: 'Public IP or DNS hostname of the ScanDrix backend EC2 instance'
+  SqsFifoQueueUrl:
+    Type: String
+    Description: 'SQS FIFO ingress queue URL for verified webhooks'
+  GithubWebhookSecret:
+    Type: String
+    NoEcho: true
+    Description: 'GitHub webhook HMAC secret used to verify X-Hub-Signature-256'
 
 Resources:
   WakeGatewayRole:
@@ -57,8 +62,11 @@ Resources:
               return handler.lambda_handler(event, context)
       Environment:
         Variables:
+          BACKEND_EC2_INSTANCE_ID: !Ref Ec2InstanceId
           EC2_INSTANCE_ID: !Ref Ec2InstanceId
           EC2_HOST: !Ref Ec2Host
+          SQS_FIFO_QUEUE_URL: !Ref SqsFifoQueueUrl
+          GITHUB_WEBHOOK_SECRET: !Ref GithubWebhookSecret
           AWS_REGION: !Ref AWS::Region
           API_PORT: '8080'
           WEBHOOKS_PORT: '8081'

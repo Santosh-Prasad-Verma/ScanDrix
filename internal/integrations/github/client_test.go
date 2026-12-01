@@ -31,6 +31,7 @@ func TestGitHubClientFetchDiff(t *testing.T) {
 
 	client := NewClient("test-token")
 	client.baseURL = server.URL
+	client.AllowLoopbackForTest(t)
 
 	diff, err := client.FetchPullRequestDiff(context.Background(), "owner", "repo", 42)
 	if err != nil {
@@ -54,6 +55,7 @@ func TestGitHubClientSubmitReview(t *testing.T) {
 
 	client := NewClient("test-token")
 	client.baseURL = server.URL
+	client.AllowLoopbackForTest(t)
 
 	submission := PullReviewSubmission{
 		Body:  "Automated Code Assurance Completed",
@@ -90,6 +92,7 @@ func TestGitHubClientCheckRuns(t *testing.T) {
 
 	client := NewClient("test-token")
 	client.baseURL = server.URL
+	client.AllowLoopbackForTest(t)
 
 	// 1. Create check run
 	createReq := CreateCheckRunRequest{
@@ -132,6 +135,7 @@ func TestGitHubClientCreateCommentReply(t *testing.T) {
 
 	client := NewClient("test-token")
 	client.baseURL = server.URL
+	client.AllowLoopbackForTest(t)
 
 	err := client.CreateCommentReply(context.Background(), "owner", "repo", 42, 1001, "Fix applied in commit abc")
 	if err != nil {
@@ -172,6 +176,7 @@ func TestGitHubAppRS256JWTAndInstallationToken(t *testing.T) {
 
 	client := NewClient("")
 	client.baseURL = server.URL
+	client.AllowLoopbackForTest(t)
 
 	instToken, err := client.CreateInstallationToken(context.Background(), 9911, jwtToken)
 	if err != nil {

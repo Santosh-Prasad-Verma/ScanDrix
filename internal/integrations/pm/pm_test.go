@@ -82,6 +82,7 @@ func TestPMIntegrationsAndDispatcher(t *testing.T) {
 
 	// 4. Test Jira Adapter
 	jiraAdapter := pm.NewJiraAdapter(jiraServer.URL, "dev@acme.com", "token_123")
+	pm.AllowLoopbackForTest(t, jiraAdapter)
 	if jiraAdapter.Platform() != pm.PlatformJira {
 		t.Fatalf("expected platform jira")
 	}

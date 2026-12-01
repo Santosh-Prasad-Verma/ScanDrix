@@ -36,6 +36,7 @@ type TeamMemberResponse struct {
 	UserID      uuid.UUID       `json:"user_id"`
 	Email       string          `json:"email"`
 	DisplayName string          `json:"display_name"`
+	Avatar      string          `json:"avatar,omitempty"`
 	Role        models.UserRole `json:"role"`
 	JoinedAt    time.Time       `json:"joined_at"`
 }

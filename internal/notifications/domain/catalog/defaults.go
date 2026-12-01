@@ -233,6 +233,89 @@ var EventDefaultsMap = map[Event]EventDefaults{
 		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
 		Icon:            IconShieldAlert,
 	},
+	EventAuthPasswordChanged: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "auth",
+		Label:           "Password Changed",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconShieldAlert,
+	},
+	EventAuthEmailChangeRequested: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "auth",
+		Label:           "Email Change Verification",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconShieldAlert,
+	},
+	EventSSOStatusChanged: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "sso",
+		Label:           "SSO Configuration Updated",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconShieldAlert,
+		DefaultRoles:    []string{RoleOwner, RoleAdmin},
+	},
+	EventTeamInvitationAccepted: {
+		Criticality:     enums.CriticalityInformational,
+		Category:        "team",
+		Label:           "Invitation Accepted",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
+		Icon:            IconZap,
+	},
+	EventIntegrationDisconnected: {
+		Criticality:     enums.CriticalityCritical,
+		Category:        "team",
+		Label:           "Integration Disconnected",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
+		Icon:            IconShieldAlert,
+		DefaultRoles:    []string{RoleOwner, RoleAdmin},
+	},
+	EventBillingSubscriptionCancelled: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "billing",
+		Label:           "Subscription Cancelled",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconCreditCard,
+		DefaultRoles:    []string{RoleOwner, RoleBillingManager, RoleAdmin},
+	},
+	EventBillingRefundIssued: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "billing",
+		Label:           "Payment Refund Issued",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconCreditCard,
+		DefaultRoles:    []string{RoleOwner, RoleBillingManager, RoleAdmin},
+	},
+	EventBillingLicenseExpiring: {
+		Criticality:     enums.CriticalityTransactional,
+		Category:        "billing",
+		Label:           "License Expiring",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
+		Icon:            IconCreditCard,
+		DefaultRoles:    []string{RoleOwner, RoleBillingManager, RoleAdmin},
+	},
+	EventBillingSeatReclaimed: {
+		Criticality:     enums.CriticalityInformational,
+		Category:        "billing",
+		Label:           "Inactive Seat Reclaimed",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
+		Icon:            IconCreditCard,
+	},
+	EventOrgWorkspaceDeleted: {
+		Criticality:     enums.CriticalitySystem,
+		Category:        "team",
+		Label:           "Workspace Deleted",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail},
+		Icon:            IconShieldAlert,
+		DefaultRoles:    []string{RoleOwner, RoleAdmin},
+	},
+	EventComplianceDataExportReady: {
+		Criticality:     enums.CriticalityInformational,
+		Category:        "compliance",
+		Label:           "Data Export Ready",
+		DefaultChannels: []enums.Channel{enums.ChannelEmail, enums.ChannelInApp},
+		Icon:            IconInfo,
+	},
 }
 
 // EventCategories lists all category identifiers.
@@ -246,6 +329,7 @@ var EventCategories = []string{
 	"review",
 	"byok",
 	"spend_limit",
+	"compliance",
 }
 
 // ChannelLabels maps channel codes to UI display labels.
@@ -277,6 +361,7 @@ var CategoryLabels = map[string]string{
 	"review":      "Code Review",
 	"byok":        "BYOK",
 	"spend_limit": "Spend Limit",
+	"compliance":  "Compliance & Exports",
 }
 
 // RoleLabels maps role codes to UI display labels.

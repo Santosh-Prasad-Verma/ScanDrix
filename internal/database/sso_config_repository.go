@@ -190,16 +190,13 @@ func sealSSOProviderConfig(ctx context.Context, wsID uuid.UUID, provider models.
 		return nil, fmt.Errorf("failed serializing sso provider config: %w", err)
 	}
 
-	tenantKey := deriveTenantIntegrationKey(wsID)
+	tenantKey, err := deriveTenantIntegrationKeyStrict(wsID)
+	if err != nil {
+		return nil, fmt.Errorf("failed sealing sso provider config: %w", err)
+	}
 	sealed, err := crypto.EncryptStringAESGCM(tenantKey, string(plaintext))
 	if err != nil {
-		// No usable key material. Store plaintext and mark it, rather than
-		// failing the operator's configuration save outright.
-		return json.Marshal(map[string]any{
-			"v":      ssoConfigEnvelopeKey,
-			"sealed": false,
-			"data":   json.RawMessage(plaintext),
-		})
+		return nil, fmt.Errorf("failed encrypting sso provider config: %w", err)
 	}
 
 	return json.Marshal(map[string]any{

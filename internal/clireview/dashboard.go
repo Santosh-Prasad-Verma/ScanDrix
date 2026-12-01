@@ -1,7 +1,9 @@
 package clireview
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -9,8 +11,10 @@ import (
 
 // DashboardStore holds historical review records for queries.
 type DashboardStore struct {
-	mu      sync.RWMutex
-	reviews map[string]CliReviewSummary
+	mu           sync.RWMutex
+	postgresMode bool
+	exec         postgresTxExecutor
+	reviews      map[string]CliReviewSummary
 }
 
 // NewDashboardStore creates an initialized dashboard store.
@@ -22,13 +26,36 @@ func NewDashboardStore() *DashboardStore {
 
 // RecordReview saves a review summary for dashboard reporting.
 func (ds *DashboardStore) RecordReview(summary CliReviewSummary) {
+	if ds.postgresMode {
+		ds.recordReviewPG(summary)
+		return
+	}
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	ds.reviews[summary.ID] = summary
 }
 
+// GetCliReviewsContext queries historical reviews and returns explicit persistence errors when Postgres fails.
+func (ds *DashboardStore) GetCliReviewsContext(ctx context.Context, q CliReviewsQuery) (CliReviewsListResponse, error) {
+	if ds.postgresMode {
+		return ds.getCliReviewsPG(ctx, q)
+	}
+	return ds.getCliReviewsMemory(q), nil
+}
+
 // GetCliReviews executes filtered search against historical reviews.
 func (ds *DashboardStore) GetCliReviews(q CliReviewsQuery) CliReviewsListResponse {
+	if ds.postgresMode {
+		res, err := ds.getCliReviewsPG(context.Background(), q)
+		if err != nil {
+			slog.Error("failed querying CLI reviews from postgres", "error", err)
+		}
+		return res
+	}
+	return ds.getCliReviewsMemory(q)
+}
+
+func (ds *DashboardStore) getCliReviewsMemory(q CliReviewsQuery) CliReviewsListResponse {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 
@@ -87,6 +114,9 @@ func (ds *DashboardStore) GetCliReviews(q CliReviewsQuery) CliReviewsListRespons
 // not found rather than returned, so the ID cannot be used to probe other
 // organizations. AUDIT_REMEDIATION.md F-15c.
 func (ds *DashboardStore) GetCliReviewByID(id, organizationID string) (*CliReviewSummary, error) {
+	if ds.postgresMode {
+		return ds.getCliReviewByIDPG(context.Background(), id, organizationID)
+	}
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 

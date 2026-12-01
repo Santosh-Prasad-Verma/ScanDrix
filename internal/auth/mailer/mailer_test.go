@@ -75,6 +75,7 @@ func TestNoopSender(t *testing.T) {
 }
 
 func TestNewSenderFactory(t *testing.T) {
+	t.Setenv("RESEND_API_KEY", "")
 	ctx := context.Background()
 
 	// 1. Without host -> returns UnconfiguredSender, whose sends all fail.

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 const (
@@ -45,11 +47,12 @@ type Config struct {
 
 // Client manages Zoho CRM API interactions with automatic OAuth 2.0 token refreshing.
 type Client struct {
-	cfg         Config
-	httpClient  *http.Client
-	accessToken string
-	tokenExpiry time.Time
-	mu          sync.RWMutex
+	cfg           Config
+	httpClient    *http.Client
+	accessToken   string
+	tokenExpiry   time.Time
+	mu            sync.RWMutex
+	allowLoopback bool
 }
 
 // NewClient initializes a Zoho CRM client from configuration.
@@ -66,9 +69,9 @@ func NewClient(cfg Config) *Client {
 
 	return &Client{
 		cfg: cfg,
-		httpClient: &http.Client{
-			Timeout: defaultTimeout,
-		},
+		httpClient: netguard.NewClient(10, netguard.Options{
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 
@@ -160,6 +163,12 @@ func (c *Client) UpsertLead(ctx context.Context, lead Lead) (string, error) {
 	}
 
 	endpoint := fmt.Sprintf("%s/crm/v6/Leads/upsert", c.cfg.APIDomain)
+	if _, err := netguard.Validate(endpoint, netguard.Options{
+		AllowHTTPLoopback:    c.allowLoopback,
+		BlockPrivateNetworks: !c.allowLoopback,
+	}); err != nil {
+		return "", fmt.Errorf("zoho crm: API domain blocked by SSRF policy: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", fmt.Errorf("zoho crm: failed to create request: %w", err)
@@ -223,6 +232,12 @@ func (c *Client) getValidAccessToken(ctx context.Context) (string, error) {
 	}
 
 	tokenURL := fmt.Sprintf("%s/oauth/v2/token", c.cfg.AccountsURL)
+	if _, err := netguard.Validate(tokenURL, netguard.Options{
+		AllowHTTPLoopback:    c.allowLoopback,
+		BlockPrivateNetworks: !c.allowLoopback,
+	}); err != nil {
+		return "", fmt.Errorf("zoho crm: accounts URL blocked by SSRF policy: %w", err)
+	}
 	data := url.Values{}
 	data.Set("refresh_token", c.cfg.RefreshToken)
 	data.Set("client_id", c.cfg.ClientID)

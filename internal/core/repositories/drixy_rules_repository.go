@@ -10,16 +10,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgDrixyRulesRepository implements domain.DrixyRulesRepository.
 type PgDrixyRulesRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewDrixyRulesRepository instantiates a new PgDrixyRulesRepository.
 func NewDrixyRulesRepository(pool *pgxpool.Pool) *PgDrixyRulesRepository {
-	return &PgDrixyRulesRepository{pool: pool}
+	return &PgDrixyRulesRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a custom rule by its UUID.
@@ -33,13 +34,15 @@ func (r *PgDrixyRulesRepository) FindByID(ctx context.Context, wsID, ruleID uuid
 		WHERE workspace_id = $1 AND id = $2
 	`
 	rule := &domain.DrixyRules{}
-	err := r.pool.QueryRow(ctx, query, wsID, ruleID).Scan(
-		&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
-		&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
-		&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
-		&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
-		&rule.WeightMultiplier, &rule.LikesCount,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, ruleID).Scan(
+			&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
+			&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
+			&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
+			&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
+			&rule.WeightMultiplier, &rule.LikesCount,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -61,13 +64,15 @@ func (r *PgDrixyRulesRepository) FindByKey(ctx context.Context, wsID uuid.UUID, 
 		LIMIT 1
 	`
 	rule := &domain.DrixyRules{}
-	err := r.pool.QueryRow(ctx, query, wsID, ruleKey).Scan(
-		&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
-		&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
-		&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
-		&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
-		&rule.WeightMultiplier, &rule.LikesCount,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, ruleKey).Scan(
+			&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
+			&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
+			&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
+			&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
+			&rule.WeightMultiplier, &rule.LikesCount,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -94,13 +99,16 @@ func (r *PgDrixyRulesRepository) Create(ctx context.Context, rule *domain.DrixyR
 	rule.CreatedAt = now
 	rule.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		rule.ID, rule.CreatedAt, rule.UpdatedAt, rule.WorkspaceID, rule.RuleKey,
-		rule.Name, rule.Category, rule.Severity, rule.Description, rule.Pattern,
-		rule.PromptInstructions, rule.BadExample, rule.GoodExample,
-		rule.ApplicableLanguages, rule.IsActive, rule.IsSystemDefault,
-		rule.WeightMultiplier, rule.LikesCount,
-	)
+	err := r.client.ExecWithTenant(ctx, rule.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			rule.ID, rule.CreatedAt, rule.UpdatedAt, rule.WorkspaceID, rule.RuleKey,
+			rule.Name, rule.Category, rule.Severity, rule.Description, rule.Pattern,
+			rule.PromptInstructions, rule.BadExample, rule.GoodExample,
+			rule.ApplicableLanguages, rule.IsActive, rule.IsSystemDefault,
+			rule.WeightMultiplier, rule.LikesCount,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating rule: %w", err)
 	}
@@ -117,15 +125,23 @@ func (r *PgDrixyRulesRepository) Update(ctx context.Context, rule *domain.DrixyR
 		WHERE workspace_id = $1 AND id = $2
 	`
 	rule.UpdatedAt = time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query,
-		rule.WorkspaceID, rule.ID, rule.UpdatedAt, rule.Name, rule.Category, rule.Severity,
-		rule.Description, rule.Pattern, rule.PromptInstructions, rule.BadExample, rule.GoodExample,
-		rule.ApplicableLanguages, rule.IsActive, rule.WeightMultiplier,
-	)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, rule.WorkspaceID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query,
+			rule.WorkspaceID, rule.ID, rule.UpdatedAt, rule.Name, rule.Category, rule.Severity,
+			rule.Description, rule.Pattern, rule.PromptInstructions, rule.BadExample, rule.GoodExample,
+			rule.ApplicableLanguages, rule.IsActive, rule.WeightMultiplier,
+		)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed updating rule: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -142,25 +158,31 @@ func (r *PgDrixyRulesRepository) ListActive(ctx context.Context, wsID uuid.UUID)
 		WHERE workspace_id = $1 AND is_active = true
 		ORDER BY category ASC, rule_key ASC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID)
-	if err != nil {
-		return nil, fmt.Errorf("failed listing active rules: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.DrixyRules, 0)
-	for rows.Next() {
-		rule := &domain.DrixyRules{}
-		if err := rows.Scan(
-			&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
-			&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
-			&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
-			&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
-			&rule.WeightMultiplier, &rule.LikesCount,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning rule: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID)
+		if err != nil {
+			return fmt.Errorf("failed listing active rules: %w", err)
 		}
-		items = append(items, rule)
+		defer rows.Close()
+
+		for rows.Next() {
+			rule := &domain.DrixyRules{}
+			if err := rows.Scan(
+				&rule.ID, &rule.CreatedAt, &rule.UpdatedAt, &rule.WorkspaceID, &rule.RuleKey,
+				&rule.Name, &rule.Category, &rule.Severity, &rule.Description, &rule.Pattern,
+				&rule.PromptInstructions, &rule.BadExample, &rule.GoodExample,
+				&rule.ApplicableLanguages, &rule.IsActive, &rule.IsSystemDefault,
+				&rule.WeightMultiplier, &rule.LikesCount,
+			); err != nil {
+				return fmt.Errorf("failed scanning rule: %w", err)
+			}
+			items = append(items, rule)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -172,11 +194,19 @@ func (r *PgDrixyRulesRepository) IncrementLikes(ctx context.Context, wsID, ruleI
 		SET likes_count = likes_count + 1, updated_at = $3
 		WHERE workspace_id = $1 AND id = $2
 	`
-	cmd, err := r.pool.Exec(ctx, query, wsID, ruleID, time.Now().UTC())
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, ruleID, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed incrementing rule likes: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -184,12 +214,12 @@ func (r *PgDrixyRulesRepository) IncrementLikes(ctx context.Context, wsID, ruleI
 
 // PgOrganizationParametersRepository manages tenant-level review toggles.
 type PgOrganizationParametersRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewOrganizationParametersRepository instantiates a new repository.
 func NewOrganizationParametersRepository(pool *pgxpool.Pool) *PgOrganizationParametersRepository {
-	return &PgOrganizationParametersRepository{pool: pool}
+	return &PgOrganizationParametersRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByOrganization retrieves parameters configured for an organization.
@@ -204,12 +234,14 @@ func (r *PgOrganizationParametersRepository) FindByOrganization(ctx context.Cont
 		LIMIT 1
 	`
 	p := &domain.OrganizationParameters{}
-	err := r.pool.QueryRow(ctx, query, wsID, orgID).Scan(
-		&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.WorkspaceID, &p.OrganizationID, &p.StrictnessLevel,
-		&p.AutoReviewDrafts, &p.MinSeverity, &p.IgnoreDraftPRs, &p.MaxFilesPerReview,
-		&p.MaxDiffBytes, &p.EnabledRules, &p.ExcludedPaths, &p.CustomPrompt,
-		&p.TelemetryEnabled, &p.NotificationChannels,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, orgID).Scan(
+			&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.WorkspaceID, &p.OrganizationID, &p.StrictnessLevel,
+			&p.AutoReviewDrafts, &p.MinSeverity, &p.IgnoreDraftPRs, &p.MaxFilesPerReview,
+			&p.MaxDiffBytes, &p.EnabledRules, &p.ExcludedPaths, &p.CustomPrompt,
+			&p.TelemetryEnabled, &p.NotificationChannels,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -249,12 +281,15 @@ func (r *PgOrganizationParametersRepository) Upsert(ctx context.Context, p *doma
 	p.CreatedAt = now
 	p.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		p.ID, p.CreatedAt, p.UpdatedAt, p.WorkspaceID, p.OrganizationID, p.StrictnessLevel,
-		p.AutoReviewDrafts, p.MinSeverity, p.IgnoreDraftPRs, p.MaxFilesPerReview,
-		p.MaxDiffBytes, p.EnabledRules, p.ExcludedPaths, p.CustomPrompt,
-		p.TelemetryEnabled, p.NotificationChannels,
-	)
+	err := r.client.ExecWithTenant(ctx, p.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			p.ID, p.CreatedAt, p.UpdatedAt, p.WorkspaceID, p.OrganizationID, p.StrictnessLevel,
+			p.AutoReviewDrafts, p.MinSeverity, p.IgnoreDraftPRs, p.MaxFilesPerReview,
+			p.MaxDiffBytes, p.EnabledRules, p.ExcludedPaths, p.CustomPrompt,
+			p.TelemetryEnabled, p.NotificationChannels,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed upserting organization parameters: %w", err)
 	}

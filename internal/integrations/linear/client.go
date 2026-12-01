@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -20,8 +20,11 @@ type Client struct {
 // NewClient initializes the Linear API client.
 func NewClient(apiKey string) *Client {
 	return &Client{
-		apiKey:     apiKey,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		apiKey: apiKey,
+		httpClient: netguard.NewClient(15, netguard.Options{
+			AllowedHosts:         []string{"api.linear.app"},
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 

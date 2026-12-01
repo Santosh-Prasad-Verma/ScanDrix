@@ -84,10 +84,22 @@ func TestGitHubController(t *testing.T) {
 		t.Fatalf("expected ignored event, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// 3. Unsupported PR action (e.g. labeled) -> 200 ignored
+	// 3. Signed unsupported PR action (e.g. labeled) -> 200 ignored; unsigned -> 401
 	labeledBody := []byte(`{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"acme/repo"}}`)
 	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(labeledBody))
 	req.Header.Set("X-GitHub-Event", "pull_request")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned labeled action, got %d: %s", w.Code, w.Body.String())
+	}
+
+	labeledMac := hmac.New(sha256.New, []byte(secret))
+	labeledMac.Write(labeledBody)
+	labeledSig := "sha256=" + hex.EncodeToString(labeledMac.Sum(nil))
+	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(labeledBody))
+	req.Header.Set("X-GitHub-Event", "pull_request")
+	req.Header.Set("X-Hub-Signature-256", labeledSig)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (action not supported)" {

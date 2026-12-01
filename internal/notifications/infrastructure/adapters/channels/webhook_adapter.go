@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/notifications/domain/contracts"
 	"github.com/scandrix/backend/internal/notifications/domain/enums"
 )
@@ -20,14 +21,21 @@ import (
 // WebhookChannelAdapter signs and dispatches raw outbound webhooks to customer endpoints.
 type WebhookChannelAdapter struct {
 	httpClient    *http.Client
+	netguardOpts  netguard.Options
 	defaultURL    string
 	defaultSecret string
 }
 
-// NewWebhookChannelAdapter creates an outbound signed webhook adapter.
+// NewWebhookChannelAdapter creates an outbound signed webhook adapter enforcing private-network SSRF protection.
 func NewWebhookChannelAdapter(defaultURL, defaultSecret string) *WebhookChannelAdapter {
+	return NewWebhookChannelAdapterWithOptions(defaultURL, defaultSecret, defaultChannelNetguardOptions())
+}
+
+// NewWebhookChannelAdapterWithOptions creates an outbound signed webhook adapter with explicit netguard options.
+func NewWebhookChannelAdapterWithOptions(defaultURL, defaultSecret string, opts netguard.Options) *WebhookChannelAdapter {
 	return &WebhookChannelAdapter{
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		httpClient:    newGuardedHTTPClient(opts),
+		netguardOpts:  opts,
 		defaultURL:    defaultURL,
 		defaultSecret: defaultSecret,
 	}
@@ -46,6 +54,9 @@ func (a *WebhookChannelAdapter) Deliver(ctx context.Context, deliveryCtx contrac
 	}
 	if endpointURL == "" {
 		return fmt.Errorf("no target webhook URL provided")
+	}
+	if err := validateTargetURL(endpointURL, a.netguardOpts); err != nil {
+		return err
 	}
 
 	secret := a.defaultSecret

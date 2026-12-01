@@ -46,22 +46,27 @@ type SCMPublisher interface {
 	UpdateCheckRun(ctx context.Context, owner, repo string, checkRunID int64, req github.UpdateCheckRunRequest) error
 }
 
+type OrgParamReader interface {
+	GetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error)
+}
+
 // Orchestrator coordinates the end-to-end pull request code review pipeline.
 type Orchestrator struct {
-	repo            *database.Repository
-	llmGateway      *llm.Gateway
-	artifactClient  storage.Driver
-	rulesEvaluator  *rules.Evaluator
+	repo              *database.Repository
+	llmGateway        *llm.Gateway
+	artifactClient    storage.Driver
+	rulesEvaluator    *rules.Evaluator
 	scmPublisher      SCMPublisher
 	scmBatchPublisher stages.ReviewBatchPublisher
 	platformAdapter   platform.SCMAdapter
 	tokenRotator      *platformgithub.AppTokenRotator
 	attestor          *intoto.ProvenanceAttestor
-	autoTicketMgr   *pm.AutoTicketManager
-	streamHub       *StreamHub
-	feedbackService *feedback.SemanticFeedbackService
-	sandboxLeaseMgr contracts.ISandboxLeaseManager
-	settingsReader  repositorySettingsReader
+	autoTicketMgr     *pm.AutoTicketManager
+	streamHub         *StreamHub
+	feedbackService   *feedback.SemanticFeedbackService
+	sandboxLeaseMgr   contracts.ISandboxLeaseManager
+	settingsReader    repositorySettingsReader
+	orgParamReader    OrgParamReader
 }
 
 // 2. DEPENDENCY INJECTION BINDINGS (Streaming hub, adapters & attestors)
@@ -78,8 +83,10 @@ func NewOrchestrator(
 		fbService = feedback.NewSemanticFeedbackService(repo, embedding.NewDeterministicSemanticEmbedder())
 	}
 	var sr repositorySettingsReader
+	var pr OrgParamReader
 	if repo != nil {
 		sr = repo
+		pr = repo
 	}
 	return &Orchestrator{
 		repo:            repo,
@@ -88,7 +95,13 @@ func NewOrchestrator(
 		rulesEvaluator:  rulesEvaluator,
 		feedbackService: fbService,
 		settingsReader:  sr,
+		orgParamReader:  pr,
 	}
+}
+
+// SetOrgParamReader overrides the workspace organization-parameter reader (useful for testing).
+func (o *Orchestrator) SetOrgParamReader(r OrgParamReader) {
+	o.orgParamReader = r
 }
 
 // SetFeedbackService configures a custom semantic feedback learning service.
@@ -209,6 +222,22 @@ type ExecutionTask struct {
 
 // ProcessReview executes all analysis stages, records findings, and uploads scan artifacts.
 func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) error {
+	var sovereigntyPolicy *llm.SovereigntyPolicy
+	if o.orgParamReader != nil && task.WorkspaceID != uuid.Nil {
+		if param, pErr := o.orgParamReader.GetOrganizationParameter(ctx, task.WorkspaceID, "data_sovereignty_config"); pErr == nil && param != nil && len(param.ConfigValue) > 0 {
+			if parsedPol, parseErr := llm.ParseSovereigntyPolicy(param.ConfigValue); parseErr != nil {
+				return fmt.Errorf("invalid workspace data_sovereignty_config: %w", parseErr)
+			} else {
+				sovereigntyPolicy = parsedPol
+			}
+		}
+	}
+	defer func() {
+		if sovereigntyPolicy != nil && sovereigntyPolicy.ZeroDiffRetention {
+			task.RawDiff = ""
+		}
+	}()
+
 	var settings models.RepositoryReviewSettings
 	if o.settingsReader != nil {
 		s, err := o.settingsReader.GetRepositoryReviewSettings(ctx, task.WorkspaceID, task.RepositoryID)
@@ -501,6 +530,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			DiffContent:   diffForLLM,
 			CustomRules:   task.CustomRules,
 			Model:         settings.ModelOverride,
+			Sovereignty:   sovereigntyPolicy,
 		}
 
 		if o.repo != nil {
@@ -661,16 +691,23 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 
 	// Step 4: Archive diff and audit report to Object Storage (AWS S3 / zstd compressed)
 	if o.artifactClient != nil {
-		artifactID := uuid.New().String()
-		_, err := o.artifactClient.UploadArtifact(
-			ctx,
-			"review-artifacts",
-			artifactID,
-			fmt.Sprintf("pr-%d.diff", task.PullNumber),
-			bytes.NewReader([]byte(task.RawDiff)),
-		)
-		if err != nil {
-			slog.Warn("Object storage artifact upload deferred", "error", err)
+		if sovereigntyPolicy != nil && sovereigntyPolicy.ZeroDiffRetention {
+			slog.Info("Zero diff retention enabled: skipping long-term diff artifact archival",
+				"workspace_id", task.WorkspaceID,
+				"review_id", task.ReviewID,
+			)
+		} else {
+			artifactID := uuid.New().String()
+			_, err := o.artifactClient.UploadArtifact(
+				ctx,
+				"review-artifacts",
+				artifactID,
+				fmt.Sprintf("pr-%d.diff", task.PullNumber),
+				bytes.NewReader([]byte(task.RawDiff)),
+			)
+			if err != nil {
+				slog.Warn("Object storage artifact upload deferred", "error", err)
+			}
 		}
 	}
 

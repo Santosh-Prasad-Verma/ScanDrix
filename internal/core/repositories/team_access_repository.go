@@ -10,16 +10,17 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgTeamRepository manages engineering squad entities.
 type PgTeamRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewTeamRepository instantiates a new PgTeamRepository.
 func NewTeamRepository(pool *pgxpool.Pool) *PgTeamRepository {
-	return &PgTeamRepository{pool: pool}
+	return &PgTeamRepository{client: database.NewClientWithPool(pool)}
 }
 
 // FindByID retrieves a team by its UUID within a workspace.
@@ -30,10 +31,12 @@ func (r *PgTeamRepository) FindByID(ctx context.Context, wsID, teamID uuid.UUID)
 		WHERE workspace_id = $1 AND id = $2
 	`
 	t := &domain.Team{}
-	err := r.pool.QueryRow(ctx, query, wsID, teamID).Scan(
-		&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.WorkspaceID, &t.OrganizationID,
-		&t.Slug, &t.Name, &t.Description, &t.IsActive, &t.Settings,
-	)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, teamID).Scan(
+			&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.WorkspaceID, &t.OrganizationID,
+			&t.Slug, &t.Name, &t.Description, &t.IsActive, &t.Settings,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -57,10 +60,13 @@ func (r *PgTeamRepository) Create(ctx context.Context, t *domain.Team) error {
 	t.CreatedAt = now
 	t.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		t.ID, t.CreatedAt, t.UpdatedAt, t.WorkspaceID, t.OrganizationID,
-		t.Slug, t.Name, t.Description, t.IsActive, t.Settings,
-	)
+	err := r.client.ExecWithTenant(ctx, t.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			t.ID, t.CreatedAt, t.UpdatedAt, t.WorkspaceID, t.OrganizationID,
+			t.Slug, t.Name, t.Description, t.IsActive, t.Settings,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating team: %w", err)
 	}
@@ -75,34 +81,40 @@ func (r *PgTeamRepository) ListByOrganization(ctx context.Context, wsID, orgID u
 		WHERE workspace_id = $1 AND organization_id = $2
 		ORDER BY name ASC
 	`
-	rows, err := r.pool.Query(ctx, query, wsID, orgID)
-	if err != nil {
-		return nil, fmt.Errorf("failed listing organization teams: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.Team, 0)
-	for rows.Next() {
-		t := &domain.Team{}
-		if err := rows.Scan(
-			&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.WorkspaceID, &t.OrganizationID,
-			&t.Slug, &t.Name, &t.Description, &t.IsActive, &t.Settings,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning team row: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID, orgID)
+		if err != nil {
+			return fmt.Errorf("failed listing organization teams: %w", err)
 		}
-		items = append(items, t)
+		defer rows.Close()
+
+		for rows.Next() {
+			t := &domain.Team{}
+			if err := rows.Scan(
+				&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.WorkspaceID, &t.OrganizationID,
+				&t.Slug, &t.Name, &t.Description, &t.IsActive, &t.Settings,
+			); err != nil {
+				return fmt.Errorf("failed scanning team row: %w", err)
+			}
+			items = append(items, t)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
 
 // PgTeamCliKeyRepository manages API tokens used by developers for local code review.
 type PgTeamCliKeyRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewTeamCliKeyRepository instantiates a new repository.
 func NewTeamCliKeyRepository(pool *pgxpool.Pool) *PgTeamCliKeyRepository {
-	return &PgTeamCliKeyRepository{pool: pool}
+	return &PgTeamCliKeyRepository{client: database.NewClientWithPool(pool)}
 }
 
 // Create records a newly provisioned team CLI API key.
@@ -120,10 +132,13 @@ func (r *PgTeamCliKeyRepository) Create(ctx context.Context, key *domain.TeamCli
 	key.CreatedAt = now
 	key.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		key.ID, key.CreatedAt, key.UpdatedAt, key.WorkspaceID, key.TeamID, key.CreatedByUserID,
-		key.KeyPrefix, key.KeyHash, key.Name, key.Scopes, key.LastUsedAt, key.ExpiresAt, key.RevokedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, key.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			key.ID, key.CreatedAt, key.UpdatedAt, key.WorkspaceID, key.TeamID, key.CreatedByUserID,
+			key.KeyPrefix, key.KeyHash, key.Name, key.Scopes, key.LastUsedAt, key.ExpiresAt, key.RevokedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed inserting team cli key: %w", err)
 	}
@@ -141,10 +156,12 @@ func (r *PgTeamCliKeyRepository) FindByHash(ctx context.Context, keyHash string)
 		LIMIT 1
 	`
 	k := &domain.TeamCliKey{}
-	err := r.pool.QueryRow(ctx, query, keyHash).Scan(
-		&k.ID, &k.CreatedAt, &k.UpdatedAt, &k.WorkspaceID, &k.TeamID, &k.CreatedByUserID,
-		&k.KeyPrefix, &k.KeyHash, &k.Name, &k.Scopes, &k.LastUsedAt, &k.ExpiresAt, &k.RevokedAt,
-	)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, keyHash).Scan(
+			&k.ID, &k.CreatedAt, &k.UpdatedAt, &k.WorkspaceID, &k.TeamID, &k.CreatedByUserID,
+			&k.KeyPrefix, &k.KeyHash, &k.Name, &k.Scopes, &k.LastUsedAt, &k.ExpiresAt, &k.RevokedAt,
+		)
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -161,8 +178,10 @@ func (r *PgTeamCliKeyRepository) UpdateLastUsed(ctx context.Context, id uuid.UUI
 		SET last_used_at = $2, updated_at = $2
 		WHERE id = $1
 	`
-	_, err := r.pool.Exec(ctx, query, id, time.Now().UTC())
-	return err
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, id, time.Now().UTC())
+		return err
+	})
 }
 
 // Revoke invalidates an active API key immediately.
@@ -172,11 +191,19 @@ func (r *PgTeamCliKeyRepository) Revoke(ctx context.Context, wsID, id uuid.UUID)
 		SET revoked_at = $3, updated_at = $3
 		WHERE workspace_id = $1 AND id = $2 AND revoked_at IS NULL
 	`
-	cmd, err := r.pool.Exec(ctx, query, wsID, id, time.Now().UTC())
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, id, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed revoking cli key: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -184,12 +211,12 @@ func (r *PgTeamCliKeyRepository) Revoke(ctx context.Context, wsID, id uuid.UUID)
 
 // PgCliDeviceRepository tracks developer workstations running local review engines.
 type PgCliDeviceRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewCliDeviceRepository instantiates a new PgCliDeviceRepository.
 func NewCliDeviceRepository(pool *pgxpool.Pool) *PgCliDeviceRepository {
-	return &PgCliDeviceRepository{pool: pool}
+	return &PgCliDeviceRepository{client: database.NewClientWithPool(pool)}
 }
 
 // RegisterOrHeartbeat records a device check-in or creates a new registration.
@@ -213,10 +240,13 @@ func (r *PgCliDeviceRepository) RegisterOrHeartbeat(ctx context.Context, dev *do
 	dev.UpdatedAt = now
 	dev.LastSeenAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		dev.ID, dev.CreatedAt, dev.UpdatedAt, dev.WorkspaceID, dev.UserID, dev.DeviceIdentifier,
-		dev.Hostname, dev.OS, dev.Arch, dev.ClientVersion, dev.LastSeenAt, dev.IsRevoked,
-	)
+	err := r.client.ExecWithTenant(ctx, dev.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			dev.ID, dev.CreatedAt, dev.UpdatedAt, dev.WorkspaceID, dev.UserID, dev.DeviceIdentifier,
+			dev.Hostname, dev.OS, dev.Arch, dev.ClientVersion, dev.LastSeenAt, dev.IsRevoked,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed recording cli device: %w", err)
 	}

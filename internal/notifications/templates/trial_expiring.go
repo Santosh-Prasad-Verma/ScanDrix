@@ -47,6 +47,10 @@ func RenderTrialExpiring(d TrialExpiringDetails) (subject, htmlBody string) {
 		<p style="margin: 0; font-size: 13px; color: #94a3b8; line-height: 1.5;">Upgrade to ScanDrix Pro to keep automated code reviews active without interruption.</p>
 	`, safeName, safeOrg, html.EscapeString(endDateStr), days, d.PRsScanned, d.IssuesBlocked, d.HoursSaved)
 
-	htmlBody = RenderBrandLayoutWithHero(preview, "Your ScanDrix trial is ending soon", content, "Upgrade to ScanDrix Pro", d.UpgradeURL, "", DrixyMascotHuggingKnees, "Drixy Trial Notice")
+	htmlBody = RenderBrandLayoutWithOptions(preview, "Your ScanDrix trial is ending soon", content, "Upgrade to ScanDrix Pro", d.UpgradeURL, "", EmailLayoutOptions{
+		DrixyImage:      DrixyMascotHuggingKnees,
+		DrixyAlt:        "Drixy Trial Notice",
+		ShowUnsubscribe: true,
+	})
 	return subject, htmlBody
 }

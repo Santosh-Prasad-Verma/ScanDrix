@@ -2,17 +2,37 @@ package warehouse
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/google/uuid"
 )
+
+// ErrStoreUnavailable indicates no backing database store is configured for warehouse persistence.
+var ErrStoreUnavailable = errors.New("warehouse store unavailable")
+
+// ErrNotConfigured indicates the workspace has not saved a warehouse destination yet.
+var ErrNotConfigured = errors.New("warehouse destination not configured for workspace")
+
+// WarehouseStore persists encrypted warehouse configs, ELT run history, and tenant batch queries.
+type WarehouseStore interface {
+	GetWarehouseConfig(ctx context.Context, wsID uuid.UUID) (*WarehouseConfig, error)
+	GetDecryptedWarehouseConfig(ctx context.Context, wsID uuid.UUID) (*WarehouseConfig, error)
+	UpsertWarehouseConfig(ctx context.Context, cfg *WarehouseConfig) (*WarehouseConfig, error)
+	UpdateWarehouseSyncWatermarks(ctx context.Context, wsID uuid.UUID, syncedAt time.Time) error
+	RecordWarehouseIngestionRun(ctx context.Context, run IngestionRun) error
+	ListWarehouseIngestionRuns(ctx context.Context, wsID uuid.UUID, limit int) ([]IngestionRun, error)
+	ExtractWarehouseBatch(ctx context.Context, wsID uuid.UUID) (*WarehouseBatch, error)
+}
 
 // ConnectionTestResult reports warehouse validation metrics and schema discovery.
 type ConnectionTestResult struct {
-	Success          bool     `json:"success"`
-	WarehouseType    string   `json:"warehouse_type"`
-	LatencyMs        int64    `json:"latency_ms"`
-	Message          string   `json:"message"`
-	DiscoveredTables []string `json:"discovered_tables"`
-	MissingTables    []string `json:"missing_tables"`
+	Success          bool      `json:"success"`
+	WarehouseType    string    `json:"warehouse_type"`
+	LatencyMs        int64     `json:"latency_ms"`
+	Message          string    `json:"message"`
+	DiscoveredTables []string  `json:"discovered_tables"`
+	MissingTables    []string  `json:"missing_tables"`
 	TestedAt         time.Time `json:"tested_at"`
 }
 

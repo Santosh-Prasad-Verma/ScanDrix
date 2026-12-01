@@ -23,7 +23,7 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data: https:; connect-src 'self'")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 
 		next.ServeHTTP(w, r)
@@ -40,8 +40,14 @@ type CORSConfig struct {
 
 // DefaultCORSConfig provides standard enterprise CORS settings.
 func DefaultCORSConfig() CORSConfig {
-	isProd := strings.EqualFold(os.Getenv("APP_ENV"), "production") ||
-		strings.EqualFold(os.Getenv("ENVIRONMENT"), "production")
+	isProd := false
+	for _, k := range []string{"APP_ENV", "ENVIRONMENT", "SCANDRIX_ENV", "GO_ENV"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+		if v == "production" || v == "prod" || v == "staging" || v == "stage" {
+			isProd = true
+			break
+		}
+	}
 
 	var origins []string
 	if !isProd {
@@ -106,8 +112,9 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
 			originNorm := strings.TrimRight(strings.ToLower(origin), "/")
+			w.Header().Add("Vary", "Origin")
 
-			if origin != "" && (allowedOriginsMap[originNorm] || len(cfg.AllowedOrigins) == 0) {
+			if origin != "" && allowedOriginsMap[originNorm] {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				if cfg.AllowCredentials {
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -207,21 +214,19 @@ func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 			origin := r.Header.Get("Origin")
 			if origin != "" {
 				originNorm := strings.TrimRight(strings.ToLower(origin), "/")
-				// Allow if in allowedOrigins list or matches same-origin host
+				// Allow if in explicit allowedOrigins list or matches same-origin host
 				if originNorm == "http://"+r.Host || originNorm == "https://"+r.Host || allowedMap[originNorm] {
 					next.ServeHTTP(w, r)
 					return
 				}
-				// Allow official domain and Vercel preview environments
-				if strings.HasSuffix(originNorm, ".scandrix.dev") || originNorm == "https://scandrix.dev" ||
-					strings.HasSuffix(originNorm, ".vercel.app") {
+				// Allow official HTTPS *.scandrix.dev origins explicitly
+				if originNorm == "https://scandrix.dev" ||
+					(strings.HasPrefix(originNorm, "https://") && strings.HasSuffix(originNorm, ".scandrix.dev")) {
 					next.ServeHTTP(w, r)
 					return
 				}
-				if len(allowedOrigins) > 0 && !allowedMap[originNorm] {
-					http.Error(w, `{"error":"forbidden: invalid request origin for state-changing request"}`, http.StatusForbidden)
-					return
-				}
+				http.Error(w, `{"error":"forbidden: invalid request origin for state-changing request"}`, http.StatusForbidden)
+				return
 			}
 
 			next.ServeHTTP(w, r)

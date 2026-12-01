@@ -24,6 +24,9 @@ import (
 	"github.com/scandrix/backend/internal/integrations/github"
 	"github.com/scandrix/backend/internal/integrations/pm"
 	"github.com/scandrix/backend/internal/llm"
+	"github.com/scandrix/backend/internal/llm/byok"
+	"github.com/scandrix/backend/internal/notifications"
+	notifconsumer "github.com/scandrix/backend/internal/notifications/consumer"
 	"github.com/scandrix/backend/internal/platform"
 	_ "github.com/scandrix/backend/internal/platform/azuredevops"
 	_ "github.com/scandrix/backend/internal/platform/bitbucket"
@@ -66,6 +69,15 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("Configuration error", "error", err)
+		os.Exit(1)
+	}
+
+	if err := database.ValidateStartupEncryption(cfg.Environment == config.EnvDevelopment); err != nil {
+		slog.Error("Integration encryption configuration error", "error", err)
+		os.Exit(1)
+	}
+	if err := byok.ValidateEncryptionConfig(); err != nil {
+		slog.Error("BYOK encryption configuration error", "error", err)
 		os.Exit(1)
 	}
 
@@ -583,6 +595,8 @@ func main() {
 		return findings, nil
 	}
 
+	notifEngine := buildWorkerNotificationEngine(repo, cacheClient, broker, cfg)
+
 	var workerPool *consumer.WorkerPool
 	var reviewConsumer *consumer.ReviewConsumer
 
@@ -593,11 +607,19 @@ func main() {
 		workerPool.Start(ctx)
 
 		// Outbox Relay goroutine: polls PostgreSQL outbox_events and publishes to RabbitMQ
-		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator)
+		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator, notifEngine)
 		slog.Info("Worker code review consumers and outbox relay activated", "concurrency", consumerCfg.Concurrency)
 	} else {
 		slog.Info("Worker code review consumers disabled (WORKER_ROLE=analytics)")
 	}
+
+	emailSender := mailer.NewSender(mailer.SMTPConfig{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+		From:     cfg.SMTPFrom,
+	})
 
 	// Background Maintenance Cron Scheduler (Watchdog, Seat Pruner, Session Cleanup, DORA Rollup, PR Approvals, Rule Learning, Feedback Sync, Orphaned Sessions, Spend Limit, Repo Report, Sandbox Reaper)
 	cronScheduler := cron.NewScheduler()
@@ -614,7 +636,7 @@ func main() {
 	}
 
 	if workerRole == worker.RoleAnalytics || workerRole == worker.RoleAll {
-		cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30))
+		cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30).WithMailer(emailSender, cfg.AppBaseURL))
 		cronScheduler.Register(cron.NewSSOSessionCleanup(repo, 1*time.Hour))
 		cronScheduler.Register(cron.NewDORAAggregatorCron(repo, 6*time.Hour))
 		cronScheduler.Register(cron.NewSpendLimitAlertCron(repo, 1*time.Hour))
@@ -635,21 +657,24 @@ func main() {
 	cronScheduler.Start(ctx)
 
 	// Initialize Billing Service for outbox event consumption and async payment processing
-	emailSender := mailer.NewSender(mailer.SMTPConfig{
-		Host:     cfg.SMTPHost,
-		Port:     cfg.SMTPPort,
-		Username: cfg.SMTPUsername,
-		Password: cfg.SMTPPassword,
-		From:     cfg.SMTPFrom,
-	})
 	billingService := razorpay.NewBillingService(repo, budgetLimiter, emailSender, cfg.AppBaseURL, cfg.RazorpayKeyID, cfg.RazorpayKeySecret, cfg.RazorpayWebhookSecret)
 
 	// RabbitMQ Consumer workers
+	var notifConsumer *notifconsumer.NotificationConsumer
 	if broker != nil && (workerRole == worker.RoleCodeReview || workerRole == worker.RoleAll) {
 		go runConsumer(ctx, broker, workerPool, reviewConsumer)
 		go runBillingConsumer(ctx, broker, billingService)
 		go runSandboxInvalidateConsumer(ctx, broker, sandboxLeaseMgr)
 		go runLifecycleConsumer(ctx, broker, repo, ghTokenRotator)
+		if amqpConn := broker.AMQPConnection(); amqpConn != nil && notifEngine != nil {
+			notifConsumer = notifconsumer.NewNotificationConsumer(amqpConn, notifEngine.Dispatcher, "")
+			if startErr := notifConsumer.Start(ctx); startErr != nil {
+				slog.Warn("Failed starting RabbitMQ notification consumer", "error", startErr)
+				notifConsumer = nil
+			} else {
+				slog.Info("RabbitMQ notification consumer active")
+			}
+		}
 	}
 
 	stop := make(chan os.Signal, 1)
@@ -657,6 +682,9 @@ func main() {
 	<-stop
 
 	slog.Info("Worker daemon received shutdown signal, draining active tasks...", "timeout_ms", cfg.WorkerDrainTimeoutMs)
+	if notifConsumer != nil {
+		notifConsumer.Stop()
+	}
 	drainMgr := worker.NewDrainManager(cfg.WorkerDrainTimeoutMs)
 	drainMgr.Drain(cancel, cronScheduler, workerPool)
 	slog.Info("Worker daemon terminated gracefully")
@@ -665,7 +693,7 @@ func main() {
 // ═══════════════════════════════════════════════════════════════
 // 7. OUTBOX RELAY PUBLISHER (PostgreSQL outbox events to RabbitMQ)
 // ═══════════════════════════════════════════════════════════════
-func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator) {
+func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -681,7 +709,7 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 			)
 			if broker == nil {
 				if time.Since(lastBrokerWarn) > 30*time.Second {
-					slog.Warn("Outbox relay running in-process fallback only (lifecycle + sandbox invalidation): RabbitMQ broker is not connected")
+					slog.Warn("Outbox relay running in-process fallback only (lifecycle + sandbox invalidation + notifications): RabbitMQ broker is not connected")
 					lastBrokerWarn = time.Now()
 				}
 				events, err = repo.FetchPendingInProcessOutboxEvents(ctx, 50)
@@ -710,6 +738,33 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 						_ = broker.Publish(ctx, queue.SandboxInvalidateQueue, evt.Payload)
 					}
 					_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+					continue
+				}
+
+				// Route notification, spend limit alert, and cron digest outbox events through NotificationEngine
+				if notifMsg, isNotif, tErr := notifconsumer.TranslateOutboxNotificationEvent(evt); isNotif {
+					if tErr != nil {
+						_ = repo.MarkOutboxEventFailed(ctx, evt.ID, tErr.Error())
+						continue
+					}
+					if broker != nil {
+						msgBytes, mErr := json.Marshal(notifMsg)
+						if mErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, mErr.Error())
+							continue
+						}
+						if pubErr := broker.PublishExchange(ctx, "notification.exchange", "notification."+string(notifMsg.Event), msgBytes); pubErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, pubErr.Error())
+						} else {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						}
+					} else if notifEngine != nil && notifEngine.Dispatcher != nil {
+						if dErr := notifEngine.Dispatcher.Dispatch(ctx, *notifMsg); dErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, dErr.Error())
+						} else {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						}
+					}
 					continue
 				}
 

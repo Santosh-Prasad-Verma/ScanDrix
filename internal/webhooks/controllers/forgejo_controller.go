@@ -99,12 +99,10 @@ func (c *ForgejoController) HandleWebhook(w http.ResponseWriter, r *http.Request
 		sig = r.Header.Get("X-Hub-Signature-256")
 	}
 
-	if secret != "" && sig != "" {
-		if !c.enqueueSvc.Verifier().VerifyForgejo(sig, body, secret) {
-			slog.Warn("Forgejo webhook signature verification failed", "repo", repoNamespace)
-			http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
-			return
-		}
+	if !c.enqueueSvc.Verifier().VerifyForgejo(sig, body, secret) {
+		slog.Warn("Forgejo webhook signature verification failed", "repo", repoNamespace)
+		http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
+		return
 	}
 
 	// 4. Enqueue to outbox / database

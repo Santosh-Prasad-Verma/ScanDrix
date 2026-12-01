@@ -38,6 +38,24 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout Code for Release Hygiene Check
+        uses: actions/checkout@v4
+
+      - name: Verify No Tracked Keys/Envs and Dockerignore Coverage
+        run: |
+          set -euo pipefail
+          tracked=$(git ls-files '*.pem' '*.key' '.env*' | grep -v -E '^\.env\.(example|production\.template|sample)$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::Refusing production deploy with tracked credential files:"
+            echo "$tracked"
+            exit 1
+          fi
+          test -f .dockerignore
+          grep -Fqx '**/.env' .dockerignore
+          grep -Fqx '**/.env.*' .dockerignore
+          grep -Fqx '**/*.pem' .dockerignore
+          grep -Fqx '**/*.key' .dockerignore
+
   deploy-production:
     name: "Deploy Production Services"
     needs: verify

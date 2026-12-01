@@ -320,7 +320,7 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	cronScheduler := cron.NewScheduler()
 	cronScheduler.Register(cron.NewStaleReviewWatchdog(repo, 15*time.Minute, 30))
-	cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30))
+	cronScheduler.Register(cron.NewLicenseSeatPruner(repo, 24*time.Hour, 30).WithMailer(emailSender, cfg.AppBaseURL))
 	cronScheduler.Register(cron.NewSSOSessionCleanup(repo, 1*time.Hour))
 	cronScheduler.Register(cron.NewDORAAggregatorCron(repo, 6*time.Hour))
 	cronScheduler.Register(cron.NewCheckPRApprovalCron(repo, 5*time.Minute, 25))

@@ -217,7 +217,7 @@ func Load() (*Config, error) {
 	_ = godotenv.Load("../.env.local")
 	_ = godotenv.Load("../.env")
 
-	envStr := strings.ToLower(getEnvOrDefault("APP_ENV", "development"))
+	envStr := resolveEffectiveEnvString()
 	var appEnv AppEnvironment
 	switch envStr {
 	case "production", "prod":
@@ -487,6 +487,15 @@ func Load() (*Config, error) {
 			cfg.VLLMEndpoint == "" && cfg.MistralAPIKey == "" && cfg.GroqAPIKey == "" && cfg.CohereAPIKey == "" {
 			validationErrors = append(validationErrors, "At least one AI provider key or local LLM endpoint must be configured in environment variables")
 		}
+		if firstNonEmptyEnv(
+			"INTEGRATION_ENCRYPTION_KEY",
+			"KMS_MASTER_KEY",
+			"SCANDRIX_MASTER_ENCRYPTION_KEY",
+			"DATABASE_ENCRYPTION_KEY",
+			"SCANDRIX_ENCRYPTION_KEY",
+		) == "" {
+			validationErrors = append(validationErrors, "SCANDRIX_ENCRYPTION_KEY or INTEGRATION_ENCRYPTION_KEY (or KMS_MASTER_KEY) is required in production and staging (Master Rule 1.1 & 1.6)")
+		}
 	}
 
 	if len(validationErrors) > 0 {
@@ -494,6 +503,33 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// resolveEffectiveEnvString inspects APP_ENV, ENVIRONMENT, SCANDRIX_ENV, and GO_ENV uniformly,
+// preferring the highest-privilege environment ("production" > "staging" > first configured value).
+func resolveEffectiveEnvString() string {
+	candidates := []string{
+		strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("ENVIRONMENT"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("SCANDRIX_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("GO_ENV"))),
+	}
+	for _, c := range candidates {
+		if c == "production" || c == "prod" {
+			return "production"
+		}
+	}
+	for _, c := range candidates {
+		if c == "staging" || c == "stage" {
+			return "staging"
+		}
+	}
+	for _, c := range candidates {
+		if c != "" {
+			return c
+		}
+	}
+	return "development"
 }
 
 // ═══════════════════════════════════════════════════════════════

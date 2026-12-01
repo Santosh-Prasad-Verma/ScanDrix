@@ -3,11 +3,15 @@ package database
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,12 +21,13 @@ import (
 	"github.com/scandrix/backend/pkg/crypto"
 )
 
-// tokenEncryptionKey is derived from the INTEGRATION_ENCRYPTION_KEY env var
-// (or KMS_MASTER_KEY as fallback). It must NEVER be hardcoded in source.
-// Generate with: openssl rand -hex 32
+// ErrEncryptionKeyNotConfigured indicates that no integration master encryption key
+// was provided via environment variables.
+var ErrEncryptionKeyNotConfigured = errors.New("integration encryption key not configured: set INTEGRATION_ENCRYPTION_KEY, KMS_MASTER_KEY, or SCANDRIX_ENCRYPTION_KEY")
+
 var (
-	tokenEncryptionKey [32]byte
-	kmsEnvelopeEngine  *kms.KMSEnvelopeEngine
+	ephemeralIntegrationKeyOnce sync.Once
+	ephemeralIntegrationKey     [32]byte
 )
 
 func init() {
@@ -37,25 +42,85 @@ func init() {
 		_ = godotenv.Load(filepath.Join(home, ".config", "scandrix", ".env"))
 		_ = godotenv.Load(filepath.Join(home, ".scandrix", ".env"))
 	}
-	raw := os.Getenv("INTEGRATION_ENCRYPTION_KEY")
-	if raw == "" {
-		raw = os.Getenv("KMS_MASTER_KEY")
+}
+
+func detectDatabaseRuntimeEnv() string {
+	candidates := []string{
+		strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("ENVIRONMENT"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("SCANDRIX_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("GO_ENV"))),
 	}
-	if raw == "" {
-		raw = os.Getenv("SCANDRIX_MASTER_ENCRYPTION_KEY")
-	}
-	if raw == "" {
-		raw = os.Getenv("DATABASE_ENCRYPTION_KEY")
-	}
-	if raw == "" {
-		raw = os.Getenv("SCANDRIX_ENCRYPTION_KEY")
-	}
-	if raw != "" {
-		tokenEncryptionKey = sha256.Sum256([]byte(raw))
-		if staticKMS, err := kms.NewStaticKeyKMS(tokenEncryptionKey[:], "scandrix-db-master-key"); err == nil {
-			kmsEnvelopeEngine = kms.NewKMSEnvelopeEngine(staticKMS)
+	for _, c := range candidates {
+		if c == "production" || c == "prod" {
+			return "production"
 		}
 	}
+	for _, c := range candidates {
+		if c == "staging" || c == "stage" {
+			return "staging"
+		}
+	}
+	for _, c := range candidates {
+		if c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+func resolveMasterIntegrationKey(allowDevOverride bool) ([32]byte, error) {
+	for _, envName := range []string{
+		"INTEGRATION_ENCRYPTION_KEY",
+		"KMS_MASTER_KEY",
+		"SCANDRIX_MASTER_ENCRYPTION_KEY",
+		"DATABASE_ENCRYPTION_KEY",
+		"SCANDRIX_ENCRYPTION_KEY",
+	} {
+		if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
+			return sha256.Sum256([]byte(raw)), nil
+		}
+	}
+
+	env := detectDatabaseRuntimeEnv()
+	allowInsecureDev := strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_INSECURE_DEV_KEYS")), "true")
+	if allowDevOverride && allowInsecureDev && (env == "development" || env == "test") {
+		ephemeralIntegrationKeyOnce.Do(func() {
+			if _, err := rand.Read(ephemeralIntegrationKey[:]); err != nil {
+				panic("failed generating ephemeral integration dev key: " + err.Error())
+			}
+			slog.Warn("INTEGRATION_ENCRYPTION_KEY not set — ALLOW_INSECURE_DEV_KEYS=true enabled; generated ephemeral per-process dev key")
+		})
+		return ephemeralIntegrationKey, nil
+	}
+
+	return [32]byte{}, ErrEncryptionKeyNotConfigured
+}
+
+// ValidateIntegrationEncryptionConfig returns an error unless an explicit master
+// integration encryption key is configured in the environment.
+func ValidateIntegrationEncryptionConfig() error {
+	_, err := resolveMasterIntegrationKey(false)
+	return err
+}
+
+// ValidateStartupEncryption fails startup loudly unless a real integration encryption
+// key is configured (or isDevEnv && ALLOW_INSECURE_DEV_KEYS=true).
+func ValidateStartupEncryption(isDevEnv bool) error {
+	_, err := resolveMasterIntegrationKey(isDevEnv)
+	return err
+}
+
+func currentKMSEnvelopeEngine(allowDevOverride bool) *kms.KMSEnvelopeEngine {
+	masterKey, err := resolveMasterIntegrationKey(allowDevOverride)
+	if err != nil {
+		return nil
+	}
+	staticKMS, err := kms.NewStaticKeyKMS(masterKey[:], "scandrix-db-master-key")
+	if err != nil {
+		return nil
+	}
+	return kms.NewKMSEnvelopeEngine(staticKMS)
 }
 
 // Repository provides clean-room, parameterized database operations adhering to Master Rule 5.3.
@@ -146,36 +211,47 @@ func decryptStoredSecret(ctx context.Context, wsID uuid.UUID, cipherText string)
 	if cipherText == "" {
 		return ""
 	}
+	masterKey, err := resolveMasterIntegrationKey(true)
+	if err != nil {
+		return cipherText
+	}
 	// 1. Check for 2-tier KMS Envelope JSON (NIST SP 800-57 envelope encryption)
-	if strings.HasPrefix(strings.TrimSpace(cipherText), "{") && kmsEnvelopeEngine != nil {
-		if dec, err := kmsEnvelopeEngine.DecryptString(ctx, cipherText); err == nil && dec != "" {
-			return dec
+	if strings.HasPrefix(strings.TrimSpace(cipherText), "{") {
+		if engine := currentKMSEnvelopeEngine(true); engine != nil {
+			if dec, err := engine.DecryptString(ctx, cipherText); err == nil && dec != "" {
+				return dec
+			}
 		}
 	}
 	// 2. Fall back to tenant key AES-GCM
-	tenantKey := deriveTenantIntegrationKey(wsID)
-	if dec, err := crypto.DecryptStringAESGCM(tenantKey, cipherText); err == nil && dec != "" {
-		return dec
+	if tenantKey, err := deriveTenantIntegrationKeyStrict(wsID); err == nil {
+		if dec, err := crypto.DecryptStringAESGCM(tenantKey, cipherText); err == nil && dec != "" {
+			return dec
+		}
 	}
-	// 3. Fall back to master tokenEncryptionKey AES-GCM
-	if dec, err := crypto.DecryptStringAESGCM(tokenEncryptionKey[:], cipherText); err == nil && dec != "" {
+	// 3. Fall back to master AES-GCM
+	if dec, err := crypto.DecryptStringAESGCM(masterKey[:], cipherText); err == nil && dec != "" {
 		return dec
 	}
 	return cipherText
 }
 
-func deriveTenantIntegrationKey(wsID uuid.UUID) []byte {
-	masterKey := tokenEncryptionKey[:]
-	if raw := os.Getenv("SCANDRIX_MASTER_ENCRYPTION_KEY"); raw != "" {
-		k := sha256.Sum256([]byte(raw))
-		masterKey = k[:]
-	} else if raw := os.Getenv("DATABASE_ENCRYPTION_KEY"); raw != "" {
-		k := sha256.Sum256([]byte(raw))
-		masterKey = k[:]
+func deriveTenantIntegrationKeyStrict(wsID uuid.UUID) ([]byte, error) {
+	masterKey, err := resolveMasterIntegrationKey(true)
+	if err != nil {
+		return nil, err
 	}
-	mac := hmac.New(sha256.New, masterKey)
+	mac := hmac.New(sha256.New, masterKey[:])
 	mac.Write([]byte("scandrix_integration_kdf_v2:" + wsID.String()))
-	return mac.Sum(nil)
+	return mac.Sum(nil), nil
+}
+
+func deriveTenantIntegrationKey(wsID uuid.UUID) []byte {
+	key, err := deriveTenantIntegrationKeyStrict(wsID)
+	if err != nil {
+		return nil
+	}
+	return key
 }
 
 // Pool exposes the underlying connection pool for the few callers that need to

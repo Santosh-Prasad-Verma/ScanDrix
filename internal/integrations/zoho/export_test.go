@@ -1,0 +1,16 @@
+package zoho
+
+import (
+	"testing"
+
+	"github.com/scandrix/backend/internal/netguard"
+)
+
+// AllowLoopbackForTest enables loopback HTTP requests exclusively within Go test binaries.
+func (c *Client) AllowLoopbackForTest(t testing.TB) {
+	t.Helper()
+	c.allowLoopback = true
+	c.httpClient = netguard.NewClient(10, netguard.Options{
+		AllowHTTPLoopback: true,
+	})
+}

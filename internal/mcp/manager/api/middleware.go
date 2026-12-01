@@ -10,6 +10,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -37,8 +38,16 @@ func ContextWithOrgID(ctx context.Context, orgID string) context.Context {
 
 // AuthGuard validates JWT Bearer tokens and injects verified organizationId.
 func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
+	trimmedSecret := strings.TrimSpace(jwtSecret)
+	issuer := strings.TrimSpace(os.Getenv("MCP_JWT_ISSUER"))
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if trimmedSecret == "" {
+				writeError(w, http.StatusUnauthorized, "Authentication secret not configured")
+				return
+			}
+
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
 				writeError(w, http.StatusUnauthorized, "No token provided")
@@ -52,9 +61,17 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 			}
 
 			tokenStr := parts[1]
+			opts := []jwt.ParserOption{
+				jwt.WithValidMethods([]string{"HS256"}),
+				jwt.WithExpirationRequired(),
+			}
+			if issuer != "" {
+				opts = append(opts, jwt.WithIssuer(issuer))
+			}
+
 			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-				return []byte(jwtSecret), nil
-			})
+				return []byte(trimmedSecret), nil
+			}, opts...)
 
 			if err != nil || !token.Valid {
 				writeError(w, http.StatusUnauthorized, "Invalid or expired token")

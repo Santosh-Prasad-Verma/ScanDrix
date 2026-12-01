@@ -3,6 +3,7 @@ package teams
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -10,18 +11,18 @@ import (
 
 // VerifyTeamsAuth checks authorization header or HMAC signature for incoming Teams bot invocations.
 func VerifyTeamsAuth(secret string, authHeader string, body []byte) error {
-	if secret == "" {
-		return nil // Permissive when secret is not configured
+	if strings.TrimSpace(secret) == "" {
+		return fmt.Errorf("teams webhook secret is not configured")
 	}
 
 	if authHeader == "" {
 		return fmt.Errorf("missing authorization header")
 	}
 
-	// 1. Bearer token matching
+	// 1. Bearer token matching (constant-time)
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
-		if token == secret {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1 {
 			return nil
 		}
 	}
@@ -37,8 +38,8 @@ func VerifyTeamsAuth(secret string, authHeader string, body []byte) error {
 		}
 	}
 
-	// 3. Direct match
-	if authHeader == secret {
+	// 3. Direct match (constant-time)
+	if subtle.ConstantTimeCompare([]byte(authHeader), []byte(secret)) == 1 {
 		return nil
 	}
 

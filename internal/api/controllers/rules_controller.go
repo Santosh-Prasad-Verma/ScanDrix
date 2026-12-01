@@ -372,7 +372,7 @@ Output ONLY valid JSON. No markdown fences, no conversational prose.`, drixy.Nam
 
 	aiResp, err := c.llmGateway.GenerateChatResponse(r.Context(), systemPrompt, nil, userMsg)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed generating rule via LLM: %v"}`, err), http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "Failed generating rule via LLM", err)
 		return
 	}
 
@@ -392,7 +392,7 @@ Output ONLY valid JSON. No markdown fences, no conversational prose.`, drixy.Nam
 
 	var resp dtos.GenerateRuleResponse
 	if err := json.Unmarshal([]byte(cleaned), &resp); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed parsing AI generated rule schema: %v"}`, err), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed parsing AI generated rule schema", err)
 		return
 	}
 
@@ -417,7 +417,7 @@ Output ONLY valid JSON. No markdown fences, no conversational prose.`, drixy.Nam
 
 	// Validate compiled regex strictly — reject if invalid
 	if _, err := regexp.Compile(resp.RegexRule); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"AI generated invalid regular expression %q: %v"}`, resp.RegexRule, err), http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "AI generated invalid regular expression", err)
 		return
 	}
 
@@ -439,7 +439,7 @@ func (c *RulesController) handleGetCommunityPack(w http.ResponseWriter, r *http.
 	packID := chi.URLParam(r, "packID")
 	pack, err := c.communitySvc.GetPack(packID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%v"}`, err), http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "Community rule pack not found", err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -460,7 +460,7 @@ func (c *RulesController) handleInstallCommunityPack(w http.ResponseWriter, r *h
 	packID := chi.URLParam(r, "packID")
 	count, err := c.communitySvc.InstallPack(r.Context(), wsID, packID, c.repo)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed installing rule pack: %v"}`, err), http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed installing rule pack", err)
 		return
 	}
 
@@ -495,7 +495,7 @@ func (c *RulesController) handleImportCommunityPack(w http.ResponseWriter, r *ht
 
 	pack, count, err := c.communitySvc.ImportAndInstall(r.Context(), wsID, req.URL, req.AutoInstall, c.repo)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed importing rule pack: %v"}`, err), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Failed importing rule pack", err)
 		return
 	}
 

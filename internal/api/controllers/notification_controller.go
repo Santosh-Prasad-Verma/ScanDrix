@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -96,6 +98,13 @@ func (c *NotificationController) handleCreateChannel(w http.ResponseWriter, r *h
 	}
 	if req.Type == "" {
 		req.Type = "WEBHOOK"
+	}
+	upperType := strings.ToUpper(strings.TrimSpace(req.Type))
+	if upperType == "WEBHOOK" || upperType == "SLACK" || upperType == "DISCORD" {
+		if _, err := netguard.Validate(req.Target, netguard.Options{BlockPrivateNetworks: true}); err != nil {
+			http.Error(w, `{"error":"invalid notification webhook URL: destination blocked by security policy"}`, http.StatusBadRequest)
+			return
+		}
 	}
 
 	ch, err := c.repo.CreateNotificationChannel(r.Context(), wsID, req.Type, req.Target, req.Severity)

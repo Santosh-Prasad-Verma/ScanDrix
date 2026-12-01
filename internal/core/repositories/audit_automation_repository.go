@@ -6,18 +6,20 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/domain"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // PgAuditLogRepository implements domain.AuditLogRepository.
 type PgAuditLogRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewAuditLogRepository instantiates a new PgAuditLogRepository.
 func NewAuditLogRepository(pool *pgxpool.Pool) *PgAuditLogRepository {
-	return &PgAuditLogRepository{pool: pool}
+	return &PgAuditLogRepository{client: database.NewClientWithPool(pool)}
 }
 
 // Record persists an enterprise compliance audit log record.
@@ -35,11 +37,14 @@ func (r *PgAuditLogRepository) Record(ctx context.Context, log *domain.AuditLogR
 	log.CreatedAt = now
 	log.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		log.ID, log.CreatedAt, log.UpdatedAt, log.WorkspaceID, log.ActorUserID, log.Action,
-		log.TargetResource, log.TargetID, log.IPAddress, log.UserAgent, log.PreviousState,
-		log.NewState, log.Metadata,
-	)
+	err := r.client.ExecWithTenant(ctx, log.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			log.ID, log.CreatedAt, log.UpdatedAt, log.WorkspaceID, log.ActorUserID, log.Action,
+			log.TargetResource, log.TargetID, log.IPAddress, log.UserAgent, log.PreviousState,
+			log.NewState, log.Metadata,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed recording audit log: %w", err)
 	}
@@ -56,49 +61,56 @@ func (r *PgAuditLogRepository) Query(
 	pq.EnsureDefaults()
 
 	var total int64
-	countSQL := `SELECT count(*) FROM audit_logs WHERE workspace_id = $1`
-	args := []any{wsID}
-	if targetResource != "" {
-		countSQL += ` AND target_resource = $2`
-		args = append(args, targetResource)
-	}
-	if err := r.pool.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("failed counting audit logs: %w", err)
-	}
-
-	offset := (pq.Page - 1) * pq.PageSize
-	querySQL := fmt.Sprintf(`
-		SELECT id, created_at, updated_at, workspace_id, actor_user_id, action,
-		       target_resource, target_id, ip_address, user_agent, previous_state, new_state, metadata
-		FROM audit_logs
-		WHERE workspace_id = $1
-	`)
-	if targetResource != "" {
-		querySQL += ` AND target_resource = $2`
-		querySQL += fmt.Sprintf(` ORDER BY created_at DESC LIMIT $3 OFFSET $4`)
-		args = []any{wsID, targetResource, pq.PageSize, offset}
-	} else {
-		querySQL += fmt.Sprintf(` ORDER BY created_at DESC LIMIT $2 OFFSET $3`)
-		args = []any{wsID, pq.PageSize, offset}
-	}
-
-	rows, err := r.pool.Query(ctx, querySQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying audit logs: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.AuditLogRecord, 0, pq.PageSize)
-	for rows.Next() {
-		l := &domain.AuditLogRecord{}
-		if err := rows.Scan(
-			&l.ID, &l.CreatedAt, &l.UpdatedAt, &l.WorkspaceID, &l.ActorUserID, &l.Action,
-			&l.TargetResource, &l.TargetID, &l.IPAddress, &l.UserAgent, &l.PreviousState,
-			&l.NewState, &l.Metadata,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning audit log row: %w", err)
+
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		countSQL := `SELECT count(*) FROM audit_logs WHERE workspace_id = $1`
+		countArgs := []any{wsID}
+		if targetResource != "" {
+			countSQL += ` AND target_resource = $2`
+			countArgs = append(countArgs, targetResource)
 		}
-		items = append(items, l)
+		if err := tx.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+			return fmt.Errorf("failed counting audit logs: %w", err)
+		}
+
+		offset := (pq.Page - 1) * pq.PageSize
+		querySQL := `
+			SELECT id, created_at, updated_at, workspace_id, actor_user_id, action,
+			       target_resource, target_id, ip_address, user_agent, previous_state, new_state, metadata
+			FROM audit_logs
+			WHERE workspace_id = $1
+		`
+		var queryArgs []any
+		if targetResource != "" {
+			querySQL += ` AND target_resource = $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4`
+			queryArgs = []any{wsID, targetResource, pq.PageSize, offset}
+		} else {
+			querySQL += ` ORDER BY created_at DESC LIMIT $2 OFFSET $3`
+			queryArgs = []any{wsID, pq.PageSize, offset}
+		}
+
+		rows, err := tx.Query(ctx, querySQL, queryArgs...)
+		if err != nil {
+			return fmt.Errorf("failed querying audit logs: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			l := &domain.AuditLogRecord{}
+			if err := rows.Scan(
+				&l.ID, &l.CreatedAt, &l.UpdatedAt, &l.WorkspaceID, &l.ActorUserID, &l.Action,
+				&l.TargetResource, &l.TargetID, &l.IPAddress, &l.UserAgent, &l.PreviousState,
+				&l.NewState, &l.Metadata,
+			); err != nil {
+				return fmt.Errorf("failed scanning audit log row: %w", err)
+			}
+			items = append(items, l)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	totalPages := int(total) / pq.PageSize
@@ -118,12 +130,12 @@ func (r *PgAuditLogRepository) Query(
 
 // PgAutomationRepository manages custom automations and executions.
 type PgAutomationRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewAutomationRepository instantiates a new PgAutomationRepository.
 func NewAutomationRepository(pool *pgxpool.Pool) *PgAutomationRepository {
-	return &PgAutomationRepository{pool: pool}
+	return &PgAutomationRepository{client: database.NewClientWithPool(pool)}
 }
 
 // Create inserts a custom automation workflow rule.
@@ -141,10 +153,13 @@ func (r *PgAutomationRepository) Create(ctx context.Context, auto *domain.Automa
 	auto.CreatedAt = now
 	auto.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		auto.ID, auto.CreatedAt, auto.UpdatedAt, auto.WorkspaceID, auto.OrganizationID, auto.Name,
-		auto.TriggerEvent, auto.ActionType, auto.FilterConditions, auto.ActionConfiguration, auto.IsActive,
-	)
+	err := r.client.ExecWithTenant(ctx, auto.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			auto.ID, auto.CreatedAt, auto.UpdatedAt, auto.WorkspaceID, auto.OrganizationID, auto.Name,
+			auto.TriggerEvent, auto.ActionType, auto.FilterConditions, auto.ActionConfiguration, auto.IsActive,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed inserting automation: %w", err)
 	}
@@ -169,10 +184,13 @@ func (r *PgAutomationRepository) RecordExecution(ctx context.Context, exec *doma
 		exec.ExecutedAt = now
 	}
 
-	_, err := r.pool.Exec(ctx, query,
-		exec.ID, exec.CreatedAt, exec.UpdatedAt, exec.WorkspaceID, exec.AutomationID,
-		exec.TriggerPayload, exec.Status, exec.Logs, exec.DurationMs, exec.ExecutedAt,
-	)
+	err := r.client.ExecWithTenant(ctx, exec.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			exec.ID, exec.CreatedAt, exec.UpdatedAt, exec.WorkspaceID, exec.AutomationID,
+			exec.TriggerPayload, exec.Status, exec.Logs, exec.DurationMs, exec.ExecutedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed recording automation execution: %w", err)
 	}
@@ -181,12 +199,12 @@ func (r *PgAutomationRepository) RecordExecution(ctx context.Context, exec *doma
 
 // PgNotificationRepository manages in-app and outgoing multi-channel notifications.
 type PgNotificationRepository struct {
-	pool *pgxpool.Pool
+	client *database.Client
 }
 
 // NewNotificationRepository instantiates a new PgNotificationRepository.
 func NewNotificationRepository(pool *pgxpool.Pool) *PgNotificationRepository {
-	return &PgNotificationRepository{pool: pool}
+	return &PgNotificationRepository{client: database.NewClientWithPool(pool)}
 }
 
 // CreateUserNotification adds an in-app notification to a user's dashboard feed.
@@ -203,10 +221,13 @@ func (r *PgNotificationRepository) CreateUserNotification(ctx context.Context, n
 	notif.CreatedAt = now
 	notif.UpdatedAt = now
 
-	_, err := r.pool.Exec(ctx, query,
-		notif.ID, notif.CreatedAt, notif.UpdatedAt, notif.WorkspaceID, notif.UserID,
-		notif.Title, notif.Message, notif.Category, notif.LinkURL, notif.IsRead, notif.ReadAt,
-	)
+	err := r.client.ExecWithTenant(ctx, notif.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			notif.ID, notif.CreatedAt, notif.UpdatedAt, notif.WorkspaceID, notif.UserID,
+			notif.Title, notif.Message, notif.Category, notif.LinkURL, notif.IsRead, notif.ReadAt,
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating user notification: %w", err)
 	}
@@ -226,22 +247,28 @@ func (r *PgNotificationRepository) ListUnreadUserNotifications(ctx context.Conte
 		ORDER BY created_at DESC
 		LIMIT $3
 	`
-	rows, err := r.pool.Query(ctx, query, wsID, userID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying user notifications: %w", err)
-	}
-	defer rows.Close()
-
 	items := make([]*domain.UserNotification, 0, limit)
-	for rows.Next() {
-		n := &domain.UserNotification{}
-		if err := rows.Scan(
-			&n.ID, &n.CreatedAt, &n.UpdatedAt, &n.WorkspaceID, &n.UserID, &n.Title,
-			&n.Message, &n.Category, &n.LinkURL, &n.IsRead, &n.ReadAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed scanning user notification: %w", err)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, wsID, userID, limit)
+		if err != nil {
+			return fmt.Errorf("failed querying user notifications: %w", err)
 		}
-		items = append(items, n)
+		defer rows.Close()
+
+		for rows.Next() {
+			n := &domain.UserNotification{}
+			if err := rows.Scan(
+				&n.ID, &n.CreatedAt, &n.UpdatedAt, &n.WorkspaceID, &n.UserID, &n.Title,
+				&n.Message, &n.Category, &n.LinkURL, &n.IsRead, &n.ReadAt,
+			); err != nil {
+				return fmt.Errorf("failed scanning user notification: %w", err)
+			}
+			items = append(items, n)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -254,11 +281,19 @@ func (r *PgNotificationRepository) MarkRead(ctx context.Context, wsID, notifID u
 		WHERE workspace_id = $1 AND id = $2
 	`
 	now := time.Now().UTC()
-	cmd, err := r.pool.Exec(ctx, query, wsID, notifID, now)
+	var rowsAffected int64
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		cmd, err := tx.Exec(ctx, query, wsID, notifID, now)
+		if err != nil {
+			return err
+		}
+		rowsAffected = cmd.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed marking notification read: %w", err)
 	}
-	if cmd.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
 	return nil

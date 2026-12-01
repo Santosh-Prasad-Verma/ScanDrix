@@ -279,7 +279,7 @@ func (c *IntegrationController) handleExportFindingToPM(w http.ResponseWriter, r
 
 	issue, err := c.pmDispatcher.ExportFinding(r.Context(), wsID, targetPlatform, req.ProjectKey, *finding, req.PullRequestURL)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"failed exporting finding to %s: %s"}`, targetPlatform, err.Error()), http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, fmt.Sprintf("Failed exporting finding to %s", targetPlatform), err)
 		return
 	}
 

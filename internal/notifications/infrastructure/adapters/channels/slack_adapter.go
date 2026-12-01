@@ -7,23 +7,30 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/notifications/domain/contracts"
 	"github.com/scandrix/backend/internal/notifications/domain/enums"
 )
 
 // SlackChannelAdapter formats and delivers rich Block Kit notifications to Slack webhooks.
 type SlackChannelAdapter struct {
-	httpClient *http.Client
-	defaultURL string
+	httpClient   *http.Client
+	netguardOpts netguard.Options
+	defaultURL   string
 }
 
-// NewSlackChannelAdapter creates a Slack adapter instance.
+// NewSlackChannelAdapter creates a Slack adapter enforcing private-network SSRF protection.
 func NewSlackChannelAdapter(defaultURL string) *SlackChannelAdapter {
+	return NewSlackChannelAdapterWithOptions(defaultURL, defaultChannelNetguardOptions())
+}
+
+// NewSlackChannelAdapterWithOptions creates a Slack adapter with explicit netguard policy options.
+func NewSlackChannelAdapterWithOptions(defaultURL string, opts netguard.Options) *SlackChannelAdapter {
 	return &SlackChannelAdapter{
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		defaultURL: defaultURL,
+		httpClient:   newGuardedHTTPClient(opts),
+		netguardOpts: opts,
+		defaultURL:   defaultURL,
 	}
 }
 
@@ -40,6 +47,9 @@ func (a *SlackChannelAdapter) Deliver(ctx context.Context, deliveryCtx contracts
 	}
 	if webhookURL == "" {
 		return fmt.Errorf("no slack webhook URL provided")
+	}
+	if err := validateTargetURL(webhookURL, a.netguardOpts); err != nil {
+		return err
 	}
 
 	blocks := []map[string]interface{}{

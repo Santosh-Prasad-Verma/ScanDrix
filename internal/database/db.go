@@ -250,3 +250,39 @@ func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) err
 
 	return tx.Commit(ctx)
 }
+
+// ExecWithUser runs a database operation within a transaction bound to an authenticated user identity
+// via app.current_user_id for user-owned RLS policies without enabling system bypass.
+func (c *Client) ExecWithUser(ctx context.Context, userID uuid.UUID, fn func(tx pgx.Tx) error) error {
+	if c == nil || c.Pool == nil {
+		return fmt.Errorf("database pool unavailable")
+	}
+	if userID == uuid.Nil {
+		return fmt.Errorf("user id is required")
+	}
+	acquireTimeout := c.opts.AcquireTimeout
+	if acquireTimeout <= 0 {
+		acquireTimeout = 3 * time.Second
+	}
+	acquireCtx, cancelAcquire := context.WithTimeout(ctx, acquireTimeout)
+	tx, err := c.Pool.Begin(acquireCtx)
+	cancelAcquire()
+	if err != nil {
+		return fmt.Errorf("failed to begin user transaction: %w", err)
+	}
+	defer func() {
+		rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelRollback()
+		_ = tx.Rollback(rollbackCtx)
+	}()
+
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, userID.String()); err != nil {
+		return fmt.Errorf("failed to set user RLS context: %w", err)
+	}
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}

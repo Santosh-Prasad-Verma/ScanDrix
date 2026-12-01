@@ -17,6 +17,7 @@ import (
 )
 
 func TestEncryption(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-encryption-key-32-bytes!!")
 	rawKey := "sk-ant-api03-test-token-1234567890"
 	ciphertext, err := byok.EncryptKey(rawKey)
 	require.NoError(t, err)
@@ -68,6 +69,7 @@ func TestResolveModelSlot(t *testing.T) {
 }
 
 func TestResolveModelSlot_EncryptedKeyDecryption(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-encryption-key-32-bytes!!")
 	rawKey := "sk-ant-live-real-api-key-999"
 	encKey, err := byok.EncryptKey(rawKey)
 	require.NoError(t, err)
@@ -104,6 +106,7 @@ func TestResolveModelSlot_EncryptedKeyDecryption(t *testing.T) {
 }
 
 func TestKMSEnvelopeEncryptionAndDecryption(t *testing.T) {
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "test-byok-encryption-key-32-bytes!!")
 	rawKey := "sk-proj-kms-envelope-secret-token-12345"
 	envJSON, err := byok.EncryptKeyEnvelope(rawKey)
 	require.NoError(t, err)

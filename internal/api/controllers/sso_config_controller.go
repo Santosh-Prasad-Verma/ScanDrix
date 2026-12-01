@@ -15,6 +15,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/notifications/templates"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -28,8 +30,10 @@ type SSOConfigRepository interface {
 
 // SSOConfigController manages organization Single Sign-On configuration.
 type SSOConfigController struct {
-	authCtrl *AuthController
-	repo     SSOConfigRepository
+	authCtrl   *AuthController
+	repo       SSOConfigRepository
+	mailer     mailer.EmailSender
+	appBaseURL string
 }
 
 // NewSSOConfigController constructs the SSO configuration controller.
@@ -39,6 +43,15 @@ func NewSSOConfigController(authCtrl *AuthController, repo ...SSOConfigRepositor
 		r = repo[0]
 	}
 	return &SSOConfigController{authCtrl: authCtrl, repo: r}
+}
+
+// WithMailer attaches transactional email delivery for SSO security notifications.
+func (c *SSOConfigController) WithMailer(sender mailer.EmailSender, appBaseURL string) *SSOConfigController {
+	if c != nil {
+		c.mailer = sender
+		c.appBaseURL = normalizeMailBaseURL(appBaseURL)
+	}
+	return c
 }
 
 // Routes mounts the /sso-config endpoints.
@@ -207,6 +220,28 @@ func (c *SSOConfigController) handleCreateOrUpdateSSOConfig(w http.ResponseWrite
 		}
 		writeSSOError(w, http.StatusInternalServerError, "failed to save sso configuration")
 		return
+	}
+
+	statusChanged := (existing == nil && stored.Active) || (existing != nil && (existing.Active != stored.Active || existing.SAMLRequired != stored.SAMLRequired))
+	if statusChanged && c.mailer != nil {
+		ownerEmail, ownerName, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+		actorEmail := actorEmailFromContext(r.Context())
+		if ownerEmail == "" {
+			ownerEmail = actorEmail
+		}
+		if ownerEmail != "" {
+			if mailErr := c.mailer.SendSSOStatusChangedEmail(r.Context(), ownerEmail, templates.SSOStatusChangedDetails{
+				RecipientName: ownerName,
+				OrgName:       orgName,
+				Protocol:      string(stored.Protocol),
+				Enabled:       stored.Active,
+				ActorEmail:    actorEmail,
+				Domains:       stored.Domains,
+				SecurityURL:   normalizeMailBaseURL(c.appBaseURL) + "/organization/sso",
+			}); mailErr != nil {
+				slog.Warn("sso.email.status_changed_failed", "workspace_id", wsID, "error", mailErr)
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

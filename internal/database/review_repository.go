@@ -89,10 +89,15 @@ func (r *Repository) SetWebhookSecretForRepo(ctx context.Context, wsID uuid.UUID
 
 	secretEnc := secretPlain
 	if secretPlain != "" {
-		tenantKey := deriveTenantIntegrationKey(wsID)
-		if enc, err := crypto.EncryptStringAESGCM(tenantKey, secretPlain); err == nil {
-			secretEnc = enc
+		tenantKey, err := deriveTenantIntegrationKeyStrict(wsID)
+		if err != nil {
+			return fmt.Errorf("cryptographic failure sealing webhook secret: %w", err)
 		}
+		enc, err := crypto.EncryptStringAESGCM(tenantKey, secretPlain)
+		if err != nil || enc == "" || enc == secretPlain {
+			return fmt.Errorf("cryptographic failure sealing webhook secret: %w", err)
+		}
+		secretEnc = enc
 	}
 
 	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
@@ -1645,20 +1650,31 @@ func (r *Repository) ListWorkspacesForUser(ctx context.Context, email string) ([
 	return list, nil
 }
 
-// GetReviewJob retrieves the real execution status for a review workflow job.
-func (r *Repository) GetReviewJob(ctx context.Context, jobID uuid.UUID) (*models.WorkflowJobRecord, error) {
+// GetReviewJob retrieves the real execution status for a tenant-scoped review workflow job.
+func (r *Repository) GetReviewJob(ctx context.Context, wsID, jobID uuid.UUID) (*models.WorkflowJobRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, fmt.Errorf("database unavailable")
 	}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace id is required")
+	}
 
+	var job *models.WorkflowJobRecord
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var txErr error
+		job, txErr = getReviewJobTx(ctx, tx, wsID, jobID)
+		return txErr
+	})
+	return job, err
+}
+
+func getReviewJobTx(ctx context.Context, tx pgx.Tx, wsID, jobID uuid.UUID) (*models.WorkflowJobRecord, error) {
 	var state models.ReviewState
 	var createdAt time.Time
 	var completedAt *time.Time
 
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		query := `SELECT state, created_at, completed_at FROM pull_request_reviews WHERE id = $1 LIMIT 1`
-		return tx.QueryRow(ctx, query, jobID).Scan(&state, &createdAt, &completedAt)
-	})
+	query := `SELECT state, created_at, completed_at FROM pull_request_reviews WHERE id = $1 AND workspace_id = $2 LIMIT 1`
+	err := tx.QueryRow(ctx, query, jobID, wsID).Scan(&state, &createdAt, &completedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -1697,9 +1713,9 @@ func (r *Repository) GetReviewJob(ctx context.Context, jobID uuid.UUID) (*models
 	}, nil
 }
 
-// GetReviewJobDetail retrieves stage diagnostics for a review workflow job.
-func (r *Repository) GetReviewJobDetail(ctx context.Context, jobID uuid.UUID) (*models.WorkflowJobDetailRecord, error) {
-	job, err := r.GetReviewJob(ctx, jobID)
+// GetReviewJobDetail retrieves stage diagnostics for a tenant-scoped review workflow job.
+func (r *Repository) GetReviewJobDetail(ctx context.Context, wsID, jobID uuid.UUID) (*models.WorkflowJobDetailRecord, error) {
+	job, err := r.GetReviewJob(ctx, wsID, jobID)
 	if err != nil || job == nil {
 		return nil, err
 	}
@@ -1711,27 +1727,38 @@ func (r *Repository) GetReviewJobDetail(ctx context.Context, jobID uuid.UUID) (*
 	}, nil
 }
 
-// GetQueueMetrics computes real-time queue throughput from pull_request_reviews.
-func (r *Repository) GetQueueMetrics(ctx context.Context) (*models.WorkflowQueueMetricsRecord, error) {
+// GetQueueMetrics computes real-time queue throughput strictly scoped to wsID.
+func (r *Repository) GetQueueMetrics(ctx context.Context, wsID uuid.UUID) (*models.WorkflowQueueMetricsRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, fmt.Errorf("database unavailable")
 	}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace id is required")
+	}
 
-	var active, waiting, completed24h, failed24h, avgDurationMs int
-	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		query := `
-			SELECT
-				COALESCE(COUNT(CASE WHEN state = 'RUNNING' THEN 1 END), 0),
-				COALESCE(COUNT(CASE WHEN state IN ('QUEUED', 'PENDING') THEN 1 END), 0),
-				COALESCE(COUNT(CASE WHEN state = 'COMPLETED' AND created_at >= now() - INTERVAL '24 hours' THEN 1 END), 0),
-				COALESCE(COUNT(CASE WHEN state = 'FAILED' AND created_at >= now() - INTERVAL '24 hours' THEN 1 END), 0),
-				COALESCE(AVG(CASE WHEN state = 'COMPLETED' AND completed_at IS NOT NULL AND created_at >= now() - INTERVAL '24 hours'
-				                  THEN EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000 END), 0)::int
-			FROM pull_request_reviews;
-		`
-		return tx.QueryRow(ctx, query).Scan(&active, &waiting, &completed24h, &failed24h, &avgDurationMs)
+	var metrics *models.WorkflowQueueMetricsRecord
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var txErr error
+		metrics, txErr = getQueueMetricsTx(ctx, tx, wsID)
+		return txErr
 	})
-	if err != nil {
+	return metrics, err
+}
+
+func getQueueMetricsTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*models.WorkflowQueueMetricsRecord, error) {
+	var active, waiting, completed24h, failed24h, avgDurationMs int
+	query := `
+		SELECT
+			COALESCE(COUNT(CASE WHEN state = 'RUNNING' THEN 1 END), 0),
+			COALESCE(COUNT(CASE WHEN state IN ('QUEUED', 'PENDING') THEN 1 END), 0),
+			COALESCE(COUNT(CASE WHEN state = 'COMPLETED' AND created_at >= now() - INTERVAL '24 hours' THEN 1 END), 0),
+			COALESCE(COUNT(CASE WHEN state = 'FAILED' AND created_at >= now() - INTERVAL '24 hours' THEN 1 END), 0),
+			COALESCE(AVG(CASE WHEN state = 'COMPLETED' AND completed_at IS NOT NULL AND created_at >= now() - INTERVAL '24 hours'
+			                  THEN EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000 END), 0)::int
+		FROM pull_request_reviews
+		WHERE workspace_id = $1;
+	`
+	if err := tx.QueryRow(ctx, query, wsID).Scan(&active, &waiting, &completed24h, &failed24h, &avgDurationMs); err != nil {
 		return nil, err
 	}
 

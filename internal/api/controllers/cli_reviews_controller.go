@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -72,7 +73,7 @@ func (c *CliReviewsController) handleListExecutions(w http.ResponseWriter, r *ht
 
 	offset := (page - 1) * pageSize
 
-	list := c.dashboardStore.GetCliReviews(clireview.CliReviewsQuery{
+	list, err := c.dashboardStore.GetCliReviewsContext(r.Context(), clireview.CliReviewsQuery{
 		OrganizationID: wsID.String(),
 		TeamID:         teamID,
 		StartDate:      since,
@@ -80,6 +81,15 @@ func (c *CliReviewsController) handleListExecutions(w http.ResponseWriter, r *ht
 		Offset:         offset,
 		Search:         search,
 	})
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, clireview.ErrPostgresStoreUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "CLI review history unavailable"})
+		return
+	}
 
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"items":    list.Items,

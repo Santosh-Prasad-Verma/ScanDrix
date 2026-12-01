@@ -3,8 +3,28 @@ package templates
 import (
 	"fmt"
 	"html"
+	"os"
+	"strings"
 	"time"
 )
+
+// EmailLayoutOptions customizes optional shell elements such as preference/unsubscribe links.
+type EmailLayoutOptions struct {
+	DrixyImage      string
+	DrixyAlt        string
+	BannerImage     string
+	ShowUnsubscribe bool
+	PreferencesURL  string
+}
+
+func resolveAppBaseURL() string {
+	for _, key := range []string{"APP_BASE_URL", "NEXT_PUBLIC_APP_URL"} {
+		if val := strings.TrimRight(strings.TrimSpace(os.Getenv(key)), "/"); val != "" {
+			return val
+		}
+	}
+	return "https://app.scandrix.dev"
+}
 
 // RenderBrandLayout renders the email shell using the general banner.
 func RenderBrandLayout(previewText, title, contentHTML, ctaText, ctaURL string) string {
@@ -12,17 +32,26 @@ func RenderBrandLayout(previewText, title, contentHTML, ctaText, ctaURL string) 
 }
 
 // RenderBrandLayoutWithFootnote renders the email shell with an optional subtle footnote below the CTA button.
-func RenderBrandLayoutWithFootnote(previewText, title, contentHTML, ctaText, ctaURL, footnoteHTML string) string {
-	return RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteHTML, "", "", BannerGeneral)
+func RenderBrandLayoutWithFootnote(previewText, title, contentHTML, ctaText, ctaURL, footnoteText string) string {
+	return RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteText, "", "", BannerGeneral)
 }
 
 // RenderBrandLayoutWithHero renders the email shell with the general banner, optional Drixy mascot hero, and noise theme.
-func RenderBrandLayoutWithHero(previewText, title, contentHTML, ctaText, ctaURL, footnoteHTML, drixyImage, drixyAlt string) string {
-	return RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteHTML, drixyImage, drixyAlt, BannerGeneral)
+func RenderBrandLayoutWithHero(previewText, title, contentHTML, ctaText, ctaURL, footnoteText, drixyImage, drixyAlt string) string {
+	return RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteText, drixyImage, drixyAlt, BannerGeneral)
 }
 
 // RenderBrandLayoutWithBanner renders the full email shell with a customizable header banner, noise texture background, and footer logo mark.
-func RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteHTML, drixyImage, drixyAlt, bannerImage string) string {
+func RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaURL, footnoteText, drixyImage, drixyAlt, bannerImage string) string {
+	return RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaURL, footnoteText, EmailLayoutOptions{
+		DrixyImage:  drixyImage,
+		DrixyAlt:    drixyAlt,
+		BannerImage: bannerImage,
+	})
+}
+
+// RenderBrandLayoutWithOptions renders the full email shell with configurable banner, mascot, escaped footnote, and unsubscribe preferences link.
+func RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaURL, footnoteText string, opts EmailLayoutOptions) string {
 	var ctaBlock string
 	safeTitle := html.EscapeString(title)
 	safePreview := html.EscapeString(previewText)
@@ -43,15 +72,33 @@ func RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaUR
 	}
 
 	var mascotHeroHTML string
-	if drixyImage != "" {
-		mascotHeroHTML = RenderDrixyMascot(drixyImage, drixyAlt)
+	if opts.DrixyImage != "" {
+		mascotHeroHTML = RenderDrixyMascot(opts.DrixyImage, opts.DrixyAlt)
 	}
 
+	bannerImage := opts.BannerImage
 	if bannerImage == "" {
 		bannerImage = BannerGeneral
 	}
 	bannerURL := GetAssetURL(bannerImage)
 	footerLogoURL := GetAssetURL(FooterLogo)
+
+	safeFootnote := ""
+	if trimmedFootnote := strings.TrimSpace(footnoteText); trimmedFootnote != "" {
+		safeFootnote = fmt.Sprintf(`<p style="margin: 16px 0 0 0; font-size: 12px; color: #94a3b8; line-height: 1.5;">%s</p>`, html.EscapeString(trimmedFootnote))
+	}
+
+	unsubscribeBlock := ""
+	if opts.ShowUnsubscribe {
+		prefsURL := strings.TrimSpace(opts.PreferencesURL)
+		if prefsURL == "" {
+			prefsURL = resolveAppBaseURL() + "/organization/notifications"
+		}
+		unsubscribeBlock = fmt.Sprintf(
+			`<p style="margin: 10px 0 0 0; color: #64748b; font-size: 11px; line-height: 1.5;"><a href="%s" style="color: #94a3b8; text-decoration: underline;">Manage notification preferences or unsubscribe</a></p>`,
+			html.EscapeString(prefsURL),
+		)
+	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
@@ -148,6 +195,7 @@ func RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaUR
 							<p style="margin: 0; color: #64748b; font-size: 12px; line-height: 1.5; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
 								Need assistance? Contact <a href="mailto:support@scandrix.dev" style="color: #ef8557; font-weight: 600; text-decoration: underline;">support@scandrix.dev</a>
 							</p>
+							%s
 						</td>
 					</tr>
 				</table>
@@ -169,8 +217,9 @@ func RenderBrandLayoutWithBanner(previewText, title, contentHTML, ctaText, ctaUR
 		safeTitle,
 		contentHTML,
 		ctaBlock,
-		footnoteHTML,
+		safeFootnote,
 		footerLogoURL,
 		time.Now().Year(),
+		unsubscribeBlock,
 	)
 }

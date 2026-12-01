@@ -5,15 +5,19 @@ type Event string
 
 const (
 	// Auth
-	EventAuthEmailConfirmation Event = "auth.email_confirmation"
-	EventAuthForgotPassword    Event = "auth.forgot_password"
-	EventAuthNewDeviceLogin    Event = "auth.new_device_login"
-	EventAuthApiKeyCreated     Event = "auth.api_key_created"
+	EventAuthEmailConfirmation   Event = "auth.email_confirmation"
+	EventAuthForgotPassword      Event = "auth.forgot_password"
+	EventAuthNewDeviceLogin      Event = "auth.new_device_login"
+	EventAuthApiKeyCreated       Event = "auth.api_key_created"
+	EventAuthPasswordChanged     Event = "auth.password_changed"
+	EventAuthEmailChangeRequested Event = "auth.email_change_requested"
 
 	// Organization / Team
-	EventTeamMemberInvited Event = "team.member_invited"
-	EventOrgMemberRemoved  Event = "org.member_removed"
-	EventOrgRoleChanged    Event = "org.role_changed"
+	EventTeamMemberInvited    Event = "team.member_invited"
+	EventTeamInvitationAccepted Event = "team.invitation_accepted"
+	EventOrgMemberRemoved     Event = "org.member_removed"
+	EventOrgRoleChanged       Event = "org.role_changed"
+	EventOrgWorkspaceDeleted  Event = "org.workspace_deleted"
 
 	// Drixy Rules
 	EventDrixyRulesGenerated        Event = "drixy_rules.generated"
@@ -24,22 +28,29 @@ const (
 	EventIDERulesSyncFailed Event = "ide.rules_sync_failed"
 
 	// Code Review & Security
-	EventReviewAutoApproved     Event = "review.auto_approved"
-	EventReviewFailed           Event = "review.failed"
-	EventReviewSkippedNoLicense Event = "review.skipped_no_license"
-	EventReviewCompleted        Event = "review.completed"
-	EventCriticalVulnerability  Event = "security.critical_vulnerability"
+	EventReviewAutoApproved      Event = "review.auto_approved"
+	EventReviewFailed            Event = "review.failed"
+	EventReviewSkippedNoLicense  Event = "review.skipped_no_license"
+	EventReviewCompleted         Event = "review.completed"
+	EventCriticalVulnerability   Event = "security.critical_vulnerability"
+	EventIntegrationDisconnected Event = "integration.disconnected"
 
 	// SSO
 	EventSSODomainVerification Event = "sso.domain_verification"
+	EventSSOStatusChanged      Event = "sso.status_changed"
 
-	// Cockpit Reports
-	EventRepoReport Event = "cockpit.repo_report"
-	EventOrgReport  Event = "cockpit.org_report"
+	// Cockpit Reports & Exports
+	EventRepoReport              Event = "cockpit.repo_report"
+	EventOrgReport               Event = "cockpit.org_report"
+	EventComplianceDataExportReady Event = "compliance.data_export_ready"
 
 	// Billing
-	EventBillingPaymentFailed Event = "billing.payment_failed"
-	EventBillingTrialExpiring Event = "billing.trial_expiring"
+	EventBillingPaymentFailed        Event = "billing.payment_failed"
+	EventBillingTrialExpiring        Event = "billing.trial_expiring"
+	EventBillingSubscriptionCancelled Event = "billing.subscription_cancelled"
+	EventBillingRefundIssued         Event = "billing.refund_issued"
+	EventBillingLicenseExpiring      Event = "billing.license_expiring"
+	EventBillingSeatReclaimed        Event = "billing.seat_reclaimed"
 
 	// BYOK
 	EventByokLlmErrorsThreshold Event = "byok.llm_errors_threshold"

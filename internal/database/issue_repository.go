@@ -83,23 +83,47 @@ func (r *Repository) GetTrackedIssue(ctx context.Context, workspaceID, issueID u
 }
 
 
-// ListTrackedIssues returns issues for a workspace optionally filtered by status.
-func (r *Repository) ListTrackedIssues(ctx context.Context, workspaceID uuid.UUID, status issues.IssueStatus) ([]issues.TrackedIssue, error) {
+// NormalizeIssuePagination bounds tracked-issue pagination parameters cleanly.
+func NormalizeIssuePagination(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+// ListTrackedIssues returns paginated issues for a workspace optionally filtered by status along with total matching count.
+func (r *Repository) ListTrackedIssues(ctx context.Context, workspaceID uuid.UUID, status issues.IssueStatus, limit, offset int) ([]issues.TrackedIssue, int, error) {
+	limit, offset = NormalizeIssuePagination(limit, offset)
 	if r == nil || r.client == nil {
-		return []issues.TrackedIssue{}, nil
+		return []issues.TrackedIssue{}, 0, nil
 	}
 
+	countQuery := `
+		SELECT COUNT(*)
+		FROM tracked_issues
+		WHERE workspace_id = $1 AND ($2 = '' OR status = $2)
+	`
 	query := `
 		SELECT id, workspace_id, repository_id, title, description, file_path,
 		       start_line, end_line, severity, category, status, origin_review_id,
 		       remediation, fingerprint, external_issue_url, created_at, updated_at, resolved_at
 		FROM tracked_issues
 		WHERE workspace_id = $1 AND ($2 = '' OR status = $2)
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
+		LIMIT $3 OFFSET $4
 	`
 	var result []issues.TrackedIssue
+	var total int
 	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, query, workspaceID, string(status))
+		if err := tx.QueryRow(ctx, countQuery, workspaceID, string(status)).Scan(&total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, query, workspaceID, string(status), limit, offset)
 		if err != nil {
 			return err
 		}
@@ -124,9 +148,9 @@ func (r *Repository) ListTrackedIssues(ctx context.Context, workspaceID uuid.UUI
 		return rows.Err()
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return result, nil
+	return result, total, nil
 }
 
 

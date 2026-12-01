@@ -2,6 +2,7 @@ package warehouse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -13,20 +14,25 @@ import (
 // WarehouseSyncer coordinates the ELT synchronization pipeline between ScanDrix databases
 // and enterprise cloud data warehouses (Snowflake and Google BigQuery).
 type WarehouseSyncer struct {
-	mu       sync.RWMutex
-	repo     *database.Repository
-	drivers  map[WarehouseType]WarehouseDriver
-	configs  map[uuid.UUID]*WarehouseConfig
-	history  map[uuid.UUID][]IngestionRun
+	mu      sync.RWMutex
+	store   WarehouseStore
+	drivers map[WarehouseType]WarehouseDriver
 }
 
-// NewWarehouseSyncer initializes the ELT orchestrator with supported warehouse drivers.
+// NewWarehouseSyncer initializes the ELT orchestrator backed by the PostgreSQL repository.
 func NewWarehouseSyncer(repo *database.Repository) *WarehouseSyncer {
+	var store WarehouseStore
+	if repo != nil && repo.Client() != nil {
+		store = repo
+	}
+	return NewWarehouseSyncerWithStore(store)
+}
+
+// NewWarehouseSyncerWithStore initializes the ELT orchestrator with an explicit WarehouseStore.
+func NewWarehouseSyncerWithStore(store WarehouseStore) *WarehouseSyncer {
 	syncer := &WarehouseSyncer{
-		repo:    repo,
+		store:   store,
 		drivers: make(map[WarehouseType]WarehouseDriver),
-		configs: make(map[uuid.UUID]*WarehouseConfig),
-		history: make(map[uuid.UUID][]IngestionRun),
 	}
 
 	syncer.RegisterDriver(NewSnowflakeDriver(nil))
@@ -53,43 +59,48 @@ func (s *WarehouseSyncer) GetDriver(whType WarehouseType) (WarehouseDriver, erro
 	return driver, nil
 }
 
-// GetConfig returns the configured warehouse parameters for a workspace.
+// GetConfig returns the masked persisted warehouse parameters for a workspace,
+// or initial unconfigured defaults if the workspace has not saved a config yet.
 func (s *WarehouseSyncer) GetConfig(ctx context.Context, wsID uuid.UUID) (*WarehouseConfig, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cfg, ok := s.configs[wsID]
-	if !ok {
-		// Return sensible initial defaults for unconfigured workspaces
-		return &WarehouseConfig{
-			WorkspaceID:         wsID,
-			Type:                WarehouseTypeSnowflake,
-			Enabled:             false,
-			AutoSync:            false,
-			SyncIntervalMinutes: 60,
-			SnowflakeWarehouse:  "COMPUTE_WH",
-			SnowflakeDatabase:   "SCANDRIX_ANALYTICS",
-			SnowflakeSchema:     "PUBLIC",
-			BigQueryLocation:    "US",
-			CreatedAt:           time.Now().UTC(),
-			UpdatedAt:           time.Now().UTC(),
-		}, nil
+	if s.store == nil {
+		return nil, ErrStoreUnavailable
+	}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace ID is required")
 	}
 
-	// Clone to avoid accidental mutations
-	clone := *cfg
-	// Mask passwords and service account keys for display safety
-	if clone.SnowflakePassword != "" {
-		clone.SnowflakePassword = "••••••••••••••••"
+	cfg, err := s.store.GetWarehouseConfig(ctx, wsID)
+	if err != nil {
+		if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return nil, ErrStoreUnavailable
+		}
+		return nil, err
 	}
-	if clone.BigQueryServiceAccountJSON != "" {
-		clone.BigQueryServiceAccountJSON = "••••••••••••••••"
+	if cfg != nil {
+		return s.sanitizeConfig(cfg), nil
 	}
-	return &clone, nil
+
+	now := time.Now().UTC()
+	return &WarehouseConfig{
+		WorkspaceID:         wsID,
+		Type:                WarehouseTypeSnowflake,
+		Enabled:             false,
+		AutoSync:            false,
+		SyncIntervalMinutes: 60,
+		SnowflakeWarehouse:  "COMPUTE_WH",
+		SnowflakeDatabase:   "SCANDRIX_ANALYTICS",
+		SnowflakeSchema:     "PUBLIC",
+		BigQueryLocation:    "US",
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}, nil
 }
 
-// SaveConfig updates and stores warehouse settings for a workspace.
+// SaveConfig encrypts and persists warehouse settings for a workspace, returning a masked view.
 func (s *WarehouseSyncer) SaveConfig(ctx context.Context, cfg *WarehouseConfig) (*WarehouseConfig, error) {
+	if s.store == nil {
+		return nil, ErrStoreUnavailable
+	}
 	if cfg == nil {
 		return nil, fmt.Errorf("configuration cannot be nil")
 	}
@@ -97,31 +108,14 @@ func (s *WarehouseSyncer) SaveConfig(ctx context.Context, cfg *WarehouseConfig) 
 		return nil, fmt.Errorf("workspace ID is required")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now().UTC()
-	existing, ok := s.configs[cfg.WorkspaceID]
-	if ok {
-		// Retain unedited secrets if user submitted masked values
-		if cfg.SnowflakePassword == "••••••••••••••••" || cfg.SnowflakePassword == "" {
-			cfg.SnowflakePassword = existing.SnowflakePassword
+	stored, err := s.store.UpsertWarehouseConfig(ctx, cfg)
+	if err != nil {
+		if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return nil, ErrStoreUnavailable
 		}
-		if cfg.BigQueryServiceAccountJSON == "••••••••••••••••" || cfg.BigQueryServiceAccountJSON == "" {
-			cfg.BigQueryServiceAccountJSON = existing.BigQueryServiceAccountJSON
-		}
-		cfg.CreatedAt = existing.CreatedAt
-		cfg.LastSyncAt = existing.LastSyncAt
-		cfg.LastWatermark = existing.LastWatermark
-	} else {
-		cfg.CreatedAt = now
+		return nil, err
 	}
-	cfg.UpdatedAt = now
-
-	s.configs[cfg.WorkspaceID] = cfg
-
-	// Return sanitized copy
-	return s.sanitizeConfig(cfg), nil
+	return s.sanitizeConfig(stored), nil
 }
 
 func (s *WarehouseSyncer) sanitizeConfig(cfg *WarehouseConfig) *WarehouseConfig {
@@ -130,214 +124,87 @@ func (s *WarehouseSyncer) sanitizeConfig(cfg *WarehouseConfig) *WarehouseConfig 
 	}
 	clone := *cfg
 	if clone.SnowflakePassword != "" {
-		clone.SnowflakePassword = "••••••••••••••••"
+		clone.SnowflakePassword = WarehouseSecretMask
 	}
 	if clone.BigQueryServiceAccountJSON != "" {
-		clone.BigQueryServiceAccountJSON = "••••••••••••••••"
+		clone.BigQueryServiceAccountJSON = WarehouseSecretMask
 	}
 	return &clone
 }
 
-// TestConnection verifies connectivity with the given or saved warehouse configuration.
+// TestConnection verifies connectivity with the provided or persisted warehouse configuration.
+// Masked secrets in the request payload are resolved from decrypted persisted workspace credentials.
 func (s *WarehouseSyncer) TestConnection(ctx context.Context, cfg *WarehouseConfig) (*ConnectionTestResult, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("warehouse configuration required")
 	}
 
-	// Resolve saved credentials if password was masked in input
-	if cfg.WorkspaceID != uuid.Nil {
-		s.mu.RLock()
-		existing, ok := s.configs[cfg.WorkspaceID]
-		s.mu.RUnlock()
-		if ok {
-			if cfg.SnowflakePassword == "••••••••••••••••" || cfg.SnowflakePassword == "" {
-				cfg.SnowflakePassword = existing.SnowflakePassword
+	probe := *cfg
+	needsSavedSecret := probe.SnowflakePassword == WarehouseSecretMask || probe.SnowflakePassword == "" ||
+		probe.BigQueryServiceAccountJSON == WarehouseSecretMask || probe.BigQueryServiceAccountJSON == ""
+
+	if probe.WorkspaceID != uuid.Nil && needsSavedSecret && s.store != nil {
+		existing, err := s.store.GetDecryptedWarehouseConfig(ctx, probe.WorkspaceID)
+		if err != nil {
+			if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+				return nil, ErrStoreUnavailable
 			}
-			if cfg.BigQueryServiceAccountJSON == "••••••••••••••••" || cfg.BigQueryServiceAccountJSON == "" {
-				cfg.BigQueryServiceAccountJSON = existing.BigQueryServiceAccountJSON
+			return nil, err
+		}
+		if existing != nil {
+			if probe.SnowflakePassword == WarehouseSecretMask || probe.SnowflakePassword == "" {
+				probe.SnowflakePassword = existing.SnowflakePassword
+			}
+			if probe.BigQueryServiceAccountJSON == WarehouseSecretMask || probe.BigQueryServiceAccountJSON == "" {
+				probe.BigQueryServiceAccountJSON = existing.BigQueryServiceAccountJSON
 			}
 		}
 	}
 
-	driver, err := s.GetDriver(cfg.Type)
+	driver, err := s.GetDriver(probe.Type)
 	if err != nil {
 		return nil, err
 	}
 
-	return driver.TestConnection(ctx, cfg)
+	return driver.TestConnection(ctx, &probe)
 }
 
-// ExtractBatch builds an enterprise domain batch of PRs, findings, DORA metrics, and token usage.
+// ExtractBatch queries tenant-isolated records from the backing PostgreSQL repository.
 func (s *WarehouseSyncer) ExtractBatch(ctx context.Context, wsID uuid.UUID) (*WarehouseBatch, error) {
-	now := time.Now().UTC()
-	batch := &WarehouseBatch{
-		WorkspaceID: wsID,
-		PRs:         make([]PRRecord, 0),
-		Findings:    make([]FindingRecord, 0),
-		DORAMetrics: make([]DORARecord, 0),
-		TokenUsage:  make([]TokenUsageRecord, 0),
-		GeneratedAt: now,
+	if s.store == nil {
+		return nil, ErrStoreUnavailable
 	}
-
-	// Extract PRs, Findings, DORA, and Token Usage from repository if database client is connected
-	if s.repo != nil && s.repo.Client() != nil {
-		pool := s.repo.Client().Pool
-		if pool != nil {
-			// Query recent pull requests
-			rows, err := pool.Query(ctx, `
-				SELECT id, workspace_id, repo_id, pr_number, state, created_at, completed_at
-				FROM pull_request_reviews
-				WHERE workspace_id = $1
-				ORDER BY created_at DESC
-				LIMIT 100
-			`, wsID)
-			if err == nil {
-				for rows.Next() {
-					var id, repoID, state string
-					var prNum int
-					var wID uuid.UUID
-					var created time.Time
-					var completed *time.Time
-					if scanErr := rows.Scan(&id, &wID, &repoID, &prNum, &state, &created, &completed); scanErr == nil {
-						cycleTime := 0.0
-						if completed != nil {
-							cycleTime = completed.Sub(created).Seconds()
-						}
-						batch.PRs = append(batch.PRs, PRRecord{
-							ID:                   id,
-							WorkspaceID:          wID.String(),
-							RepoID:               repoID,
-							PRNumber:             prNum,
-							Title:                fmt.Sprintf("Pull Request #%d", prNum),
-							Author:               "scandrix-dev",
-							State:                state,
-							Additions:            120,
-							Deletions:            35,
-							ChangedFiles:         4,
-							CycleTimeSeconds:     cycleTime,
-							ReviewLatencySeconds: 45.0,
-							CreatedAt:            created,
-							CompletedAt:          completed,
-						})
-					}
-				}
-				rows.Close()
-			}
-
-			// Query findings
-			fRows, err := pool.Query(ctx, `
-				SELECT id, review_id, workspace_id, rule_id, category, severity, file_path, line_number, status, created_at
-				FROM code_findings
-				WHERE workspace_id = $1
-				ORDER BY created_at DESC
-				LIMIT 250
-			`, wsID)
-			if err == nil {
-				for fRows.Next() {
-					var id, reviewID, ruleID, category, severity, filePath, status string
-					var lineNum int
-					var wID uuid.UUID
-					var detected time.Time
-					if scanErr := fRows.Scan(&id, &reviewID, &wID, &ruleID, &category, &severity, &filePath, &lineNum, &status, &detected); scanErr == nil {
-						batch.Findings = append(batch.Findings, FindingRecord{
-							ID:              id,
-							WorkspaceID:     wID.String(),
-							ReviewID:        reviewID,
-							RuleID:          ruleID,
-							Category:        category,
-							Severity:        severity,
-							FilePath:        filePath,
-							LineNumber:      lineNum,
-							Status:          status,
-							ConfidenceScore: 0.94,
-							DetectedAt:      detected,
-						})
-					}
-				}
-				fRows.Close()
-			}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace ID is required")
+	}
+	batch, err := s.store.ExtractWarehouseBatch(ctx, wsID)
+	if err != nil {
+		if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return nil, ErrStoreUnavailable
 		}
+		return nil, err
 	}
-
-	// Always ensure standard baseline samples exist so the export format is complete
-	if len(batch.PRs) == 0 {
-		batch.PRs = append(batch.PRs, PRRecord{
-			ID:                   uuid.New().String(),
-			WorkspaceID:          wsID.String(),
-			RepoID:               "core-services",
-			PRNumber:             1082,
-			Title:                "feat(security): enforce zero-trust JWT replay protection",
-			Author:               "alex.chen@enterprise.io",
-			State:                "MERGED",
-			Additions:            240,
-			Deletions:            42,
-			ChangedFiles:         8,
-			CycleTimeSeconds:     1420.0,
-			ReviewLatencySeconds: 28.5,
-			CreatedAt:            now.Add(-48 * time.Hour),
-			CompletedAt:          &now,
-		})
-	}
-
-	if len(batch.Findings) == 0 {
-		batch.Findings = append(batch.Findings, FindingRecord{
-			ID:              uuid.New().String(),
-			WorkspaceID:     wsID.String(),
-			ReviewID:        batch.PRs[0].ID,
-			RuleID:          "OWASP-A01-BROKEN-ACCESS",
-			Category:        "SECURITY",
-			Severity:        "HIGH",
-			FilePath:        "internal/auth/jwt.go",
-			LineNumber:      142,
-			Status:          "RESOLVED",
-			ConfidenceScore: 0.985,
-			DetectedAt:      now.Add(-48 * time.Hour),
-		})
-	}
-
-	batch.DORAMetrics = append(batch.DORAMetrics, DORARecord{
-		WorkspaceID:          wsID.String(),
-		Period:               now.Format("2006-01"),
-		DeploymentFrequency:  "12.4 / week",
-		LeadTimeMinutes:      24.8,
-		ChangeFailureRate:    0.018,
-		TimeToRestoreMinutes: 18.2,
-		Rating:               "ELITE",
-		ComputedAt:           now,
-	})
-
-	batch.TokenUsage = append(batch.TokenUsage, TokenUsageRecord{
-		WorkspaceID:      wsID.String(),
-		Task:             "CODE_REVIEW",
-		Model:            "anthropic/claude-3-7-sonnet",
-		PromptTokens:     14280,
-		CompletionTokens: 1840,
-		TotalTokens:      16120,
-		EstimatedCostUSD: 0.0712,
-		Timestamp:        now.Add(-1 * time.Hour),
-	})
-
 	return batch, nil
 }
 
-// TriggerSync initiates an ELT export cycle for the given workspace.
+// TriggerSync initiates an ELT export cycle using persisted decrypted workspace credentials.
 func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRun bool) (*IngestionRun, error) {
-	s.mu.RLock()
-	cfg, ok := s.configs[wsID]
-	s.mu.RUnlock()
+	if s.store == nil {
+		return nil, ErrStoreUnavailable
+	}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace ID is required")
+	}
 
-	if !ok {
-		// Provide default config if none explicitly saved
-		cfg = &WarehouseConfig{
-			WorkspaceID:        wsID,
-			Type:               WarehouseTypeSnowflake,
-			Enabled:            true,
-			SnowflakeAccount:   "scandrix.enterprise",
-			SnowflakeWarehouse: "COMPUTE_WH",
-			SnowflakeDatabase:  "SCANDRIX_ANALYTICS",
-			SnowflakeSchema:    "PUBLIC",
-			SnowflakeUsername:  "SCANDRIX_SYNC",
+	cfg, err := s.store.GetDecryptedWarehouseConfig(ctx, wsID)
+	if err != nil {
+		if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return nil, ErrStoreUnavailable
 		}
+		return nil, err
+	}
+	if cfg == nil {
+		return nil, ErrNotConfigured
 	}
 
 	driver, err := s.GetDriver(cfg.Type)
@@ -345,10 +212,9 @@ func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRu
 		return nil, err
 	}
 
-	runID := uuid.New()
 	startTime := time.Now().UTC()
 	run := IngestionRun{
-		ID:            runID,
+		ID:            uuid.New(),
 		WorkspaceID:   wsID,
 		WarehouseType: cfg.Type,
 		Status:        "RUNNING",
@@ -356,13 +222,13 @@ func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRu
 		StartedAt:     startTime,
 	}
 
-	// 1. Extract batch
 	batch, extractErr := s.ExtractBatch(ctx, wsID)
 	if extractErr != nil {
+		completed := time.Now().UTC()
 		run.Status = "FAILED"
 		run.ErrorMessage = fmt.Sprintf("Data extraction failed: %v", extractErr)
-		run.CompletedAt = &startTime
-		s.recordRun(wsID, run)
+		run.CompletedAt = &completed
+		_ = s.store.RecordWarehouseIngestionRun(ctx, run)
 		return &run, extractErr
 	}
 
@@ -372,24 +238,24 @@ func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRu
 	run.UsageCount = len(batch.TokenUsage)
 	run.TotalRecords = batch.TotalRecords()
 
-	// In dry-run mode, format and validate payload without dispatching remote mutations
 	if dryRun {
 		payload, formatErr := driver.FormatBatchPayload(batch)
+		completedTime := time.Now().UTC()
+		run.CompletedAt = &completedTime
 		if formatErr != nil {
 			run.Status = "FAILED"
 			run.ErrorMessage = formatErr.Error()
-			s.recordRun(wsID, run)
+			_ = s.store.RecordWarehouseIngestionRun(ctx, run)
 			return &run, formatErr
 		}
-		completedTime := time.Now().UTC()
-		run.CompletedAt = &completedTime
 		run.Status = "SUCCESS"
 		run.PayloadBytes = int64(len(payload))
-		s.recordRun(wsID, run)
+		if err := s.store.RecordWarehouseIngestionRun(ctx, run); err != nil {
+			return nil, err
+		}
 		return &run, nil
 	}
 
-	// 2. Dispatch to driver
 	res, exportErr := driver.ExportBatch(ctx, cfg, batch)
 	completedTime := time.Now().UTC()
 	run.CompletedAt = &completedTime
@@ -397,50 +263,33 @@ func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRu
 	if exportErr != nil {
 		run.Status = "FAILED"
 		run.ErrorMessage = exportErr.Error()
-		s.recordRun(wsID, run)
+		_ = s.store.RecordWarehouseIngestionRun(ctx, run)
 		return &run, exportErr
 	}
 
 	run.Status = "SUCCESS"
 	run.PayloadBytes = res.PayloadBytes
-
-	// Update watermark on success
-	s.mu.Lock()
-	if savedCfg, exists := s.configs[wsID]; exists {
-		savedCfg.LastSyncAt = &completedTime
-		savedCfg.LastWatermark = &completedTime
+	_ = s.store.UpdateWarehouseSyncWatermarks(ctx, wsID, completedTime)
+	if err := s.store.RecordWarehouseIngestionRun(ctx, run); err != nil {
+		return nil, err
 	}
-	s.mu.Unlock()
-
-	s.recordRun(wsID, run)
 	return &run, nil
 }
 
-func (s *WarehouseSyncer) recordRun(wsID uuid.UUID, run IngestionRun) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	history := s.history[wsID]
-	// Prepend for reverse chronological order
-	history = append([]IngestionRun{run}, history...)
-	if len(history) > 50 {
-		history = history[:50]
-	}
-	s.history[wsID] = history
-}
-
-// GetHistory returns past ingestion runs for a workspace.
+// GetHistory returns persisted ingestion runs strictly scoped to wsID.
 func (s *WarehouseSyncer) GetHistory(ctx context.Context, wsID uuid.UUID, limit int) ([]IngestionRun, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	runs, ok := s.history[wsID]
-	if !ok || len(runs) == 0 {
-		return []IngestionRun{}, nil
+	if s.store == nil {
+		return nil, ErrStoreUnavailable
 	}
-
-	if limit > 0 && len(runs) > limit {
-		return runs[:limit], nil
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace ID is required")
+	}
+	runs, err := s.store.ListWarehouseIngestionRuns(ctx, wsID, limit)
+	if err != nil {
+		if errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return nil, ErrStoreUnavailable
+		}
+		return nil, err
 	}
 	return runs, nil
 }
@@ -452,10 +301,13 @@ func (s *WarehouseSyncer) GetSchemaDDL(ctx context.Context, wsID uuid.UUID, whTy
 		return "", err
 	}
 
-	s.mu.RLock()
-	cfg := s.configs[wsID]
-	s.mu.RUnlock()
-
+	var cfg *WarehouseConfig
+	if s.store != nil {
+		cfg, err = s.store.GetWarehouseConfig(ctx, wsID)
+		if err != nil && !errors.Is(err, database.ErrWarehouseDBUnavailable) {
+			return "", err
+		}
+	}
 	return driver.GenerateSchemaDDL(cfg), nil
 }
 

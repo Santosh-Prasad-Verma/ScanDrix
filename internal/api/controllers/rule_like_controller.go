@@ -91,7 +91,7 @@ func (c *RuleLikeController) handleSetFeedback(w http.ResponseWriter, r *http.Re
 
 	res, err := c.setRuleLikeUseCase.Execute(r.Context(), organizationID, ruleID, entities.RuleFeedbackType(dto.Feedback), userID)
 	if err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to save rule feedback", err)
 		return
 	}
 
@@ -116,7 +116,7 @@ func (c *RuleLikeController) handleRemoveFeedback(w http.ResponseWriter, r *http
 
 	removed, err := c.removeRuleLikeUseCase.Execute(r.Context(), organizationID, ruleID, userID)
 	if err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to remove rule feedback", err)
 		return
 	}
 

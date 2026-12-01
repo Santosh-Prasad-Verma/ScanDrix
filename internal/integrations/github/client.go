@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 // ReviewCommentPayload models an inline diff comment posted to a GitHub pull request review.
@@ -48,9 +50,10 @@ func NewClient(token string) *Client {
 	return &Client{
 		baseURL: "https://api.github.com",
 		token:   token,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		httpClient: netguard.NewClient(30, netguard.Options{
+			AllowedHosts:         []string{"api.github.com"},
+			BlockPrivateNetworks: true,
+		}),
 	}
 }
 

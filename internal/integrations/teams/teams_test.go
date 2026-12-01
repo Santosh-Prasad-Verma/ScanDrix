@@ -22,6 +22,7 @@ func TestTeamsNotifier_PostReviewSummary(t *testing.T) {
 	defer server.Close()
 
 	notifier := teams.NewNotifier(server.URL)
+	notifier.AllowLoopbackForTest(t)
 	findings := []models.CodeFinding{
 		{
 			Title:     "CORS wildcard vulnerability",
@@ -51,6 +52,7 @@ func TestTeamsNotifier_PostInteractiveReviewSummary(t *testing.T) {
 	defer server.Close()
 
 	notifier := teams.NewNotifier(server.URL)
+	notifier.AllowLoopbackForTest(t)
 	findings := []models.CodeFinding{
 		{
 			Title:     "Remote Code Execution flaw",

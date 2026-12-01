@@ -63,16 +63,14 @@ func (c *BitbucketController) HandleWebhook(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// 2. Signature verification (if secret configured) against raw wire body
+	// 2. Cryptographic signature verification (fail-closed) against raw wire body
 	repoNamespace, _ := ingestion.ExtractRepoNamespace(body)
 	secret, _ := c.enqueueSvc.Resolver().ResolveSecret(models.ProviderBitbucket, repoNamespace)
-	if secret != "" {
-		sig := r.Header.Get("X-Hub-Signature")
-		if !c.enqueueSvc.Verifier().VerifyBitbucket(sig, body, secret) {
-			slog.Warn("Bitbucket webhook signature verification failed", "repo", repoNamespace)
-			http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
-			return
-		}
+	sig := r.Header.Get("X-Hub-Signature")
+	if !c.enqueueSvc.Verifier().VerifyBitbucket(sig, body, secret) {
+		slog.Warn("Bitbucket webhook signature verification failed", "repo", repoNamespace)
+		http.Error(w, "invalid webhook signature", http.StatusUnauthorized)
+		return
 	}
 
 	// 3. Normalize Bitbucket Data Center payload (`pullRequest` -> `pullrequest`)

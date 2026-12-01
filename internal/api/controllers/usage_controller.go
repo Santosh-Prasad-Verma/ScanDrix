@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -147,7 +146,7 @@ func (c *UsageController) parseQuery(r *http.Request) (usage.TokenUsageQueryCont
 func (c *UsageController) handleGetTokenSummary(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -180,7 +179,7 @@ func (c *UsageController) handleGetTokenSummary(w http.ResponseWriter, r *http.R
 func (c *UsageController) handleGetTokenOverview(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -209,7 +208,7 @@ func (c *UsageController) handleGetTokenOverview(w http.ResponseWriter, r *http.
 func (c *UsageController) handleGetTokenEstimate(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -235,7 +234,7 @@ func (c *UsageController) handleGetTokenEstimate(w http.ResponseWriter, r *http.
 func (c *UsageController) handleGetTokenDeveloper(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -285,7 +284,7 @@ func (c *UsageController) handleGetTokenPricing(w http.ResponseWriter, r *http.R
 func (c *UsageController) handleGetTokenDaily(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -306,7 +305,7 @@ func (c *UsageController) handleGetTokenDaily(w http.ResponseWriter, r *http.Req
 func (c *UsageController) handleGetTokenByPr(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -327,7 +326,7 @@ func (c *UsageController) handleGetTokenByPr(w http.ResponseWriter, r *http.Requ
 func (c *UsageController) handleGetTokenByReview(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 
@@ -348,7 +347,7 @@ func (c *UsageController) handleGetTokenByReview(w http.ResponseWriter, r *http.
 func (c *UsageController) handleGetTokenByArea(w http.ResponseWriter, r *http.Request) {
 	q, status, err := c.parseQuery(r)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), status)
+		writeJSONError(w, r, status, err.Error(), nil)
 		return
 	}
 

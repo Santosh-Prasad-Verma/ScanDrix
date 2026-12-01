@@ -7,10 +7,16 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/netguard"
 )
+
+func newSafeSCMPlatformClient() *http.Client {
+	return netguard.NewClient(30, netguard.Options{
+		BlockPrivateNetworks: true,
+	})
+}
 
 // GitHubPlatformAdapter implements SCMPlatformCommentAdapter for GitHub.
 type GitHubPlatformAdapter struct {
@@ -25,7 +31,7 @@ func NewGitHubPlatformAdapter(baseURL, token string) *GitHubPlatformAdapter {
 		baseURL = "https://api.github.com"
 	}
 	return &GitHubPlatformAdapter{
-		client:     &http.Client{Timeout: 30 * time.Second},
+		client:     newSafeSCMPlatformClient(),
 		apiBaseURL: strings.TrimRight(baseURL, "/"),
 		token:      token,
 	}
@@ -79,7 +85,7 @@ func NewGitLabPlatformAdapter(baseURL, token string) *GitLabPlatformAdapter {
 		baseURL = "https://gitlab.com/api/v4"
 	}
 	return &GitLabPlatformAdapter{
-		client:     &http.Client{Timeout: 30 * time.Second},
+		client:     newSafeSCMPlatformClient(),
 		apiBaseURL: strings.TrimRight(baseURL, "/"),
 		token:      token,
 	}
@@ -129,7 +135,7 @@ type AzureDevOpsPlatformAdapter struct {
 
 func NewAzureDevOpsPlatformAdapter(baseURL, token string) *AzureDevOpsPlatformAdapter {
 	return &AzureDevOpsPlatformAdapter{
-		client:     &http.Client{Timeout: 30 * time.Second},
+		client:     newSafeSCMPlatformClient(),
 		apiBaseURL: strings.TrimRight(baseURL, "/"),
 		token:      token,
 	}

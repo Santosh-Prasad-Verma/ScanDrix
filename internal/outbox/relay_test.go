@@ -4,6 +4,7 @@ package outbox_test
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,14 +48,32 @@ func TestOutboxRelay_ConfigDefaults(t *testing.T) {
 	}
 }
 
-func TestOutboxRelay_ZeroDuplicatesAndInstantWakeup(t *testing.T) {
-	poolerURL := os.Getenv("SUPABASE_POOLER_URL")
-	if poolerURL == "" {
-		poolerURL = os.Getenv("DATABASE_URL")
+func TestOutboxRelay_QueryHandlesLegacyNullColumns(t *testing.T) {
+	raw, err := os.ReadFile("relay.go")
+	if err != nil {
+		t.Fatalf("read relay.go: %v", err)
 	}
-	redisURL := os.Getenv("REDIS_URL")
+	src := string(raw)
+	for _, want := range []string{
+		"COALESCE(provider, '')",
+		"COALESCE(routing_key, '')",
+		"provider IS NOT NULL",
+		"routing_key IS NOT NULL",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("relay.go must include %q to handle legacy nullable outbox_events rows", want)
+		}
+	}
+}
+
+func TestOutboxRelay_ZeroDuplicatesAndInstantWakeup(t *testing.T) {
+	poolerURL := os.Getenv("SCANDRIX_TEST_DATABASE_URL")
+	redisURL := os.Getenv("SCANDRIX_TEST_REDIS_URL")
+	if redisURL == "" {
+		redisURL = os.Getenv("REDIS_URL")
+	}
 	if poolerURL == "" || redisURL == "" {
-		t.Skip("SUPABASE_POOLER_URL or REDIS_URL not set; skipping integration test")
+		t.Skip("SCANDRIX_TEST_DATABASE_URL or REDIS_URL not set; skipping destructive outbox integration test")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

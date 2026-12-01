@@ -104,25 +104,27 @@ func (c *PMWebhooksController) HandleJiraWebhook(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Signature / Secret Verification
-	if c.jiraSecret != "" {
-		verified := false
-		if querySec := r.URL.Query().Get("secret"); querySec != "" && subtle.ConstantTimeCompare([]byte(querySec), []byte(c.jiraSecret)) == 1 {
-			verified = true
-		} else if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" && subtle.ConstantTimeCompare([]byte(headerSec), []byte(c.jiraSecret)) == 1 {
-			verified = true
-		} else if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
-			token := strings.TrimPrefix(authHeader, "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(token), []byte(c.jiraSecret)) == 1 {
-				verified = true
-			}
-		}
+	// Signature / Secret Verification (fail-closed; query-string secrets rejected)
+	if c.jiraSecret == "" {
+		slog.Error("Jira webhook secret is not configured — refusing webhook")
+		http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
+		return
+	}
 
-		if !verified {
-			slog.Warn("Jira webhook signature or secret mismatch")
-			http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
-			return
+	verified := false
+	if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" && subtle.ConstantTimeCompare([]byte(headerSec), []byte(c.jiraSecret)) == 1 {
+		verified = true
+	} else if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
+		token := strings.TrimPrefix(authHeader, "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(token), []byte(c.jiraSecret)) == 1 {
+			verified = true
 		}
+	}
+
+	if !verified {
+		slog.Warn("Jira webhook signature or secret mismatch")
+		http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
+		return
 	}
 
 	var payload JiraWebhookPayload
@@ -206,23 +208,27 @@ func (c *PMWebhooksController) HandleLinearWebhook(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Cryptographic HMAC-SHA256 signature verification
-	if c.linearSecret != "" {
-		sigHeader := r.Header.Get("Linear-Signature")
-		if sigHeader == "" {
-			http.Error(w, "missing Linear-Signature header", http.StatusUnauthorized)
-			return
-		}
+	// Cryptographic HMAC-SHA256 signature verification (fail-closed)
+	if c.linearSecret == "" {
+		slog.Error("Linear webhook secret is not configured — refusing webhook")
+		http.Error(w, "unauthorized linear webhook", http.StatusUnauthorized)
+		return
+	}
 
-		mac := hmac.New(sha256.New, []byte(c.linearSecret))
-		mac.Write(rawBody)
-		expectedMAC := hex.EncodeToString(mac.Sum(nil))
+	sigHeader := r.Header.Get("Linear-Signature")
+	if sigHeader == "" {
+		http.Error(w, "missing Linear-Signature header", http.StatusUnauthorized)
+		return
+	}
 
-		if subtle.ConstantTimeCompare([]byte(sigHeader), []byte(expectedMAC)) != 1 {
-			slog.Warn("Linear webhook signature verification failed")
-			http.Error(w, "invalid linear webhook signature", http.StatusUnauthorized)
-			return
-		}
+	mac := hmac.New(sha256.New, []byte(c.linearSecret))
+	mac.Write(rawBody)
+	expectedMAC := hex.EncodeToString(mac.Sum(nil))
+
+	if subtle.ConstantTimeCompare([]byte(sigHeader), []byte(expectedMAC)) != 1 {
+		slog.Warn("Linear webhook signature verification failed")
+		http.Error(w, "invalid linear webhook signature", http.StatusUnauthorized)
+		return
 	}
 
 	var payload LinearWebhookPayload

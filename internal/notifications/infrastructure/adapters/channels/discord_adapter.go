@@ -9,21 +9,29 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/notifications/domain/contracts"
 	"github.com/scandrix/backend/internal/notifications/domain/enums"
 )
 
 // DiscordChannelAdapter formats and delivers rich embed notifications to Discord webhooks.
 type DiscordChannelAdapter struct {
-	httpClient *http.Client
-	defaultURL string
+	httpClient   *http.Client
+	netguardOpts netguard.Options
+	defaultURL   string
 }
 
-// NewDiscordChannelAdapter creates a Discord channel adapter.
+// NewDiscordChannelAdapter creates a Discord adapter enforcing private-network SSRF protection.
 func NewDiscordChannelAdapter(defaultURL string) *DiscordChannelAdapter {
+	return NewDiscordChannelAdapterWithOptions(defaultURL, defaultChannelNetguardOptions())
+}
+
+// NewDiscordChannelAdapterWithOptions creates a Discord channel adapter with explicit netguard policy options.
+func NewDiscordChannelAdapterWithOptions(defaultURL string, opts netguard.Options) *DiscordChannelAdapter {
 	return &DiscordChannelAdapter{
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		defaultURL: defaultURL,
+		httpClient:   newGuardedHTTPClient(opts),
+		netguardOpts: opts,
+		defaultURL:   defaultURL,
 	}
 }
 
@@ -40,6 +48,9 @@ func (a *DiscordChannelAdapter) Deliver(ctx context.Context, deliveryCtx contrac
 	}
 	if webhookURL == "" {
 		return fmt.Errorf("no discord webhook URL provided")
+	}
+	if err := validateTargetURL(webhookURL, a.netguardOpts); err != nil {
+		return err
 	}
 
 	color := 0x3b82f6 // Blue default

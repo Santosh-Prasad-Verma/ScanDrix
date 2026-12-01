@@ -6,10 +6,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
+
+var snowflakeAccountRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$`)
+
+func snowflakeStatementEndpoint(rawAccount string) (string, error) {
+	account := strings.TrimSpace(rawAccount)
+	account = strings.TrimSuffix(account, ".snowflakecomputing.com")
+	if account == "" || strings.Contains(account, ".snowflakecomputing.com") || net.ParseIP(account) != nil || !snowflakeAccountRegex.MatchString(account) {
+		return "", fmt.Errorf("invalid snowflake account identifier %q", rawAccount)
+	}
+	endpoint := fmt.Sprintf("https://%s.snowflakecomputing.com/api/v2/statements", account)
+	if _, err := netguard.Validate(endpoint, netguard.Options{
+		AllowHostSuffix:      "snowflakecomputing.com",
+		BlockPrivateNetworks: true,
+	}); err != nil {
+		return "", fmt.Errorf("snowflake endpoint blocked by SSRF policy: %w", err)
+	}
+	return endpoint, nil
+}
 
 // SnowflakeDriver implements WarehouseDriver for Snowflake Cloud Data Warehouse.
 type SnowflakeDriver struct {
@@ -19,7 +41,10 @@ type SnowflakeDriver struct {
 // NewSnowflakeDriver creates an instance of SnowflakeDriver.
 func NewSnowflakeDriver(client *http.Client) *SnowflakeDriver {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = netguard.NewClient(30, netguard.Options{
+			AllowHostSuffix:      "snowflakecomputing.com",
+			BlockPrivateNetworks: true,
+		})
 	}
 	return &SnowflakeDriver{httpClient: client}
 }
@@ -156,9 +181,13 @@ func (d *SnowflakeDriver) TestConnection(ctx context.Context, cfg *WarehouseConf
 
 	expectedTables := []string{"SCANDRIX_PRS", "SCANDRIX_FINDINGS", "SCANDRIX_DORA_METRICS", "SCANDRIX_TOKEN_USAGE"}
 
-	// If account contains ".snowflakecomputing.com" or standard format, attempt ping
-	account := strings.TrimSuffix(cfg.SnowflakeAccount, ".snowflakecomputing.com")
-	endpoint := fmt.Sprintf("https://%s.snowflakecomputing.com/api/v2/statements", account)
+	// Validate and construct Snowflake SQL REST endpoint strictly under *.snowflakecomputing.com
+	endpoint, endpointErr := snowflakeStatementEndpoint(cfg.SnowflakeAccount)
+	if endpointErr != nil {
+		result.Success = false
+		result.Message = "Invalid Snowflake Account identifier"
+		return result, endpointErr
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBufferString(`{"statement":"SELECT CURRENT_VERSION();"}`))
 	if err == nil {
@@ -346,10 +375,19 @@ func (d *SnowflakeDriver) ExportBatch(ctx context.Context, cfg *WarehouseConfig,
 	res.ExecutionLog = append(res.ExecutionLog, fmt.Sprintf("Batch contains: %d PRs, %d Findings, %d DORA rows, %d Token usage rows",
 		len(batch.PRs), len(batch.Findings), len(batch.DORAMetrics), len(batch.TokenUsage)))
 
+	// Always validate account identifier before any export (even dry-run / passwordless stage)
+	if strings.TrimSpace(cfg.SnowflakeAccount) != "" {
+		if _, err := snowflakeStatementEndpoint(cfg.SnowflakeAccount); err != nil {
+			return res, err
+		}
+	}
+
 	// Check if live API submission is requested
 	if cfg.SnowflakeAccount != "" && cfg.SnowflakePassword != "" {
-		account := strings.TrimSuffix(cfg.SnowflakeAccount, ".snowflakecomputing.com")
-		endpoint := fmt.Sprintf("https://%s.snowflakecomputing.com/api/v2/statements", account)
+		endpoint, err := snowflakeStatementEndpoint(cfg.SnowflakeAccount)
+		if err != nil {
+			return res, err
+		}
 
 		bodyMap := map[string]interface{}{
 			"statement": sqlPayload,

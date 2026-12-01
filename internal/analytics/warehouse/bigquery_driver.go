@@ -9,11 +9,29 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/scandrix/backend/internal/netguard"
 )
+
+var (
+	gcpProjectIDRegex = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$|^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
+	gcpDatasetIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+)
+
+func isValidGCPProjectID(id string) bool {
+	if strings.Contains(id, "..") || strings.ContainsAny(id, "/\\?#@ \t\r\n") {
+		return false
+	}
+	return gcpProjectIDRegex.MatchString(id)
+}
+
+func isValidGCPDatasetID(id string) bool {
+	return len(id) >= 1 && len(id) <= 1024 && gcpDatasetIDRegex.MatchString(id)
+}
 
 // BigQueryDriver implements WarehouseDriver for Google Cloud BigQuery.
 type BigQueryDriver struct {
@@ -23,7 +41,9 @@ type BigQueryDriver struct {
 // NewBigQueryDriver creates a new instance of BigQueryDriver.
 func NewBigQueryDriver(client *http.Client) *BigQueryDriver {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = netguard.NewClient(30, netguard.Options{
+			BlockPrivateNetworks: true,
+		})
 	}
 	return &BigQueryDriver{httpClient: client}
 }
@@ -166,10 +186,20 @@ func (d *BigQueryDriver) TestConnection(ctx context.Context, cfg *WarehouseConfi
 		res.Message = "BigQuery Project ID is required"
 		return res, fmt.Errorf("bigquery project id is required")
 	}
+	if !isValidGCPProjectID(cfg.BigQueryProjectID) {
+		res.Success = false
+		res.Message = "BigQuery Project ID contains invalid characters"
+		return res, fmt.Errorf("invalid bigquery project id %q", cfg.BigQueryProjectID)
+	}
 	if strings.TrimSpace(cfg.BigQueryDatasetID) == "" {
 		res.Success = false
 		res.Message = "BigQuery Dataset ID is required"
 		return res, fmt.Errorf("bigquery dataset id is required")
+	}
+	if !isValidGCPDatasetID(cfg.BigQueryDatasetID) {
+		res.Success = false
+		res.Message = "BigQuery Dataset ID contains invalid characters"
+		return res, fmt.Errorf("invalid bigquery dataset id %q", cfg.BigQueryDatasetID)
 	}
 
 	// Validate Service Account JSON structure if provided
@@ -192,6 +222,15 @@ func (d *BigQueryDriver) TestConnection(ctx context.Context, cfg *WarehouseConfi
 			res.Message = "Service Account JSON is missing a valid 'private_key' key"
 			return res, fmt.Errorf("service account missing private_key")
 		}
+		if rawTokenURI, hasTokenURI := saMap["token_uri"].(string); hasTokenURI && strings.TrimSpace(rawTokenURI) != "" {
+			if _, err := netguard.Validate(strings.TrimSpace(rawTokenURI), netguard.Options{
+				BlockPrivateNetworks: true,
+			}); err != nil {
+				res.Success = false
+				res.Message = "Service Account JSON token_uri blocked by security policy"
+				return res, fmt.Errorf("service account token_uri blocked by SSRF policy: %w", err)
+			}
+		}
 	}
 
 	expectedTables := []string{"scandrix_prs", "scandrix_findings", "scandrix_dora_metrics", "scandrix_token_usage"}
@@ -199,6 +238,14 @@ func (d *BigQueryDriver) TestConnection(ctx context.Context, cfg *WarehouseConfi
 	// Probe BigQuery REST API endpoint if reachable
 	endpoint := fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s",
 		cfg.BigQueryProjectID, cfg.BigQueryDatasetID)
+	if _, err := netguard.Validate(endpoint, netguard.Options{
+		AllowedHosts:         []string{"bigquery.googleapis.com"},
+		BlockPrivateNetworks: true,
+	}); err != nil {
+		res.Success = false
+		res.Message = "BigQuery endpoint blocked by security policy"
+		return res, fmt.Errorf("bigquery endpoint blocked by SSRF policy: %w", err)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err == nil {
@@ -387,9 +434,14 @@ func (d *BigQueryDriver) getGCPAccessToken(ctx context.Context, saJSON string) (
 		return "", fmt.Errorf("service account JSON missing client_email or private_key")
 	}
 
-	tokenURI := sa.TokenURI
+	tokenURI := strings.TrimSpace(sa.TokenURI)
 	if tokenURI == "" {
 		tokenURI = "https://oauth2.googleapis.com/token"
+	}
+	if _, err := netguard.Validate(tokenURI, netguard.Options{
+		BlockPrivateNetworks: true,
+	}); err != nil {
+		return "", fmt.Errorf("service account token_uri blocked by SSRF policy: %w", err)
 	}
 
 	rsaKey, err := jwt.ParseRSAPrivateKeyFromPEM([]byte(sa.PrivateKey))
@@ -449,7 +501,19 @@ func (d *BigQueryDriver) streamTableRows(ctx context.Context, token, projectID, 
 	if len(rows) == 0 {
 		return nil
 	}
+	if !isValidGCPProjectID(projectID) {
+		return fmt.Errorf("invalid bigquery project id %q", projectID)
+	}
+	if !isValidGCPDatasetID(datasetID) || !isValidGCPDatasetID(tableID) {
+		return fmt.Errorf("invalid bigquery dataset or table identifier")
+	}
 	endpoint := fmt.Sprintf("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s/tables/%s/insertAll", projectID, datasetID, tableID)
+	if _, err := netguard.Validate(endpoint, netguard.Options{
+		AllowedHosts:         []string{"bigquery.googleapis.com"},
+		BlockPrivateNetworks: true,
+	}); err != nil {
+		return fmt.Errorf("bigquery endpoint blocked by SSRF policy: %w", err)
+	}
 	payload := BigQueryStreamingPayload{
 		Kind: "bigquery#tableDataInsertAllRequest",
 		Rows: rows,
