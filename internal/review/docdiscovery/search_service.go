@@ -60,11 +60,24 @@ func NewDocumentationSearchService(
 	cache *DocSearchCache,
 	cfg *SearchServiceConfig,
 ) *DocumentationSearchService {
+	defaults := DefaultSearchServiceConfig()
 	if cfg == nil {
-		cfg = DefaultSearchServiceConfig()
-	}
-	if cfg.MaxConcurrency <= 0 {
-		cfg.MaxConcurrency = 5
+		cfg = defaults
+	} else {
+		copied := *cfg
+		if copied.MaxConcurrency <= 0 {
+			copied.MaxConcurrency = defaults.MaxConcurrency
+		}
+		if copied.RequestTimeout <= 0 {
+			copied.RequestTimeout = defaults.RequestTimeout
+		}
+		if copied.MaxSnippetsPerPkg <= 0 {
+			copied.MaxSnippetsPerPkg = defaults.MaxSnippetsPerPkg
+		}
+		if copied.TokenBudget <= 0 {
+			copied.TokenBudget = defaults.TokenBudget
+		}
+		cfg = &copied
 	}
 	if cache == nil {
 		cache = NewDocSearchCache(24 * time.Hour)
@@ -171,17 +184,23 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 ) ([]DocumentationSnippet, error) {
 	cacheKey := fmt.Sprintf("%s:%s", task.PackageName, task.Version)
 
-	// 1. Check local cache
+	// 1. Check local cache (fast path)
 	if cached, ok := s.cache.GetSnippet(task.PackageName, task.Version); ok {
 		return []DocumentationSnippet{*cached}, nil
 	}
 
-	// 2. Singleflight synchronization
+	// 2. Singleflight synchronization with double-checked cache lookup under inFlightMu
+	// so late goroutines never launch a duplicate search after the leader populates cache
+	// and clears inFlight.
 	s.inFlightMu.Lock()
 	if call, exists := s.inFlight[cacheKey]; exists {
 		s.inFlightMu.Unlock()
 		call.wg.Wait()
 		return call.snippets, call.err
+	}
+	if cached, ok := s.cache.GetSnippet(task.PackageName, task.Version); ok {
+		s.inFlightMu.Unlock()
+		return []DocumentationSnippet{*cached}, nil
 	}
 
 	call := &inFlightCall{}
@@ -195,16 +214,16 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
 		call.err = ctx.Err()
-		call.wg.Done()
 		s.cleanupInFlight(cacheKey)
+		call.wg.Done()
 		return nil, ctx.Err()
 	}
 
 	// 4. Perform search
 	call.snippets, call.err = s.performSearch(ctx, task)
-	call.wg.Done()
 
-	// 5. Store in cache if successful
+	// 5. Populate cache BEFORE removing inFlight so any contender acquiring inFlightMu
+	// next is guaranteed to see the cached entry, then release waiters.
 	if call.err == nil && len(call.snippets) > 0 {
 		for _, snip := range call.snippets {
 			s.cache.PutSnippet(snip)
@@ -212,6 +231,7 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 	}
 
 	s.cleanupInFlight(cacheKey)
+	call.wg.Done()
 	return call.snippets, call.err
 }
 
