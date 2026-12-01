@@ -62,6 +62,8 @@ func TestRouterRBACMatrix(t *testing.T) {
 		{http.MethodGet, "/api/v1/pull-request-messages/"},
 		{http.MethodGet, "/api/v1/cockpit/access"},
 		{http.MethodGet, "/api/v1/issues/"},
+		{http.MethodGet, "/api/v1/teams/"},
+		{http.MethodGet, "/api/v1/teams/list-with-integrations"},
 	}
 
 	// Use a dedicated router instance per section so test requests do not exhaust
@@ -129,6 +131,7 @@ func TestRouterRBACMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/onboarding/checklist-dismiss", `{}`},
 		{http.MethodPost, "/api/v1/pull-request-messages/", `{}`},
 		{http.MethodPost, "/api/v1/billing/trial/unlocks/recalculate", `{}`},
+		{http.MethodPost, "/api/v1/teams/", `{"name":"RBACTeam"}`},
 	}
 
 	for _, tc := range adminOrOwnerOnly {

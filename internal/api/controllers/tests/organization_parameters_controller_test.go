@@ -718,3 +718,60 @@ func TestOrgParams_ModelCapabilities_TypedFields(t *testing.T) {
 		t.Fatalf("expected reasoning capabilities for o3-mini, got %+v", parsed.Data)
 	}
 }
+
+func TestOrgParams_BYOKProviders_ReturnsRegistryCatalog(t *testing.T) {
+	wsID := uuid.New()
+	ctrl := controllers.NewOrganizationParametersController(newMockOrgParamRepo(wsID))
+	routes := ctrl.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/byok/providers", nil)
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /byok/providers, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		StatusCode int `json:"statusCode"`
+		Data       struct {
+			Providers []struct {
+				ID             string   `json:"id"`
+				Label          string   `json:"label"`
+				Aliases        []string `json:"aliases"`
+				AutoListModels bool     `json:"autoListModels"`
+				Doc            string   `json:"doc"`
+			} `json:"providers"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /byok/providers failed: %v", err)
+	}
+	if len(parsed.Data.Providers) == 0 {
+		t.Fatal("expected non-empty registry providers from /byok/providers on fresh workspace")
+	}
+
+	seen := map[string]bool{}
+	var openaiAliases []string
+	for _, p := range parsed.Data.Providers {
+		seen[p.ID] = true
+		if p.ID == "openai" {
+			openaiAliases = p.Aliases
+		}
+	}
+	for _, expected := range []string{"openai", "anthropic", "google_gemini", "open_router", "google_vertex"} {
+		if !seen[expected] {
+			t.Errorf("expected provider %q in /byok/providers response, got %+v", expected, parsed.Data.Providers)
+		}
+	}
+	var hasCompat bool
+	for _, a := range openaiAliases {
+		if a == "openai_compatible" {
+			hasCompat = true
+		}
+	}
+	if !hasCompat {
+		t.Errorf("expected openai_compatible alias on openai provider, got %v", openaiAliases)
+	}
+}

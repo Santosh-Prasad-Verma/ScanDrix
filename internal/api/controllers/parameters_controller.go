@@ -140,13 +140,21 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 	if c.findByKeyUC != nil && wsID != uuid.Nil {
 		entity, err := c.findByKeyUC.Execute(r.Context(), wsID, teamID, paramdomain.ParameterKey(key))
 		if err == nil && entity != nil {
+			var val any = entity.ConfigValue
+			if key == "language_config" {
+				val = unwrapLanguageConfigValue(val)
+			} else if key == "code_review_config" {
+				globalRaw, _ := json.Marshal(entity.ConfigValue)
+				trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(r.Context(), wsID)
+				val = buildUnformattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statusCode": http.StatusOK,
 				"data": map[string]any{
 					"uuid":        entity.UUID.String(),
 					"configKey":   string(entity.ConfigKey),
-					"configValue": entity.ConfigValue,
+					"configValue": val,
 					"createdAt":   entity.CreatedAt.Format(time.RFC3339),
 					"updatedAt":   entity.UpdatedAt.Format(time.RFC3339),
 				},
@@ -159,22 +167,14 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 
 	switch key {
 	case "code_review_config":
+		var globalRaw []byte
 		if c.repo != nil && wsID != uuid.Nil {
-			reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID)
-			if err == nil && len(reviewBytes) > 2 {
-				var savedMap map[string]any
-				if json.Unmarshal(reviewBytes, &savedMap) == nil {
-					configValue = savedMap
-				}
+			if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil {
+				globalRaw = reviewBytes
 			}
 		}
-		if configValue == nil {
-			if c.getDefaultConfigUC != nil {
-				configValue = c.getDefaultConfigUC.DefaultCodeReviewConfig()
-			} else {
-				configValue = defaultCodeReviewConfigMap()
-			}
-		}
+		trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(r.Context(), wsID)
+		configValue = buildUnformattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
 
 	case "platform_configs":
 		if c.getDefaultConfigUC != nil {
@@ -188,9 +188,7 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 		}
 
 	case "language_config":
-		configValue = map[string]any{
-			"language": "en-US",
-		}
+		configValue = "en-US"
 
 	case "board_priority_type":
 		configValue = "kanban_priority"
@@ -308,6 +306,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		RepositoryID            string   `json:"repositoryId,omitempty"`
 		DirectoryID             string   `json:"directoryId,omitempty"`
 		DirectoryPaths          []string `json:"directoryPaths,omitempty"`
+		InheritFields           []string `json:"inheritFields,omitempty"`
 		OrganizationAndTeamData struct {
 			TeamID string `json:"teamId"`
 		} `json:"organizationAndTeamData"`
@@ -317,17 +316,36 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		return
 	}
 
+	type scopedConfigPatcher interface {
+		PatchScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string, directoryPaths []string, patchRaw []byte, inheritFields []string) ([]byte, error)
+	}
 	type scopedConfigSaver interface {
 		SaveScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string, directoryPaths []string, configRaw []byte) error
 	}
 
+	responseVal := req.ConfigValue
 	if c.repo != nil && wsID != uuid.Nil {
-		bytes, err := json.Marshal(req.ConfigValue)
-		if err != nil {
-			http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
-			return
+		bytes := []byte("{}")
+		if req.ConfigValue != nil {
+			encoded, err := json.Marshal(req.ConfigValue)
+			if err != nil {
+				http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
+				return
+			}
+			bytes = encoded
 		}
-		if saver, ok := c.repo.(scopedConfigSaver); ok {
+		if patcher, ok := c.repo.(scopedConfigPatcher); ok {
+			mergedRaw, err := patcher.PatchScopedCodeReviewConfig(r.Context(), wsID, req.RepositoryID, req.DirectoryID, req.DirectoryPaths, bytes, req.InheritFields)
+			if err != nil {
+				slog.Error("Failed patching scoped code review parameters", "workspace_id", wsID, "repository_id", req.RepositoryID, "directory_id", req.DirectoryID, "error", err)
+				http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+				return
+			}
+			var decoded any
+			if json.Unmarshal(mergedRaw, &decoded) == nil && decoded != nil {
+				responseVal = decoded
+			}
+		} else if saver, ok := c.repo.(scopedConfigSaver); ok {
 			if err := saver.SaveScopedCodeReviewConfig(r.Context(), wsID, req.RepositoryID, req.DirectoryID, req.DirectoryPaths, bytes); err != nil {
 				slog.Error("Failed persisting scoped code review parameters", "workspace_id", wsID, "repository_id", req.RepositoryID, "directory_id", req.DirectoryID, "error", err)
 				http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
@@ -337,6 +355,9 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 			slog.Error("Failed persisting code review parameters", "workspace_id", wsID, "error", err)
 			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
 			return
+		}
+		if c.findByKeyUC != nil {
+			c.findByKeyUC.Invalidate(wsID, nil, paramdomain.KeyCodeReviewConfig)
 		}
 	} else if c.repo == nil {
 		slog.Error("Code review parameters persistence unavailable", "workspace_id", wsID)
@@ -349,7 +370,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
 			"success":     true,
-			"configValue": req.ConfigValue,
+			"configValue": responseVal,
 		},
 	})
 }
@@ -387,38 +408,38 @@ func (c *ParametersController) handleDefaultCodeReviewParameter(w http.ResponseW
 	})
 }
 
-func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWriter, r *http.Request) {
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
-	repositoryID := strings.TrimSpace(r.URL.Query().Get("repositoryId"))
-	directoryID := strings.TrimSpace(r.URL.Query().Get("directoryId"))
-
-	configMap := defaultCodeReviewConfigMap()
-	if c.repo != nil && wsID != uuid.Nil {
-		if reader, ok := c.repo.(interface {
-			GetScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string) (globalRaw, repoRaw, dirRaw []byte, dirScopes []database.CodeReviewDirectoryScope, err error)
-		}); ok {
-			globalRaw, repoRaw, dirRaw, _, gErr := reader.GetScopedCodeReviewConfig(r.Context(), wsID, repositoryID, directoryID)
-			if gErr == nil {
-				for _, layer := range [][]byte{globalRaw, repoRaw, dirRaw} {
-					if len(layer) > 2 {
-						var m map[string]any
-						if json.Unmarshal(layer, &m) == nil {
-							for k, v := range m {
-								configMap[k] = v
-							}
-						}
-					}
-				}
-			}
-		} else if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil && len(reviewBytes) > 2 {
-			var savedMap map[string]any
-			if json.Unmarshal(reviewBytes, &savedMap) == nil {
-				for k, v := range savedMap {
-					configMap[k] = v
-				}
-			}
+func (c *ParametersController) loadTrackedReposForConfig(ctx context.Context, wsID uuid.UUID) ([]database.TrackedCodeReviewConfig, []models.TrackedRepository) {
+	if c.repo == nil || wsID == uuid.Nil {
+		return nil, nil
+	}
+	if repoCfgReader, ok := c.repo.(interface {
+		ListTrackedCodeReviewConfigs(ctx context.Context, wsID uuid.UUID) ([]database.TrackedCodeReviewConfig, error)
+	}); ok {
+		if list, err := repoCfgReader.ListTrackedCodeReviewConfigs(ctx, wsID); err == nil {
+			return list, nil
+		}
+	} else if repoLister, ok := c.repo.(interface {
+		ListTrackedRepositories(ctx context.Context, wsID uuid.UUID) ([]models.TrackedRepository, error)
+	}); ok {
+		if list, err := repoLister.ListTrackedRepositories(ctx, wsID); err == nil {
+			return nil, list
 		}
 	}
+	return nil, nil
+}
+
+func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := auth.WorkspaceFromContext(r.Context())
+
+	var globalRaw []byte
+	if c.repo != nil && wsID != uuid.Nil {
+		if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil {
+			globalRaw = reviewBytes
+		}
+	}
+	trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(r.Context(), wsID)
+
+	formatted := buildFormattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -426,7 +447,7 @@ func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWrite
 		"data": map[string]any{
 			"uuid":        uuid.New().String(),
 			"configKey":   "code_review_config",
-			"configValue": configMap,
+			"configValue": formatted,
 		},
 	})
 }
@@ -876,46 +897,6 @@ func (c *ParametersController) handleCentralizedConfigDownload(w http.ResponseWr
 			"count": len(files),
 		},
 	})
-}
-
-func defaultCodeReviewConfigMap() map[string]any {
-	return map[string]any{
-		"ignorePaths":  []string{"vendor/**", "node_modules/**", "*.min.js", "*.lock"},
-		"baseBranches": []string{"main", "master", "develop"},
-		"reviewOptions": map[string]bool{
-			"security":        true,
-			"performance":     true,
-			"maintainability": true,
-			"style":           false,
-		},
-		"ignoredTitleKeywords":  []string{"[WIP]", "WIP:", "[DRAFT]"},
-		"automatedReviewActive": true,
-		"showStatusFeedback":    true,
-		"reviewCadence": map[string]any{
-			"type": "automatic",
-		},
-		"summary": map[string]any{
-			"generatePRSummary":               true,
-			"behaviourForExistingDescription": "replace",
-		},
-		"suggestionControl": map[string]any{
-			"groupingMode":             "full",
-			"limitationType":           "pr",
-			"maxSuggestions":           15,
-			"severityLevelFilter":      "low",
-			"applyFiltersToDrixyRules": true,
-		},
-		"pullRequestApprovalActive":                 false,
-		"scandrixConfigFileOverridesWebPreferences": true,
-		"isRequestChangesActive":                    false,
-		"runOnDraft":                                false,
-		"codeReviewVersion":                         "v2",
-		"ideRulesSyncEnabled":                       true,
-		"enableCommittableSuggestions":              true,
-		"customMessages": map[string]any{
-			"enabled": false,
-		},
-	}
 }
 
 // ============================================================================

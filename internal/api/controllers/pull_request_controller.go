@@ -112,6 +112,19 @@ func (c *PullRequestController) Routes() chi.Router {
 	return r
 }
 
+func parseQueryTimestamp(raw string) (*time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return &t, true
+		}
+	}
+	return nil, false
+}
+
 func parseExecutionFilter(r *http.Request, defaultLimit int) models.PullRequestExecutionFilter {
 	q := r.URL.Query()
 	filter := models.PullRequestExecutionFilter{
@@ -172,13 +185,13 @@ func parseExecutionFilter(r *http.Request, defaultLimit int) models.PullRequestE
 		filter.NeedsAttention = &val
 	}
 	if fromStr := q.Get("createdAtFrom"); fromStr != "" {
-		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
-			filter.CreatedAtFrom = &t
+		if t, ok := parseQueryTimestamp(fromStr); ok {
+			filter.CreatedAtFrom = t
 		}
 	}
 	if toStr := q.Get("createdAtTo"); toStr != "" {
-		if t, err := time.Parse(time.RFC3339, toStr); err == nil {
-			filter.CreatedAtTo = &t
+		if t, ok := parseQueryTimestamp(toStr); ok {
+			filter.CreatedAtTo = t
 		}
 	}
 	return filter
@@ -223,18 +236,42 @@ func (c *PullRequestController) handleGetExecutionsTotals(w http.ResponseWriter,
 
 	filter := parseExecutionFilter(r, 1)
 	filter.Page = 1
-	resp, err := c.repo.ListPullRequestExecutions(r.Context(), wsID, filter)
-	if err != nil {
-		slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
-		return
+
+	var totalItems, distinctPrTotal int
+	if totalsReader, ok := c.repo.(interface {
+		GetPullRequestExecutionTotals(ctx context.Context, wsID uuid.UUID, filter models.PullRequestExecutionFilter) (int, int, error)
+	}); ok {
+		totalItems, distinctPrTotal, err = totalsReader.GetPullRequestExecutionTotals(r.Context(), wsID, filter)
+		if err != nil {
+			slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", err)
+			http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
+			return
+		}
+	} else {
+		resp, listErr := c.repo.ListPullRequestExecutions(r.Context(), wsID, filter)
+		if listErr != nil {
+			slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", listErr)
+			http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
+			return
+		}
+		totalItems = resp.Total
+		distinctPrTotal = resp.Total
+		if len(resp.Data) > 0 {
+			seenPRs := make(map[string]struct{}, len(resp.Data))
+			for _, item := range resp.Data {
+				seenPRs[fmt.Sprintf("%s:%d", item.RepositoryID, item.PullRequestNumber)] = struct{}{}
+			}
+			if len(resp.Data) >= resp.Total || len(seenPRs) < len(resp.Data) {
+				distinctPrTotal = len(seenPRs)
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": map[string]any{
-			"totalItems":      resp.Total,
-			"distinctPrTotal": resp.Total,
+			"totalItems":      totalItems,
+			"distinctPrTotal": distinctPrTotal,
 		},
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -1505,33 +1506,105 @@ func (c *OrganizationParametersController) handleLLMConfigStatus(w http.Response
 	})
 }
 
+func sortProviderModules(modules []kernel.ProviderModule) {
+	priority := map[string]int{
+		"openai":         10,
+		"anthropic":      20,
+		"google_gemini":  30,
+		"open_router":    40,
+		"google_vertex":  50,
+		"amazon_bedrock": 60,
+		"azure":          70,
+		"novita":         80,
+		"moonshot":       90,
+		"zai":            100,
+	}
+	sort.Slice(modules, func(i, j int) bool {
+		if modules[i] == nil || modules[j] == nil {
+			return modules[i] != nil
+		}
+		idI, idJ := modules[i].ID(), modules[j].ID()
+		pI, okI := priority[idI]
+		pJ, okJ := priority[idJ]
+		if okI && okJ && pI != pJ {
+			return pI < pJ
+		}
+		if okI != okJ {
+			return okI
+		}
+		return idI < idJ
+	})
+}
+
 func (c *OrganizationParametersController) handleBYOKProviders(w http.ResponseWriter, r *http.Request) {
-	wsID, err := c.resolveWorkspaceID(r)
-	if err != nil {
+	if _, err := c.resolveWorkspaceID(r); err != nil {
 		http.Error(w, `{"error":"organization not found"}`, http.StatusBadRequest)
 		return
 	}
 
-	var configuredProviders []string
-	if c.repo != nil {
-		param, _ := c.repo.GetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig)
-		if param != nil && len(param.ConfigValue) > 0 {
-			if migrated, err := byok.MigrateLegacyToV2(param.ConfigValue); err == nil && migrated != nil {
-				seen := make(map[string]bool)
-				for _, cr := range migrated.Credentials {
-					if !seen[cr.Provider] {
-						seen[cr.Provider] = true
-						configuredProviders = append(configuredProviders, cr.Provider)
-					}
+	modules := kernel.DefaultRegistry.List()
+	sortProviderModules(modules)
+
+	type byokProviderDescriptor struct {
+		ID              string   `json:"id"`
+		Name            string   `json:"name"`
+		Label           string   `json:"label"`
+		Aliases         []string `json:"aliases"`
+		Description     string   `json:"description"`
+		RequiresApiKey  bool     `json:"requiresApiKey"`
+		RequiresBaseUrl bool     `json:"requiresBaseUrl"`
+		AcceptsBaseUrl  bool     `json:"acceptsBaseUrl"`
+		AutoListModels  bool     `json:"autoListModels"`
+		ListsModelsLive bool     `json:"listsModelsLive"`
+		Doc             string   `json:"doc,omitempty"`
+	}
+
+	providerList := make([]byokProviderDescriptor, 0, len(modules))
+	for _, mod := range modules {
+		if mod == nil {
+			continue
+		}
+		desc := providers.DescribeProviderID(mod, mod.ID())
+		acceptsBaseURL := desc.RequiresBaseURL
+		if !acceptsBaseURL {
+			for _, field := range mod.UIFields() {
+				if field.Key == "baseURL" {
+					acceptsBaseURL = true
+					break
 				}
 			}
 		}
+
+		// Only advertise genuine custom-endpoint variants as distinct UI cards;
+		// internal routing aliases (e.g. "gemini", "vertex") would create duplicate cards.
+		aliases := make([]string, 0)
+		for _, alias := range mod.Aliases() {
+			if providers.IsCustomEndpoint(alias) {
+				aliases = append(aliases, alias)
+			}
+		}
+
+		providerList = append(providerList, byokProviderDescriptor{
+			ID:              desc.ID,
+			Name:            desc.Label,
+			Label:           desc.Label,
+			Aliases:         aliases,
+			Description:     desc.Doc,
+			RequiresApiKey:  desc.RequiresAPIKey,
+			RequiresBaseUrl: desc.RequiresBaseURL,
+			AcceptsBaseUrl:  acceptsBaseURL,
+			AutoListModels:  desc.AutoListModels,
+			ListsModelsLive: desc.ListsModelsLive,
+			Doc:             desc.Doc,
+		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
-		"data":       configuredProviders,
+		"data": map[string]any{
+			"providers": providerList,
+		},
 	})
 }
 

@@ -256,3 +256,50 @@ func TestPullRequestController_RejectUnauthenticatedRequests(t *testing.T) {
 	}
 }
 
+type totalsAwareMockRepo struct {
+	*mockPullRequestRepo
+	lastFilter      models.PullRequestExecutionFilter
+	totalItems      int
+	distinctPrTotal int
+}
+
+func (m *totalsAwareMockRepo) GetPullRequestExecutionTotals(_ context.Context, _ uuid.UUID, filter models.PullRequestExecutionFilter) (int, int, error) {
+	m.lastFilter = filter
+	return m.totalItems, m.distinctPrTotal, nil
+}
+
+func TestPullRequestController_ExecutionsTotalsDistinctAndFilter(t *testing.T) {
+	wsID := uuid.New()
+	repo := &totalsAwareMockRepo{
+		mockPullRequestRepo: &mockPullRequestRepo{},
+		totalItems:          12,
+		distinctPrTotal:     4,
+	}
+	ctrl := controllers.NewPullRequestController(repo, nil)
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID)))
+		})
+	})
+	r.Mount("/pull-requests", ctrl.Routes())
+
+	req := httptest.NewRequest(http.MethodGet, "/pull-requests/executions/totals?status=success&createdAtFrom=2026-11-01T00:00:00.123Z", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, repo.lastFilter.CreatedAtFrom, "RFC3339Nano createdAtFrom must parse cleanly")
+	assert.Equal(t, "success", repo.lastFilter.Status)
+
+	var body struct {
+		Data struct {
+			TotalItems      int `json:"totalItems"`
+			DistinctPrTotal int `json:"distinctPrTotal"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, 12, body.Data.TotalItems)
+	assert.Equal(t, 4, body.Data.DistinctPrTotal)
+}
+

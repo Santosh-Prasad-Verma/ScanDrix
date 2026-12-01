@@ -82,3 +82,72 @@ func TestIsBYOKSlotConfigured(t *testing.T) {
 		t.Errorf("expected false for slot with no auth")
 	}
 }
+
+func TestDescribeLLMConfigStatus_EnvInferenceAndVertexLocation(t *testing.T) {
+	clearEnv := func() {
+		for _, k := range []string{
+			"ANTHROPIC_API_KEY", "API_ANTHROPIC_API_KEY",
+			"OPENAI_API_KEY", "API_OPEN_AI_API_KEY",
+			"GEMINI_API_KEY", "API_GOOGLE_AI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY",
+			"VERTEX_ACCESS_TOKEN", "API_VERTEX_AI_API_KEY",
+			"VERTEX_LOCATION", "API_VERTEX_AI_LOCATION",
+			"VERTEX_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT",
+			"BEDROCK_BEARER_TOKEN", "API_BEDROCK_BEARER_TOKEN",
+			"OPENROUTER_API_KEY", "API_OPEN_ROUTER_API_KEY",
+			"NOVITA_API_KEY", "API_NOVITA_AI_API_KEY",
+			"MOONSHOT_API_KEY", "API_MOONSHOT_API_KEY",
+			"ZAI_API_KEY", "API_ZAI_API_KEY",
+			"AZURE_OPENAI_API_KEY", "API_AZURE_OPENAI_API_KEY",
+			"AZURE_OPENAI_ENDPOINT", "API_AZURE_OPENAI_ENDPOINT",
+			"FIREWORKS_API_KEY", "API_FIREWORKS_API_KEY",
+			"MISTRAL_API_KEY", "API_MISTRAL_API_KEY",
+			"GROQ_API_KEY", "API_GROQ_API_KEY",
+			"COHERE_API_KEY", "API_COHERE_API_KEY",
+			"OPENAI_BASE_URL", "API_OPENAI_FORCE_BASE_URL",
+			"API_LLM_PROVIDER_MODEL", "AI_MODEL_DEFAULT", "SCANDRIX_DEFAULT_MODEL",
+			"API_LLM_PROVIDER", "AI_PROVIDER_DEFAULT", "SCANDRIX_DEFAULT_PROVIDER",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("infers openrouter from endpoint and suppresses unused vertex location", func(t *testing.T) {
+		clearEnv()
+		t.Setenv("OPENAI_API_KEY", "sk-or-v1-test")
+		t.Setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+		t.Setenv("API_LLM_PROVIDER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+		t.Setenv("VERTEX_LOCATION", "us-central1")
+
+		status := llm.DescribeLLMConfigStatus(nil)
+		if !status.Env.Configured {
+			t.Fatalf("expected env to be configured")
+		}
+		if status.Env.ProviderID != "open_router" {
+			t.Errorf("expected ProviderID open_router, got %q", status.Env.ProviderID)
+		}
+		if status.Env.ProviderSource != "inferred" {
+			t.Errorf("expected ProviderSource inferred, got %q", status.Env.ProviderSource)
+		}
+		if status.Env.BaseURL != "https://openrouter.ai/api/v1" {
+			t.Errorf("expected BaseURL https://openrouter.ai/api/v1, got %q", status.Env.BaseURL)
+		}
+		if status.Env.VertexLocation != "" {
+			t.Errorf("expected VertexLocation omitted for OpenRouter, got %q", status.Env.VertexLocation)
+		}
+	})
+
+	t.Run("preserves vertex location when google_vertex is active", func(t *testing.T) {
+		clearEnv()
+		t.Setenv("VERTEX_ACCESS_TOKEN", "ya29.test")
+		t.Setenv("VERTEX_LOCATION", "us-central1")
+		t.Setenv("API_LLM_PROVIDER_MODEL", "gemini-2.5-pro")
+
+		status := llm.DescribeLLMConfigStatus(nil)
+		if status.Env.ProviderID != "google_vertex" {
+			t.Errorf("expected google_vertex, got %q", status.Env.ProviderID)
+		}
+		if status.Env.VertexLocation != "us-central1" {
+			t.Errorf("expected VertexLocation us-central1, got %q", status.Env.VertexLocation)
+		}
+	})
+}

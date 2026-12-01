@@ -7,6 +7,8 @@
 package llm
 
 import (
+	"strings"
+
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 )
@@ -49,8 +51,10 @@ type EnvStatusSummary struct {
 	Configured          bool     `json:"configured"`
 	Model               string   `json:"model,omitempty"`
 	ProviderID          string   `json:"providerId,omitempty"`
+	ProviderSource      string   `json:"providerSource,omitempty"`
 	BaseURL             string   `json:"baseUrl,omitempty"`
 	VertexLocation      string   `json:"vertexLocation,omitempty"`
+	ReasoningEffort     string   `json:"reasoningEffort,omitempty"`
 	TemperatureOverride *float64 `json:"temperatureOverride,omitempty"`
 }
 
@@ -117,15 +121,8 @@ func getModelCapabilities(providerID, model string) *LLMModelCapabilities {
 // per-organization LLM status with secrets masked.
 func DescribeLLMConfigStatus(config *byok.BYOKConfig) LLMConfigStatus {
 	envConf := byok.LoadEnvLLMConfig()
-	envReachable := envConf.HasManagedCredentials()
-
-	envSummary := EnvStatusSummary{
-		Configured:     envReachable,
-		Model:          envConf.DefaultModel,
-		ProviderID:     envConf.DefaultProvider,
-		BaseURL:        envConf.OpenAIBaseURL,
-		VertexLocation: envConf.VertexLocation,
-	}
+	envSummary := resolveEnvStatusSummary(envConf)
+	envReachable := envSummary.Configured
 
 	byokSlot := byok.ResolveDefaultSlot(config)
 	byokConfigured := IsBYOKSlotConfigured(byokSlot)
@@ -182,5 +179,135 @@ func DescribeLLMConfigStatus(config *byok.BYOKConfig) LLMConfigStatus {
 		Models: models,
 		BYOK:   byokSummary,
 		Env:    envSummary,
+	}
+}
+
+func normalizeEnvProviderID(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "open_router", "openrouter":
+		return string(byok.ProviderOpenRouter)
+	case "gemini", "google", "google-gemini", "google_gemini":
+		return string(byok.ProviderGoogleGemini)
+	case "vertex", "vertex_ai", "google_vertex":
+		return string(byok.ProviderGoogleVertex)
+	case "bedrock", "aws_bedrock", "amazon_bedrock":
+		return string(byok.ProviderAmazonBedrock)
+	case "z.ai", "zai", "zhipu":
+		return string(byok.ProviderZAI)
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func inferEnvProviderID(envConf byok.EnvLLMConfig, baseURL string) string {
+	if slot := byok.ResolveManagedSlotFromConfig(envConf); slot != nil {
+		return normalizeEnvProviderID(string(slot.Provider))
+	}
+	lowerURL := strings.ToLower(strings.TrimSpace(baseURL))
+	switch {
+	case strings.Contains(lowerURL, "openrouter.ai"):
+		return string(byok.ProviderOpenRouter)
+	case strings.Contains(lowerURL, "novita.ai"):
+		return string(byok.ProviderNovita)
+	case strings.Contains(lowerURL, "moonshot."):
+		return string(byok.ProviderMoonshot)
+	case strings.Contains(lowerURL, "z.ai") || strings.Contains(lowerURL, "bigmodel.cn"):
+		return string(byok.ProviderZAI)
+	case envConf.OpenRouterKey != "":
+		return string(byok.ProviderOpenRouter)
+	case envConf.OpenAIBaseURL != "" && envConf.OpenAIKey != "":
+		return string(byok.ProviderOpenAICompatible)
+	case envConf.OpenAIKey != "":
+		return string(byok.ProviderOpenAI)
+	case envConf.AnthropicKey != "":
+		return string(byok.ProviderAnthropic)
+	case envConf.GeminiKey != "":
+		return string(byok.ProviderGoogleGemini)
+	case envConf.VertexKey != "":
+		return string(byok.ProviderGoogleVertex)
+	case envConf.BedrockToken != "":
+		return string(byok.ProviderAmazonBedrock)
+	case envConf.NovitaKey != "":
+		return string(byok.ProviderNovita)
+	case envConf.MoonshotKey != "":
+		return string(byok.ProviderMoonshot)
+	case envConf.ZaiKey != "":
+		return string(byok.ProviderZAI)
+	case envConf.AzureKey != "" && envConf.AzureEndpoint != "":
+		return string(byok.ProviderAzure)
+	case envConf.MistralKey != "", envConf.GroqKey != "", envConf.CohereKey != "", envConf.FireworksKey != "":
+		return string(byok.ProviderOpenAICompatible)
+	default:
+		return ""
+	}
+}
+
+func refineProviderByBaseURL(providerID, baseURL string) string {
+	lowerURL := strings.ToLower(strings.TrimSpace(baseURL))
+	if lowerURL == "" {
+		return providerID
+	}
+	if providerID == "" || providerID == string(byok.ProviderOpenAI) || providerID == string(byok.ProviderOpenAICompatible) {
+		switch {
+		case strings.Contains(lowerURL, "openrouter.ai"):
+			return string(byok.ProviderOpenRouter)
+		case strings.Contains(lowerURL, "novita.ai"):
+			return string(byok.ProviderNovita)
+		case strings.Contains(lowerURL, "moonshot."):
+			return string(byok.ProviderMoonshot)
+		case strings.Contains(lowerURL, "z.ai") || strings.Contains(lowerURL, "bigmodel.cn"):
+			return string(byok.ProviderZAI)
+		case !strings.Contains(lowerURL, "api.openai.com"):
+			return string(byok.ProviderOpenAICompatible)
+		}
+	}
+	return providerID
+}
+
+func resolveEnvStatusSummary(envConf byok.EnvLLMConfig) EnvStatusSummary {
+	envReachable := envConf.HasManagedCredentials()
+	if !envReachable {
+		return EnvStatusSummary{
+			Configured: false,
+			Model:      envConf.DefaultModel,
+		}
+	}
+
+	declaredProvider := normalizeEnvProviderID(envConf.DefaultProvider)
+	providerID := declaredProvider
+	providerSource := "inferred"
+	baseURL := strings.TrimSpace(envConf.OpenAIBaseURL)
+
+	if declaredProvider != "" {
+		providerSource = "declared"
+		if baseURL == "" && providerID == string(byok.ProviderAzure) {
+			baseURL = strings.TrimSpace(envConf.AzureEndpoint)
+		}
+	} else {
+		providerID = inferEnvProviderID(envConf, baseURL)
+		if baseURL == "" {
+			if slot := byok.ResolveManagedSlotFromConfig(envConf); slot != nil && slot.BaseURL != "" {
+				baseURL = slot.BaseURL
+			} else if providerID == string(byok.ProviderAzure) {
+				baseURL = strings.TrimSpace(envConf.AzureEndpoint)
+			}
+		}
+		providerID = refineProviderByBaseURL(providerID, baseURL)
+	}
+
+	vertexLocation := ""
+	if providerID == string(byok.ProviderGoogleVertex) {
+		vertexLocation = envConf.VertexLocation
+	}
+
+	return EnvStatusSummary{
+		Configured:     true,
+		Model:          envConf.DefaultModel,
+		ProviderID:     providerID,
+		ProviderSource: providerSource,
+		BaseURL:        baseURL,
+		VertexLocation: vertexLocation,
 	}
 }

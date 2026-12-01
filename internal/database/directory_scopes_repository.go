@@ -189,6 +189,246 @@ func (r *Repository) DeleteScopedCodeReviewConfig(ctx context.Context, wsID uuid
 	})
 }
 
+// TrackedCodeReviewConfig holds a workspace repository and its scoped review configs.
+type TrackedCodeReviewConfig struct {
+	RepositoryID        uuid.UUID
+	NamespacePath       string
+	IsActive            bool
+	IsTracked           bool
+	CodeReviewConfigRaw []byte
+	DirectoryScopes     []CodeReviewDirectoryScope
+	DirectoryConfigsRaw []byte
+}
+
+// ListTrackedCodeReviewConfigs returns active workspace repositories along with their
+// repository and directory-level code review configuration JSON blobs.
+func (r *Repository) ListTrackedCodeReviewConfigs(ctx context.Context, wsID uuid.UUID) ([]TrackedCodeReviewConfig, error) {
+	if r == nil || r.client == nil {
+		return []TrackedCodeReviewConfig{}, nil
+	}
+
+	out := make([]TrackedCodeReviewConfig, 0)
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, namespace_path, is_active, is_tracked, code_review_config, directory_scopes, directory_code_review_configs
+			FROM tracked_repositories
+			WHERE workspace_id = $1 AND is_active = TRUE
+			ORDER BY namespace_path ASC
+		`, wsID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				item         TrackedCodeReviewConfig
+				dirScopesRaw []byte
+			)
+			if err := rows.Scan(
+				&item.RepositoryID,
+				&item.NamespacePath,
+				&item.IsActive,
+				&item.IsTracked,
+				&item.CodeReviewConfigRaw,
+				&dirScopesRaw,
+				&item.DirectoryConfigsRaw,
+			); err != nil {
+				return err
+			}
+			_ = json.Unmarshal(dirScopesRaw, &item.DirectoryScopes)
+			if item.DirectoryScopes == nil {
+				item.DirectoryScopes = []CodeReviewDirectoryScope{}
+			}
+			out = append(out, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func mergeJSONPatchMap(dst, patch map[string]any) map[string]any {
+	if dst == nil {
+		dst = make(map[string]any)
+	}
+	for k, pv := range patch {
+		pMap, pIsMap := pv.(map[string]any)
+		if pIsMap {
+			if existing, ok := dst[k].(map[string]any); ok {
+				dst[k] = mergeJSONPatchMap(existing, pMap)
+				continue
+			}
+			dst[k] = mergeJSONPatchMap(nil, pMap)
+			continue
+		}
+		dst[k] = pv
+	}
+	return dst
+}
+
+func deleteDotPath(m map[string]any, parts []string) {
+	if m == nil || len(parts) == 0 {
+		return
+	}
+	if len(parts) == 1 {
+		delete(m, parts[0])
+		return
+	}
+	child, ok := m[parts[0]].(map[string]any)
+	if !ok {
+		return
+	}
+	deleteDotPath(child, parts[1:])
+	if len(child) == 0 {
+		delete(m, parts[0])
+	}
+}
+
+func applyConfigPatchAndInherit(existingRaw, patchRaw []byte, inheritFields []string) ([]byte, error) {
+	merged := make(map[string]any)
+	if len(existingRaw) > 2 {
+		_ = json.Unmarshal(existingRaw, &merged)
+	}
+	if len(patchRaw) > 0 && string(patchRaw) != "null" {
+		var patchMap map[string]any
+		if err := json.Unmarshal(patchRaw, &patchMap); err != nil {
+			return nil, fmt.Errorf("invalid configValue patch object: %w", err)
+		}
+		if patchMap != nil {
+			merged = mergeJSONPatchMap(merged, patchMap)
+		}
+	}
+	for _, path := range inheritFields {
+		trimmed := strings.TrimSpace(path)
+		if trimmed == "" {
+			continue
+		}
+		deleteDotPath(merged, strings.Split(trimmed, "."))
+	}
+	return json.Marshal(merged)
+}
+
+// PatchScopedCodeReviewConfig applies a partial settings patch (and optional inherited-field deletions)
+// over the stored configuration at Global, Repository, or Directory scope.
+func (r *Repository) PatchScopedCodeReviewConfig(
+	ctx context.Context,
+	wsID uuid.UUID,
+	repositoryID string,
+	directoryID string,
+	directoryPaths []string,
+	patchRaw []byte,
+	inheritFields []string,
+) ([]byte, error) {
+	if r == nil || r.client == nil {
+		return nil, fmt.Errorf("database client unavailable")
+	}
+
+	repoKey := strings.TrimSpace(repositoryID)
+	if repoKey == "" || strings.EqualFold(repoKey, "global") {
+		existingRaw, _, err := r.GetWorkspaceParameters(ctx, wsID)
+		if err != nil {
+			return nil, err
+		}
+		nextRaw, err := applyConfigPatchAndInherit(existingRaw, patchRaw, inheritFields)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.UpdateWorkspaceReviewParameters(ctx, wsID, nextRaw); err != nil {
+			return nil, err
+		}
+		return nextRaw, nil
+	}
+
+	repoUUID, err := uuid.Parse(repoKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid repositoryId: %w", err)
+	}
+
+	dirKey := strings.TrimSpace(directoryID)
+	var persisted []byte
+	err = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		if dirKey == "" {
+			var existingRaw []byte
+			if err := tx.QueryRow(ctx, `
+				SELECT code_review_config
+				FROM tracked_repositories
+				WHERE workspace_id = $1 AND id = $2
+			`, wsID, repoUUID).Scan(&existingRaw); err != nil {
+				return err
+			}
+			nextRaw, err := applyConfigPatchAndInherit(existingRaw, patchRaw, inheritFields)
+			if err != nil {
+				return err
+			}
+			persisted = nextRaw
+			tag, err := tx.Exec(ctx, `
+				UPDATE tracked_repositories
+				SET code_review_config = $3::jsonb, updated_at = NOW()
+				WHERE workspace_id = $1 AND id = $2
+			`, wsID, repoUUID, string(nextRaw))
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return pgx.ErrNoRows
+			}
+			return nil
+		}
+
+		var scopesRaw, dirCfgRaw []byte
+		if err := tx.QueryRow(ctx, `
+			SELECT directory_scopes, directory_code_review_configs
+			FROM tracked_repositories
+			WHERE workspace_id = $1 AND id = $2
+		`, wsID, repoUUID).Scan(&scopesRaw, &dirCfgRaw); err != nil {
+			return err
+		}
+
+		var scopes []CodeReviewDirectoryScope
+		_ = json.Unmarshal(scopesRaw, &scopes)
+		if len(directoryPaths) > 0 {
+			found := false
+			for i := range scopes {
+				if scopes[i].ID == dirKey {
+					scopes[i].Paths = directoryPaths
+					found = true
+					break
+				}
+			}
+			if !found {
+				scopes = append(scopes, CodeReviewDirectoryScope{ID: dirKey, Paths: directoryPaths})
+			}
+		}
+
+		dirCfgMap := map[string]json.RawMessage{}
+		_ = json.Unmarshal(dirCfgRaw, &dirCfgMap)
+		nextRaw, err := applyConfigPatchAndInherit(dirCfgMap[dirKey], patchRaw, inheritFields)
+		if err != nil {
+			return err
+		}
+		persisted = nextRaw
+		dirCfgMap[dirKey] = json.RawMessage(nextRaw)
+
+		nextScopes, _ := json.Marshal(scopes)
+		nextDirCfg, _ := json.Marshal(dirCfgMap)
+		_, err = tx.Exec(ctx, `
+			UPDATE tracked_repositories
+			SET directory_scopes = $3::jsonb,
+			    directory_code_review_configs = $4::jsonb,
+			    updated_at = NOW()
+			WHERE workspace_id = $1 AND id = $2
+		`, wsID, repoUUID, string(nextScopes), string(nextDirCfg))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return persisted, nil
+}
+
 // GetAllCodeReviewOverrideSummary returns per-repository & per-directory override summaries.
 func (r *Repository) GetAllCodeReviewOverrideSummary(ctx context.Context, wsID uuid.UUID) ([]map[string]any, error) {
 	if r == nil || r.client == nil {

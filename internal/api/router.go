@@ -1303,9 +1303,9 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				warehouseGroup.Route("/analytics/warehouse", warehouseCtrl.RegisterRoutes)
 			})
 
-			// RBAC-protected routes: teams / members require member management policy
+			// RBAC-protected routes: all workspace roles may list teams; mutations require member management policy
 			authGroup.Group(func(teamGroup chi.Router) {
-				teamGroup.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceMembers))
+				teamGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceWorkspace, rbac.ActionManage, rbac.ResourceMembers))
 				teamGroup.Mount("/teams", teamCtrl.Routes())
 				teamGroup.Mount("/team", teamCtrl.Routes())
 			})

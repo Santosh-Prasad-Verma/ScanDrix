@@ -997,6 +997,91 @@ func (r *Repository) GetLatestReviewAttestation(ctx context.Context, wsID, revie
 // PULL REQUEST EXECUTIONS & SCANDRIX DASHBOARD DATA ACCESS METHODS
 // ═══════════════════════════════════════════════════════════════
 
+func buildPullRequestExecutionWhere(wsID uuid.UUID, filter models.PullRequestExecutionFilter) (string, []any) {
+	baseWhere := "r.workspace_id = $1"
+	args := []any{wsID}
+	argIdx := 2
+
+	if filter.RepositoryID != nil && *filter.RepositoryID != uuid.Nil {
+		baseWhere += fmt.Sprintf(" AND r.repository_id = $%d", argIdx)
+		args = append(args, *filter.RepositoryID)
+		argIdx++
+	}
+	if filter.RepositoryName != "" {
+		baseWhere += fmt.Sprintf(" AND tr.namespace_path ILIKE $%d", argIdx)
+		args = append(args, "%"+filter.RepositoryName+"%")
+		argIdx++
+	}
+	if filter.PullRequestNumber != nil && *filter.PullRequestNumber > 0 {
+		baseWhere += fmt.Sprintf(" AND r.pull_number = $%d", argIdx)
+		args = append(args, *filter.PullRequestNumber)
+		argIdx++
+	}
+	if filter.PullRequestTitle != "" {
+		baseWhere += fmt.Sprintf(" AND r.title ILIKE $%d", argIdx)
+		args = append(args, "%"+filter.PullRequestTitle+"%")
+		argIdx++
+	}
+	if filter.Status != "" {
+		var dbState string
+		switch strings.ToLower(filter.Status) {
+		case "success":
+			dbState = string(models.ReviewStateCompleted)
+		case "error", "partial_error":
+			dbState = string(models.ReviewStateFailed)
+		case "in_progress", "processing":
+			dbState = string(models.ReviewStateProcessing)
+		default:
+			dbState = strings.ToUpper(filter.Status)
+		}
+		baseWhere += fmt.Sprintf(" AND r.state = $%d", argIdx)
+		args = append(args, dbState)
+		argIdx++
+	}
+	if filter.Author != "" {
+		baseWhere += fmt.Sprintf(" AND r.author_username ILIKE $%d", argIdx)
+		args = append(args, "%"+filter.Author+"%")
+		argIdx++
+	}
+	if filter.CreatedAtFrom != nil {
+		baseWhere += fmt.Sprintf(" AND r.created_at >= $%d", argIdx)
+		args = append(args, *filter.CreatedAtFrom)
+		argIdx++
+	}
+	if filter.CreatedAtTo != nil {
+		baseWhere += fmt.Sprintf(" AND r.created_at <= $%d", argIdx)
+		args = append(args, *filter.CreatedAtTo)
+		argIdx++
+	}
+	return baseWhere, args
+}
+
+// GetPullRequestExecutionTotals returns the total review executions and distinct pull requests
+// (scoped by workspace and active filters) in one query.
+func (r *Repository) GetPullRequestExecutionTotals(ctx context.Context, wsID uuid.UUID, filter models.PullRequestExecutionFilter) (totalItems int, distinctPrTotal int, err error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return 0, 0, errors.New("database repository unavailable")
+	}
+
+	baseWhere, args := buildPullRequestExecutionWhere(wsID, filter)
+	query := fmt.Sprintf(`
+		SELECT
+			COUNT(*)::int,
+			COUNT(DISTINCT (r.repository_id, r.pull_number))::int
+		FROM pull_request_reviews r
+		LEFT JOIN tracked_repositories tr ON tr.id = r.repository_id
+		WHERE %s
+	`, baseWhere)
+
+	err = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, args...).Scan(&totalItems, &distinctPrTotal)
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return totalItems, distinctPrTotal, nil
+}
+
 // ListPullRequestExecutions queries pull request review executions with dynamic multi-filtering and pagination.
 func (r *Repository) ListPullRequestExecutions(ctx context.Context, wsID uuid.UUID, filter models.PullRequestExecutionFilter) (*models.PaginatedEnrichedPullRequests, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
@@ -1022,61 +1107,8 @@ func (r *Repository) ListPullRequestExecutions(ctx context.Context, wsID uuid.UU
 
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		// Base query on pull_request_reviews joined with tracked_repositories
-		baseWhere := "r.workspace_id = $1"
-		args := []any{wsID}
-		argIdx := 2
-
-		if filter.RepositoryID != nil && *filter.RepositoryID != uuid.Nil {
-			baseWhere += fmt.Sprintf(" AND r.repository_id = $%d", argIdx)
-			args = append(args, *filter.RepositoryID)
-			argIdx++
-		}
-		if filter.RepositoryName != "" {
-			baseWhere += fmt.Sprintf(" AND tr.namespace_path ILIKE $%d", argIdx)
-			args = append(args, "%"+filter.RepositoryName+"%")
-			argIdx++
-		}
-		if filter.PullRequestNumber != nil && *filter.PullRequestNumber > 0 {
-			baseWhere += fmt.Sprintf(" AND r.pull_number = $%d", argIdx)
-			args = append(args, *filter.PullRequestNumber)
-			argIdx++
-		}
-		if filter.PullRequestTitle != "" {
-			baseWhere += fmt.Sprintf(" AND r.title ILIKE $%d", argIdx)
-			args = append(args, "%"+filter.PullRequestTitle+"%")
-			argIdx++
-		}
-		if filter.Status != "" {
-			var dbState string
-			switch strings.ToLower(filter.Status) {
-			case "success":
-				dbState = string(models.ReviewStateCompleted)
-			case "error", "partial_error":
-				dbState = string(models.ReviewStateFailed)
-			case "in_progress", "processing":
-				dbState = string(models.ReviewStateProcessing)
-			default:
-				dbState = strings.ToUpper(filter.Status)
-			}
-			baseWhere += fmt.Sprintf(" AND r.state = $%d", argIdx)
-			args = append(args, dbState)
-			argIdx++
-		}
-		if filter.Author != "" {
-			baseWhere += fmt.Sprintf(" AND r.author_username ILIKE $%d", argIdx)
-			args = append(args, "%"+filter.Author+"%")
-			argIdx++
-		}
-		if filter.CreatedAtFrom != nil {
-			baseWhere += fmt.Sprintf(" AND r.created_at >= $%d", argIdx)
-			args = append(args, *filter.CreatedAtFrom)
-			argIdx++
-		}
-		if filter.CreatedAtTo != nil {
-			baseWhere += fmt.Sprintf(" AND r.created_at <= $%d", argIdx)
-			args = append(args, *filter.CreatedAtTo)
-			argIdx++
-		}
+		baseWhere, args := buildPullRequestExecutionWhere(wsID, filter)
+		argIdx := len(args) + 1
 
 		// Count total records matching filter
 		countQuery := fmt.Sprintf(`
