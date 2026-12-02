@@ -72,6 +72,6 @@ EXPOSE 8080 8081 9090
 # unhealthy. The shell expands this from the container environment, so the
 # port is resolved at run time rather than baked in.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- "http://localhost:${HEALTH_PROBE_PORT:-8080}/healthz" || exit 1
+  CMD ["/bin/sh", "-c", "wget -qO- \"http://localhost:${HEALTH_PROBE_PORT:-8080}/healthz\" || exit 1"]
 
 ENTRYPOINT ["/app/bin/scandrix-server"]

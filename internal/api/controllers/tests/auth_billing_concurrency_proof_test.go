@@ -24,7 +24,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
@@ -42,24 +41,34 @@ const (
 )
 
 var (
-	authProofOnce    sync.Once
-	authProofInitErr error
-	authProofSchema  string
-	authProofRole    string
-	authProofAdmin   *pgxpool.Pool
-	authProofPool    *pgxpool.Pool
-	authProofRepo    *database.Repository
+	authProofOnce         sync.Once
+	authProofInitErr      error
+	authProofDBName       string
+	authProofSchema       string
+	authProofRole         string
+	authProofControlAdmin *pgxpool.Pool
+	authProofAdmin        *pgxpool.Pool
+	authProofPool         *pgxpool.Pool
+	authProofRepo         *database.Repository
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if authProofAdmin != nil {
-		ctx := context.Background()
-		_, _ = authProofAdmin.Exec(ctx, "DROP SCHEMA IF EXISTS "+authProofSchema+" CASCADE; DROP ROLE IF EXISTS "+authProofRole)
-		authProofAdmin.Close()
-	}
 	if authProofPool != nil {
 		authProofPool.Close()
+	}
+	if authProofAdmin != nil {
+		authProofAdmin.Close()
+	}
+	if authProofControlAdmin != nil {
+		ctx := context.Background()
+		if authProofDBName != "" {
+			_, _ = authProofControlAdmin.Exec(ctx, "DROP DATABASE IF EXISTS "+authProofDBName+" WITH (FORCE)")
+		}
+		if authProofRole != "" {
+			_, _ = authProofControlAdmin.Exec(ctx, "DROP ROLE IF EXISTS "+authProofRole)
+		}
+		authProofControlAdmin.Close()
 	}
 	os.Exit(code)
 }
@@ -73,40 +82,16 @@ func randomProofHex(n int) string {
 }
 
 func readProofDSN() string {
-	keys := []string{
-		"DIRECT_URL",
-		"SUPABASE_DIRECT_URL",
-		"MIGRATION_DATABASE_URL",
+	// Only run live DB concurrency proofs when an explicit opt-in test DSN is set.
+	// Never read .env DIRECT_URL / SUPABASE_DIRECT_URL so local test runs cannot
+	// touch staging or production databases.
+	for _, k := range []string{
+		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
 		"SCANDRIX_TEST_DATABASE_URL",
-		"DATABASE_URL",
-		"SUPABASE_POOLER_URL",
-	}
-	for _, k := range keys {
+	} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 			return v
 		}
-	}
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	for i := 0; i < 6; i++ {
-		candidate := filepath.Join(dir, ".env")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			if envMap, rErr := godotenv.Read(candidate); rErr == nil {
-				for _, k := range keys {
-					if v := strings.TrimSpace(envMap[k]); v != "" {
-						return v
-					}
-				}
-			}
-			return ""
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
 	}
 	return ""
 }
@@ -114,65 +99,67 @@ func readProofDSN() string {
 func initAuthProofDB() {
 	dsn := readProofDSN()
 	if dsn == "" {
-		authProofInitErr = fmt.Errorf("no test Postgres DSN available (DATABASE_URL / DIRECT_URL unset)")
+		authProofInitErr = fmt.Errorf("no test Postgres DSN available (SCANDRIX_ANALYTICS_TEST_DATABASE_URL / SCANDRIX_TEST_DATABASE_URL unset)")
 		return
 	}
 
 	ctx := context.Background()
-	adminCfg, err := pgxpool.ParseConfig(dsn)
+	controlCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		authProofInitErr = fmt.Errorf("parse admin pool config: %w", err)
+		authProofInitErr = fmt.Errorf("parse control admin pool config: %w", err)
 		return
 	}
-	adminCfg.MaxConns = 1
-	admin, err := pgxpool.NewWithConfig(ctx, adminCfg)
+	controlCfg.MaxConns = 1
+	controlAdmin, err := pgxpool.NewWithConfig(ctx, controlCfg)
 	if err != nil {
-		authProofInitErr = fmt.Errorf("connect admin pool: %w", err)
+		authProofInitErr = fmt.Errorf("connect control admin pool: %w", err)
 		return
 	}
-	if err := admin.Ping(ctx); err != nil {
-		admin.Close()
-		authProofInitErr = fmt.Errorf("ping admin pool: %w", err)
+	if err := controlAdmin.Ping(ctx); err != nil {
+		controlAdmin.Close()
+		authProofInitErr = fmt.Errorf("ping control admin pool: %w", err)
 		return
 	}
 
 	suffix := randomProofHex(6)
-	schema := "authproof_" + suffix
+	dbName := "authproof_" + suffix
 	role := "authproof_role_" + suffix
 
-	setupSQL := fmt.Sprintf(`
-		CREATE ROLE %s WITH NOLOGIN NOSUPERUSER NOBYPASSRLS;
-		GRANT %s TO CURRENT_USER;
-		CREATE SCHEMA %s;
-		GRANT USAGE, CREATE ON SCHEMA %s TO %s;
-		SET search_path = %s, public, extensions;
-	`, role, role, schema, schema, role, schema)
-
-	setupConn, err := admin.Acquire(ctx)
-	if err != nil {
-		admin.Close()
-		authProofInitErr = fmt.Errorf("acquire admin conn: %w", err)
+	if _, err := controlAdmin.Exec(ctx, "CREATE DATABASE "+dbName+" ENCODING 'UTF8'"); err != nil {
+		controlAdmin.Close()
+		authProofInitErr = fmt.Errorf("create proof database: %w", err)
 		return
 	}
-	cleanupSetupErr := func() {
-		if setupConn != nil {
-			_, _ = setupConn.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; DROP ROLE IF EXISTS "+role)
-			setupConn.Release()
-			setupConn = nil
-		}
-		admin.Close()
+	if _, err := controlAdmin.Exec(ctx, fmt.Sprintf("CREATE ROLE %s WITH NOLOGIN NOSUPERUSER NOBYPASSRLS; GRANT %s TO CURRENT_USER;", role, role)); err != nil {
+		_, _ = controlAdmin.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
+		controlAdmin.Close()
+		authProofInitErr = fmt.Errorf("create proof role: %w", err)
+		return
 	}
 
-	if _, err := setupConn.Exec(ctx, setupSQL); err != nil {
-		cleanupSetupErr()
-		authProofInitErr = fmt.Errorf("create proof schema & role: %w", err)
+	dbCfg := controlCfg.Copy()
+	dbCfg.ConnConfig.Database = dbName
+	dbCfg.MaxConns = 2
+	admin, err := pgxpool.NewWithConfig(ctx, dbCfg)
+	cleanupControl := func() {
+		if admin != nil {
+			admin.Close()
+			admin = nil
+		}
+		_, _ = controlAdmin.Exec(ctx, "DROP DATABASE IF EXISTS "+dbName+" WITH (FORCE)")
+		_, _ = controlAdmin.Exec(ctx, "DROP ROLE IF EXISTS "+role)
+		controlAdmin.Close()
+	}
+	if err != nil {
+		cleanupControl()
+		authProofInitErr = fmt.Errorf("connect proof database pool: %w", err)
 		return
 	}
 
 	migrationsDir := filepath.Join("..", "..", "..", "..", "migrations")
 	entries, err := os.ReadDir(migrationsDir)
 	if err != nil {
-		cleanupSetupErr()
+		cleanupControl()
 		authProofInitErr = fmt.Errorf("read migrations dir: %w", err)
 		return
 	}
@@ -189,7 +176,20 @@ func initAuthProofDB() {
 	}
 	sort.Strings(files)
 
-	dropIdxPattern := regexp.MustCompile(`(?i)\bDROP\s+INDEX\s+IF\s+EXISTS\s+(?:"?public"?\.)?`)
+	setupConn, err := admin.Acquire(ctx)
+	if err != nil {
+		cleanupControl()
+		authProofInitErr = fmt.Errorf("acquire proof setup conn: %w", err)
+		return
+	}
+	cleanupSetupErr := func() {
+		if setupConn != nil {
+			setupConn.Release()
+			setupConn = nil
+		}
+		cleanupControl()
+	}
+
 	for _, name := range files {
 		raw, err := os.ReadFile(filepath.Join(migrationsDir, name))
 		if err != nil {
@@ -197,10 +197,7 @@ func initAuthProofDB() {
 			authProofInitErr = fmt.Errorf("read migration %s: %w", name, err)
 			return
 		}
-		sqlText := dropIdxPattern.ReplaceAllString(string(raw), "DROP INDEX IF EXISTS "+schema+".")
-		sqlText = strings.ReplaceAll(sqlText, `"public".`, "")
-		sqlText = strings.ReplaceAll(sqlText, "public.", "")
-		if _, err := setupConn.Exec(ctx, fmt.Sprintf("SET search_path = %s, public, extensions;\n%s", schema, sqlText)); err != nil {
+		if _, err := setupConn.Exec(ctx, string(raw)); err != nil {
 			cleanupSetupErr()
 			authProofInitErr = fmt.Errorf("apply migration %s: %w", name, err)
 			return
@@ -208,13 +205,13 @@ func initAuthProofDB() {
 	}
 
 	grantSQL := fmt.Sprintf(`
-		GRANT USAGE ON SCHEMA %s TO %s;
-		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %s TO %s;
-		GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %s TO %s;
-		GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %s TO %s;
-		ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %s;
-		ALTER DEFAULT PRIVILEGES IN SCHEMA %s GRANT USAGE, SELECT ON SEQUENCES TO %s;
-	`, schema, role, schema, role, schema, role, schema, role, schema, role, schema, role)
+		GRANT USAGE ON SCHEMA public TO %s;
+		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %s;
+		GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %s;
+		GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO %s;
+		ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %s;
+		ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %s;
+	`, role, role, role, role, role, role)
 	if _, err := setupConn.Exec(ctx, grantSQL); err != nil {
 		cleanupSetupErr()
 		authProofInitErr = fmt.Errorf("grant proof privileges: %w", err)
@@ -223,17 +220,11 @@ func initAuthProofDB() {
 	setupConn.Release()
 	setupConn = nil
 
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		_, _ = admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; DROP ROLE IF EXISTS "+role)
-		admin.Close()
-		authProofInitErr = fmt.Errorf("parse pool config: %w", err)
-		return
-	}
+	cfg := dbCfg.Copy()
 	cfg.MaxConns = 6
 	cfg.MinConns = 5
 	cfg.AfterConnect = func(cctx context.Context, conn *pgx.Conn) error {
-		if _, err := conn.Exec(cctx, fmt.Sprintf("SET ROLE %s; SET search_path = %s, public, extensions;", role, schema)); err != nil {
+		if _, err := conn.Exec(cctx, fmt.Sprintf("SET ROLE %s;", role)); err != nil {
 			return err
 		}
 		return nil
@@ -241,14 +232,15 @@ func initAuthProofDB() {
 
 	userPool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		_, _ = admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; DROP ROLE IF EXISTS "+role)
-		admin.Close()
+		cleanupControl()
 		authProofInitErr = fmt.Errorf("create proof user pool: %w", err)
 		return
 	}
 
-	authProofSchema = schema
+	authProofDBName = dbName
+	authProofSchema = "public"
 	authProofRole = role
+	authProofControlAdmin = controlAdmin
 	authProofAdmin = admin
 	authProofPool = userPool
 	authProofRepo = database.NewRepository(database.NewClientWithPool(userPool))

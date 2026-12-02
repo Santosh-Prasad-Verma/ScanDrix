@@ -24,5 +24,5 @@ RUN chown -R scandrix:scandrix /app
 USER scandrix:scandrix
 EXPOSE 3101
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=10s \
-    CMD curl -f http://127.0.0.1:3101/health || exit 1
+    CMD ["/bin/sh", "-c", "curl -f http://127.0.0.1:3101/health || exit 1"]
 ENTRYPOINT ["/app/bin/scandrix-mcp-manager"]

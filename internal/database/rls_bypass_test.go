@@ -51,6 +51,7 @@ var RLS_TABLES = map[string]bool{
 	"workspace_parameters": true, "workspace_spend_limits": true, "workspace_trial_review_consumptions": true, "workspace_trials": true, "workspaces": true,
 	"billing_coupons": true, "billing_coupon_redemptions": true, "billing_credit_auto_topup": true, "billing_credit_checkout_orders": true,
 	"warehouse_configs": true, "warehouse_ingestion_runs": true,
+	"email_change_tokens": true, "trial_extension_requests": true, "trial_payment_fingerprints": true,
 }
 
 var (
