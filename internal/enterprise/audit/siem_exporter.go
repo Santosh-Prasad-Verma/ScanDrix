@@ -7,8 +7,18 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
+
+func siemNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 // SIEMExportFormat defines the wire encoding for external security collectors.
 type SIEMExportFormat string
@@ -61,14 +71,16 @@ func NewSIEMExporter(streamer *SIEMAuditStreamer, cfg ...SIEMExporterConfig) *SI
 		streamer = NewSIEMAuditStreamer()
 	}
 
+	timeoutSec := int(c.Timeout.Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 5
+	}
 	exp := &SIEMExporter{
-		config: c,
-		httpClient: &http.Client{
-			Timeout: c.Timeout,
-		},
-		streamer: streamer,
-		buffer:   make([]EnterpriseAuditEvent, 0, c.BatchSize),
-		stopChan: make(chan struct{}),
+		config:     c,
+		httpClient: netguard.NewClient(timeoutSec, siemNetguardOptions()),
+		streamer:   streamer,
+		buffer:     make([]EnterpriseAuditEvent, 0, c.BatchSize),
+		stopChan:   make(chan struct{}),
 	}
 
 	if c.EndpointURL != "" {
@@ -123,6 +135,9 @@ func (e *SIEMExporter) flushCurrent() {
 func (e *SIEMExporter) postBatch(ctx context.Context, batch []EnterpriseAuditEvent) error {
 	if e.config.EndpointURL == "" || len(batch) == 0 {
 		return nil
+	}
+	if _, err := netguard.Validate(e.config.EndpointURL, siemNetguardOptions()); err != nil {
+		return fmt.Errorf("blocked unsafe SIEM endpoint URL: %w", err)
 	}
 
 	var payload []byte

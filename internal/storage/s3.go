@@ -69,7 +69,7 @@ func NewS3StorageDriver(cfg S3Config) (*S3StorageDriver, error) {
 		return nil, fmt.Errorf("initialize zstd encoder: %w", err)
 	}
 
-	dec, err := zstd.NewReader(nil)
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(64*1024*1024))
 	if err != nil {
 		enc.Close()
 		return nil, fmt.Errorf("initialize zstd decoder: %w", err)
@@ -214,9 +214,13 @@ func (s *S3StorageDriver) DownloadArtifact(ctx context.Context, bucketID, fileID
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	const maxS3ObjectReadBytes = 50 * 1024 * 1024
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxS3ObjectReadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read s3 object body: %w", err)
+	}
+	if len(bodyBytes) > maxS3ObjectReadBytes {
+		return nil, fmt.Errorf("s3 object exceeds max size (%d bytes)", maxS3ObjectReadBytes)
 	}
 
 	// Decompress if zstd compressed (magic header or ContentEncoding header)
@@ -224,6 +228,9 @@ func (s *S3StorageDriver) DownloadArtifact(ctx context.Context, bucketID, fileID
 		decompressed, err := s.decoder.DecodeAll(bodyBytes, nil)
 		if err != nil {
 			return nil, fmt.Errorf("decompress zstd payload: %w", err)
+		}
+		if len(decompressed) > maxS3ObjectReadBytes {
+			return nil, fmt.Errorf("decompressed s3 artifact exceeds max size (%d bytes)", maxS3ObjectReadBytes)
 		}
 		return decompressed, nil
 	}

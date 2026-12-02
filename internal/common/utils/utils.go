@@ -142,26 +142,46 @@ func CreateZipArchive(files map[string][]byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+const (
+	maxZipArchiveEntries    = 500
+	maxZipSingleEntryBytes  = 5 * 1024 * 1024
+	maxZipTotalExtractBytes = 25 * 1024 * 1024
+)
+
 // ExtractZipArchive extracts an in-memory ZIP byte slice into a map of relative file paths and bytes.
 func ExtractZipArchive(zipData []byte) (map[string][]byte, error) {
 	zr, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read zip header: %w", err)
 	}
+	if len(zr.File) > maxZipArchiveEntries {
+		return nil, fmt.Errorf("zip archive contains too many entries (%d > %d)", len(zr.File), maxZipArchiveEntries)
+	}
 
 	extracted := make(map[string][]byte)
+	var totalBytes int64
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if f.UncompressedSize64 > maxZipSingleEntryBytes {
+			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size limit", f.Name)
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, fmt.Errorf("failed to open zip file %q: %w", f.Name, err)
 		}
-		content, err := io.ReadAll(rc)
+		content, err := io.ReadAll(io.LimitReader(rc, maxZipSingleEntryBytes+1))
 		rc.Close()
 		if err != nil {
 			return nil, fmt.Errorf("failed to read zip file %q: %w", f.Name, err)
+		}
+		if int64(len(content)) > maxZipSingleEntryBytes {
+			return nil, fmt.Errorf("zip entry %q exceeds max uncompressed size limit (%d bytes)", f.Name, maxZipSingleEntryBytes)
+		}
+		totalBytes += int64(len(content))
+		if totalBytes > maxZipTotalExtractBytes {
+			return nil, fmt.Errorf("zip archive exceeded total decompressed size limit (%d bytes)", maxZipTotalExtractBytes)
 		}
 		extracted[f.Name] = content
 	}

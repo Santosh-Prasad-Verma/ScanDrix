@@ -210,7 +210,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 
 	// Verify user's email domain belongs to this workspace's verified SSO domains.
 	if len(ssoCfg.Domains) == 0 || !emailDomainMatchesSSODomains(fedIdentity.Email, ssoCfg.Domains) {
-		slog.Warn("SAML email domain rejected for workspace", "workspace_id", targetWSID, "email", fedIdentity.Email)
+		slog.Warn("SAML email domain rejected for workspace", "workspace_id", targetWSID, "email_hash", hashEmailKey(fedIdentity.Email))
 		http.Error(w, `{"error":"email domain is not authorized for this organization SAML configuration"}`, http.StatusForbidden)
 		return
 	}
@@ -232,12 +232,12 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 		}
 		user, err = ssoStore.CreateUser(r.Context(), fedIdentity.Email, placeholderHash, string(models.RoleMember), &targetWSID)
 		if err != nil || user == nil {
-			slog.Error("Failed JIT provisioning SAML user inside workspace", "error", err, "workspace_id", targetWSID, "email", fedIdentity.Email)
+			slog.Error("Failed JIT provisioning SAML user inside workspace", "error", err, "workspace_id", targetWSID, "email_hash", hashEmailKey(fedIdentity.Email))
 			http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
 			return
 		}
 	} else {
-		if user.Status == "suspended" || user.Status == "disabled" {
+		if user.Status == "suspended" || user.Status == "disabled" || user.Status == "inactive" || user.Status == "removed" {
 			http.Error(w, `{"error":"account has been disabled"}`, http.StatusForbidden)
 			return
 		}

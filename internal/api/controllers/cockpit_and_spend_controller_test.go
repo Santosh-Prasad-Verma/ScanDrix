@@ -321,15 +321,38 @@ func TestSystemController(t *testing.T) {
 	r := chi.NewRouter()
 	r.Mount("/system", controllers.NewSystemController(stubStatusRepo{}).Routes())
 
-	req := httptest.NewRequest("GET", "/system/info", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Body.String(), "scandrix-api")
+	// 1. Unauthenticated /system/info must be rejected (401)
+	reqUnauth := httptest.NewRequest("GET", "/system/info", nil)
+	wUnauth := httptest.NewRecorder()
+	r.ServeHTTP(wUnauth, reqUnauth)
+	assert.Equal(t, http.StatusUnauthorized, wUnauth.Code)
+
+	// 2. Non-admin member on /system/info must be rejected (403)
+	reqMember := httptest.NewRequest("GET", "/system/info", nil)
+	reqMember = reqMember.WithContext(context.WithValue(reqMember.Context(), auth.AccountContextKey, &models.AccountProfile{
+		ID:          uuid.New(),
+		WorkspaceID: uuid.New(),
+		Role:        models.RoleMember,
+	}))
+	wMember := httptest.NewRecorder()
+	r.ServeHTTP(wMember, reqMember)
+	assert.Equal(t, http.StatusForbidden, wMember.Code)
+
+	// 3. Authenticated admin on /system/info succeeds (200)
+	reqAdmin := httptest.NewRequest("GET", "/system/info", nil)
+	reqAdmin = reqAdmin.WithContext(context.WithValue(reqAdmin.Context(), auth.AccountContextKey, &models.AccountProfile{
+		ID:          uuid.New(),
+		WorkspaceID: uuid.New(),
+		Role:        models.RoleAdmin,
+	}))
+	wAdmin := httptest.NewRecorder()
+	r.ServeHTTP(wAdmin, reqAdmin)
+	assert.Equal(t, http.StatusOK, wAdmin.Code)
+	assert.Contains(t, wAdmin.Body.String(), "scandrix-api")
 
 	// Version comes from RELEASE_VERSION, not a hardcoded literal.
-	req = httptest.NewRequest("GET", "/system/version", nil)
-	w = httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/system/version", nil)
+	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "commit")

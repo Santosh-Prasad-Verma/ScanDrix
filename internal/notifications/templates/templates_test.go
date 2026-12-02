@@ -414,16 +414,52 @@ func TestEmailTemplatesEscapeUntrustedInputsAndIncludeUnsubscribe(t *testing.T) 
 		OrgName:       "Acme",
 		UpgradeURL:    "https://app.scandrix.dev/billing",
 	})
+	_, checkoutCancelledHTML := templates.RenderCheckoutCancelled(templates.CheckoutCancelledDetails{
+		RecipientName:   "Alex",
+		OrgName:         "Acme",
+		PlanTier:        "Teams Plan",
+		BillingInterval: "monthly",
+		Quantity:        2,
+		AmountFormatted: "$16.00 USD",
+		OrderID:         "order_cancel_1",
+		ResumeURL:       "https://app.scandrix.dev/choose-plan",
+	})
 	for name, body := range map[string]string{
 		"weekly_digest":           weeklyHTML,
 		"referral_invite":         refHTML,
 		"trial_expiring":          trialHTML,
 		"usage_threshold_warning": usageHTML,
+		"checkout_cancelled":      checkoutCancelledHTML,
 	} {
 		lower := strings.ToLower(body)
 		if !strings.Contains(lower, "notification preferences") && !strings.Contains(lower, "unsubscribe") {
 			t.Errorf("%s email missing notification preferences / unsubscribe link", name)
 		}
+	}
+}
+
+func TestRenderCheckoutCancelled(t *testing.T) {
+	subj, body := templates.RenderCheckoutCancelled(templates.CheckoutCancelledDetails{
+		RecipientName:   "Tarun <script>",
+		OrgName:         "ScanDrix Labs",
+		PlanTier:        "Teams Plan",
+		BillingInterval: "annual",
+		Quantity:        3,
+		AmountFormatted: "$230.40 USD",
+		OrderID:         "order_exit_123",
+		ResumeURL:       "https://app.scandrix.dev/choose-plan",
+	})
+	if !strings.Contains(subj, "Complete your Teams Plan checkout for ScanDrix Labs") {
+		t.Fatalf("unexpected subject: %s", subj)
+	}
+	if !strings.Contains(body, "No charge was made") {
+		t.Errorf("expected body to assure user no charge was made")
+	}
+	if !strings.Contains(body, "https://app.scandrix.dev/choose-plan") || !strings.Contains(body, "Complete Payment") {
+		t.Errorf("expected body to include Complete Payment CTA")
+	}
+	if strings.Contains(body, "<script>") {
+		t.Errorf("expected recipient name to be HTML escaped")
 	}
 }
 

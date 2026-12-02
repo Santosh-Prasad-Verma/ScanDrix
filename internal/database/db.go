@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/core/observability"
 )
 
 func resolveDefaultMaxConns(dsn, host string, port uint16) int32 {
@@ -182,9 +183,27 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // ExecWithTenant runs a database operation within a transaction, strictly enforcing
 // PostgreSQL Row-Level Security by setting the session-local tenant context.
-func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func(tx pgx.Tx) error) error {
+func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func(tx pgx.Tx) error) (retErr error) {
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
+	}
+	if parent := observability.SpanFromContext(ctx); parent != nil {
+		var span observability.Span
+		ctx, span = observability.GetGlobalTracer().Start(
+			ctx,
+			"db.tenant_tx",
+			observability.WithSpanKind(observability.SpanKindClient),
+			observability.WithAttributes(map[string]any{
+				"db.system":    "postgresql",
+				"tenant.id":    tenantID.String(),
+			}),
+		)
+		defer func() {
+			if retErr != nil {
+				span.SetStatus(observability.StatusError, retErr.Error())
+			}
+			span.End()
+		}()
 	}
 	acquireTimeout := c.opts.AcquireTimeout
 	if acquireTimeout <= 0 {
@@ -219,9 +238,26 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 
 // ExecAsSystem runs a database operation within a transaction as a privileged system background worker,
 // setting app.is_system_worker to true so background jobs (outbox relay, aggregations) can operate safely across tenants.
-func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) error {
+func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) (retErr error) {
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
+	}
+	if parent := observability.SpanFromContext(ctx); parent != nil {
+		var span observability.Span
+		ctx, span = observability.GetGlobalTracer().Start(
+			ctx,
+			"db.system_tx",
+			observability.WithSpanKind(observability.SpanKindClient),
+			observability.WithAttributes(map[string]any{
+				"db.system": "postgresql",
+			}),
+		)
+		defer func() {
+			if retErr != nil {
+				span.SetStatus(observability.StatusError, retErr.Error())
+			}
+			span.End()
+		}()
 	}
 	acquireTimeout := c.opts.AcquireTimeout
 	if acquireTimeout <= 0 {

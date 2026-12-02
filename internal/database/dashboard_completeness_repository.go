@@ -2,6 +2,8 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -431,9 +433,9 @@ func (r *Repository) ListWorkspacePRAuthors(ctx context.Context, wsID uuid.UUID)
 	out := make([]string, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT DISTINCT author FROM pull_request_reviews
-			WHERE workspace_id = $1 AND COALESCE(TRIM(author), '') <> ''
-			ORDER BY author ASC
+			SELECT DISTINCT author_username FROM pull_request_reviews
+			WHERE workspace_id = $1 AND COALESCE(TRIM(author_username), '') <> ''
+			ORDER BY author_username ASC
 			LIMIT 250
 		`, wsID)
 		if err != nil {
@@ -697,10 +699,17 @@ func (r *Repository) CreateCreditCheckoutOrder(
 
 // CompleteCreditCheckoutOrder atomically credits org_credit_ledger once for a paid Razorpay credit order.
 func (r *Repository) CompleteCreditCheckoutOrder(ctx context.Context, wsID uuid.UUID, orderID, paymentID string) (float64, error) {
+	creditedUsd, _, err := r.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, orderID, paymentID)
+	return creditedUsd, err
+}
+
+// CompleteCreditCheckoutOrderWithClaim atomically credits org_credit_ledger once and reports claimed=true only for the winning transition.
+func (r *Repository) CompleteCreditCheckoutOrderWithClaim(ctx context.Context, wsID uuid.UUID, orderID, paymentID string) (float64, bool, error) {
 	if r == nil || r.client == nil {
-		return 0, fmt.Errorf("database client unavailable")
+		return 0, false, fmt.Errorf("database client unavailable")
 	}
 	var creditedUsd float64
+	var claimed bool
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		var status string
 		err := tx.QueryRow(ctx, `
@@ -714,6 +723,9 @@ func (r *Repository) CompleteCreditCheckoutOrder(ctx context.Context, wsID uuid.
 		}
 		if status == "paid" {
 			return nil
+		}
+		if creditedUsd <= 0 {
+			return errors.New("order is not a prepaid credit purchase")
 		}
 		deltaCredits := int(creditedUsd*100 + 0.5)
 		_, err = tx.Exec(ctx, `
@@ -729,9 +741,12 @@ func (r *Repository) CompleteCreditCheckoutOrder(ctx context.Context, wsID uuid.
 			SET status = 'paid', payment_id = $3, completed_at = NOW()
 			WHERE workspace_id = $1 AND order_id = $2
 		`, wsID, orderID, paymentID)
+		if err == nil {
+			claimed = true
+		}
 		return err
 	})
-	return creditedUsd, err
+	return creditedUsd, claimed, err
 }
 
 // TrialUnlockRecord mirrors TrialUnlock expected by the subscription status page.
@@ -1269,4 +1284,143 @@ func (r *Repository) RefundTrialReviewCredit(ctx context.Context, wsID uuid.UUID
 		}
 		return nil
 	})
+}
+
+// LookupCreditCheckoutWorkspaceByOrderOrLink resolves the workspace and amounts for a
+// recorded credit top-up or card verification checkout row using system privileges.
+func (r *Repository) LookupCreditCheckoutWorkspaceByOrderOrLink(
+	ctx context.Context,
+	orderOrRefID, paymentLinkID string,
+) (wsID uuid.UUID, creditUsd, chargeUsd float64, err error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return uuid.Nil, 0, 0, nil
+	}
+	orderKey := strings.TrimSpace(orderOrRefID)
+	linkKey := strings.TrimSpace(paymentLinkID)
+	if orderKey == "" && linkKey == "" {
+		return uuid.Nil, 0, 0, nil
+	}
+	err = r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT workspace_id, credit_usd::float8, charge_usd::float8
+			FROM billing_credit_checkout_orders
+			WHERE ($1 <> '' AND order_id = $1)
+			   OR ($2 <> '' AND payment_link_id = $2)
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, orderKey, linkKey).Scan(&wsID, &creditUsd, &chargeUsd)
+	})
+	if err != nil {
+		return uuid.Nil, 0, 0, err
+	}
+	return wsID, creditUsd, chargeUsd, nil
+}
+
+// ClaimTrialPaymentFingerprint atomically claims a payment instrument fingerprint for a
+// workspace using its SHA-256 digest. It returns true when the fingerprint is newly
+// bound to wsID or already belongs to wsID, and false when owned by a different workspace.
+func (r *Repository) ClaimTrialPaymentFingerprint(
+	ctx context.Context,
+	wsID uuid.UUID,
+	provider, rawFingerprint string,
+) (bool, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return false, fmt.Errorf("database client unavailable")
+	}
+	cleanProvider := strings.ToLower(strings.TrimSpace(provider))
+	if cleanProvider == "" {
+		cleanProvider = "razorpay"
+	}
+	cleanFP := strings.ToLower(strings.TrimSpace(rawFingerprint))
+	if cleanFP == "" {
+		return false, fmt.Errorf("payment fingerprint is required")
+	}
+	sum := sha256.Sum256([]byte(cleanProvider + ":" + cleanFP))
+	fpHash := hex.EncodeToString(sum[:])
+
+	var allowed bool
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		var ownerWS uuid.UUID
+		insErr := tx.QueryRow(ctx, `
+			INSERT INTO trial_payment_fingerprints (provider, fingerprint_hash, workspace_id)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (provider, fingerprint_hash) DO NOTHING
+			RETURNING workspace_id
+		`, cleanProvider, fpHash, wsID).Scan(&ownerWS)
+		if insErr == nil {
+			allowed = (ownerWS == wsID)
+			return nil
+		}
+		if !errors.Is(insErr, pgx.ErrNoRows) {
+			return insErr
+		}
+		if selErr := tx.QueryRow(ctx, `
+			SELECT workspace_id
+			FROM trial_payment_fingerprints
+			WHERE provider = $1 AND fingerprint_hash = $2
+			LIMIT 1
+		`, cleanProvider, fpHash).Scan(&ownerWS); selErr != nil {
+			return selErr
+		}
+		allowed = (ownerWS == wsID)
+		return nil
+	})
+	return allowed, err
+}
+
+// RecordTrialExtensionRequestWithCooldown atomically checks whether the workspace submitted
+// a trial extension request within cooldown and, if allowed, persists the new request row.
+func (r *Repository) RecordTrialExtensionRequestWithCooldown(
+	ctx context.Context,
+	wsID, requestedBy uuid.UUID,
+	teamID string,
+	teamSize int,
+	message string,
+	cooldown time.Duration,
+) (bool, time.Duration, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return false, 0, fmt.Errorf("database client unavailable")
+	}
+	var allowed bool
+	var retryAfter time.Duration
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		// Serialize concurrent extension requests per workspace to close check-then-insert races.
+		if _, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('trial_ext:' || $1::text))`, wsID.String()); lockErr != nil {
+			return lockErr
+		}
+		if cooldown > 0 {
+			var lastCreated time.Time
+			selErr := tx.QueryRow(ctx, `
+				SELECT created_at
+				FROM trial_extension_requests
+				WHERE workspace_id = $1
+				ORDER BY created_at DESC
+				LIMIT 1
+			`, wsID).Scan(&lastCreated)
+			if selErr != nil && !errors.Is(selErr, pgx.ErrNoRows) {
+				return selErr
+			}
+			if selErr == nil {
+				if rem := cooldown - time.Since(lastCreated); rem > 0 {
+					retryAfter = rem
+					allowed = false
+					return nil
+				}
+			}
+		}
+		var reqBy *uuid.UUID
+		if requestedBy != uuid.Nil {
+			reqBy = &requestedBy
+		}
+		_, insErr := tx.Exec(ctx, `
+			INSERT INTO trial_extension_requests (workspace_id, requested_by, team_id, team_size, message)
+			VALUES ($1, $2, $3, $4, $5)
+		`, wsID, reqBy, teamID, teamSize, message)
+		if insErr != nil {
+			return insErr
+		}
+		allowed = true
+		return nil
+	})
+	return allowed, retryAfter, err
 }

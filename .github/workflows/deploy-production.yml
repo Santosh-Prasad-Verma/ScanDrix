@@ -29,17 +29,18 @@ jobs:
     steps:
       - name: Verify Confirmation
         if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRM_INPUT: ${{ github.event.inputs.confirm }}
         run: |
           # Compare against an explicit, operator-typed value. Quoted so the
           # value is treated as a string and never word-split.
-          if [ "${{ github.event.inputs.confirm }}" != "DEPLOY" ] || \
-             [ -z "${{ github.event.inputs.confirm }}" ]; then
+          if [ "$CONFIRM_INPUT" != "DEPLOY" ] || [ -z "$CONFIRM_INPUT" ]; then
             echo "Deployment cancelled: Confirmation did not match DEPLOY"
             exit 1
           fi
 
       - name: Checkout Code for Release Hygiene Check
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify No Tracked Keys/Envs and Dockerignore Coverage
         run: |
@@ -56,9 +57,38 @@ jobs:
           grep -Fqx '**/*.pem' .dockerignore
           grep -Fqx '**/*.key' .dockerignore
 
+  migrate:
+    name: "Run Pre-Deploy Production DB Migrations"
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Apply Production Database Migrations
+        env:
+          SUPABASE_DIRECT_URL: ${{ secrets.SUPABASE_DIRECT_URL }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "${SUPABASE_DIRECT_URL}${MIGRATION_DATABASE_URL}${DIRECT_URL}${DATABASE_URL}" ]; then
+            echo "::error::Missing production migration database URL secret (SUPABASE_DIRECT_URL, MIGRATION_DATABASE_URL, DIRECT_URL, or DATABASE_URL)."
+            exit 1
+          fi
+          go run ./cmd/migrate ./migrations
+
   deploy-production:
     name: "Deploy Production Services"
-    needs: verify
+    needs: migrate
     runs-on: ubuntu-latest
     environment: production
     strategy:
@@ -77,17 +107,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Configure AWS Credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
         with:
           role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Log in to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
 
       - name: Determine Image Tags
         id: tags
@@ -124,10 +154,10 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build and Push Docker Image to ECR
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           file: ${{ matrix.service.dockerfile }}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -21,20 +22,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type spyEmailChangeToken struct {
+	wsID     uuid.UUID
+	userID   uuid.UUID
+	oldEmail string
+	newEmail string
+	used     bool
+}
+
 type spyUserSurveyProfileRepo struct {
-	surveys map[string][]byte
-	users   map[uuid.UUID]*database.UpdatedUserProfile
+	surveys        map[string][]byte
+	users          map[uuid.UUID]*database.UpdatedUserProfile
+	passwordHashes map[uuid.UUID]string
+	emailTokens    map[string]*spyEmailChangeToken
 }
 
 func newSpyUserSurveyProfileRepo() *spyUserSurveyProfileRepo {
 	return &spyUserSurveyProfileRepo{
-		surveys: make(map[string][]byte),
-		users:   make(map[uuid.UUID]*database.UpdatedUserProfile),
+		surveys:        make(map[string][]byte),
+		users:          make(map[uuid.UUID]*database.UpdatedUserProfile),
+		passwordHashes: make(map[uuid.UUID]string),
+		emailTokens:    make(map[string]*spyEmailChangeToken),
 	}
 }
 
-func (s *spyUserSurveyProfileRepo) GetUserByID(context.Context, uuid.UUID) (*database.UserRecord, error) {
-	return nil, nil
+func (s *spyUserSurveyProfileRepo) GetUserByID(_ context.Context, userID uuid.UUID) (*database.UserRecord, error) {
+	u, ok := s.users[userID]
+	if !ok {
+		return nil, database.ErrUserNotFoundInWorkspace
+	}
+	ws := u.WorkspaceID
+	return &database.UserRecord{
+		UUID:           u.ID,
+		Email:          u.Email,
+		Password:       s.passwordHashes[userID],
+		Role:           u.Role,
+		Status:         "active",
+		OrganizationID: &ws,
+	}, nil
 }
 func (s *spyUserSurveyProfileRepo) GetUserByEmail(context.Context, string) (*database.UserRecord, error) {
 	return nil, nil
@@ -56,20 +81,43 @@ func (s *spyUserSurveyProfileRepo) UpdateUserProfile(_ context.Context, wsID, ta
 	if !ok || u.WorkspaceID != wsID {
 		return nil, database.ErrUserNotFoundInWorkspace
 	}
-	prevEmail := u.Email
 	if updates.DisplayName != "" {
 		u.DisplayName = updates.DisplayName
 	}
-	changedEmail := false
-	if updates.Email != "" && !strings.EqualFold(updates.Email, u.Email) {
-		u.Email = strings.ToLower(strings.TrimSpace(updates.Email))
-		changedEmail = true
-	}
 	u.UpdatedAt = time.Now().UTC()
 	out := *u
-	if changedEmail {
-		out.PreviousEmail = prevEmail
+	return &out, nil
+}
+
+func (s *spyUserSurveyProfileRepo) CreateEmailChangeToken(_ context.Context, wsID, userID uuid.UUID, oldEmail, newEmail, _, rawToken string, _ time.Duration) error {
+	u, ok := s.users[userID]
+	if !ok || u.WorkspaceID != wsID {
+		return database.ErrUserNotFoundInWorkspace
 	}
+	s.emailTokens[rawToken] = &spyEmailChangeToken{
+		wsID:     wsID,
+		userID:   userID,
+		oldEmail: oldEmail,
+		newEmail: newEmail,
+	}
+	return nil
+}
+
+func (s *spyUserSurveyProfileRepo) ConsumeEmailChangeTokenAndUpdateEmail(_ context.Context, wsID, userID uuid.UUID, rawToken string) (*database.UpdatedUserProfile, error) {
+	tok, ok := s.emailTokens[rawToken]
+	if !ok || tok.used || tok.wsID != wsID || tok.userID != userID {
+		return nil, database.ErrEmailChangeTokenInvalid
+	}
+	u, ok := s.users[userID]
+	if !ok || u.WorkspaceID != wsID {
+		return nil, database.ErrUserNotFoundInWorkspace
+	}
+	tok.used = true
+	prev := u.Email
+	u.Email = tok.newEmail
+	u.UpdatedAt = time.Now().UTC()
+	out := *u
+	out.PreviousEmail = prev
 	return &out, nil
 }
 
@@ -159,7 +207,12 @@ func TestUserController_UpdateTargetUserSelfAdminIDORAndEmailVerification(t *tes
 	adminID := uuid.New()
 	foreignID := uuid.New()
 
+	memberPass := "AliceCurrentPass!123"
+	memberHash, err := auth.HashPassword(memberPass)
+	require.NoError(t, err)
+
 	repo.users[memberID] = &database.UpdatedUserProfile{ID: memberID, WorkspaceID: wsA, Email: "alice@acme.dev", DisplayName: "Alice", Role: "member"}
+	repo.passwordHashes[memberID] = memberHash
 	repo.users[colleagueID] = &database.UpdatedUserProfile{ID: colleagueID, WorkspaceID: wsA, Email: "bob@acme.dev", DisplayName: "Bob", Role: "member"}
 	repo.users[foreignID] = &database.UpdatedUserProfile{ID: foreignID, WorkspaceID: wsB, Email: "eve@other.dev", DisplayName: "Eve", Role: "member"}
 
@@ -173,24 +226,84 @@ func TestUserController_UpdateTargetUserSelfAdminIDORAndEmailVerification(t *tes
 	router.ServeHTTP(recForbid, reqForbid)
 	require.Equal(t, http.StatusForbidden, recForbid.Code)
 
-	// 2. Member updating self (name + email) -> 200 OK + verification email sent
-	reqSelf := httptest.NewRequest(http.MethodPatch, "/user/"+memberID.String(), strings.NewReader(`{"displayName":"Alice Updated","email":"alice.new@acme.dev"}`))
+	// 2a. Member email change without currentPassword -> 401 Unauthorized, email unchanged
+	reqNoPass := httptest.NewRequest(http.MethodPatch, "/user/"+memberID.String(), strings.NewReader(`{"displayName":"Alice Updated","email":"alice.new@acme.dev"}`))
+	reqNoPass.Header.Set("Authorization", memberBearer)
+	recNoPass := httptest.NewRecorder()
+	router.ServeHTTP(recNoPass, reqNoPass)
+	require.Equal(t, http.StatusUnauthorized, recNoPass.Code)
+	require.Equal(t, "alice@acme.dev", repo.users[memberID].Email)
+
+	// 2b. Member email change with wrong currentPassword -> 401 Unauthorized, email unchanged
+	reqBadPass := httptest.NewRequest(http.MethodPatch, "/user/"+memberID.String(), strings.NewReader(`{"email":"alice.new@acme.dev","currentPassword":"WrongPassword!"}`))
+	reqBadPass.Header.Set("Authorization", memberBearer)
+	recBadPass := httptest.NewRecorder()
+	router.ServeHTTP(recBadPass, reqBadPass)
+	require.Equal(t, http.StatusUnauthorized, recBadPass.Code)
+	require.Equal(t, "alice@acme.dev", repo.users[memberID].Email)
+
+	// 2c. Member updating self (name + email + valid currentPassword) -> pending confirmation, email STILL unchanged
+	reqSelf := httptest.NewRequest(http.MethodPatch, "/user/"+memberID.String(), strings.NewReader(`{"displayName":"Alice Updated","email":"alice.new@acme.dev","currentPassword":"`+memberPass+`"}`))
 	reqSelf.Header.Set("Authorization", memberBearer)
 	recSelf := httptest.NewRecorder()
 	router.ServeHTTP(recSelf, reqSelf)
 	require.Equal(t, http.StatusOK, recSelf.Code, recSelf.Body.String())
 	require.Equal(t, "Alice Updated", repo.users[memberID].DisplayName)
+	require.Equal(t, "alice@acme.dev", repo.users[memberID].Email, "primary email must not change until token confirmation")
+
+	var verifyDetails, alertDetails templates.EmailChangeVerificationDetails
+	for i := 0; i < 2; i++ {
+		select {
+		case d := <-spyMailer.ch:
+			if d.IsSecurityNoticeForOldInbox {
+				alertDetails = d
+			} else {
+				verifyDetails = d
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for email change verification & old-inbox security alert")
+		}
+	}
+	require.Equal(t, "alice@acme.dev", verifyDetails.OldEmail)
+	require.Equal(t, "alice.new@acme.dev", verifyDetails.NewEmail)
+	require.True(t, alertDetails.IsSecurityNoticeForOldInbox)
+	require.NotContains(t, alertDetails.VerifyURL, "emailChangeToken=")
+
+	parsedURL, err := url.Parse(verifyDetails.VerifyURL)
+	require.NoError(t, err)
+	changeToken := parsedURL.Query().Get("emailChangeToken")
+	require.NotEmpty(t, changeToken)
+
+	// 2d. Different user attempting to redeem Alice's emailChangeToken -> 403 Forbidden
+	reqWrongUser := httptest.NewRequest(http.MethodPost, "/user/email-change/confirm", strings.NewReader(`{"token":"`+changeToken+`"}`))
+	reqWrongUser.Header.Set("Authorization", adminBearer)
+	recWrongUser := httptest.NewRecorder()
+	router.ServeHTTP(recWrongUser, reqWrongUser)
+	require.Equal(t, http.StatusForbidden, recWrongUser.Code)
+	require.Equal(t, "alice@acme.dev", repo.users[memberID].Email)
+
+	// 2e. Alice confirms email change -> 200 OK, email updates, replay is rejected
+	reqConfirm := httptest.NewRequest(http.MethodPost, "/user/email-change/confirm", strings.NewReader(`{"token":"`+changeToken+`"}`))
+	reqConfirm.Header.Set("Authorization", memberBearer)
+	recConfirm := httptest.NewRecorder()
+	router.ServeHTTP(recConfirm, reqConfirm)
+	require.Equal(t, http.StatusOK, recConfirm.Code, recConfirm.Body.String())
 	require.Equal(t, "alice.new@acme.dev", repo.users[memberID].Email)
 
-	select {
-	case details := <-spyMailer.ch:
-		require.Equal(t, "alice@acme.dev", details.OldEmail)
-		require.Equal(t, "alice.new@acme.dev", details.NewEmail)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for email change verification notification")
-	}
+	reqReplay := httptest.NewRequest(http.MethodPost, "/user/email-change/confirm", strings.NewReader(`{"token":"`+changeToken+`"}`))
+	reqReplay.Header.Set("Authorization", memberBearer)
+	recReplay := httptest.NewRecorder()
+	router.ServeHTTP(recReplay, reqReplay)
+	require.Equal(t, http.StatusBadRequest, recReplay.Code)
 
-	// 3. Admin updating colleague in same workspace -> 200 OK
+	// 3a. Admin trying to mutate colleague's email -> 403 Forbidden
+	reqAdminEmail := httptest.NewRequest(http.MethodPatch, "/user/"+colleagueID.String(), strings.NewReader(`{"email":"hijack@acme.dev"}`))
+	reqAdminEmail.Header.Set("Authorization", adminBearer)
+	recAdminEmail := httptest.NewRecorder()
+	router.ServeHTTP(recAdminEmail, reqAdminEmail)
+	require.Equal(t, http.StatusForbidden, recAdminEmail.Code)
+
+	// 3b. Admin updating colleague display name in same workspace -> 200 OK
 	reqAdmin := httptest.NewRequest(http.MethodPatch, "/user/"+colleagueID.String(), strings.NewReader(`{"name":"Bob Renamed"}`))
 	reqAdmin.Header.Set("Authorization", adminBearer)
 	recAdmin := httptest.NewRecorder()

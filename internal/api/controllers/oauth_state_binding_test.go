@@ -1,12 +1,16 @@
 package controllers
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/oauth"
+	"github.com/scandrix/backend/internal/database"
 )
 
 // The OAuth state store proves a token is unused and unexpired. It does not
@@ -145,6 +149,94 @@ func TestOAuthCallbackRefusesUnboundState(t *testing.T) {
 
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 for a mismatched binding, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+type stubPreATOOAuthRepo struct {
+	AuthRepository
+	user            *database.UserRecord
+	activatedAtomic bool
+	confirmedEmail  bool
+}
+
+func (s *stubPreATOOAuthRepo) UpdateUserPassword(_ context.Context, email, passwordHash string) error {
+	if s.user != nil && s.user.Email == email {
+		s.user.Password = passwordHash
+	}
+	return nil
+}
+
+func (s *stubPreATOOAuthRepo) ConfirmUserEmail(_ context.Context, userID uuid.UUID, email string) error {
+	if s.user != nil && s.user.UUID == userID && s.user.Email == email {
+		s.user.Status = "active"
+		s.confirmedEmail = true
+	}
+	return nil
+}
+
+type stubPreATOOAuthAtomicRepo struct {
+	stubPreATOOAuthRepo
+}
+
+func (s *stubPreATOOAuthAtomicRepo) ActivatePendingOAuthUser(_ context.Context, userID uuid.UUID, email, replacementPasswordHash string) error {
+	if s.user != nil && s.user.UUID == userID && s.user.Email == email {
+		s.user.Password = replacementPasswordHash
+		s.user.Status = "active"
+		s.activatedAtomic = true
+	}
+	return nil
+}
+
+func TestOAuthPendingEmailRotatesPreRegisteredPassword(t *testing.T) {
+	attackerPass := "AttackerPreSetPass!123"
+	attackerHash, err := auth.HashPassword(attackerPass)
+	if err != nil {
+		t.Fatalf("hash attacker password: %v", err)
+	}
+	authSvc := auth.NewAuthenticator("test-jwt-secret-key-123456789012")
+
+	t.Run("atomic repository path invalidates pre-set password", func(t *testing.T) {
+		repo := &stubPreATOOAuthAtomicRepo{
+			stubPreATOOAuthRepo: stubPreATOOAuthRepo{
+				user: &database.UserRecord{
+					UUID:     uuid.New(),
+					Email:    "victim@acme.dev",
+					Password: attackerHash,
+					Status:   "pending_email",
+				},
+			},
+		}
+		ctrl := &AuthController{authService: authSvc, repo: repo}
+		if !ctrl.activatePendingOAuthAccount(context.Background(), repo.user) {
+			t.Fatal("expected pending OAuth activation to succeed")
+		}
+		if !repo.activatedAtomic || repo.user.Status != "active" {
+			t.Fatal("expected atomic activation and active status")
+		}
+		if auth.VerifyPassword(attackerPass, repo.user.Password) {
+			t.Fatal("pre-registered attacker password must no longer verify after OAuth takeover protection")
+		}
+	})
+
+	t.Run("fallback repository path invalidates pre-set password", func(t *testing.T) {
+		repo := &stubPreATOOAuthRepo{
+			user: &database.UserRecord{
+				UUID:     uuid.New(),
+				Email:    "victim2@acme.dev",
+				Password: attackerHash,
+				Status:   "pending_email",
+			},
+		}
+		ctrl := &AuthController{authService: authSvc, repo: repo}
+		if !ctrl.activatePendingOAuthAccount(context.Background(), repo.user) {
+			t.Fatal("expected pending OAuth activation to succeed")
+		}
+		if !repo.confirmedEmail || repo.user.Status != "active" {
+			t.Fatal("expected email confirmation and active status")
+		}
+		if auth.VerifyPassword(attackerPass, repo.user.Password) {
+			t.Fatal("pre-registered attacker password must no longer verify after OAuth activation")
 		}
 	})
 }

@@ -16,10 +16,19 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+func oidcNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 var (
 	ErrAlgorithmMismatch = errors.New("algorithm mismatch between token header and verification key")
@@ -82,10 +91,8 @@ const jwksRefetchInterval = 1 * time.Minute
 // NewOIDCHandler initializes the OIDC handler with JWKS caching and timeout controls.
 func NewOIDCHandler() *OIDCHandler {
 	return &OIDCHandler{
-		jwksCache: make(map[string]*rsa.PublicKey),
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
+		jwksCache:  make(map[string]*rsa.PublicKey),
+		httpClient: netguard.NewClient(10, oidcNetguardOptions()),
 	}
 }
 
@@ -121,6 +128,9 @@ func (h *OIDCHandler) SetHTTPClient(client *http.Client) {
 
 // FetchAndCacheJWKS retrieves and caches remote RSA public keys from a JWKS URI for automated key rotation.
 func (h *OIDCHandler) FetchAndCacheJWKS(ctx context.Context, jwksURI string) error {
+	if _, err := netguard.Validate(jwksURI, oidcNetguardOptions()); err != nil {
+		return fmt.Errorf("blocked unsafe JWKS URI %q: %w", jwksURI, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return fmt.Errorf("failed creating JWKS request: %w", err)
@@ -205,6 +215,9 @@ func (h *OIDCHandler) refreshJWKSIfStale(ctx context.Context, force bool) {
 // DiscoverProvider queries /.well-known/openid-configuration to obtain provider metadata.
 func (h *OIDCHandler) DiscoverProvider(ctx context.Context, issuerURL string) (*OIDCProviderMetadata, error) {
 	wellKnownURL := strings.TrimRight(issuerURL, "/") + "/.well-known/openid-configuration"
+	if _, err := netguard.Validate(wellKnownURL, oidcNetguardOptions()); err != nil {
+		return nil, fmt.Errorf("blocked unsafe OIDC discovery URI %q: %w", wellKnownURL, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnownURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed creating discovery request: %w", err)

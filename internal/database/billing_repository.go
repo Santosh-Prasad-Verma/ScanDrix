@@ -173,6 +173,10 @@ func (r *Repository) ActivateLicense(ctx context.Context, wsID uuid.UUID, licens
 	return err
 }
 
+// ErrDuplicateOrderIdempotency is returned when an order creation collides
+// with an existing non-null (workspace_id, idempotency_key) entry.
+var ErrDuplicateOrderIdempotency = errors.New("duplicate checkout order idempotency key")
+
 // RecordBillingTransaction stores a checkout or webhook transaction in PostgreSQL.
 func (r *Repository) RecordBillingTransaction(ctx context.Context, tx *models.BillingTransaction) error {
 	if r == nil || r.client == nil {
@@ -194,8 +198,8 @@ func (r *Repository) RecordBillingTransaction(ctx context.Context, tx *models.Bi
 	query := `
 		INSERT INTO billing_transactions (
 			id, workspace_id, provider, order_id, payment_id, signature,
-			amount, currency, plan_tier, billing_interval, quantity, status, receipt, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), now())
+			amount, currency, plan_tier, billing_interval, quantity, status, receipt, idempotency_key, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULLIF(btrim($14), ''), now(), now())
 		ON CONFLICT (id) DO UPDATE SET
 			payment_id = EXCLUDED.payment_id,
 			signature = EXCLUDED.signature,
@@ -203,13 +207,51 @@ func (r *Repository) RecordBillingTransaction(ctx context.Context, tx *models.Bi
 			status = EXCLUDED.status,
 			updated_at = now();
 	`
-	return r.client.ExecWithTenant(ctx, tx.WorkspaceID, func(pgTx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, tx.WorkspaceID, func(pgTx pgx.Tx) error {
 		_, err := pgTx.Exec(ctx, query,
 			tx.ID, tx.WorkspaceID, tx.Provider, tx.OrderID, tx.PaymentID, tx.Signature,
-			tx.Amount, tx.Currency, tx.PlanTier, interval, quantity, tx.Status, tx.Receipt,
+			tx.Amount, tx.Currency, tx.PlanTier, interval, quantity, tx.Status, tx.Receipt, tx.IdempotencyKey,
 		)
 		return err
 	})
+	if err != nil && isUniqueViolation(err) {
+		return fmt.Errorf("%w: %v", ErrDuplicateOrderIdempotency, err)
+	}
+	return err
+}
+
+// GetBillingTransactionByIdempotencyKey fetches a stored checkout order matching a client Idempotency-Key.
+func (r *Repository) GetBillingTransactionByIdempotencyKey(ctx context.Context, wsID uuid.UUID, idempotencyKey string) (*models.BillingTransaction, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(idempotencyKey)
+	if trimmed == "" {
+		return nil, nil
+	}
+	query := `
+		SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
+		       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1),
+		       status, COALESCE(receipt, ''), COALESCE(idempotency_key, ''), created_at, updated_at
+		FROM billing_transactions
+		WHERE workspace_id = $1 AND idempotency_key = $2
+		LIMIT 1;
+	`
+	var t models.BillingTransaction
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		return pgTx.QueryRow(ctx, query, wsID, trimmed).Scan(
+			&t.ID, &t.WorkspaceID, &t.Provider, &t.OrderID, &t.PaymentID, &t.Signature,
+			&t.Amount, &t.Currency, &t.PlanTier, &t.BillingInterval, &t.Quantity,
+			&t.Status, &t.Receipt, &t.IdempotencyKey, &t.CreatedAt, &t.UpdatedAt,
+		)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &t, nil
 }
 
 // UpdateBillingTransactionStatus updates the status and payment ID of an order.
@@ -281,21 +323,28 @@ func (r *Repository) ScheduleWorkspaceDowngrade(ctx context.Context, wsID uuid.U
 	if r == nil || r.client == nil {
 		return nil
 	}
-	query := `
-		UPDATE organization_licenses
-		SET scheduled_plan_tier = $2,
-		    scheduled_effective_at = $3,
-		    updated_at = now()
-		WHERE id = (
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var targetLicenseID uuid.UUID
+		if qErr := pgTx.QueryRow(ctx, `
 			SELECT id FROM organization_licenses
 			WHERE workspace_id = $1
 			ORDER BY activated_at DESC
 			LIMIT 1
-		);
-	`
-	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-		_, err := pgTx.Exec(ctx, query, wsID, strings.ToUpper(strings.TrimSpace(targetTier)), effectiveAt)
-		return err
+			FOR UPDATE;
+		`, wsID).Scan(&targetLicenseID); qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return nil
+			}
+			return qErr
+		}
+		_, uErr := pgTx.Exec(ctx, `
+			UPDATE organization_licenses
+			SET scheduled_plan_tier = $2,
+			    scheduled_effective_at = $3,
+			    updated_at = now()
+			WHERE id = $1;
+		`, targetLicenseID, strings.ToUpper(strings.TrimSpace(targetTier)), effectiveAt)
+		return uErr
 	})
 	if err == nil {
 		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
@@ -332,6 +381,10 @@ func (r *Repository) DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID 
 		ON CONFLICT (payment_id) DO NOTHING;
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for plan downgrade: %w", lockErr)
+		}
 		if _, err := pgTx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, maxSeats, expiresAt, string(featuresJSON)); err != nil {
 			return fmt.Errorf("failed upserting downgraded license: %w", err)
 		}
@@ -353,21 +406,21 @@ func (r *Repository) DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID 
 
 // UpgradeWorkspacePlanAtomic atomically marks a billing transaction captured and elevates the organization license and seat entitlements within a single tenant transaction.
 func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.UUID, orderID, paymentID, signature, planTier string, maxSeats int, expiresAt time.Time, features []string) error {
+	_, err := r.UpgradeWorkspacePlanAtomicWithClaim(ctx, wsID, orderID, paymentID, signature, planTier, maxSeats, expiresAt, features)
+	return err
+}
+
+// UpgradeWorkspacePlanAtomicWithClaim atomically locks the workspace and billing transaction
+// row FOR UPDATE, transitions the order from non-captured -> 'captured', upserts the
+// organization license + billing seats + credit ledger + upgrade audit log in ONE transaction,
+// and returns upgraded=true strictly once across concurrent webhook /verify deliveries.
+func (r *Repository) UpgradeWorkspacePlanAtomicWithClaim(ctx context.Context, wsID uuid.UUID, orderID, paymentID, signature, planTier string, maxSeats int, expiresAt time.Time, features []string) (bool, error) {
 	if r == nil || r.client == nil {
-		return nil
+		return false, nil
 	}
 
 	featuresJSON, _ := json.Marshal(features)
 	licenseKey := fmt.Sprintf("SUB-%s-%s", strings.ToUpper(planTier), wsID.String())
-
-	queryTx := `
-		UPDATE billing_transactions
-		SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
-		    signature = COALESCE(NULLIF($2, ''), signature),
-		    status = 'captured',
-		    updated_at = now()
-		WHERE workspace_id = $3 AND order_id = $4;
-	`
 
 	queryLicense := `
 		INSERT INTO organization_licenses (
@@ -392,14 +445,40 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 			updated_at = now();
 	`
 
+	upgraded := false
 	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for plan upgrade: %w", lockErr)
+		}
+
 		if orderID != "" {
-			tag, err := pgTx.Exec(ctx, queryTx, paymentID, signature, wsID, orderID)
-			if err != nil {
-				return fmt.Errorf("failed updating billing_transactions status to captured: %w", err)
-			}
-			if tag.RowsAffected() == 0 {
+			var currentStatus string
+			rowErr := pgTx.QueryRow(ctx, `
+				SELECT status
+				FROM billing_transactions
+				WHERE workspace_id = $1 AND order_id = $2
+				FOR UPDATE;
+			`, wsID, orderID).Scan(&currentStatus)
+			if rowErr == nil {
+				if currentStatus == "captured" {
+					upgraded = false
+					return nil
+				}
+				if _, err := pgTx.Exec(ctx, `
+					UPDATE billing_transactions
+					SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
+					    signature = COALESCE(NULLIF($2, ''), signature),
+					    status = 'captured',
+					    updated_at = now()
+					WHERE workspace_id = $3 AND order_id = $4;
+				`, paymentID, signature, wsID, orderID); err != nil {
+					return fmt.Errorf("failed updating billing_transactions status to captured: %w", err)
+				}
+			} else if errors.Is(rowErr, pgx.ErrNoRows) {
 				slog.Warn("Atomic plan upgrade could not find existing billing transaction for order", "workspace_id", wsID, "order_id", orderID)
+			} else {
+				return fmt.Errorf("failed locking billing_transactions row: %w", rowErr)
 			}
 		}
 
@@ -422,12 +501,20 @@ func (r *Repository) UpgradeWorkspacePlanAtomic(ctx context.Context, wsID uuid.U
 			}
 		}
 
+		if orderID != "" {
+			meta := fmt.Appendf(nil, `{"plan":"%s","order_id":"%s","payment_id":"%s"}`, planTier, orderID, paymentID)
+			_, _ = pgTx.Exec(ctx, `
+				INSERT INTO audit_logs (id, workspace_id, actor_id, actor_email, ip_address, action, target_type, target_id, metadata, created_at)
+				VALUES ($1, $2, 'system:billing', '', '', 'workspace.plan_upgrade', 'workspace', $3, $4::jsonb, now());
+			`, uuid.New(), wsID, wsID.String(), string(meta))
+		}
+		upgraded = true
 		return nil
 	})
-	if err == nil {
+	if err == nil && upgraded {
 		r.InvalidateWorkspaceCache(ctx, wsID, "license", "plan_details", "capabilities", "checklist")
 	}
-	return err
+	return upgraded, err
 }
 
 // Seat allocation is one row per workspace.
@@ -936,6 +1023,73 @@ func (r *Repository) GetBillingTransaction(ctx context.Context, wsID uuid.UUID, 
 	return &tx, nil
 }
 
+// MarkBillingTransactionCancelledAndClaimNotice atomically marks a pending/failed checkout
+// order as cancelled (never overwriting captured/paid orders) and claims at most one
+// abandonment reminder email slot for the workspace+order.
+func (r *Repository) MarkBillingTransactionCancelledAndClaimNotice(
+	ctx context.Context,
+	wsID uuid.UUID,
+	orderID string,
+	reason string,
+) (tx *models.BillingTransaction, claimed bool, found bool, err error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, false, false, nil
+	}
+
+	query := `
+		WITH existing AS (
+			SELECT id, status, cancelled_notified_at
+			FROM billing_transactions
+			WHERE workspace_id = $1 AND order_id = $2
+			FOR UPDATE
+		),
+		updated AS (
+			UPDATE billing_transactions bt
+			SET status = CASE
+					WHEN bt.status IN ('created', 'attempted', 'pending', 'failed') THEN 'cancelled'
+					ELSE bt.status
+				END,
+				cancelled_at = COALESCE(bt.cancelled_at, now()),
+				cancelled_reason = COALESCE(NULLIF($3, ''), bt.cancelled_reason),
+				cancelled_notified_at = CASE
+					WHEN bt.status NOT IN ('captured', 'paid', 'refunded') AND bt.cancelled_notified_at IS NULL THEN now()
+					ELSE bt.cancelled_notified_at
+				END,
+				updated_at = now()
+			FROM existing e
+			WHERE bt.id = e.id
+			RETURNING bt.id, bt.workspace_id, bt.provider, bt.order_id,
+					  COALESCE(bt.payment_id, '') AS payment_id,
+					  COALESCE(bt.signature, '') AS signature,
+					  bt.amount, bt.currency, bt.plan_tier,
+					  COALESCE(bt.billing_interval, 'monthly') AS billing_interval,
+					  COALESCE(bt.quantity, 1) AS quantity,
+					  bt.status, COALESCE(bt.receipt, '') AS receipt,
+					  bt.created_at, bt.updated_at,
+					  (e.status NOT IN ('captured', 'paid', 'refunded') AND e.cancelled_notified_at IS NULL) AS claimed_notice
+		)
+		SELECT id, workspace_id, provider, order_id, payment_id, signature,
+		       amount, currency, plan_tier, billing_interval, quantity,
+		       status, receipt, created_at, updated_at, claimed_notice
+		FROM updated;
+	`
+	var rec models.BillingTransaction
+	err = r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		return pgTx.QueryRow(ctx, query, wsID, orderID, strings.TrimSpace(reason)).Scan(
+			&rec.ID, &rec.WorkspaceID, &rec.Provider, &rec.OrderID, &rec.PaymentID, &rec.Signature,
+			&rec.Amount, &rec.Currency, &rec.PlanTier, &rec.BillingInterval, &rec.Quantity, &rec.Status, &rec.Receipt,
+			&rec.CreatedAt, &rec.UpdatedAt, &claimed,
+		)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, false, nil
+		}
+		return nil, false, false, err
+	}
+	return &rec, claimed, true, nil
+}
+
 // LookupBillingTransactionByOrderID retrieves a billing transaction by order ID across all tenants (system background lookup).
 func (r *Repository) LookupBillingTransactionByOrderID(ctx context.Context, orderID string) (*models.BillingTransaction, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
@@ -1132,46 +1286,64 @@ func (r *Repository) GetWorkspacesSpendEvaluation(ctx context.Context) ([]SpendL
 	startOfMonth := time.Date(time.Now().Year(), time.Now().Month(), 1, 0, 0, 0, 0, time.UTC)
 
 	query := `
-		SELECT 
+		WITH monthly_usage AS (
+			SELECT
+				workspace_id,
+				COALESCE(SUM(cost_usd), 0.0) AS current_spend,
+				COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+			FROM token_usage_records
+			WHERE created_at >= $1
+			GROUP BY workspace_id
+		),
+		owner_emails AS (
+			SELECT DISTINCT ON (workspace_id)
+				workspace_id,
+				email
+			FROM account_profiles
+			ORDER BY workspace_id,
+				CASE WHEN UPPER(role) = 'OWNER' THEN 1 WHEN UPPER(role) = 'ADMIN' THEN 2 ELSE 3 END
+		)
+		SELECT
 			w.id AS workspace_id,
 			w.name AS organization_name,
 			COALESCE(sl.monthly_spend_limit_usd, 50.0) AS spend_limit,
-			COALESCE(SUM(t.cost_usd), 0.0) AS current_spend,
-			COALESCE(SUM(t.prompt_tokens + t.completion_tokens), 0) AS total_tokens,
-			COALESCE((
-				SELECT email FROM account_profiles 
-				WHERE workspace_id = w.id 
-				ORDER BY CASE WHEN UPPER(role) = 'OWNER' THEN 1 WHEN UPPER(role) = 'ADMIN' THEN 2 ELSE 3 END 
-				LIMIT 1
-			), '') AS owner_email
+			COALESCE(mu.current_spend, 0.0) AS current_spend,
+			COALESCE(mu.total_tokens, 0) AS total_tokens,
+			COALESCE(oe.email, '') AS owner_email
 		FROM workspaces w
 		LEFT JOIN workspace_spend_limits sl ON sl.workspace_id = w.id
-		LEFT JOIN token_usage_records t ON t.workspace_id = w.id AND t.created_at >= $1
-		WHERE w.status = 'ACTIVE'
-		GROUP BY w.id, w.name, sl.monthly_spend_limit_usd;
+		LEFT JOIN monthly_usage mu ON mu.workspace_id = w.id
+		LEFT JOIN owner_emails oe ON oe.workspace_id = w.id
+		WHERE w.status = 'ACTIVE';
 	`
 
-	rows, err := r.client.Pool.Query(ctx, query, startOfMonth)
-	if err != nil {
-		return nil, fmt.Errorf("failed querying workspaces spend evaluation: %w", err)
-	}
-	defer rows.Close()
-
 	var evaluations []SpendLimitEvaluation
-	for rows.Next() {
-		var e SpendLimitEvaluation
-		if err := rows.Scan(
-			&e.WorkspaceID, &e.OrganizationName, &e.MonthlySpendLimit,
-			&e.CurrentSpendUSD, &e.TotalTokensUsed, &e.OwnerEmail,
-		); err != nil {
-			return nil, err
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, startOfMonth)
+		if err != nil {
+			return fmt.Errorf("failed querying workspaces spend evaluation: %w", err)
 		}
-		if e.MonthlySpendLimit > 0 {
-			e.UsagePercentage = (e.CurrentSpendUSD / e.MonthlySpendLimit) * 100.0
-		} else {
-			e.UsagePercentage = 0
+		defer rows.Close()
+
+		for rows.Next() {
+			var e SpendLimitEvaluation
+			if err := rows.Scan(
+				&e.WorkspaceID, &e.OrganizationName, &e.MonthlySpendLimit,
+				&e.CurrentSpendUSD, &e.TotalTokensUsed, &e.OwnerEmail,
+			); err != nil {
+				return err
+			}
+			if e.MonthlySpendLimit > 0 {
+				e.UsagePercentage = (e.CurrentSpendUSD / e.MonthlySpendLimit) * 100.0
+			} else {
+				e.UsagePercentage = 0
+			}
+			evaluations = append(evaluations, e)
 		}
-		evaluations = append(evaluations, e)
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return evaluations, nil
 }
@@ -1407,6 +1579,60 @@ func (r *Repository) RecordWebhookEvent(ctx context.Context, eventID, paymentID,
 	return inserted, err
 }
 
+// DeleteWebhookEvent removes a deduplication marker when a non-atomic decorated
+// repository fails to persist its compensating outbox record.
+func (r *Repository) DeleteWebhookEvent(ctx context.Context, eventID string) error {
+	if r == nil || r.client == nil || r.client.Pool == nil || strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM razorpay_webhook_events WHERE event_id = $1;`, eventID)
+		return err
+	})
+}
+
+// EnqueueVerifiedWebhookTx atomically records event_id idempotency and enqueues the
+// outbox event inside one system transaction so webhook dedup + outbox enqueue are all-or-nothing.
+func (r *Repository) EnqueueVerifiedWebhookTx(ctx context.Context, eventID, paymentID, eventType string, event *models.OutboxRecord) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return true, nil
+	}
+	if strings.TrimSpace(eventID) == "" {
+		return false, errors.New("webhook event_id is required")
+	}
+	inserted := false
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO razorpay_webhook_events (event_id, payment_id, event_type, received_at)
+			VALUES ($1, $2, $3, NOW())
+			ON CONFLICT (event_id) DO NOTHING;
+		`, eventID, paymentID, eventType)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			inserted = false
+			return nil
+		}
+		inserted = true
+		if event != nil && event.WorkspaceID != uuid.Nil {
+			if event.ID == uuid.Nil {
+				event.ID = uuid.New()
+			}
+			_, err = tx.Exec(ctx, `
+				INSERT INTO outbox_events (id, workspace_id, event_type, payload, status, retry_count, created_at)
+				VALUES ($1, $2, $3, $4, $5, 0, now())
+				ON CONFLICT (id) DO NOTHING;
+			`, event.ID, event.WorkspaceID, event.EventType, event.Payload, models.OutboxPending)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return inserted, err
+}
+
 // RevokePaymentCredits records a clawback in the double-entry ledger and halts or downgrades the tenant.
 func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, orderID, paymentID, reason string, deltaCredits int) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
@@ -1538,6 +1764,7 @@ func (r *Repository) MarkWorkspaceSubscriptionCancelled(ctx context.Context, wsI
 			WHERE workspace_id = $1
 			ORDER BY activated_at DESC
 			LIMIT 1
+			FOR UPDATE
 		`, wsID).Scan(&curExpiry)
 		if errors.Is(qErr, pgx.ErrNoRows) {
 			effectiveAt = now
@@ -1740,9 +1967,12 @@ func (r *Repository) ValidateAndComputeCouponDiscount(ctx context.Context, wsID 
 			return qErr
 		}
 		return tx.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM billing_coupon_redemptions
-			WHERE workspace_id = $1 AND coupon_code = $2
+			SELECT COUNT(*)::int
+			FROM billing_coupon_redemptions r
+			LEFT JOIN billing_transactions bt
+			  ON bt.workspace_id = r.workspace_id AND bt.order_id = r.order_id
+			WHERE r.workspace_id = $1 AND r.coupon_code = $2
+			  AND (bt.status IS NULL OR bt.status NOT IN ('cancelled', 'failed', 'expired'))
 		`, wsID, normCode).Scan(&wsRedemptions)
 	})
 	if err != nil {
@@ -1782,7 +2012,13 @@ func (r *Repository) ValidateAndComputeCouponDiscount(ctx context.Context, wsID 
 	return discount, &coupon, nil
 }
 
-// RedeemCoupon atomically claims a coupon redemption slot for a checkout order.
+// RedeemCoupon atomically locks the coupon row FOR UPDATE, enforces both global
+// max_redemptions AND per-workspace max_per_workspace limits, increments times_redeemed,
+// RedeemCoupon atomically locks the coupon row FOR UPDATE, enforces both global
+// max_redemptions AND per-workspace max_per_workspace limits, increments times_redeemed,
+// and records a billing_coupon_redemptions entry inside one transaction.
+// Uses ExecAsSystem so billing_coupons_system_write RLS permits updating the global
+// times_redeemed counter while binding app.current_tenant_id for tenant-scoped joins.
 func (r *Repository) RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCode, orderID string, discountAmount int64, currency string) error {
 	if r == nil || r.client == nil || wsID == uuid.Nil {
 		return nil
@@ -1791,22 +2027,55 @@ func (r *Repository) RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCod
 	if normCode == "" {
 		return nil
 	}
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		var updatedCode string
-		uErr := tx.QueryRow(ctx, `
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_tenant_id', $1, true)`, wsID.String()); err != nil {
+			return err
+		}
+		var active bool
+		var validFrom time.Time
+		var expiresAt *time.Time
+		var maxRedemptions, timesRedeemed, maxPerWS int
+		qErr := tx.QueryRow(ctx, `
+			SELECT active, valid_from, expires_at, max_redemptions, times_redeemed, max_per_workspace
+			FROM billing_coupons
+			WHERE code = $1
+			FOR UPDATE
+		`, normCode).Scan(&active, &validFrom, &expiresAt, &maxRedemptions, &timesRedeemed, &maxPerWS)
+		if qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return fmt.Errorf("coupon is no longer redeemable")
+			}
+			return qErr
+		}
+		now := time.Now().UTC()
+		if !active || validFrom.After(now) || (expiresAt != nil && !expiresAt.After(now)) {
+			return fmt.Errorf("coupon is no longer redeemable")
+		}
+		if maxRedemptions > 0 && timesRedeemed >= maxRedemptions {
+			return fmt.Errorf("coupon redemption limit reached")
+		}
+		if maxPerWS > 0 {
+			var wsRedemptions int
+			if cntErr := tx.QueryRow(ctx, `
+				SELECT COUNT(*)::int
+				FROM billing_coupon_redemptions r
+				LEFT JOIN billing_transactions bt
+				  ON bt.workspace_id = r.workspace_id AND bt.order_id = r.order_id
+				WHERE r.workspace_id = $1 AND r.coupon_code = $2
+				  AND (bt.status IS NULL OR bt.status NOT IN ('cancelled', 'failed', 'expired'))
+			`, wsID, normCode).Scan(&wsRedemptions); cntErr != nil {
+				return cntErr
+			}
+			if wsRedemptions >= maxPerWS {
+				return fmt.Errorf("coupon already redeemed for this workspace")
+			}
+		}
+
+		if _, uErr := tx.Exec(ctx, `
 			UPDATE billing_coupons
 			SET times_redeemed = times_redeemed + 1, updated_at = NOW()
 			WHERE code = $1
-			  AND active = true
-			  AND valid_from <= NOW()
-			  AND (expires_at IS NULL OR expires_at > NOW())
-			  AND (max_redemptions = 0 OR times_redeemed < max_redemptions)
-			RETURNING code
-		`, normCode).Scan(&updatedCode)
-		if uErr != nil {
-			if errors.Is(uErr, pgx.ErrNoRows) {
-				return fmt.Errorf("coupon is no longer redeemable")
-			}
+		`, normCode); uErr != nil {
 			return uErr
 		}
 		_, insErr := tx.Exec(ctx, `
@@ -1817,14 +2086,72 @@ func (r *Repository) RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCod
 	})
 }
 
+// FinalizeCouponOrderID swaps a pre-order coupon reservation key for the provider's real order_id.
+func (r *Repository) FinalizeCouponOrderID(ctx context.Context, wsID uuid.UUID, couponCode, tempOrderID, realOrderID string) error {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return nil
+	}
+	normCode := strings.ToUpper(strings.TrimSpace(couponCode))
+	if normCode == "" || strings.TrimSpace(tempOrderID) == "" || strings.TrimSpace(realOrderID) == "" {
+		return nil
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE billing_coupon_redemptions
+			SET order_id = $4
+			WHERE workspace_id = $1 AND coupon_code = $2 AND order_id = $3
+		`, wsID, normCode, tempOrderID, realOrderID)
+		return err
+	})
+}
+
+// ReleaseCouponRedemption atomically releases a reserved/failed coupon redemption slot and decrements times_redeemed.
+// Uses ExecAsSystem so billing_coupons_system_write RLS permits decrementing times_redeemed.
+func (r *Repository) ReleaseCouponRedemption(ctx context.Context, wsID uuid.UUID, couponCode, orderID string) error {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return nil
+	}
+	normCode := strings.ToUpper(strings.TrimSpace(couponCode))
+	if normCode == "" || strings.TrimSpace(orderID) == "" {
+		return nil
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_tenant_id', $1, true)`, wsID.String()); err != nil {
+			return err
+		}
+		var dummy string
+		_ = tx.QueryRow(ctx, `SELECT code FROM billing_coupons WHERE code = $1 FOR UPDATE`, normCode).Scan(&dummy)
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM billing_coupon_redemptions
+			WHERE workspace_id = $1 AND coupon_code = $2 AND order_id = $3
+		`, wsID, normCode, orderID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			_, err = tx.Exec(ctx, `
+				UPDATE billing_coupons
+				SET times_redeemed = GREATEST(times_redeemed - $2, 0), updated_at = NOW()
+				WHERE code = $1
+			`, normCode, int(tag.RowsAffected()))
+			return err
+		}
+		return nil
+	})
+}
+
 // UpdateSeatCapacity updates the seat limit for a workspace while enforcing that the seat cap cannot be downgraded below the active committer count.
 func (r *Repository) UpdateSeatCapacity(ctx context.Context, wsID uuid.UUID, newSeats int) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil
 	}
 	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return lockErr
+		}
 		var allocated int
-		err := pgTx.QueryRow(ctx, `SELECT allocated_seats FROM organization_billing_seats WHERE workspace_id = $1`, wsID).Scan(&allocated)
+		err := pgTx.QueryRow(ctx, `SELECT allocated_seats FROM organization_billing_seats WHERE workspace_id = $1 FOR UPDATE`, wsID).Scan(&allocated)
 		if err != nil {
 			allocated = 1
 		}
@@ -1953,6 +2280,82 @@ func (r *Repository) ListLicenseSeatAssignments(ctx context.Context, wsID uuid.U
 }
 
 // UpsertLicenseSeatAssignment persists a normalized developer seat assignment and updates workspace allocated seat count.
+// ResolveLockedWorkspaceSeatCapTx resolves the true active seat limit inside a workspace-locked
+// transaction (SELECT ... FOR UPDATE on organization_licenses). Failing closed on expired paid
+// licenses (past grace window without active trial), suspended/halted/restricted dunning states,
+// cancelled licenses, or downgraded zero-seat COMMUNITY/TEAM rows (total_seats <= 0 is unlimited
+// ONLY for an active non-expired ENTERPRISE license).
+func ResolveLockedWorkspaceSeatCapTx(ctx context.Context, pgTx pgx.Tx, wsID uuid.UUID) (limited bool, seatCap int, err error) {
+	if pgTx == nil || wsID == uuid.Nil {
+		return false, 0, nil
+	}
+
+	var planTier, dunningState string
+	var totalSeats int
+	var expiresAt *time.Time
+	var cancelled bool
+
+	qErr := pgTx.QueryRow(ctx, `
+		SELECT UPPER(COALESCE(plan_tier, 'COMMUNITY')),
+		       COALESCE(total_seats, 0),
+		       expires_at,
+		       LOWER(COALESCE(dunning_state, 'good_standing')),
+		       (cancelled_at IS NOT NULL)
+		FROM organization_licenses
+		WHERE workspace_id = $1
+		ORDER BY activated_at DESC
+		LIMIT 1
+		FOR UPDATE;
+	`, wsID).Scan(&planTier, &totalSeats, &expiresAt, &dunningState, &cancelled)
+
+	var trialActive bool
+	var hasTrialsTable bool
+	if regErr := pgTx.QueryRow(ctx, `SELECT to_regclass('workspace_trials') IS NOT NULL`).Scan(&hasTrialsTable); regErr == nil && hasTrialsTable {
+		_ = pgTx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM workspace_trials
+				WHERE workspace_id = $1 AND status = 'trial' AND ends_at > NOW()
+			);
+		`, wsID).Scan(&trialActive)
+	}
+
+	if errors.Is(qErr, pgx.ErrNoRows) {
+		if trialActive || license.QuotaCommunity.MaxSeats <= 0 {
+			return false, 0, nil
+		}
+		return true, license.QuotaCommunity.MaxSeats, nil
+	}
+	if qErr != nil {
+		return true, 0, qErr
+	}
+
+	switch dunningState {
+	case "suspended", "restricted", "grace_expired", "halted":
+		return true, 0, nil
+	}
+
+	now := time.Now().UTC()
+	expiredPastGrace := expiresAt != nil && !expiresAt.IsZero() && now.After(expiresAt.Add(license.LicenseGracePeriod))
+	if expiredPastGrace {
+		return true, 0, nil
+	}
+
+	if cancelled && expiresAt != nil && !expiresAt.IsZero() && !expiresAt.After(now) {
+		return true, 0, nil
+	}
+
+	if totalSeats <= 0 {
+		if license.NormalizeTier(license.LicenseTier(planTier)) == license.TierEnterprise && !cancelled {
+			return false, 0, nil
+		}
+		// Explicit zero-seat, revoked, refunded, cancelled, or downgraded license fails closed.
+		return true, 0, nil
+	}
+
+	return true, totalSeats, nil
+}
+
+// UpsertLicenseSeatAssignment assigns or updates a developer Git ID license seat inside tenant RLS.
 func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, a models.LicenseSeatAssignment) error {
 	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
 		return nil
@@ -1973,6 +2376,7 @@ func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.
 	if assignedAt.IsZero() {
 		assignedAt = time.Now().UTC()
 	}
+
 	return r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
 		// Serialize concurrent seat allocations for the workspace.
 		var lockedWS uuid.UUID
@@ -1981,17 +2385,11 @@ func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.
 		}
 
 		if status == "active" {
-			var maxSeats int
-			_ = pgTx.QueryRow(ctx, `
-				SELECT COALESCE(total_seats, 0)
-				FROM organization_licenses
-				WHERE workspace_id = $1 AND expires_at > NOW()
-				ORDER BY activated_at DESC
-				LIMIT 1
-				FOR UPDATE;
-			`, wsID).Scan(&maxSeats)
-
-			if maxSeats > 0 {
+			limited, maxSeats, capErr := ResolveLockedWorkspaceSeatCapTx(ctx, pgTx, wsID)
+			if capErr != nil {
+				return fmt.Errorf("failed checking workspace license seat cap: %w", capErr)
+			}
+			if limited {
 				var existingStatus string
 				rowErr := pgTx.QueryRow(ctx, `
 					SELECT license_status
@@ -2031,6 +2429,124 @@ func (r *Repository) UpsertLicenseSeatAssignment(ctx context.Context, wsID uuid.
 		}
 		return syncAllocatedSeatsCountTx(ctx, pgTx, wsID)
 	})
+}
+
+// AssignLicenseSeatsBatchAtomic processes a batch of license seat updates/assignments
+// inside a single workspace-locked transaction, ensuring concurrent /license/assign calls
+// cannot exceed total_seats. Returns assigned items and quota-rejected items separately.
+func (r *Repository) AssignLicenseSeatsBatchAtomic(ctx context.Context, wsID uuid.UUID, items []models.LicenseSeatAssignment) (assigned []models.LicenseSeatAssignment, quotaRejected []models.LicenseSeatAssignment, err error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return nil, nil, nil
+	}
+	err = r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for batch seat assignment: %w", lockErr)
+		}
+
+		limited, maxSeats, capErr := ResolveLockedWorkspaceSeatCapTx(ctx, pgTx, wsID)
+		if capErr != nil {
+			return fmt.Errorf("failed checking workspace license seat cap: %w", capErr)
+		}
+
+		type seatState struct {
+			status string
+		}
+		existing := make(map[string]seatState)
+		rows, qErr := pgTx.Query(ctx, `
+			SELECT git_tool, git_id, license_status
+			FROM license_seat_assignments
+			WHERE workspace_id = $1
+			FOR UPDATE;
+		`, wsID)
+		if qErr != nil {
+			return qErr
+		}
+		activeCount := 0
+		for rows.Next() {
+			var t, g, st string
+			if sErr := rows.Scan(&t, &g, &st); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			k := strings.ToLower(strings.TrimSpace(t)) + ":" + strings.ToLower(strings.TrimSpace(g))
+			existing[k] = seatState{status: st}
+			if st == "active" {
+				activeCount++
+			}
+		}
+		rows.Close()
+		if rErr := rows.Err(); rErr != nil {
+			return rErr
+		}
+
+		now := time.Now().UTC()
+		for _, a := range items {
+			gitID := strings.TrimSpace(a.GitID)
+			if gitID == "" {
+				continue
+			}
+			tool := strings.ToLower(strings.TrimSpace(a.GitTool))
+			if tool == "" {
+				tool = "github"
+			}
+			status := strings.ToLower(strings.TrimSpace(a.LicenseStatus))
+			if status == "" {
+				status = "active"
+			}
+			key := tool + ":" + strings.ToLower(gitID)
+			prev, hasPrev := existing[key]
+			wasActive := hasPrev && prev.status == "active"
+
+			if status == "active" && !wasActive {
+				if limited && activeCount+1 > maxSeats {
+					a.GitID = gitID
+					a.GitTool = tool
+					a.LicenseStatus = "seat_limit_reached"
+					quotaRejected = append(quotaRejected, a)
+					continue
+				}
+				activeCount++
+			} else if status != "active" && wasActive {
+				activeCount--
+			}
+
+			existing[key] = seatState{status: status}
+			id := a.ID
+			if id == uuid.Nil {
+				id = uuid.New()
+			}
+			assignedAt := a.AssignedAt
+			if assignedAt.IsZero() {
+				assignedAt = now
+			}
+			if _, execErr := pgTx.Exec(ctx, `
+				INSERT INTO license_seat_assignments (
+					id, workspace_id, git_id, git_tool, license_status, auto_retain, assigned_at, last_activity_at, created_at, updated_at
+				)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+				ON CONFLICT (workspace_id, git_tool, git_id) DO UPDATE SET
+					license_status = EXCLUDED.license_status,
+					auto_retain = EXCLUDED.auto_retain,
+					last_activity_at = COALESCE(EXCLUDED.last_activity_at, license_seat_assignments.last_activity_at),
+					updated_at = now();
+			`, id, wsID, gitID, tool, status, a.AutoRetain, assignedAt, a.LastActivityAt); execErr != nil {
+				return execErr
+			}
+			a.ID = id
+			a.WorkspaceID = wsID
+			a.GitID = gitID
+			a.GitTool = tool
+			a.LicenseStatus = status
+			assigned = append(assigned, a)
+		}
+
+		if len(assigned) > 0 {
+			return syncAllocatedSeatsCountTx(ctx, pgTx, wsID)
+		}
+		return nil
+	})
+	return assigned, quotaRejected, err
 }
 
 // RevokeLicenseSeatAssignment removes a normalized developer seat assignment by ID or git_id inside tenant RLS.

@@ -17,6 +17,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/cliauth"
 	"github.com/scandrix/backend/internal/auth/clitokens"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -1153,26 +1154,27 @@ func (c *AuthController) HandleCLIAuthorizeApprove(w http.ResponseWriter, r *htt
 			//
 			// AUDIT_REMEDIATION.md F-13: both guards used to be opt-in, so an
 			// unset environment fell through to creating an unauthenticated
-			// account with role "owner" and its own workspace. This endpoint is
-			// also exempt from registerRateLimitMiddleware, so that path was
-			// effectively an unthrottled owner-account factory for anyone who
-			// knew the URL.
+			// account with role "owner" and its own workspace.
 			if !cliPublicRegistrationAllowed() {
 				http.Error(w, `{"error":"public self-registration is disabled; please contact your administrator for an invite"}`, http.StatusForbidden)
 				return
 			}
 
-			// Check if user already exists
-			if existingUser, _ := c.repo.GetUserByEmail(r.Context(), req.Email); existingUser != nil {
-				http.Error(w, `{"error":"an account with this email already exists, please switch to Sign In"}`, http.StatusConflict)
+			cleanEmail, emailErr := auth.ValidateRegistrationEmail(req.Email, c.blockedEmailDomains)
+			if emailErr != nil {
+				http.Error(w, fmt.Sprintf(`{"error":%q}`, emailErr.Error()), http.StatusBadRequest)
 				return
 			}
 
-			// Register new user account and personal workspace in database
-			// AUDIT_REMEDIATION.md F-21: was `len(password) < 8`, so the CLI
-			// accepted `password1`. Shares the one policy with the web path so
-			// the two cannot drift apart again.
-			if err := auth.ValidatePassword(req.Password, req.Email); err != nil {
+			if allowed, _, unavail := c.allowAccountAction(r.Context(), "cli_reg_email", hashEmailKey(cleanEmail)); unavail {
+				http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+				return
+			} else if !allowed {
+				http.Error(w, `{"error":"too many registration attempts for this email, please retry later"}`, http.StatusTooManyRequests)
+				return
+			}
+
+			if err := auth.ValidatePassword(req.Password, cleanEmail); err != nil {
 				msg := err.Error()
 				if errors.Is(err, auth.ErrPasswordTooShort) {
 					msg = fmt.Sprintf("password must be at least %d characters long", auth.MinPasswordLength)
@@ -1180,30 +1182,98 @@ func (c *AuthController) HandleCLIAuthorizeApprove(w http.ResponseWriter, r *htt
 				http.Error(w, fmt.Sprintf(`{"error":%q}`, msg), http.StatusBadRequest)
 				return
 			}
+			if auth.GetHashAlgo() == auth.AlgoBcrypt && len(req.Password) > auth.MaxBcryptPasswordLength {
+				http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
+				return
+			}
+
+			if c.isSAMLRequired(r.Context(), cleanEmail, uuid.Nil) {
+				writeSAMLRequiredError(w)
+				return
+			}
+
 			wsID = uuid.New()
-			slug := "ws-" + wsID.String()[:8]
+			wsTitle, titleErr := auth.SanitizeHumanName(emailLocalPart(cleanEmail), 60)
+			if titleErr != nil || wsTitle == "" {
+				wsTitle = "Personal"
+			}
+			wsName := wsTitle + "'s Workspace"
+			slug := auth.SlugifyWorkspaceName(wsName) + "-" + wsID.String()[:8]
 			ws := &models.Workspace{
 				ID:        wsID,
 				Slug:      slug,
-				Name:      req.Email + "'s Workspace",
+				Name:      wsName,
 				Status:    models.TenantStatusActive,
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
 			}
 			pwHash, err := auth.HashPassword(req.Password)
 			if err != nil {
+				if errors.Is(err, auth.ErrPasswordTooLong) {
+					http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
+					return
+				}
 				http.Error(w, `{"error":"failed processing credentials"}`, http.StatusInternalServerError)
 				return
 			}
-			createdUser, err := c.repo.CreateWorkspaceWithUser(r.Context(), ws, req.Email, pwHash, "owner", req.Email)
+
+			initialStatus := "active"
+			if c.requireEmailVerification {
+				initialStatus = "pending_email"
+			}
+			var createdUser *database.UserRecord
+			if atomicRepo, ok := c.repo.(atomicWorkspaceRegisterRepo); ok {
+				createdUser, err = atomicRepo.CreateWorkspaceWithUserAndStatus(r.Context(), ws, cleanEmail, pwHash, "owner", wsTitle, initialStatus)
+			} else {
+				createdUser, err = c.repo.CreateWorkspaceWithUser(r.Context(), ws, cleanEmail, pwHash, "owner", wsTitle)
+				if err == nil && c.requireEmailVerification {
+					_ = c.repo.UpdateUserStatus(r.Context(), createdUser.UUID, "pending_email")
+				}
+			}
 			if err != nil {
-				slog.Error("Failed creating workspace with user in database", "error", err, "email", req.Email)
-				http.Error(w, `{"error":"failed creating user account in database"}`, http.StatusInternalServerError)
+				slog.Warn("CLI registration failed", "email_hash", hashEmailKey(cleanEmail), "error", err)
+				if c.requireEmailVerification {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"statusCode":                http.StatusCreated,
+						"requiresEmailVerification": true,
+						"message":                   "If this email is eligible, please check your inbox for verification instructions to continue.",
+					})
+					return
+				}
+				http.Error(w, `{"error":"Unable to complete registration. Please check your details or sign in."}`, http.StatusBadRequest)
 				return
 			}
 			userID = createdUser.UUID
-			userEmail = req.Email
+			userEmail = cleanEmail
 			userRole = models.RoleOwner
+
+			if c.requireEmailVerification {
+				if c.jwtSecret != "" {
+					if tok, tokErr := auth.CreateEmailConfirmationToken(userID, cleanEmail, c.jwtSecret, 24*time.Hour); tokErr == nil {
+						if vRepo, ok := c.repo.(verificationTokenRepo); ok {
+							if storeErr := vRepo.CreateEmailVerificationToken(r.Context(), userID, cleanEmail, tok, 24*time.Hour); storeErr != nil {
+								slog.Error("auth.email.verification_token_store_failed", "user_id", userID, "error", storeErr)
+							}
+						}
+						if c.mailer != nil {
+							confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, tok)
+							if mailErr := c.mailer.SendEmailConfirmation(r.Context(), cleanEmail, confirmURL); mailErr != nil {
+								slog.Error("auth.email.confirmation_send_failed", "email_hash", hashEmailKey(cleanEmail), "error", mailErr)
+							}
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"statusCode":                http.StatusCreated,
+					"requiresEmailVerification": true,
+					"message":                   "If this email is eligible, please check your inbox for verification instructions to continue.",
+				})
+				return
+			}
 		} else {
 			http.Error(w, `{"error":"unsupported action; must be login or register"}`, http.StatusBadRequest)
 			return

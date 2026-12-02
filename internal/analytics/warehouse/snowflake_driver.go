@@ -238,7 +238,9 @@ func (d *SnowflakeDriver) FormatBatchPayload(batch *WarehouseBatch) (string, err
 
 	// Helper for safe SQL string escaping
 	esc := func(s string) string {
-		return strings.ReplaceAll(s, "'", "''")
+		clean := strings.ReplaceAll(s, "\x00", "")
+		clean = strings.ReplaceAll(clean, "\\", "\\\\")
+		return strings.ReplaceAll(clean, "'", "''")
 	}
 
 	// 1. Merge PRs

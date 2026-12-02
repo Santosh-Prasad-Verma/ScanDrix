@@ -1,0 +1,6 @@
+# Hadolint configuration for ScanDrix Dockerfiles.
+# Base images (golang:1.25.3-alpine, alpine:3.21) are explicitly version-pinned,
+# while Alpine `apk add --no-cache` tracks rolling security patch releases inside
+# the pinned minor distro because Alpine mirrors prune older patch revisions.
+ignored:
+  - DL3018

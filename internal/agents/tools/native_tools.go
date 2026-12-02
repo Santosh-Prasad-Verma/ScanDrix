@@ -22,7 +22,50 @@ import (
 
 	"github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/tools"
+	"github.com/scandrix/backend/internal/pathguard"
 )
+
+func resolveSafeAgentToolPath(rootDir, rel string, mustExist bool) (string, error) {
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" || trimmed == "." {
+		return pathguard.Resolve(rootDir)
+	}
+	if filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("absolute path %q is outside repository root", rel)
+	}
+	var resolved string
+	var err error
+	if mustExist {
+		resolved, err = pathguard.ResolveExisting(rootDir, trimmed)
+	} else {
+		resolved, err = pathguard.ResolvePath(rootDir, trimmed)
+	}
+	if err != nil {
+		return "", err
+	}
+	relClean, relErr := filepath.Rel(rootDir, resolved)
+	if relErr != nil || strings.HasPrefix(relClean, "..") {
+		return "", fmt.Errorf("path %q escapes repository root", rel)
+	}
+	if isSensitiveAgentFilePath(relClean) {
+		return "", fmt.Errorf("access to sensitive path %q is prohibited", rel)
+	}
+	return resolved, nil
+}
+
+func isSensitiveAgentFilePath(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		lower := strings.ToLower(seg)
+		if lower == ".git" || lower == ".ssh" || lower == ".aws" || lower == ".gnupg" ||
+			lower == ".env" || strings.HasPrefix(lower, ".env.") ||
+			strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519") ||
+			strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") ||
+			strings.HasSuffix(lower, ".p12") || strings.HasSuffix(lower, ".pfx") {
+			return true
+		}
+	}
+	return false
+}
 
 // BaseNativeTool implements contracts.AgentTool.
 type BaseNativeTool struct {
@@ -92,9 +135,9 @@ func BuildGrepTool(rootDir string) contracts.AgentTool {
 				return contracts.ToolResult{Output: fmt.Sprintf("invalid regex pattern: %v", err), IsError: true}, nil
 			}
 
-			targetDir := rootDir
-			if args.Path != "" && args.Path != "." {
-				targetDir = filepath.Join(rootDir, filepath.Clean(args.Path))
+			targetDir, err := resolveSafeAgentToolPath(rootDir, args.Path, true)
+			if err != nil {
+				return contracts.ToolResult{Output: fmt.Sprintf("invalid path: %v", err), IsError: true}, nil
 			}
 
 			var matches []GrepMatch
@@ -126,7 +169,15 @@ func BuildGrepTool(rootDir string) contracts.AgentTool {
 				}
 				defer file.Close()
 
-				relPath, _ := filepath.Rel(rootDir, p)
+				relPath, err := filepath.Rel(rootDir, p)
+				if err != nil || isSensitiveAgentFilePath(relPath) {
+					return nil
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					if _, sErr := pathguard.ResolveExisting(rootDir, relPath); sErr != nil {
+						return nil
+					}
+				}
 				scanner := bufio.NewScanner(file)
 				lineNo := 1
 				for scanner.Scan() {
@@ -197,7 +248,10 @@ func BuildReadFileTool(rootDir string) contracts.AgentTool {
 				args.End = args.Start + 100
 			}
 
-			fullPath := filepath.Join(rootDir, filepath.Clean(args.Path))
+			fullPath, err := resolveSafeAgentToolPath(rootDir, args.Path, true)
+			if err != nil {
+				return contracts.ToolResult{Output: fmt.Sprintf("invalid file path: %v", err), IsError: true}, nil
+			}
 			file, err := os.Open(fullPath)
 			if err != nil {
 				return contracts.ToolResult{Output: fmt.Sprintf("failed to read file: %v", err), IsError: true}, nil
@@ -259,9 +313,9 @@ func BuildListDirTool(rootDir string) contracts.AgentTool {
 				args.MaxDepth = 10
 			}
 
-			targetDir := rootDir
-			if args.Path != "" && args.Path != "." {
-				targetDir = filepath.Join(rootDir, filepath.Clean(args.Path))
+			targetDir, err := resolveSafeAgentToolPath(rootDir, args.Path, true)
+			if err != nil {
+				return contracts.ToolResult{Output: fmt.Sprintf("invalid path: %v", err), IsError: true}, nil
 			}
 
 			var listings []string
@@ -355,6 +409,10 @@ func BuildExecTool(rootDir string) contracts.AgentTool {
 			execCtx, cancel := context.WithTimeout(ctx.Context, time.Duration(timeoutSec)*time.Second)
 			defer cancel()
 
+			pathEnv := os.Getenv("PATH")
+			if pathEnv == "" {
+				pathEnv = "/usr/local/bin:/usr/bin:/bin"
+			}
 			// No shell: argv[0] is executed directly, so metacharacters in any
 			// argument are inert data rather than syntax.
 			// #nosec G702 -- the taint is neutralised before this line:
@@ -367,6 +425,15 @@ func BuildExecTool(rootDir string) contracts.AgentTool {
 			// readonly_command.go and its tests for the bypasses it blocks.
 			cmd := exec.CommandContext(execCtx, argv[0], argv[1:]...)
 			cmd.Dir = rootDir
+			cmd.Env = []string{
+				"PATH=" + pathEnv,
+				"HOME=" + rootDir,
+				"TMPDIR=" + rootDir,
+				"LC_ALL=C",
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_TERMINAL_PROMPT=0",
+			}
 
 			var outBuf, errBuf bytes.Buffer
 			cmd.Stdout = &outBuf

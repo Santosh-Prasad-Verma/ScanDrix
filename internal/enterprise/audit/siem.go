@@ -87,20 +87,73 @@ func (s *SIEMAuditStreamer) RecordEvent(workspaceID uuid.UUID, actorID, actorEma
 // FormatCEF formats an audit event to HP/ArcSight Common Event Format (CEF:0).
 func FormatCEF(event EnterpriseAuditEvent) string {
 	// CEF:Version|Device Vendor|Device Product|Device Version|Device Event Class ID|Name|Severity|[Extension]
-	name := fmt.Sprintf("%s %s", event.Action, event.ResourceType)
+	action := sanitizeCEFHeader(string(event.Action))
+	resType := sanitizeCEFHeader(event.ResourceType)
+	name := strings.TrimSpace(action + " " + resType)
+	msg := sanitizeCEFExtension(fmt.Sprintf("From %s to %s", event.OldValue, event.NewValue))
 	return fmt.Sprintf("CEF:0|Scandrix|EnterprisePlatform|2.0|%s|%s|5|src=%s suser=%s cs1Label=WorkspaceID cs1=%s cs2Label=ResourceID cs2=%s msg=%s",
-		event.Action, name, event.ClientIP, event.ActorEmail, event.WorkspaceID, event.ResourceID, sanitizeCEF(fmt.Sprintf("From %s to %s", event.OldValue, event.NewValue)))
+		action,
+		name,
+		sanitizeCEFExtension(event.ClientIP),
+		sanitizeCEFExtension(event.ActorEmail),
+		sanitizeCEFExtension(event.WorkspaceID.String()),
+		sanitizeCEFExtension(event.ResourceID),
+		msg,
+	)
 }
 
 // FormatRFC5424 formats an audit event to standard IETF Syslog RFC-5424.
 func FormatRFC5424(event EnterpriseAuditEvent) string {
 	// <PRI>VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID [STRUCTURED-DATA] MSG
 	pri := 134 // Facility 16 (local0) + Severity 6 (info) -> 16*8 + 6 = 134
+	action := sanitizeSyslogToken(string(event.Action))
+	eventID := sanitizeRFC5424Param(event.EventID.String())
+	actor := sanitizeRFC5424Param(event.ActorEmail)
+	clientIP := sanitizeRFC5424Param(event.ClientIP)
+	hash := sanitizeRFC5424Param(event.Hash)
+	resType := sanitizeSyslogToken(event.ResourceType)
+	resID := sanitizeSyslogToken(event.ResourceID)
 	return fmt.Sprintf("<%d>1 %s scandrix-api scandrix - %s [audit@52467 eventId=\"%s\" actor=\"%s\" clientIP=\"%s\" hash=\"%s\"] %s %s on %s",
-		pri, event.Timestamp.Format(time.RFC3339Nano), event.Action, event.EventID, event.ActorEmail, event.ClientIP, event.Hash, event.Action, event.ResourceType, event.ResourceID)
+		pri, event.Timestamp.Format(time.RFC3339Nano), action, eventID, actor, clientIP, hash, action, resType, resID)
 }
 
-func sanitizeCEF(input string) string {
-	r := strings.ReplaceAll(input, "\\", "\\\\")
-	return strings.ReplaceAll(r, "=", "\\=")
+func stripControlChars(input string) string {
+	var b strings.Builder
+	b.Grow(len(input))
+	for _, r := range input {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func sanitizeCEFHeader(input string) string {
+	s := stripControlChars(input)
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+func sanitizeCEFExtension(input string) string {
+	s := stripControlChars(input)
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	return strings.ReplaceAll(s, "=", "\\=")
+}
+
+func sanitizeRFC5424Param(input string) string {
+	s := stripControlChars(input)
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	s = strings.ReplaceAll(s, "\"", "\\\"")
+	return strings.ReplaceAll(s, "]", "\\]")
+}
+
+func sanitizeSyslogToken(input string) string {
+	s := stripControlChars(input)
+	s = strings.ReplaceAll(s, " ", "_")
+	if s == "" {
+		return "-"
+	}
+	return s
 }

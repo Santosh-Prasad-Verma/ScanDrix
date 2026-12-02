@@ -8,7 +8,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-scandrix_app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-scandrix_dev_password}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - scandrix_pgdata_dev:/var/lib/postgresql/data
     healthcheck:
@@ -26,8 +26,8 @@ services:
     container_name: scandrix-rabbitmq-dev
     restart: unless-stopped
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     volumes:
       - scandrix_mqdata_dev:/var/lib/rabbitmq
     healthcheck:
@@ -42,12 +42,22 @@ services:
     image: redis:7.2-alpine
     container_name: scandrix-redis-dev
     restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-scandrix_dev_redis}
+      - --protected-mode
+      - "yes"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-scandrix_dev_redis}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - scandrix_redisdata_dev:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD-SHELL', 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -63,7 +73,7 @@ services:
     environment:
       - PORT=8080
       - DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:-scandrix_dev_password}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-scandrix_dev_redis}@redis:6379/0
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:-scandrix_mq_password}@rabbitmq:5672/
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env}
     ports:
@@ -86,7 +96,7 @@ services:
     restart: unless-stopped
     environment:
       - DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:-scandrix_dev_password}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-scandrix_dev_redis}@redis:6379/0
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:-scandrix_mq_password}@rabbitmq:5672/
     depends_on:
       postgres:
@@ -107,7 +117,7 @@ services:
     environment:
       - PORT=8081
       - DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:-scandrix_dev_password}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-scandrix_dev_redis}@redis:6379/0
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-scandrix_admin}:${RABBITMQ_PASSWORD:-scandrix_mq_password}@rabbitmq:5672/
     ports:
       - "8081:8081"

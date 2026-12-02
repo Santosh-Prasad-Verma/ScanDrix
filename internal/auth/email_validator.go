@@ -4,6 +4,9 @@ import (
 	"errors"
 	"net/mail"
 	"strings"
+
+	"golang.org/x/net/idna"
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -49,53 +52,136 @@ var defaultDisposableDomains = map[string]struct{}{
 
 // matchesDomain returns true if domain equals target or is a subdomain of target.
 func matchesDomain(domain, target string) bool {
-	cleaned := strings.ToLower(strings.TrimSpace(target))
+	cleaned := strings.TrimRight(strings.ToLower(strings.TrimSpace(target)), ".")
 	if cleaned == "" {
 		return false
+	}
+	if ascii, err := idnLookupProfile.ToASCII(cleaned); err == nil && ascii != "" {
+		cleaned = strings.ToLower(strings.TrimRight(ascii, "."))
 	}
 	return domain == cleaned || strings.HasSuffix(domain, "."+cleaned)
 }
 
-// ValidateRegistrationEmail checks email syntax, strictly rejects display-name wrappers,
-// enforces RFC 5321 length bounds, blocks disposable domains, and returns the canonicalized address.
-func ValidateRegistrationEmail(email string, customBlockedDomains []string) (string, error) {
-	trimmed := strings.TrimSpace(email)
+// parseAndNormalizeEmail validates syntax, rejects control/zero-width/BIDI runes,
+// applies Unicode NFKC, converts IDN domains to Punycode ASCII, rejects mixed-script
+// homograph domain labels, and computes both:
+//   - canonical: lowercase unique key (applying dot/+tag folding ONLY for consumer Gmail domains)
+//   - display: sanitized delivery email preserving local-part case/dots for non-Gmail MTAs
+func parseAndNormalizeEmail(raw string) (canonical string, display string, asciiDomain string, err error) {
+	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", ErrInvalidEmailFormat
+		return "", "", "", ErrInvalidEmailFormat
+	}
+	if ContainsDangerousInvisibleOrControl(trimmed) {
+		return "", "", "", ErrInvalidEmailFormat
 	}
 
-	// RFC 5321: Maximum path/email length is 254 octets
-	if len(trimmed) > 254 {
-		return "", ErrInvalidEmailFormat
-	}
-
-	addr, err := mail.ParseAddress(trimmed)
-	if err != nil {
-		return "", ErrInvalidEmailFormat
+	nfkc := strings.TrimSpace(norm.NFKC.String(trimmed))
+	if nfkc == "" || ContainsDangerousInvisibleOrControl(nfkc) {
+		return "", "", "", ErrInvalidEmailFormat
 	}
 
 	// Strict display-name rejection: prevent email header smuggling (e.g. "Name <victim@gmail.com>" or "<victim@gmail.com>")
-	if addr.Name != "" || strings.Contains(trimmed, "<") || strings.Contains(trimmed, ">") {
-		return "", ErrInvalidEmailFormat
+	if strings.ContainsAny(nfkc, "<>") {
+		return "", "", "", ErrInvalidEmailFormat
 	}
 
-	// Robust domain extraction handling quoted local parts with @ (RFC 5322)
-	atIdx := strings.LastIndex(addr.Address, "@")
-	if atIdx <= 0 || atIdx == len(addr.Address)-1 {
-		return "", ErrInvalidEmailFormat
+	origAt := strings.LastIndex(nfkc, "@")
+	if origAt <= 0 || origAt >= len(nfkc)-1 {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+	origLocal := nfkc[:origAt]
+	rawDomain := strings.TrimRight(strings.TrimSpace(nfkc[origAt+1:]), ".")
+	if rawDomain == "" || HasMixedConfusableScript(rawDomain) {
+		return "", "", "", ErrInvalidEmailFormat
 	}
 
-	localPart := addr.Address[:atIdx]
-	domainPart := strings.ToLower(strings.TrimSpace(addr.Address[atIdx+1:]))
-
-	// RFC 5321 bounds: local-part <= 64 octets, domain <= 255 octets
-	if len(localPart) > 64 || len(domainPart) > 255 {
-		return "", ErrInvalidEmailFormat
+	// Canonicalize IDN domains to lowercase ASCII punycode before net/mail & length checks.
+	punyDomain, idnErr := idnLookupProfile.ToASCII(rawDomain)
+	if idnErr != nil || punyDomain == "" {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+	asciiDomain = strings.ToLower(strings.TrimRight(punyDomain, "."))
+	if asciiDomain == "" || !strings.Contains(asciiDomain, ".") || strings.Contains(asciiDomain, "..") || strings.HasPrefix(asciiDomain, ".") {
+		return "", "", "", ErrInvalidEmailFormat
 	}
 
-	// Domain must contain at least one dot separating labels (e.g. example.com)
-	if !strings.Contains(domainPart, ".") {
-		return "", ErrInvalidEmailFormat
+	// Also decode any punycode back to Unicode to catch pre-encoded Cyrillic/Greek xn-- homographs.
+	if uniDomain, uniErr := idna.ToUnicode(asciiDomain); uniErr == nil && HasMixedConfusableScript(uniDomain) {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+
+	candidate := origLocal + "@" + asciiDomain
+	if len(candidate) > 254 {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+
+	addr, mailErr := mail.ParseAddress(candidate)
+	if mailErr != nil || addr.Name != "" {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+
+	parsedAt := strings.LastIndex(addr.Address, "@")
+	if parsedAt <= 0 || parsedAt >= len(addr.Address)-1 {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+	localPart := addr.Address[:parsedAt]
+	if len(localPart) > 64 || len(asciiDomain) > 255 {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+	if HasMixedConfusableScript(localPart) {
+		return "", "", "", ErrInvalidEmailFormat
+	}
+
+	display = origLocal + "@" + asciiDomain
+
+	// Canonical identity key: lowercase local-part + lowercase punycode domain.
+	canonLocal := strings.ToLower(localPart)
+	canonDomain := asciiDomain
+
+	// Consumer Gmail / Googlemail only: fold googlemail -> gmail, strip +tag and dots.
+	// Custom/corporate domains and non-Gmail providers are NOT dot/+ stripped.
+	if canonDomain == "gmail.com" || canonDomain == "googlemail.com" {
+		canonDomain = "gmail.com"
+		if !strings.HasPrefix(canonLocal, `"`) {
+			if plus := strings.IndexByte(canonLocal, '+'); plus > 0 {
+				canonLocal = canonLocal[:plus]
+			}
+			canonLocal = strings.ReplaceAll(canonLocal, ".", "")
+		}
+		if canonLocal == "" {
+			return "", "", "", ErrInvalidEmailFormat
+		}
+	}
+
+	canonical = canonLocal + "@" + canonDomain
+	return canonical, display, asciiDomain, nil
+}
+
+// ValidateEmailSyntax checks syntax, NFKC/ZW/BIDI/IDN/homograph rules without disposable checks
+// and returns (canonicalKey, cleanDisplayEmail, err). Safe for login, reset, resend, and invites.
+func ValidateEmailSyntax(email string) (canonical string, display string, err error) {
+	canonical, display, _, err = parseAndNormalizeEmail(email)
+	return canonical, display, err
+}
+
+// CanonicalizeEmail returns the canonical lookup/uniqueness form of an email address,
+// falling back safely to lower(trim(NFKC(email))) when callers only pass a lookup key.
+func CanonicalizeEmail(email string) string {
+	canonical, _, _, err := parseAndNormalizeEmail(email)
+	if err == nil && canonical != "" {
+		return canonical
+	}
+	return strings.ToLower(strings.TrimSpace(norm.NFKC.String(email)))
+}
+
+// ValidateRegistrationEmail checks email syntax, strictly rejects display-name wrappers,
+// enforces RFC 5321 length bounds, rejects zero-width/BIDI/homographs, canonicalizes IDN domains,
+// blocks disposable domains, and returns the clean delivery address.
+func ValidateRegistrationEmail(email string, customBlockedDomains []string) (string, error) {
+	_, display, domainPart, err := parseAndNormalizeEmail(email)
+	if err != nil {
+		return "", err
 	}
 
 	// Check against built-in disposable list (matching root domain and subdomains)
@@ -112,9 +198,5 @@ func ValidateRegistrationEmail(email string, customBlockedDomains []string) (str
 		}
 	}
 
-	// Return canonicalized email (normalized domain, lowercase)
-	origAt := strings.LastIndex(trimmed, "@")
-	origLocal := trimmed[:origAt]
-	canonical := origLocal + "@" + domainPart
-	return canonical, nil
+	return display, nil
 }

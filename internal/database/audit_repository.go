@@ -10,25 +10,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	internalauth "github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/models"
 )
 
-// CreateTeam persists a new team under tenant isolation.
+// ErrTeamAlreadyExists indicates a team with the same normalized name already exists in the workspace.
+var ErrTeamAlreadyExists = errors.New("team with that name already exists in workspace")
+
+// CreateTeam persists a new team under tenant isolation, enforcing normalized name uniqueness.
 func (r *Repository) CreateTeam(ctx context.Context, wsID uuid.UUID, name, description string) (*models.Team, error) {
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("database unavailable")
 	}
 
+	cleanName, nameErr := internalauth.SanitizeHumanName(name, 80)
+	if nameErr != nil {
+		return nil, fmt.Errorf("invalid team name: %w", nameErr)
+	}
+	cleanDesc := internalauth.NormalizeHeaderSafeText(description, 500)
+
 	team := &models.Team{
 		ID:          uuid.New(),
 		WorkspaceID: wsID,
-		Name:        name,
-		Description: description,
+		Name:        cleanName,
+		Description: cleanDesc,
 		CreatedAt:   time.Now().UTC(),
 		UpdatedAt:   time.Now().UTC(),
 	}
@@ -36,8 +47,6 @@ func (r *Repository) CreateTeam(ctx context.Context, wsID uuid.UUID, name, descr
 	query := `
 		INSERT INTO teams (id, workspace_id, name, description, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (workspace_id, name) DO UPDATE
-		SET description = EXCLUDED.description, updated_at = EXCLUDED.updated_at
 		RETURNING id, workspace_id, name, description, created_at, updated_at;
 	`
 
@@ -47,6 +56,9 @@ func (r *Repository) CreateTeam(ctx context.Context, wsID uuid.UUID, name, descr
 			Scan(&res.ID, &res.WorkspaceID, &res.Name, &res.Description, &res.CreatedAt, &res.UpdatedAt)
 	})
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: %v", ErrTeamAlreadyExists, err)
+		}
 		return nil, fmt.Errorf("failed creating team: %w", err)
 	}
 	r.InvalidateWorkspaceCache(ctx, wsID, "teams", "checklist")
@@ -58,6 +70,15 @@ func (r *Repository) UpdateTeam(ctx context.Context, wsID, teamID uuid.UUID, nam
 	if r == nil || r.client == nil {
 		return nil, fmt.Errorf("database unavailable")
 	}
+	cleanName := strings.TrimSpace(name)
+	if cleanName != "" {
+		var nameErr error
+		cleanName, nameErr = internalauth.SanitizeHumanName(cleanName, 80)
+		if nameErr != nil {
+			return nil, fmt.Errorf("invalid team name: %w", nameErr)
+		}
+	}
+	cleanDesc := internalauth.NormalizeHeaderSafeText(description, 500)
 	query := `
 		UPDATE teams
 		SET name = COALESCE(NULLIF($3, ''), name),
@@ -68,10 +89,13 @@ func (r *Repository) UpdateTeam(ctx context.Context, wsID, teamID uuid.UUID, nam
 	`
 	var res models.Team
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, query, teamID, wsID, name, description).
+		return tx.QueryRow(ctx, query, teamID, wsID, cleanName, cleanDesc).
 			Scan(&res.ID, &res.WorkspaceID, &res.Name, &res.Description, &res.CreatedAt, &res.UpdatedAt)
 	})
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: %v", ErrTeamAlreadyExists, err)
+		}
 		return nil, err
 	}
 	r.InvalidateWorkspaceCache(ctx, wsID, "teams")

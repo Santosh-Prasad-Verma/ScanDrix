@@ -3,6 +3,8 @@ package contracts
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -127,4 +129,69 @@ func ResolveRepoPath(repoDir, relPath string) (string, error) {
 // ShSingleQuote safely wraps a string in single quotes for shell command invocation.
 func ShSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+// ValidateCloneURL rejects git option-injection, ext:: arbitrary command transport,
+// and unsafe protocols while preserving HTTPS, HTTP, and SSH git URLs.
+// When allowLocalPath is false (cloud sandboxes), file:// and local paths are rejected.
+func ValidateCloneURL(rawURL string, allowLocalPath bool) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("clone URL is empty")
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("security violation: clone URL cannot start with '-': %q", trimmed)
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00") {
+		return errors.New("security violation: clone URL contains control characters")
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "ext::") || strings.Contains(lower, "ext::") {
+		return errors.New("security violation: git ext:: transport is prohibited")
+	}
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" {
+			return errors.New("invalid clone HTTP(S) URL")
+		}
+		return nil
+	}
+	if strings.HasPrefix(lower, "ssh://") || strings.HasPrefix(trimmed, "git@") {
+		return nil
+	}
+	if strings.HasPrefix(lower, "file://") || filepath.IsAbs(trimmed) || !strings.Contains(trimmed, "://") {
+		if allowLocalPath && !strings.HasPrefix(lower, "file://") {
+			return nil
+		}
+		return errors.New("security violation: file:// and arbitrary local git clone schemes are prohibited")
+	}
+	return fmt.Errorf("security violation: unsupported clone scheme in %q", trimmed)
+}
+
+// ValidateGitRef rejects branch/SHA references containing option flags, traversal, or control bytes.
+func ValidateGitRef(ref string) error {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, " \t\r\n\x00:") {
+		return fmt.Errorf("security violation: invalid git ref %q", ref)
+	}
+	return nil
+}
+
+// IsBlockedEnvKey returns true for process/linker/git environment variables that could escape a sandbox.
+func IsBlockedEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" || strings.ContainsAny(upper, "=\r\n\x00") {
+		return true
+	}
+	switch upper {
+	case "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+		"BASH_ENV", "ENV", "CDPATH", "IFS",
+		"GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR", "GIT_SSH", "GIT_SSH_COMMAND",
+		"GIT_ASKPASS", "SSH_ASKPASS", "PATH":
+		return true
+	}
+	return strings.HasPrefix(upper, "GIT_CONFIG_")
 }

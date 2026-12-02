@@ -279,9 +279,15 @@ func (s *MicroVMSandbox) Run(ctx context.Context, command string, envs map[strin
 
 	// 1. Remote execution if E2B endpoint & API key are configured
 	if s.apiKey != "" && s.endpoint != "" {
+		filteredEnvs := make(map[string]string, len(envs))
+		for k, v := range envs {
+			if !sandbox.IsBlockedEnvKey(k) {
+				filteredEnvs[k] = v
+			}
+		}
 		body, _ := json.Marshal(map[string]any{
 			"cmd":     command,
-			"env":     envs,
+			"env":     filteredEnvs,
 			"timeout": int(timeout.Seconds()),
 			"cwd":     s.repoDir,
 		})
@@ -407,8 +413,14 @@ func (s *MicroVMSandbox) setupProxy(ctx context.Context, cfg Config) error {
 		return errors.New("E2B_PROXY_PASSWORD is required when E2B_PROXY_HOST is configured")
 	}
 
+	if strings.ContainsAny(cfg.ProxyHost, " \t\r\n\x00'\"") ||
+		strings.ContainsAny(port, " \t\r\n\x00'\"") ||
+		strings.ContainsAny(method, " \t\r\n\x00'\"") {
+		return errors.New("invalid E2B proxy configuration parameters")
+	}
+
 	cmd := fmt.Sprintf("ss-local -s %s -p %s -l 1080 -k %s -m %s -d start && git config --global http.proxy socks5://127.0.0.1:1080",
-		cfg.ProxyHost, port, sandbox.ShSingleQuote(cfg.ProxyPassword), method)
+		sandbox.ShSingleQuote(cfg.ProxyHost), sandbox.ShSingleQuote(port), sandbox.ShSingleQuote(cfg.ProxyPassword), sandbox.ShSingleQuote(method))
 
 	res, err := s.Run(ctx, cmd, nil, 10*time.Second)
 	if err != nil {
@@ -422,6 +434,19 @@ func (s *MicroVMSandbox) setupProxy(ctx context.Context, cfg Config) error {
 
 // cloneRepository clones the repository inside the microVM
 func (s *MicroVMSandbox) cloneRepository(ctx context.Context, params sandbox.CreateSandboxParams) error {
+	if err := sandbox.ValidateCloneURL(params.CloneURL, false); err != nil {
+		return err
+	}
+	if err := sandbox.ValidateGitRef(params.Branch); err != nil {
+		return err
+	}
+	if err := sandbox.ValidateGitRef(params.BaseBranch); err != nil {
+		return err
+	}
+	if err := sandbox.ValidateGitRef(params.CheckoutSHA); err != nil {
+		return err
+	}
+
 	authHeader, err := sandbox.BuildAuthHeader(params.Platform, params.AuthToken, params.AuthUsername)
 	if err != nil {
 		return err
@@ -443,10 +468,10 @@ func (s *MicroVMSandbox) cloneRepository(ctx context.Context, params sandbox.Cre
 	safeRefspec := sandbox.ShSingleQuote(refspec)
 	safeLocalRef := sandbox.ShSingleQuote(localRef)
 
-	fetchCmd := fmt.Sprintf("git fetch --depth=1 %s %s:%s", safeCloneURL, safeRefspec, safeLocalRef)
+	fetchCmd := fmt.Sprintf("git -c protocol.ext.allow=never -c protocol.file.allow=never fetch --depth=1 -- %s %s:%s", safeCloneURL, safeRefspec, safeLocalRef)
 	envs := make(map[string]string)
 	if authHeader != "" {
-		fetchCmd = fmt.Sprintf("git -c http.extraHeader=\"$GIT_AUTH_HEADER\" fetch --depth=1 %s %s:%s", safeCloneURL, safeRefspec, safeLocalRef)
+		fetchCmd = fmt.Sprintf("git -c protocol.ext.allow=never -c protocol.file.allow=never -c http.extraHeader=\"$GIT_AUTH_HEADER\" fetch --depth=1 -- %s %s:%s", safeCloneURL, safeRefspec, safeLocalRef)
 		envs["GIT_AUTH_HEADER"] = authHeader
 	}
 
@@ -482,7 +507,7 @@ func (s *MicroVMSandbox) cloneRepository(ctx context.Context, params sandbox.Cre
 		baseFetchCmd := fmt.Sprintf("cd %s && git fetch --depth=1 %s refs/heads/%s:refs/remotes/origin/%s",
 			s.repoDir, safeCloneURL, safeBaseBranch, safeBaseBranch)
 		if authHeader != "" {
-			baseFetchCmd = fmt.Sprintf("cd %s && git -c http.extraHeader=\"$GIT_AUTH_HEADER\" fetch --depth=1 %s refs/heads/%s:refs/remotes/origin/%s",
+			baseFetchCmd = fmt.Sprintf("cd %s && git -c protocol.ext.allow=never -c protocol.file.allow=never -c http.extraHeader=\"$GIT_AUTH_HEADER\" fetch --depth=1 -- %s refs/heads/%s:refs/remotes/origin/%s",
 				s.repoDir, safeCloneURL, safeBaseBranch, safeBaseBranch)
 		}
 		_, _ = s.Run(ctx, baseFetchCmd, envs, 2*time.Minute)
@@ -497,13 +522,16 @@ func (s *MicroVMSandbox) Grep(ctx context.Context, pattern, path, glob string) (
 	if err != nil {
 		return "", err
 	}
-	safePattern := strings.ReplaceAll(pattern, "'", "'\\''")
-	safePath := strings.ReplaceAll(targetPath, "'", "'\\''")
+	if strings.HasPrefix(strings.TrimSpace(glob), "-") {
+		return "", errors.New("invalid glob pattern")
+	}
+	safePattern := sandbox.ShSingleQuote(pattern)
+	safePath := sandbox.ShSingleQuote(targetPath)
 	globArg := ""
 	if glob != "" {
-		globArg = fmt.Sprintf(" --glob '%s'", strings.ReplaceAll(glob, "'", "'\\''"))
+		globArg = fmt.Sprintf(" --glob %s", sandbox.ShSingleQuote(glob))
 	}
-	cmd := fmt.Sprintf("cd %s && rg --no-heading -n '%s' '%s'%s", s.repoDir, safePattern, safePath, globArg)
+	cmd := fmt.Sprintf("cd %s && rg --no-heading -n%s -- %s %s", sandbox.ShSingleQuote(s.repoDir), globArg, safePattern, safePath)
 	res, err := s.Run(ctx, cmd, nil, 30*time.Second)
 	if err != nil {
 		return "", err
@@ -522,14 +550,17 @@ func (s *MicroVMSandbox) Read(ctx context.Context, path string, start, end int) 
 	if err != nil {
 		return "", err
 	}
-	safePath := strings.ReplaceAll(targetPath, "'", "'\\''")
-	cmd := fmt.Sprintf("cat '%s'", safePath)
+	safePath := sandbox.ShSingleQuote(targetPath)
+	cmd := fmt.Sprintf("cat -- %s", safePath)
 	if !(start == 0 && end == 0) {
 		startLine := start
 		if startLine < 1 {
 			startLine = 1
 		}
-		cmd = fmt.Sprintf("sed -n '%d,%dp' '%s'", startLine, end, safePath)
+		if end < startLine {
+			end = startLine + 200
+		}
+		cmd = fmt.Sprintf("sed -n '%d,%dp' -- %s", startLine, end, safePath)
 	}
 	res, err := s.Run(ctx, cmd, nil, 10*time.Second)
 	if err != nil {
@@ -546,8 +577,11 @@ func (s *MicroVMSandbox) ListDir(ctx context.Context, path string, maxDepth int)
 	if maxDepth <= 0 {
 		maxDepth = 2
 	}
-	safePath := strings.ReplaceAll(targetPath, "'", "'\\''")
-	cmd := fmt.Sprintf("find '%s' -maxdepth %d -type f", safePath, maxDepth)
+	if maxDepth > 20 {
+		maxDepth = 20
+	}
+	safePath := sandbox.ShSingleQuote(targetPath)
+	cmd := fmt.Sprintf("find %s -maxdepth %d -type f", safePath, maxDepth)
 	res, err := s.Run(ctx, cmd, nil, 30*time.Second)
 	if err != nil {
 		return "", err

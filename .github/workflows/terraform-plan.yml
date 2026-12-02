@@ -46,10 +46,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: '1.9.5'
 
@@ -61,6 +61,23 @@ jobs:
 
       - name: Terraform Validate
         run: terraform -chdir=${{ env.TF_ROOT }} validate -no-color
+
+      - name: IaC Security Scan (tfsec)
+        uses: aquasecurity/tfsec-action@b466648d6e39e7c75324f25d83891162a721f2d6 # v1.0.3
+        with:
+          working_directory: ${{ env.TF_ROOT }}
+          additional_args: "--config-file .tfsec.yml"
+          soft_fail: false
+
+      - name: IaC Security Scan (Checkov)
+        uses: bridgecrewio/checkov-action@ff57ccd7030b021e82aaf32ec655caea04f3ed83 # v12.2626.0
+        with:
+          directory: ${{ env.TF_ROOT }}
+          config_file: ${{ env.TF_ROOT }}/.checkov.yaml
+          output_format: cli
+          compact: true
+          quiet: true
+          soft_fail: false
 
   # Credentialed plan. Never evaluates fork-controlled configuration.
   terraform-plan:
@@ -79,30 +96,31 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_REF" ]; then
             echo "value=$INPUT_REF" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request_target" ]; then
             # Base ref, never the PR head: the PR's .tf files must not be
             # evaluated in a process that holds AWS credentials.
-            echo "value=${{ github.event.pull_request.base.ref }}" >> "$GITHUB_OUTPUT"
+            echo "value=$PR_BASE_REF" >> "$GITHUB_OUTPUT"
           else
             echo "value=$EVENT_REF" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout trusted ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.ref.outputs.value }}
 
       - name: Configure AWS Credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
         with:
           role-to-assume: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: '1.9.5'
 

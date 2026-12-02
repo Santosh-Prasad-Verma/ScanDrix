@@ -72,6 +72,7 @@ func TestAuthSessionsPostgres(t *testing.T) {
 		"033_users_rls.sql",
 		"039_auth_token_hash.sql",
 		"041_revoked_access_tokens.sql",
+		"078_auth_billing_concurrency_hardening.sql",
 	} {
 		migrationSQL, readErr := os.ReadFile(filepath.Join("..", "..", "migrations", migration))
 		require.NoError(t, readErr)
@@ -86,7 +87,7 @@ func TestAuthSessionsPostgres(t *testing.T) {
 	require.NoError(t, err)
 	roleCreated = true
 	_, err = setup.Exec(ctx, "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{runtimeRole}.Sanitize()+
-		"; GRANT SELECT, INSERT, UPDATE, DELETE ON users, auth, workspaces, revoked_access_tokens TO "+pgx.Identifier{runtimeRole}.Sanitize())
+		"; GRANT SELECT, INSERT, UPDATE, DELETE ON users, auth, workspaces, revoked_access_tokens, email_verification_tokens TO "+pgx.Identifier{runtimeRole}.Sanitize())
 	require.NoError(t, err)
 	runtimeConfig := setupConfig.Copy()
 	runtimeConfig.ConnConfig.User = runtimeRole

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -84,4 +85,19 @@ func TestAirGapGate_DisabledPermitsAll(t *testing.T) {
 
 	assert.False(t, gate.IsAirGapped())
 	assert.NoError(t, gate.CheckAddressValid("https://api.openai.com/v1/chat/completions"))
+}
+
+func TestAirGapGate_WrapClientEnforcesTimeout(t *testing.T) {
+	gate := NewAirGapGate(AirGapConfig{Enabled: false})
+
+	nilWrapped := gate.WrapClient(nil)
+	assert.NotNil(t, nilWrapped)
+	assert.Equal(t, 30*time.Second, nilWrapped.Timeout)
+
+	zeroTimeout := gate.WrapClient(&http.Client{})
+	assert.NotNil(t, zeroTimeout)
+	assert.Equal(t, 30*time.Second, zeroTimeout.Timeout)
+
+	customTimeout := gate.WrapClient(&http.Client{Timeout: 7 * time.Second})
+	assert.Equal(t, 7*time.Second, customTimeout.Timeout)
 }

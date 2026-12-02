@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,11 @@ type CouponStore interface {
 	RedeemCoupon(ctx context.Context, wsID uuid.UUID, couponCode, orderID string, discountAmount int64, currency string) error
 }
 
+type couponLifecycleStore interface {
+	FinalizeCouponOrderID(ctx context.Context, wsID uuid.UUID, couponCode, tempOrderID, realOrderID string) error
+	ReleaseCouponRedemption(ctx context.Context, wsID uuid.UUID, couponCode, orderID string) error
+}
+
 // BillingService coordinates order creation, checkout verification, and quota upgrades.
 type BillingService struct {
 	client        *RazorpayClient
@@ -41,6 +47,29 @@ type BillingService struct {
 	keySecret     string
 	webhookSecret string
 	upgradeMu     sync.Mutex
+	orderIdemMu   sync.Mutex
+	orderKeyLocks map[string]*sync.Mutex
+}
+
+func (s *BillingService) lockOrderIdempotencyKey(wsID uuid.UUID, idempotencyKey string) func() {
+	if s == nil || strings.TrimSpace(idempotencyKey) == "" {
+		return func() {}
+	}
+	mapKey := wsID.String() + ":" + strings.TrimSpace(idempotencyKey)
+	s.orderIdemMu.Lock()
+	if s.orderKeyLocks == nil {
+		s.orderKeyLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.orderKeyLocks[mapKey]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.orderKeyLocks[mapKey] = mu
+	}
+	s.orderIdemMu.Unlock()
+	mu.Lock()
+	return func() {
+		mu.Unlock()
+	}
 }
 
 // SetCouponStore overrides the coupon persistence store (used primarily for unit tests).
@@ -83,6 +112,11 @@ func (s *BillingService) SetAppBaseURL(url string) {
 // SetClient overrides the internal Razorpay HTTP client (used for tests).
 func (s *BillingService) SetClient(client *RazorpayClient) {
 	s.client = client
+}
+
+// HasRepository reports whether a database repository is attached to the billing service.
+func (s *BillingService) HasRepository() bool {
+	return s != nil && s.repo != nil
 }
 
 // Mailer returns the configured email sender for billing notifications.
@@ -404,12 +438,119 @@ func (s *BillingService) ResolvePlanSubtotal(ctx context.Context, plan license.L
 
 // CreateSubscriptionOrderWithCoupon creates a Razorpay order after validating and applying any server-side coupon.
 func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, wsID uuid.UUID, plan license.LicenseTier, currency, billingInterval string, qty int, couponCode string) (*CreateOrderResponse, error) {
+	return s.CreateSubscriptionOrderWithIdempotency(ctx, wsID, plan, currency, billingInterval, qty, couponCode, "")
+}
+
+// rejectTestCredentialsInProduction fails closed when Razorpay test-mode keys
+// (`rzp_test_*`) are configured in a production runtime without an explicit test opt-in.
+func isProductionBillingEnv() bool {
+	for _, key := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "production") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *BillingService) rejectTestCredentialsInProduction() error {
+	if s == nil || !isProductionBillingEnv() {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SCANDRIX_ALLOW_TEST_BILLING")), "true") {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.keyID)), "rzp_test_") {
+		return errors.New("razorpay test credentials (rzp_test_*) cannot be used in production")
+	}
+	return nil
+}
+
+func (s *BillingService) claimCardSetupInstrument(ctx context.Context, wsID uuid.UUID, paymentID, fallbackRef string) error {
+	if s == nil || s.repo == nil || wsID == uuid.Nil {
+		return nil
+	}
+	instrumentFP := ""
+	if s.client != nil && paymentID != "" && !strings.HasPrefix(paymentID, "plink_") {
+		p, err := s.client.FetchPayment(ctx, paymentID)
+		if err != nil {
+			return fmt.Errorf("failed fetching card verification payment from razorpay: %w", err)
+		}
+		if p.Status != "captured" && p.Status != "authorized" {
+			return fmt.Errorf("card verification payment not authorized/captured (status=%s)", p.Status)
+		}
+		switch {
+		case p.Card != nil && strings.TrimSpace(p.Card.Fingerprint) != "":
+			instrumentFP = "card_fp:" + strings.TrimSpace(p.Card.Fingerprint)
+		case strings.TrimSpace(p.CardID) != "":
+			instrumentFP = "card_id:" + strings.TrimSpace(p.CardID)
+		case strings.TrimSpace(p.VPA) != "":
+			instrumentFP = "vpa:" + strings.ToLower(strings.TrimSpace(p.VPA))
+		case strings.TrimSpace(p.Email) != "" || strings.TrimSpace(p.Contact) != "":
+			instrumentFP = "payer:" + strings.ToLower(strings.TrimSpace(p.Email)) + ":" + strings.TrimSpace(p.Contact)
+		}
+	}
+	if instrumentFP == "" {
+		if paymentID != "" && !strings.HasPrefix(paymentID, "plink_") {
+			instrumentFP = "pay:" + paymentID
+		} else if fallbackRef != "" {
+			instrumentFP = "ref:" + fallbackRef
+		}
+	}
+	if instrumentFP == "" {
+		return nil
+	}
+	allowed, err := s.repo.ClaimTrialPaymentFingerprint(ctx, wsID, "razorpay", instrumentFP)
+	if err != nil {
+		return fmt.Errorf("failed claiming payment instrument fingerprint: %w", err)
+	}
+	if !allowed {
+		return errors.New("payment method rejected: card or payment instrument already used by another workspace")
+	}
+	return nil
+}
+
+// CreateSubscriptionOrderWithIdempotency creates a Razorpay order with optional Idempotency-Key
+// deduplication and pre-order atomic coupon reservation so concurrent double-clicks or coupon
+// races cannot mint duplicate provider orders or bypass max_per_workspace limits.
+func (s *BillingService) CreateSubscriptionOrderWithIdempotency(ctx context.Context, wsID uuid.UUID, plan license.LicenseTier, currency, billingInterval string, qty int, couponCode, idempotencyKey string) (*CreateOrderResponse, error) {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return nil, err
+	}
+	idemKey := strings.TrimSpace(idempotencyKey)
+	if len(idemKey) > 128 {
+		return nil, errors.New("idempotency_key exceeds 128 characters")
+	}
+
+	unlock := s.lockOrderIdempotencyKey(wsID, idemKey)
+	defer unlock()
+
 	normTier, curr, interval, unitAmount, originalAmount, err := s.ResolvePlanSubtotal(ctx, plan, currency, billingInterval, qty)
 	if err != nil {
 		return nil, err
 	}
 	if qty <= 0 {
 		qty = 1
+	}
+
+	if idemKey != "" && s.repo != nil {
+		existingTx, lookupErr := s.repo.GetBillingTransactionByIdempotencyKey(ctx, wsID, idemKey)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("failed checking billing order idempotency: %w", lookupErr)
+		}
+		if existingTx != nil && existingTx.Status != "failed" && existingTx.Status != "cancelled" && existingTx.Status != "expired" {
+			return &CreateOrderResponse{
+				OrderID:         existingTx.OrderID,
+				Amount:          existingTx.Amount,
+				OriginalAmount:  existingTx.Amount,
+				UnitAmount:      unitAmount,
+				Quantity:        existingTx.Quantity,
+				Currency:        existingTx.Currency,
+				KeyID:           s.keyID,
+				Receipt:         existingTx.Receipt,
+				PlanTier:        existingTx.PlanTier,
+				BillingInterval: existingTx.BillingInterval,
+			}, nil
+		}
 	}
 
 	amount := originalAmount
@@ -443,6 +584,17 @@ func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, 
 		return nil, errors.New("razorpay credentials not configured: RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be set")
 	}
 
+	// Atomically claim/reserve coupon capacity BEFORE hitting Razorpay external API
+	// when the store supports reservation finalization/rollback.
+	pendingCouponRef := ""
+	lifecycleStore, supportsCouponRollback := cStore.(couponLifecycleStore)
+	if appliedCoupon != "" && supportsCouponRollback {
+		pendingCouponRef = "pending_" + uuid.NewString()
+		if rErr := cStore.RedeemCoupon(ctx, wsID, appliedCoupon, pendingCouponRef, discountAmount, curr); rErr != nil {
+			return nil, fmt.Errorf("failed claiming coupon redemption: %w", rErr)
+		}
+	}
+
 	notes := map[string]string{
 		"workspace_id": wsID.String(),
 		"plan_tier":    string(normTier),
@@ -461,17 +613,27 @@ func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, 
 	}
 	orderResp, err := s.client.CreateOrder(ctx, req)
 	if err != nil {
+		if pendingCouponRef != "" && supportsCouponRollback {
+			_ = lifecycleStore.ReleaseCouponRedemption(ctx, wsID, appliedCoupon, pendingCouponRef)
+		}
 		return nil, fmt.Errorf("failed creating razorpay order: %w", err)
 	}
 	orderID := orderResp.ID
 
 	if appliedCoupon != "" && cStore != nil {
-		if rErr := cStore.RedeemCoupon(ctx, wsID, appliedCoupon, orderID, discountAmount, curr); rErr != nil {
-			return nil, fmt.Errorf("failed claiming coupon redemption: %w", rErr)
+		if pendingCouponRef != "" && supportsCouponRollback {
+			if fErr := lifecycleStore.FinalizeCouponOrderID(ctx, wsID, appliedCoupon, pendingCouponRef, orderID); fErr != nil {
+				_ = lifecycleStore.ReleaseCouponRedemption(ctx, wsID, appliedCoupon, pendingCouponRef)
+				return nil, fmt.Errorf("failed finalizing coupon redemption order mapping: %w", fErr)
+			}
+		} else {
+			if rErr := cStore.RedeemCoupon(ctx, wsID, appliedCoupon, orderID, discountAmount, curr); rErr != nil {
+				return nil, fmt.Errorf("failed claiming coupon redemption: %w", rErr)
+			}
 		}
 	}
 
-	// Persist pending transaction
+	// Persist pending transaction atomically and fail cleanly if DB persistence fails.
 	tx := &models.BillingTransaction{
 		ID:              uuid.New(),
 		WorkspaceID:     wsID,
@@ -484,12 +646,34 @@ func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, 
 		Quantity:        qty,
 		Status:          "created",
 		Receipt:         receipt,
+		IdempotencyKey:  idemKey,
 		CreatedAt:       time.Now().UTC(),
 		UpdatedAt:       time.Now().UTC(),
 	}
 
 	if s.repo != nil {
-		_ = s.repo.RecordBillingTransaction(ctx, tx)
+		if recErr := s.repo.RecordBillingTransaction(ctx, tx); recErr != nil {
+			if appliedCoupon != "" && supportsCouponRollback {
+				_ = lifecycleStore.ReleaseCouponRedemption(ctx, wsID, appliedCoupon, orderID)
+			}
+			if errors.Is(recErr, database.ErrDuplicateOrderIdempotency) && idemKey != "" {
+				if existingTx, lErr := s.repo.GetBillingTransactionByIdempotencyKey(ctx, wsID, idemKey); lErr == nil && existingTx != nil {
+					return &CreateOrderResponse{
+						OrderID:         existingTx.OrderID,
+						Amount:          existingTx.Amount,
+						OriginalAmount:  existingTx.Amount,
+						UnitAmount:      unitAmount,
+						Quantity:        existingTx.Quantity,
+						Currency:        existingTx.Currency,
+						KeyID:           s.keyID,
+						Receipt:         existingTx.Receipt,
+						PlanTier:        existingTx.PlanTier,
+						BillingInterval: existingTx.BillingInterval,
+					}, nil
+				}
+			}
+			return nil, fmt.Errorf("failed recording billing transaction: %w", recErr)
+		}
 	}
 
 	return &CreateOrderResponse{
@@ -510,6 +694,9 @@ func (s *BillingService) CreateSubscriptionOrderWithCoupon(ctx context.Context, 
 
 // VerifyAndUpgrade cryptographically verifies the payment and upgrades the workspace.
 func (s *BillingService) VerifyAndUpgrade(ctx context.Context, wsID uuid.UUID, req VerifyPaymentRequest) (*models.OrganizationLicense, error) {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return nil, err
+	}
 	if req.OrderID == "" || req.PaymentID == "" {
 		return nil, errors.New("missing order_id or payment_id")
 	}
@@ -659,34 +846,22 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 		}
 	}
 
+	upgraded := true
 	if s.repo != nil {
-
-		// Claim the order before writing the audit side effect. Concurrent
-		// deliveries all read status "created" before any of them commits, so
-		// without the claim each one recorded its own plan_upgrade audit for a
-		// single payment. The upserts above are idempotent and still run; only the
-		// audit is gated. An order left in processing_upgrade by a crashed attempt
-		// is recovered by reconciliation rather than by a second claim.
-		claimed, claimErr := s.repo.ClaimBillingUpgrade(ctx, wsID, orderID)
-		if claimErr != nil {
-			return nil, fmt.Errorf("failed claiming billing upgrade: %w", claimErr)
+		// Atomically lock workspace + transaction FOR UPDATE, transition non-captured -> 'captured',
+		// and upsert license + seats + credit ledger + audit log once across all pods/delivery paths.
+		var upgErr error
+		upgraded, upgErr = s.repo.UpgradeWorkspacePlanAtomicWithClaim(ctx, wsID, orderID, paymentID, signature, string(planTier), maxSeats, expiresAt, features)
+		if upgErr != nil {
+			return nil, fmt.Errorf("failed atomically upgrading workspace plan in database: %w", upgErr)
 		}
-
-		// Atomically update transaction status and upgrade workspace plan in a single transaction
-		err := s.repo.UpgradeWorkspacePlanAtomic(ctx, wsID, orderID, paymentID, signature, string(planTier), maxSeats, expiresAt, features)
-		if err != nil {
-			return nil, fmt.Errorf("failed atomically upgrading workspace plan in database: %w", err)
-		}
-		if planTier != license.TierCommunity {
+		if upgraded && planTier != license.TierCommunity {
 			_ = s.repo.MarkWorkspaceTrialConverted(ctx, wsID)
-		}
-		if claimed {
-			_ = s.repo.InsertAuditLog(ctx, wsID, "system:billing", "", "", "workspace.plan_upgrade", "workspace", wsID.String(), fmt.Appendf(nil, `{"plan":"%s","order_id":"%s","payment_id":"%s"}`, planTier, orderID, paymentID))
 		}
 	}
 
 	// Upgrade in-memory token rate limiter
-	if s.budgetLimiter != nil {
+	if upgraded && s.budgetLimiter != nil {
 		s.budgetLimiter.SetBudget(llm.WorkspaceTokenBudget{
 			WorkspaceID:       wsID,
 			MonthlyTokenLimit: quota.MonthlyTokens,
@@ -696,16 +871,18 @@ func (s *BillingService) applyWorkspaceUpgrade(ctx context.Context, wsID uuid.UU
 		})
 	}
 
-	// 5. Automatic Email Triggers: Itemized Tax Invoice & Subscription Welcome
-	recipientEmail, recipientName, orgName := s.sendPaymentInvoiceToOwner(ctx, wsID, planTier, orderID, paymentID, chargedTx, purchasedQty, expiresAt, recipientEmailParam, recipientNameParam)
-	if s.mailer != nil && recipientEmail != "" {
-		dashURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
-		if dashURL == "" {
-			dashURL = "https://app.scandrix.dev"
-		}
-		allocatedModels := license.GetAllocatedModelsList(planTier)
-		if mailErr := s.mailer.SendSubscriptionWelcomeEmail(ctx, recipientEmail, recipientName, orgName, string(planTier), quota.MonthlyTokens, allocatedModels, dashURL); mailErr != nil {
-			slog.Error("billing.email.subscription_welcome_failed", "recipient", recipientEmail, "error", mailErr)
+	// 5. Automatic Email Triggers: Itemized Tax Invoice & Subscription Welcome (strictly once on first capture)
+	if upgraded {
+		recipientEmail, recipientName, orgName := s.sendPaymentInvoiceToOwner(ctx, wsID, planTier, orderID, paymentID, chargedTx, purchasedQty, expiresAt, recipientEmailParam, recipientNameParam)
+		if s.mailer != nil && recipientEmail != "" {
+			dashURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+			if dashURL == "" {
+				dashURL = "https://app.scandrix.dev"
+			}
+			allocatedModels := license.GetAllocatedModelsList(planTier)
+			if mailErr := s.mailer.SendSubscriptionWelcomeEmail(ctx, recipientEmail, recipientName, orgName, string(planTier), quota.MonthlyTokens, allocatedModels, dashURL); mailErr != nil {
+				slog.Error("billing.email.subscription_welcome_failed", "workspace_id", wsID, "error", mailErr)
+			}
 		}
 	}
 
@@ -798,6 +975,10 @@ type WebhookEvent struct {
 
 // VerifyWebhookSignature checks if the HMAC-SHA256 signature is valid.
 func (s *BillingService) VerifyWebhookSignature(payload []byte, signature string) bool {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		slog.Warn("Rejecting webhook verification: test billing key configured in production", "error", err)
+		return false
+	}
 	if s.webhookSecret == "" {
 		return false
 	}
@@ -807,16 +988,27 @@ func (s *BillingService) VerifyWebhookSignature(payload []byte, signature string
 // PrepareVerifiedWebhook verifies tenant identity from the stored transaction, scrubs sensitive customer PII,
 // and returns the resolved workspace ID along with the sanitized payload.
 func (s *BillingService) PrepareVerifiedWebhook(ctx context.Context, payload []byte) (uuid.UUID, []byte, error) {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return uuid.Nil, nil, err
+	}
 	var event WebhookEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return uuid.Nil, nil, fmt.Errorf("failed parsing webhook event payload: %w", err)
 	}
 
-	orderID := event.Payload.Payment.Entity.OrderID
+	pl := event.Payload.PaymentLink.Entity
+	orderID := strings.TrimSpace(event.Payload.Payment.Entity.OrderID)
 	if orderID == "" {
-		orderID = event.Payload.Order.Entity.ID
+		orderID = strings.TrimSpace(event.Payload.Order.Entity.ID)
 	}
-	if orderID == "" {
+	creditRef := orderID
+	if creditRef == "" {
+		creditRef = strings.TrimSpace(pl.ReferenceID)
+	}
+	if creditRef == "" {
+		creditRef = strings.TrimSpace(pl.OrderID)
+	}
+	if orderID == "" && creditRef == "" && strings.TrimSpace(pl.ID) == "" {
 		return uuid.Nil, nil, errors.New("webhook payload missing order_id")
 	}
 
@@ -824,15 +1016,25 @@ func (s *BillingService) PrepareVerifiedWebhook(ctx context.Context, payload []b
 		return uuid.Nil, nil, errors.New("repository unavailable for webhook resolution")
 	}
 
-	tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID)
-	if err != nil || tx == nil {
+	var resolvedWS uuid.UUID
+	if orderID != "" {
+		if tx, err := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); err == nil && tx != nil {
+			resolvedWS = tx.WorkspaceID
+		}
+	}
+	if resolvedWS == uuid.Nil && (creditRef != "" || strings.TrimSpace(pl.ID) != "") {
+		if cWS, _, _, err := s.repo.LookupCreditCheckoutWorkspaceByOrderOrLink(ctx, creditRef, pl.ID); err == nil && cWS != uuid.Nil {
+			resolvedWS = cWS
+		}
+	}
+	if resolvedWS == uuid.Nil {
 		return uuid.Nil, nil, fmt.Errorf("unrecognized order_id '%s': transaction not found in database", orderID)
 	}
 
 	// Sanitize payload: strip PII (email, customer info) and untrusted notes from payload
 	var rawMap map[string]any
 	if err := json.Unmarshal(payload, &rawMap); err != nil {
-		return tx.WorkspaceID, payload, nil
+		return resolvedWS, payload, nil
 	}
 
 	if p, ok := rawMap["payload"].(map[string]any); ok {
@@ -848,6 +1050,17 @@ func (s *BillingService) PrepareVerifiedWebhook(ctx context.Context, payload []b
 				delete(entity, "notes")
 			}
 		}
+		if paymentLink, ok := p["payment_link"].(map[string]any); ok {
+			if entity, ok := paymentLink["entity"].(map[string]any); ok {
+				delete(entity, "notes")
+				delete(entity, "customer")
+			}
+		}
+		if subscription, ok := p["subscription"].(map[string]any); ok {
+			if entity, ok := subscription["entity"].(map[string]any); ok {
+				delete(entity, "notes")
+			}
+		}
 	}
 
 	filteredBytes, err := json.Marshal(rawMap)
@@ -855,7 +1068,7 @@ func (s *BillingService) PrepareVerifiedWebhook(ctx context.Context, payload []b
 		filteredBytes = payload
 	}
 
-	return tx.WorkspaceID, filteredBytes, nil
+	return resolvedWS, filteredBytes, nil
 }
 
 // ProcessVerifiedWebhook processes an unmarshaled or already signature-verified webhook payload asynchronously.
@@ -868,12 +1081,6 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 	switch event.Event {
 	case "payment_link.paid":
 		pl := event.Payload.PaymentLink.Entity
-		notes := pl.Notes
-		wsIDStr := notes["workspace_id"]
-		if wsIDStr == "" {
-			wsIDStr = event.Payload.Payment.Entity.Notes["workspace_id"]
-		}
-		wsID, _ := uuid.Parse(wsIDStr)
 		paymentID := event.Payload.Payment.Entity.ID
 		if paymentID == "" {
 			paymentID = "plink_" + pl.ID
@@ -885,50 +1092,69 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if orderRef == "" {
 			orderRef = pl.ID
 		}
-		if wsID != uuid.Nil && s.repo != nil {
-			switch notes["kind"] {
-			case "credit_topup":
-				credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderRef, paymentID)
-				if err != nil {
-					return fmt.Errorf("failed completing credit top-up payment link: %w", err)
-				}
-				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderRef, paymentID, false)
-				return nil
-			case "card_setup":
-				label := "Razorpay Card"
-				if event.Payload.Payment.Entity.Method != "" {
-					label = "Razorpay " + strings.ToUpper(event.Payload.Payment.Entity.Method)
-				}
-				_ = s.repo.SaveCreditPaymentMethod(ctx, wsID, paymentID, pl.ID, label)
-				return nil
-			}
+		if s.repo == nil {
+			return errors.New("cannot fulfill payment_link.paid without repository")
 		}
+		wsID, creditUsd, chargeUsd, lookupErr := s.repo.LookupCreditCheckoutWorkspaceByOrderOrLink(ctx, orderRef, pl.ID)
+		if lookupErr != nil || wsID == uuid.Nil {
+			return fmt.Errorf("unrecognized payment link order '%s': not found in database", orderRef)
+		}
+		if creditUsd > 0 {
+			credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, orderRef, paymentID)
+			if err != nil {
+				return fmt.Errorf("failed completing credit top-up payment link: %w", err)
+			}
+			if claimed {
+				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderRef, paymentID, false)
+			}
+			return nil
+		}
+		if chargeUsd == 1.0 {
+			if err := s.claimCardSetupInstrument(ctx, wsID, paymentID, pl.ID); err != nil {
+				return err
+			}
+			label := "Razorpay Card"
+			if event.Payload.Payment.Entity.Method != "" {
+				label = "Razorpay " + strings.ToUpper(event.Payload.Payment.Entity.Method)
+			}
+			return s.repo.SaveCreditPaymentMethod(ctx, wsID, paymentID, pl.ID, label)
+		}
+		return fmt.Errorf("payment link '%s' has unsupported zero credit amount", orderRef)
 
 	case "order.paid", "payment.captured":
-		notes := event.Payload.Payment.Entity.Notes
-		if len(notes) == 0 {
-			notes = event.Payload.Order.Entity.Notes
-		}
 		orderID := event.Payload.Payment.Entity.OrderID
 		if orderID == "" {
 			orderID = event.Payload.Order.Entity.ID
 		}
 		paymentID := event.Payload.Payment.Entity.ID
 
-		if notes["kind"] == "credit_topup" {
-			if wsID, err := uuid.Parse(notes["workspace_id"]); err == nil && wsID != uuid.Nil && s.repo != nil {
-				credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderID, paymentID)
-				if err != nil {
-					return fmt.Errorf("failed completing credit checkout order: %w", err)
+		if s.repo != nil && orderID != "" {
+			if creditWS, creditUsd, chargeUsd, cErr := s.repo.LookupCreditCheckoutWorkspaceByOrderOrLink(ctx, orderID, ""); cErr == nil && creditWS != uuid.Nil {
+				if paymentID != "" && s.client != nil {
+					p, err := s.client.FetchPayment(ctx, paymentID)
+					if err != nil {
+						return fmt.Errorf("failed fetching payment from razorpay API: %w", err)
+					}
+					if p.Status != "captured" {
+						return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", p.Status)
+					}
 				}
-				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
-				return nil
-			}
-		}
-		if notes["kind"] == "card_setup" {
-			if wsID, err := uuid.Parse(notes["workspace_id"]); err == nil && wsID != uuid.Nil && s.repo != nil {
-				_ = s.repo.SaveCreditPaymentMethod(ctx, wsID, paymentID, orderID, "Saved Card")
-				return nil
+				if creditUsd > 0 {
+					credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, creditWS, orderID, paymentID)
+					if err != nil {
+						return fmt.Errorf("failed completing credit checkout order: %w", err)
+					}
+					if claimed {
+						s.sendCreditsPurchasedToOwner(ctx, creditWS, credited, orderID, paymentID, false)
+					}
+					return nil
+				}
+				if chargeUsd == 1.0 {
+					if err := s.claimCardSetupInstrument(ctx, creditWS, paymentID, orderID); err != nil {
+						return err
+					}
+					return s.repo.SaveCreditPaymentMethod(ctx, creditWS, paymentID, orderID, "Saved Card")
+				}
 			}
 		}
 
@@ -1373,13 +1599,20 @@ func (s *BillingService) CreateCreditCheckout(
 	creditUsd float64,
 	customerEmail string,
 ) (*CreditCheckoutResult, error) {
-	if creditUsd < 5 || creditUsd > 500 {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return nil, err
+	}
+	if math.IsNaN(creditUsd) || math.IsInf(creditUsd, 0) {
+		return nil, errors.New("creditUsd must be between 5 and 500")
+	}
+	roundedUsd := math.Round(creditUsd*100) / 100
+	if roundedUsd < 5 || roundedUsd > 500 {
 		return nil, errors.New("creditUsd must be between 5 and 500")
 	}
 	if s.keyID == "" || s.keySecret == "" || s.client == nil {
 		return nil, errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET required)")
 	}
-	chargeUsd := math.Round(creditUsd*100) / 100
+	chargeUsd := roundedUsd
 	amountMinor := int64(math.Round(chargeUsd * 100))
 	orderRef := fmt.Sprintf("cred_%s_%d", wsID.String()[:8], time.Now().UnixNano())
 	base := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
@@ -1394,7 +1627,7 @@ func (s *BillingService) CreateCreditCheckout(
 	pl, err := s.client.CreatePaymentLink(ctx, PaymentLinkRequest{
 		Amount:         amountMinor,
 		Currency:       "USD",
-		Description:    fmt.Sprintf("ScanDrix AI Prepaid Credits ($%.2f)", creditUsd),
+		Description:    fmt.Sprintf("ScanDrix AI Prepaid Credits ($%.2f)", roundedUsd),
 		ReferenceID:    orderRef,
 		CallbackURL:    callbackURL,
 		CallbackMethod: "get",
@@ -1402,7 +1635,7 @@ func (s *BillingService) CreateCreditCheckout(
 		Notes: map[string]string{
 			"workspace_id": wsID.String(),
 			"kind":         "credit_topup",
-			"credit_usd":   fmt.Sprintf("%.2f", creditUsd),
+			"credit_usd":   fmt.Sprintf("%.2f", roundedUsd),
 		},
 	})
 	if err != nil {
@@ -1413,11 +1646,11 @@ func (s *BillingService) CreateCreditCheckout(
 		linkOrderID = orderRef
 	}
 	if s.repo != nil {
-		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, creditUsd, chargeUsd, 0, "USD", pl.ID, pl.ShortURL)
+		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, roundedUsd, chargeUsd, 0, "USD", pl.ID, pl.ShortURL)
 	}
 	return &CreditCheckoutResult{
 		URL:           pl.ShortURL,
-		CreditUsd:     creditUsd,
+		CreditUsd:     roundedUsd,
 		ChargeUsd:     chargeUsd,
 		MarkupPct:     0,
 		OrderID:       linkOrderID,
@@ -1428,6 +1661,9 @@ func (s *BillingService) CreateCreditCheckout(
 
 // CreateCreditPaymentMethodCheckout initializes a $1 card verification link via Razorpay.
 func (s *BillingService) CreateCreditPaymentMethodCheckout(ctx context.Context, wsID uuid.UUID, customerEmail string) (string, error) {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return "", err
+	}
 	if s.keyID == "" || s.keySecret == "" || s.client == nil {
 		return "", errors.New("razorpay credentials not configured (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET required)")
 	}
@@ -1457,11 +1693,21 @@ func (s *BillingService) CreateCreditPaymentMethodCheckout(ctx context.Context, 
 	if err != nil {
 		return "", err
 	}
+	if s.repo != nil {
+		linkOrderID := pl.OrderID
+		if linkOrderID == "" {
+			linkOrderID = refID
+		}
+		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, 0, 1.0, 0, "USD", pl.ID, pl.ShortURL)
+	}
 	return pl.ShortURL, nil
 }
 
 // VerifyCreditPayment verifies a completed Razorpay credit checkout and credits org_credit_ledger once.
 func (s *BillingService) VerifyCreditPayment(ctx context.Context, wsID uuid.UUID, orderID, paymentID, signature string) (float64, error) {
+	if err := s.rejectTestCredentialsInProduction(); err != nil {
+		return 0, err
+	}
 	if s.keySecret == "" {
 		return 0, errors.New("unauthorized: razorpay key secret is not configured")
 	}
@@ -1480,11 +1726,13 @@ func (s *BillingService) VerifyCreditPayment(ctx context.Context, wsID uuid.UUID
 	if s.repo == nil {
 		return 0, errors.New("database unavailable")
 	}
-	credited, err := s.repo.CompleteCreditCheckoutOrder(ctx, wsID, orderID, paymentID)
+	credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, orderID, paymentID)
 	if err != nil {
 		return 0, err
 	}
-	s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
+	if claimed {
+		s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
+	}
 	return credited, nil
 }
 
@@ -1563,23 +1811,210 @@ func resolvePaymentFailedNotice(
 	return notice
 }
 
-func formatRefundAmount(refundSmallestUnit int64, tx *models.BillingTransaction, payloadCurrency string) string {
-	curr := strings.ToUpper(strings.TrimSpace(payloadCurrency))
-	if curr == "" && tx != nil {
-		curr = strings.ToUpper(strings.TrimSpace(tx.Currency))
+func formatMinorCurrencyAmount(amt int64, currency string) string {
+	if amt <= 0 {
+		return ""
 	}
+	curr := strings.ToUpper(strings.TrimSpace(currency))
 	if curr == "" {
 		curr = "INR"
-	}
-	amt := refundSmallestUnit
-	if amt <= 0 && tx != nil {
-		amt = tx.Amount
-	}
-	if amt <= 0 {
-		return "Full payment refund"
 	}
 	if curr == "USD" {
 		return fmt.Sprintf("$%.2f USD", float64(amt)/100.0)
 	}
 	return fmt.Sprintf("₹%.2f %s", float64(amt)/100.0, curr)
+}
+
+func formatRefundAmount(refundSmallestUnit int64, tx *models.BillingTransaction, payloadCurrency string) string {
+	curr := strings.ToUpper(strings.TrimSpace(payloadCurrency))
+	if curr == "" && tx != nil {
+		curr = strings.ToUpper(strings.TrimSpace(tx.Currency))
+	}
+	amt := refundSmallestUnit
+	if amt <= 0 && tx != nil {
+		amt = tx.Amount
+	}
+	if formatted := formatMinorCurrencyAmount(amt, curr); formatted != "" {
+		return formatted
+	}
+	return "Full payment refund"
+}
+
+// CancelCheckoutRequest describes an incomplete or user-exited checkout order.
+type CancelCheckoutRequest struct {
+	OrderID         string
+	Reason          string
+	PlanTier        string
+	BillingInterval string
+	Quantity        int
+	RecipientEmail  string
+	RecipientName   string
+}
+
+// CancelCheckoutResult reports the state transition and email notification status.
+type CancelCheckoutResult struct {
+	OrderID         string `json:"order_id"`
+	Status          string `json:"status"`
+	EmailSent       bool   `json:"email_sent"`
+	AlreadyNotified bool   `json:"already_notified"`
+}
+
+func displayPlanTitle(rawTier string) string {
+	norm := license.NormalizeTier(license.LicenseTier(strings.TrimSpace(rawTier)))
+	switch norm {
+	case license.TierTeam:
+		return "Teams Plan"
+	case license.TierDeveloper:
+		return "Developer Plan"
+	case license.TierEnterprise:
+		return "Enterprise Plan"
+	default:
+		if strings.TrimSpace(rawTier) != "" {
+			return strings.TrimSpace(rawTier)
+		}
+		return "ScanDrix Teams"
+	}
+}
+
+// CancelCheckoutOrder marks a pending checkout order as cancelled/abandoned for the
+// authenticated workspace and dispatches at most one professional reminder email
+// inviting the buyer to complete their payment.
+func (s *BillingService) CancelCheckoutOrder(ctx context.Context, wsID uuid.UUID, req CancelCheckoutRequest) (*CancelCheckoutResult, error) {
+	if s == nil {
+		return nil, errors.New("billing service unavailable")
+	}
+	if wsID == uuid.Nil {
+		return nil, errors.New("missing workspace context")
+	}
+	orderID := strings.TrimSpace(req.OrderID)
+	if orderID == "" || strings.ContainsAny(orderID, "\r\n") {
+		return nil, errors.New("valid razorpay_order_id is required")
+	}
+
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "modal_dismissed"
+	}
+
+	var tx *models.BillingTransaction
+	claimed := true
+	if s.repo != nil {
+		var found bool
+		var err error
+		tx, claimed, found, err = s.repo.MarkBillingTransactionCancelledAndClaimNotice(ctx, wsID, orderID, reason)
+		if err != nil {
+			return nil, fmt.Errorf("failed recording checkout cancellation: %w", err)
+		}
+		if !found {
+			return nil, fmt.Errorf("billing order %s not found for workspace %s", orderID, wsID)
+		}
+	}
+
+	status := "cancelled"
+	planTier := req.PlanTier
+	interval := req.BillingInterval
+	qty := req.Quantity
+	var amount int64
+	currency := ""
+	if tx != nil {
+		status = tx.Status
+		if strings.TrimSpace(tx.PlanTier) != "" {
+			planTier = tx.PlanTier
+		}
+		if strings.TrimSpace(tx.BillingInterval) != "" {
+			interval = tx.BillingInterval
+		}
+		if tx.Quantity > 0 {
+			qty = tx.Quantity
+		}
+		amount = tx.Amount
+		currency = tx.Currency
+	}
+
+	lowerStatus := strings.ToLower(strings.TrimSpace(status))
+	if lowerStatus == "captured" || lowerStatus == "paid" || lowerStatus == "refunded" {
+		return &CancelCheckoutResult{
+			OrderID:         orderID,
+			Status:          status,
+			EmailSent:       false,
+			AlreadyNotified: false,
+		}, nil
+	}
+
+	if !claimed {
+		return &CancelCheckoutResult{
+			OrderID:         orderID,
+			Status:          status,
+			EmailSent:       false,
+			AlreadyNotified: true,
+		}, nil
+	}
+
+	if s.mailer == nil {
+		return &CancelCheckoutResult{
+			OrderID:         orderID,
+			Status:          status,
+			EmailSent:       false,
+			AlreadyNotified: false,
+		}, nil
+	}
+
+	notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, tx, WebhookEvent{}, s.appBaseURL)
+	recipientEmail := strings.TrimSpace(req.RecipientEmail)
+	recipientName := strings.TrimSpace(req.RecipientName)
+	if recipientEmail == "" {
+		recipientEmail = notice.RecipientEmail
+		if recipientName == "" {
+			recipientName = notice.RecipientName
+		}
+	} else if recipientName == "" {
+		if strings.EqualFold(recipientEmail, notice.RecipientEmail) {
+			recipientName = notice.RecipientName
+		} else if at := strings.Index(recipientEmail, "@"); at > 0 {
+			recipientName = recipientEmail[:at]
+		}
+	}
+	if recipientEmail == "" || !strings.Contains(recipientEmail, "@") {
+		return &CancelCheckoutResult{
+			OrderID:         orderID,
+			Status:          status,
+			EmailSent:       false,
+			AlreadyNotified: false,
+		}, nil
+	}
+	if recipientName == "" {
+		recipientName = "Subscriber"
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(s.appBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://app.scandrix.dev"
+	}
+
+	mailErr := s.mailer.SendCheckoutCancelledEmail(ctx, recipientEmail, templates.CheckoutCancelledDetails{
+		RecipientName:   recipientName,
+		OrgName:         notice.OrgName,
+		PlanTier:        displayPlanTitle(planTier),
+		BillingInterval: interval,
+		Quantity:        qty,
+		AmountFormatted: formatMinorCurrencyAmount(amount, currency),
+		OrderID:         orderID,
+		Reason:          reason,
+		ResumeURL:       baseURL + "/choose-plan",
+	})
+	if mailErr != nil {
+		slog.Warn("Failed sending checkout cancellation reminder email",
+			"workspace_id", wsID,
+			"order_id", orderID,
+			"recipient", recipientEmail,
+			"error", mailErr,
+		)
+	}
+
+	return &CancelCheckoutResult{
+		OrderID:         orderID,
+		Status:          status,
+		EmailSent:       mailErr == nil,
+		AlreadyNotified: false,
+	}, nil
 }

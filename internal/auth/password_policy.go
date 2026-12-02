@@ -73,6 +73,21 @@ var commonPasswords = map[string]bool{
 var commonPasswordSubstrings = []string{
 	"password", "passw0rd", "qwerty", "letmein", "welcome",
 	"admin", "iloveyou", "sunshine", "football", "monkey", "dragon",
+	"changeme", "trustno1", "starwars", "whatever", "freedom",
+	"superman", "princess", "baseball", "1qaz2wsx", "qazwsxedc",
+	"1q2w3e4r", "zaq12wsx", "zxcvbnm", "asdfghjk", "scandrix",
+}
+
+func stripInvisibleFormatRunes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // sequentialRunes are runs that add no entropy even though they add length.
@@ -87,41 +102,53 @@ var repeatedRunes = []rune("!@#$%^&*()-_=+.,;:'\"\\/ ")
 // name) are checked so a password cannot be the account's own name; they are
 // optional because not every caller has them.
 func ValidatePassword(password string, identifiers ...string) error {
-	// Length is measured in runes, not bytes, so a multi-byte passphrase is not
-	// penalised for its encoding.
-	n := len([]rune(password))
-	switch {
-	case n == 0:
+	// Measure raw rune count first for bounded input sizing, then strip invisible
+	// format characters and outer whitespace so padding attacks cannot satisfy MinPasswordLength.
+	rawRunes := len([]rune(password))
+	if rawRunes == 0 {
 		return ErrPasswordTooShort
-	case n < MinPasswordLength:
-		return ErrPasswordTooShort
-	case n > MaxPasswordLength:
+	}
+	if rawRunes > MaxPasswordLength {
 		return ErrPasswordExceedsMax
 	}
+	cleaned := strings.TrimSpace(stripInvisibleFormatRunes(password))
+	n := len([]rune(cleaned))
+	if n < MinPasswordLength {
+		return ErrPasswordTooShort
+	}
 
-	lower := strings.ToLower(password)
+	lower := strings.ToLower(cleaned)
 
 	// Exact blocklist, plus a de-leeted comparison so `P@ssw0rd` cannot slip
 	// past an entry for `password`.
 	if commonPasswords[lower] {
 		return ErrPasswordInBlocklist
 	}
-	if commonPasswords[deLeet(lower)] {
+	deletted := deLeet(lower)
+	if commonPasswords[deletted] {
 		return ErrPasswordInBlocklist
 	}
 	// Checked against the de-leeted form as well, so `p@ssw0rd-2024` is caught
 	// by the "password" fragment the same way `myP@ssw0rd` is.
-	deletted := deLeet(lower)
 	for _, frag := range commonPasswordSubstrings {
 		if strings.Contains(lower, frag) || strings.Contains(deletted, frag) {
 			return ErrPasswordInBlocklist
 		}
 	}
 
+	// Reject common breached roots even when padded with digits/symbols (e.g. "secret123456!").
+	for _, trimmedWord := range []string{"secret", "master", "guest", "root", "toor", "company", "shadow", "default", "login", "testing"} {
+		for _, candidate := range []string{lower, deletted} {
+			if strings.HasPrefix(candidate, trimmedWord) && len([]rune(strings.TrimLeft(strings.TrimPrefix(candidate, trimmedWord), "0123456789!@#$%^&*_- "))) == 0 {
+				return ErrPasswordInBlocklist
+			}
+		}
+	}
+
 	// Must contain at least one non-whitespace character class that is not a
 	// single repeated character. Long runs of one character are a length
 	// target, not a secret.
-	if isSingleRepeatedRune(password) {
+	if isSingleRepeatedRune(cleaned) {
 		return ErrPasswordTooSimple
 	}
 
@@ -162,16 +189,16 @@ func ValidatePassword(password string, identifiers ...string) error {
 
 	// A long run of one character, or an unbroken ascending/descending
 	// sequence, adds length without adding entropy.
-	if hasLongRun(password, repeatedRunes, 6) {
+	if hasLongRun(cleaned, repeatedRunes, 6) {
 		return ErrPasswordTooSimple
 	}
-	if hasLongRun(password, sequentialRunes, 6) {
+	if hasLongRun(cleaned, sequentialRunes, 6) {
 		return ErrPasswordTooSimple
 	}
 	// A repeated-character run has to be checked separately: hasLongRun looks
 	// for a step of +/-1 between distinct members of the set, so "!!!!!!" is
 	// invisible to it even though it is six characters of nothing.
-	if hasRepeatedRun(password, 6) {
+	if hasRepeatedRun(cleaned, 6) {
 		return ErrPasswordTooSimple
 	}
 

@@ -113,53 +113,63 @@ func (c *ParametersController) Routes() chi.Router {
 	return r
 }
 
-func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Request) {
-	key := strings.TrimSpace(r.URL.Query().Get("key"))
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
+func paramCacheKey(wsID uuid.UUID, teamID *uuid.UUID, key string) string {
+	teamKey := "no-team"
+	if teamID != nil && *teamID != uuid.Nil {
+		teamKey = teamID.String()
+	}
+	return "scandrix:v1:ws:" + wsID.String() + ":param:" + teamKey + ":" + key
+}
 
-	// If workspace is not in JWT context, try looking up from DB
-	if wsID == uuid.Nil && c.repo != nil {
-		// Scoped to the caller: an unscoped list would hand this user an
-		// arbitrary tenant workspace.
-		if email, e := auth.CallerEmail(r.Context()); e == nil {
-			if wsList, err := c.repo.ListWorkspacesForUser(r.Context(), email); err == nil && len(wsList) > 0 {
-				wsID = wsList[0].ID
-			}
+func (c *ParametersController) invalidateParamCache(ctx context.Context, wsID uuid.UUID, teamID *uuid.UUID, keys ...string) {
+	if c == nil || c.cache == nil || wsID == uuid.Nil {
+		return
+	}
+	_ = c.cache.Delete(ctx, "scandrix:v1:ws:"+wsID.String()+":checklist")
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		_ = c.cache.Delete(ctx, paramCacheKey(wsID, nil, key))
+		if teamID != nil && *teamID != uuid.Nil {
+			_ = c.cache.Delete(ctx, paramCacheKey(wsID, teamID, key))
 		}
 	}
+}
 
-	teamIDStr := r.URL.Query().Get("teamId")
-	var teamID *uuid.UUID
-	if teamIDStr != "" {
-		if tid, err := uuid.Parse(teamIDStr); err == nil {
-			teamID = &tid
+func (c *ParametersController) loadParameterByKey(ctx context.Context, wsID uuid.UUID, teamID *uuid.UUID, key string) map[string]any {
+	cKey := ""
+	if c != nil && c.cache != nil && wsID != uuid.Nil && key != "" {
+		cKey = paramCacheKey(wsID, teamID, key)
+		if cached, ok := cache.GetJSON[map[string]any](ctx, c.cache, cKey); ok {
+			return cached
 		}
 	}
 
 	// Clean Architecture Use Case lookup
-	if c.findByKeyUC != nil && wsID != uuid.Nil {
-		entity, err := c.findByKeyUC.Execute(r.Context(), wsID, teamID, paramdomain.ParameterKey(key))
+	if c != nil && c.findByKeyUC != nil && wsID != uuid.Nil {
+		entity, err := c.findByKeyUC.Execute(ctx, wsID, teamID, paramdomain.ParameterKey(key))
 		if err == nil && entity != nil {
 			var val any = entity.ConfigValue
 			if key == "language_config" {
 				val = unwrapLanguageConfigValue(val)
 			} else if key == "code_review_config" {
 				globalRaw, _ := json.Marshal(entity.ConfigValue)
-				trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(r.Context(), wsID)
+				trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(ctx, wsID)
 				val = buildUnformattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"statusCode": http.StatusOK,
-				"data": map[string]any{
-					"uuid":        entity.UUID.String(),
-					"configKey":   string(entity.ConfigKey),
-					"configValue": val,
-					"createdAt":   entity.CreatedAt.Format(time.RFC3339),
-					"updatedAt":   entity.UpdatedAt.Format(time.RFC3339),
-				},
-			})
-			return
+			data := map[string]any{
+				"uuid":        entity.UUID.String(),
+				"configKey":   string(entity.ConfigKey),
+				"configValue": val,
+				"createdAt":   entity.CreatedAt.Format(time.RFC3339),
+				"updatedAt":   entity.UpdatedAt.Format(time.RFC3339),
+			}
+			if cKey != "" {
+				cache.SetJSON(ctx, c.cache, cKey, data, 60*time.Second)
+			}
+			return data
 		}
 	}
 
@@ -168,16 +178,16 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 	switch key {
 	case "code_review_config":
 		var globalRaw []byte
-		if c.repo != nil && wsID != uuid.Nil {
-			if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil {
+		if c != nil && c.repo != nil && wsID != uuid.Nil {
+			if reviewBytes, _, err := c.repo.GetWorkspaceParameters(ctx, wsID); err == nil {
 				globalRaw = reviewBytes
 			}
 		}
-		trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(r.Context(), wsID)
+		trackedRepos, fallbackRepos := c.loadTrackedReposForConfig(ctx, wsID)
 		configValue = buildUnformattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
 
 	case "platform_configs":
-		if c.getDefaultConfigUC != nil {
+		if c != nil && c.getDefaultConfigUC != nil {
 			configValue = c.getDefaultConfigUC.DefaultPlatformConfigs()
 		} else {
 			configValue = map[string]any{
@@ -208,16 +218,44 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 		configValue = map[string]any{}
 	}
 
+	return map[string]any{
+		"uuid":        uuid.New().String(),
+		"configKey":   key,
+		"configValue": configValue,
+		"createdAt":   time.Now().UTC().Format(time.RFC3339),
+		"updatedAt":   time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	wsID, _ := auth.WorkspaceFromContext(r.Context())
+
+	// If workspace is not in JWT context, try looking up from DB
+	if wsID == uuid.Nil && c.repo != nil {
+		// Scoped to the caller: an unscoped list would hand this user an
+		// arbitrary tenant workspace.
+		if email, e := auth.CallerEmail(r.Context()); e == nil {
+			if wsList, err := c.repo.ListWorkspacesForUser(r.Context(), email); err == nil && len(wsList) > 0 {
+				wsID = wsList[0].ID
+			}
+		}
+	}
+
+	teamIDStr := r.URL.Query().Get("teamId")
+	var teamID *uuid.UUID
+	if teamIDStr != "" {
+		if tid, err := uuid.Parse(teamIDStr); err == nil {
+			teamID = &tid
+		}
+	}
+
+	data := c.loadParameterByKey(r.Context(), wsID, teamID, key)
+
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
-		"data": map[string]any{
-			"uuid":        uuid.New().String(),
-			"configKey":   key,
-			"configValue": configValue,
-			"createdAt":   time.Now().UTC().Format(time.RFC3339),
-			"updatedAt":   time.Now().UTC().Format(time.RFC3339),
-		},
+		"data":       data,
 	})
 }
 
@@ -252,9 +290,7 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 		if c.findByKeyUC != nil {
 			c.findByKeyUC.Invalidate(wsID, teamUUID, paramdomain.ParameterKey(req.Key))
 		}
-		if c.cache != nil && wsID != uuid.Nil {
-			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":checklist")
-		}
+		c.invalidateParamCache(r.Context(), wsID, teamUUID, req.Key)
 		if entity != nil {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -282,6 +318,7 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
 			return
 		}
+		c.invalidateParamCache(r.Context(), wsID, teamUUID, req.Key)
 	} else if c.createOrUpdateUC == nil {
 		slog.Error("Parameters persistence unavailable", "workspace_id", wsID, "key", req.Key)
 		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
@@ -359,6 +396,11 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		if c.findByKeyUC != nil {
 			c.findByKeyUC.Invalidate(wsID, nil, paramdomain.KeyCodeReviewConfig)
 		}
+		var codeReviewTeamID *uuid.UUID
+		if tid, err := uuid.Parse(strings.TrimSpace(req.OrganizationAndTeamData.TeamID)); err == nil {
+			codeReviewTeamID = &tid
+		}
+		c.invalidateParamCache(r.Context(), wsID, codeReviewTeamID, string(paramdomain.KeyCodeReviewConfig))
 	} else if c.repo == nil {
 		slog.Error("Code review parameters persistence unavailable", "workspace_id", wsID)
 		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
@@ -559,6 +601,7 @@ func (c *ParametersController) handleDeleteRepoParameter(w http.ResponseWriter, 
 			http.Error(w, `{"error":"failed deleting repository configuration"}`, http.StatusInternalServerError)
 			return
 		}
+		c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyCodeReviewConfig))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -971,6 +1014,7 @@ func (c *ParametersController) handleUpdateReviewParameters(w http.ResponseWrite
 		http.Error(w, `{"error":"failed updating parameters"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyCodeReviewConfig))
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(req)
@@ -1037,6 +1081,7 @@ func (c *ParametersController) handleUpdateOrgParameters(w http.ResponseWriter, 
 		http.Error(w, `{"error":"failed updating org parameters"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyPlatformConfigs))
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(req)

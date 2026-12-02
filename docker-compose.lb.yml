@@ -1,0 +1,41 @@
+# Multi-instance production override for EC2/VM deployments with NGINX load balancing.
+# Start with:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.lb.yml up -d --build
+services:
+  scandrix-api:
+    container_name: null
+    ports: !reset []
+
+  scandrix-api-1:
+    extends:
+      file: docker-compose.prod.yml
+      service: scandrix-api
+    container_name: scandrix-api-1
+    ports: !reset []
+    environment:
+      - SERVER_NODE_ID=api-1
+
+  scandrix-api-2:
+    extends:
+      file: docker-compose.prod.yml
+      service: scandrix-api
+    container_name: scandrix-api-2
+    ports: !reset []
+    environment:
+      - SERVER_NODE_ID=api-2
+
+  nginx-lb:
+    image: nginx:1.27-alpine
+    container_name: scandrix-nginx-lb
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro,z
+    depends_on:
+      scandrix-api-1:
+        condition: service_healthy
+      scandrix-api-2:
+        condition: service_healthy
+    networks:
+      - scandrix-network

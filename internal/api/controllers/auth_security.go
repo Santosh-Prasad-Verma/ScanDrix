@@ -183,23 +183,35 @@ type CredentialAuthResult struct {
 func (c *AuthController) AuthenticateCredentials(
 	ctx context.Context, email, password, clientIP string,
 ) CredentialAuthResult {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || password == "" {
+	trimmedEmail := strings.TrimSpace(email)
+	if trimmedEmail == "" || password == "" {
 		return CredentialAuthResult{Status: CredentialAuthInvalid}
 	}
+	if _, cleanEmail, err := auth.ValidateEmailSyntax(trimmedEmail); err == nil {
+		trimmedEmail = cleanEmail
+	} else {
+		trimmedEmail = strings.ToLower(trimmedEmail)
+	}
 
-	// 1. Account lockout.
-	if locked, retryAfter := c.IsAccountLocked(ctx, email); locked {
+	// 1. Account lockout (canonical email hash key so Gmail dots/+tags/unicode cannot evade lockout).
+	if locked, retryAfter := c.IsAccountLocked(ctx, trimmedEmail); locked {
 		return CredentialAuthResult{
 			Status:     CredentialAuthLocked,
 			RetryAfter: retryAfter,
 		}
 	}
 
-	// 2. Per-account rate limit.
+	// 2. Per-account rate limit (fail closed on store error to prevent bypass during Redis outage).
 	if c.accountLimiter != nil {
-		res, err := c.accountLimiter.Allow(ctx, "account:"+hashEmailKey(email), 1)
-		if err == nil && !res.Allowed {
+		res, err := c.accountLimiter.Allow(ctx, "account:"+hashEmailKey(trimmedEmail), 1)
+		if err != nil {
+			slog.Error("auth.account_limiter.unavailable", "error", err)
+			return CredentialAuthResult{
+				Status:     CredentialAuthUnavailable,
+				RetryAfter: 5 * time.Second,
+			}
+		}
+		if res != nil && !res.Allowed {
 			return CredentialAuthResult{
 				Status:     CredentialAuthRateLimited,
 				RetryAfter: res.RetryAfter,
@@ -213,7 +225,7 @@ func (c *AuthController) AuthenticateCredentials(
 		return CredentialAuthResult{Status: CredentialAuthUnavailable}
 	}
 
-	user, err := c.repo.GetUserByEmail(ctx, email)
+	user, err := c.repo.GetUserByEmail(ctx, trimmedEmail)
 	verified := false
 	switch {
 	case err != nil || user == nil:
@@ -231,7 +243,7 @@ func (c *AuthController) AuthenticateCredentials(
 
 	if !verified {
 		// 4. Failure accounting.
-		locked, retryAfter := c.RecordFailedLogin(ctx, email)
+		locked, retryAfter := c.RecordFailedLogin(ctx, trimmedEmail)
 		status := "invalid_credentials"
 		if locked {
 			status = "account_locked"
@@ -239,7 +251,7 @@ func (c *AuthController) AuthenticateCredentials(
 		slog.Warn("auth.credentials.failed",
 			"event", "auth.credentials.failed",
 			"client_ip", clientIP,
-			"email_hash", hashEmailKey(email),
+			"email_hash", hashEmailKey(trimmedEmail),
 			"reason", status,
 		)
 		telemetry.GetMetrics().AuthAttemptsTotal.WithLabelValues("failure", status).Inc()
@@ -254,7 +266,7 @@ func (c *AuthController) AuthenticateCredentials(
 	}
 
 	// 5. Success bookkeeping.
-	c.ClearFailedLogins(ctx, email)
+	c.ClearFailedLogins(ctx, trimmedEmail)
 	if auth.NeedsRehash(user.Password) {
 		if updatedHash, hashErr := auth.HashPassword(password); hashErr == nil {
 			if err := c.repo.UpdateUserPassword(ctx, user.Email, updatedHash); err != nil {
@@ -262,7 +274,7 @@ func (c *AuthController) AuthenticateCredentials(
 				// login. Logged so the failure is visible.
 				slog.Warn("auth.password.rehash_failed",
 					"event", "auth.password.rehash_failed",
-					"email_hash", hashEmailKey(email),
+					"email_hash", hashEmailKey(trimmedEmail),
 					"error", err,
 				)
 			}
@@ -296,7 +308,8 @@ func writeCredentialAuthFailure(w http.ResponseWriter, res CredentialAuthResult)
 			`{"error":"too many login attempts for this account, please retry after %d seconds"}`,
 			retrySec), http.StatusTooManyRequests)
 	case CredentialAuthUnavailable:
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, `{"error":"authentication service temporarily unavailable"}`, http.StatusServiceUnavailable)
 	default:
 		http.Error(w, `{"error":"invalid email or password"}`, http.StatusUnauthorized)
 	}
@@ -318,7 +331,14 @@ func (c *AuthController) rateLimitMiddleware(next http.Handler) http.Handler {
 		clientIP := scandrixMiddleware.ExtractClientIP(r)
 
 		res, err := c.rateLimiter.Allow(r.Context(), clientIP, 1)
-		if err == nil && !res.Allowed {
+		if err != nil {
+			w.Header().Set("Retry-After", "5")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"rate limiter unavailable, please retry shortly"}`))
+			return
+		}
+		if res != nil && !res.Allowed {
 			retrySeconds := int(res.RetryAfter.Seconds())
 			if retrySeconds < 1 {
 				retrySeconds = 1
@@ -349,7 +369,14 @@ func (c *AuthController) registerRateLimitMiddleware(next http.Handler) http.Han
 		clientIP := scandrixMiddleware.ExtractClientIP(r)
 
 		res, err := c.registerRateLimiter.Allow(r.Context(), clientIP, 1)
-		if err == nil && !res.Allowed {
+		if err != nil {
+			w.Header().Set("Retry-After", "5")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"rate limiter unavailable, please retry shortly"}`))
+			return
+		}
+		if res != nil && !res.Allowed {
 			retrySeconds := int(res.RetryAfter.Seconds())
 			if retrySeconds < 1 {
 				retrySeconds = 1
@@ -373,8 +400,23 @@ const (
 )
 
 func hashEmailKey(email string) string {
-	h := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	h := sha256.Sum256([]byte(auth.CanonicalizeEmail(email)))
 	return hex.EncodeToString(h[:])
+}
+
+func (c *AuthController) allowAccountAction(ctx context.Context, scope, rawKey string) (allowed bool, retryAfter time.Duration, unavailable bool) {
+	if c == nil || c.accountLimiter == nil || strings.TrimSpace(rawKey) == "" {
+		return true, 0, false
+	}
+	res, err := c.accountLimiter.Allow(ctx, scope+":"+rawKey, 1)
+	if err != nil {
+		slog.Error("auth.action_limiter.unavailable", "scope", scope, "error", err)
+		return false, 5 * time.Second, true
+	}
+	if res != nil && !res.Allowed {
+		return false, res.RetryAfter, false
+	}
+	return true, 0, false
 }
 
 // IsAccountLocked checks whether an account is temporarily locked due to exceeding failed attempts.

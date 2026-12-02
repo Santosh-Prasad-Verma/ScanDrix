@@ -8,14 +8,23 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/database"
 	memberdomain "github.com/scandrix/backend/internal/organization/domain/teammembers"
 )
+
+func hashMemberEmail(email string) string {
+	sum := sha256.Sum256([]byte(auth.CanonicalizeEmail(email)))
+	return hex.EncodeToString(sum[:])
+}
 
 // UserOrganizationChecker checks whether a user with given email belongs to a different organization.
 type UserOrganizationChecker interface {
@@ -199,18 +208,23 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 	orgMembers, _ := s.repo.FindManyByWorkspaceID(ctx, wsID)
 	orgMemberEmailMap := make(map[string]*memberdomain.TeamMemberEntity)
 	for _, om := range orgMembers {
-		emailKey := strings.ToLower(om.Email)
+		emailKey := auth.CanonicalizeEmail(om.Email)
 		if emailKey != "" {
 			orgMemberEmailMap[emailKey] = om
 		}
 	}
 
+	seatQuotaHit := false
 	for _, member := range members {
-		email := strings.TrimSpace(member.Email)
-		if email == "" {
+		trimmedRaw := strings.TrimSpace(member.Email)
+		if trimmedRaw == "" {
 			continue
 		}
-		emailKey := strings.ToLower(email)
+		email := trimmedRaw
+		if _, cleanEmail, err := auth.ValidateEmailSyntax(trimmedRaw); err == nil {
+			email = cleanEmail
+		}
+		emailKey := auth.CanonicalizeEmail(email)
 
 		// Check if user is already registered in another organization
 		if s.userChecker != nil {
@@ -278,7 +292,10 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 
 			updated, err := s.repo.Create(ctx, existingTeamMember)
 			if err != nil {
-				slog.Error("TeamMembersService: failed updating team member", "workspace_id", wsID, "team_id", teamID, "email", email, "error", err)
+				if errors.Is(err, database.ErrSeatQuotaExceeded) {
+					seatQuotaHit = true
+				}
+				slog.Error("TeamMembersService: failed updating team member", "workspace_id", wsID, "team_id", teamID, "email_hash", hashMemberEmail(email), "error", err)
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusError,
@@ -310,7 +327,10 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 
 			created, err := s.repo.Create(ctx, newMember)
 			if err != nil {
-				slog.Error("TeamMembersService: failed creating team member", "workspace_id", wsID, "team_id", teamID, "email", email, "error", err)
+				if errors.Is(err, database.ErrSeatQuotaExceeded) {
+					seatQuotaHit = true
+				}
+				slog.Error("TeamMembersService: failed creating team member", "workspace_id", wsID, "team_id", teamID, "email_hash", hashMemberEmail(email), "error", err)
 				results = append(results, memberdomain.InviteResult{
 					Email:   email,
 					Status:  memberdomain.StatusError,
@@ -328,6 +348,22 @@ func (s *TeamMembersService) UpdateOrCreateMembers(ctx context.Context, wsID, te
 					Message: msg,
 				})
 			}
+		}
+	}
+
+	if seatQuotaHit {
+		anyOK := false
+		for _, r := range results {
+			if r.Status != memberdomain.StatusError {
+				anyOK = true
+				break
+			}
+		}
+		if !anyOK {
+			return &memberdomain.UpdateOrCreateMembersResponse{
+				Success: false,
+				Results: results,
+			}, database.ErrSeatQuotaExceeded
 		}
 	}
 

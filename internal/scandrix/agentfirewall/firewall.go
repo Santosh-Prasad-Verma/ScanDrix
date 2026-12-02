@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -179,11 +180,21 @@ func (f *Firewall) Evaluate(ctx context.Context, req ToolCallRequest) (*Evaluati
 
 	case Tier3ActiveProbe:
 		if req.TargetURL != "" {
+			parsedTarget, err := url.Parse(strings.TrimSpace(req.TargetURL))
+			scheme := ""
+			hostName := ""
+			if parsedTarget != nil {
+				scheme = strings.ToLower(parsedTarget.Scheme)
+				hostName = strings.ToLower(parsedTarget.Hostname())
+			}
 			isAllowed := false
-			for host := range f.allowedHosts {
-				if strings.Contains(req.TargetURL, host) {
-					isAllowed = true
-					break
+			if err == nil && (scheme == "https" || scheme == "http") && hostName != "" && parsedTarget.User == nil {
+				for host := range f.allowedHosts {
+					norm := strings.ToLower(host)
+					if hostName == norm || strings.HasSuffix(hostName, "."+norm) {
+						isAllowed = true
+						break
+					}
 				}
 			}
 			if !isAllowed {
@@ -241,16 +252,17 @@ func (f *Firewall) ApproveTicket(ticketID, approver, sigHex string, pubKey ed255
 		return fmt.Errorf("ticket already resolved as %s", t.Status)
 	}
 
-	// Verify cryptographic signature if public key is provided
-	if len(pubKey) == ed25519.PublicKeySize && sigHex != "" {
-		sigBytes, err := hex.DecodeString(sigHex)
-		if err != nil {
-			return fmt.Errorf("invalid signature hex: %w", err)
-		}
-		msg := fmt.Appendf(nil, "%s:%s:%s", t.ID, t.ToolName, approver)
-		if !ed25519.Verify(pubKey, msg, sigBytes) {
-			return errors.New("cryptographic approval signature verification failed")
-		}
+	// Fail closed: HITL approval always requires a valid Ed25519 public key and signature.
+	if len(pubKey) != ed25519.PublicKeySize || strings.TrimSpace(sigHex) == "" {
+		return errors.New("cryptographic approval signature and Ed25519 public key are required")
+	}
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return fmt.Errorf("invalid signature hex: %w", err)
+	}
+	msg := fmt.Appendf(nil, "%s:%s:%s", t.ID, t.ToolName, approver)
+	if !ed25519.Verify(pubKey, msg, sigBytes) {
+		return errors.New("cryptographic approval signature verification failed")
 	}
 
 	now := time.Now().UTC()

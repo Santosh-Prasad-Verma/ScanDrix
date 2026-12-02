@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/pathguard"
 	sandbox "github.com/scandrix/backend/internal/sandbox/contracts"
 )
 
@@ -70,7 +71,21 @@ func (p *LocalSandboxProvider) CreateSandboxWithRepo(ctx context.Context, params
 	_ = exec.CommandContext(ctx, "git", "-C", tempDir, "config", "user.email", "scandrix-local@scandrix.internal").Run()
 	_ = exec.CommandContext(ctx, "git", "-C", tempDir, "config", "user.name", "ScanDrix Local Sandbox").Run()
 
-	// 4. Resolve refspecs and auth header
+	// 4. Validate clone URL and refspecs against git RCE / ext:: / option injection
+	if err := sandbox.ValidateCloneURL(params.CloneURL, true); err != nil {
+		return nil, err
+	}
+	if err := sandbox.ValidateGitRef(params.Branch); err != nil {
+		return nil, err
+	}
+	if err := sandbox.ValidateGitRef(params.BaseBranch); err != nil {
+		return nil, err
+	}
+	if err := sandbox.ValidateGitRef(params.CheckoutSHA); err != nil {
+		return nil, err
+	}
+
+	// Resolve refspecs and auth header
 	authHeader, err := sandbox.BuildAuthHeader(params.Platform, params.AuthToken, params.AuthUsername)
 	if err != nil {
 		return nil, fmt.Errorf("failed generating git auth header: %w", err)
@@ -93,12 +108,13 @@ func (p *LocalSandboxProvider) CreateSandboxWithRepo(ctx context.Context, params
 	if authHeader != "" {
 		fetchArgs = append(fetchArgs, "-c", "http.extraHeader="+authHeader)
 	}
-	fetchArgs = append(fetchArgs, "fetch", "--depth=1", params.CloneURL, fmt.Sprintf("%s:%s", refspec, localRef))
+	fetchArgs = append(fetchArgs, "fetch", "--depth=1", "--", params.CloneURL, fmt.Sprintf("%s:%s", refspec, localRef))
 
 	cloneCtx, cancel := context.WithTimeout(ctx, defaultCloneTimeout)
 	defer cancel()
 
 	cmd = exec.CommandContext(cloneCtx, "git", fetchArgs...)
+	cmd.Env = sandboxGitEnv(tempDir, params.CloneURL)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git fetch failed (exit: %v): %s", err, string(out))
 	}
@@ -132,9 +148,11 @@ func (p *LocalSandboxProvider) CreateSandboxWithRepo(ctx context.Context, params
 		if authHeader != "" {
 			baseRefArgs = append(baseRefArgs, "-c", "http.extraHeader="+authHeader)
 		}
-		baseRefArgs = append(baseRefArgs, "fetch", "--depth=1", params.CloneURL,
+		baseRefArgs = append(baseRefArgs, "fetch", "--depth=1", "--", params.CloneURL,
 			fmt.Sprintf("refs/heads/%s:refs/remotes/origin/%s", params.BaseBranch, params.BaseBranch))
-		_ = exec.CommandContext(ctx, "git", baseRefArgs...).Run()
+		baseCmd := exec.CommandContext(ctx, "git", baseRefArgs...)
+		baseCmd.Env = sandboxGitEnv(tempDir, params.CloneURL)
+		_ = baseCmd.Run()
 	}
 
 	cleanupOnFailure = false
@@ -188,9 +206,9 @@ func (s *LocalSandboxInstance) WriteFile(relPath string, data []byte) error {
 		return fmt.Errorf("sandbox %s already destroyed", s.id)
 	}
 
-	targetPath, err := sandbox.ResolveRepoPath(s.repoDir, relPath)
+	targetPath, err := pathguard.ResolvePath(s.repoDir, relPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("security violation: path traversal or symlink escape: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0750); err != nil {
@@ -208,9 +226,9 @@ func (s *LocalSandboxInstance) ReadFile(relPath string) ([]byte, error) {
 		return nil, fmt.Errorf("sandbox %s already destroyed", s.id)
 	}
 
-	targetPath, err := sandbox.ResolveRepoPath(s.repoDir, relPath)
+	targetPath, err := pathguard.ResolveExisting(s.repoDir, relPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("security violation: path traversal or symlink escape: %w", err)
 	}
 
 	f, err := os.Open(targetPath)
@@ -252,6 +270,9 @@ func (s *LocalSandboxInstance) Run(ctx context.Context, command string, envs map
 	}
 
 	for k, v := range envs {
+		if sandbox.IsBlockedEnvKey(k) {
+			continue
+		}
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
 
@@ -293,9 +314,12 @@ func (s *LocalSandboxInstance) Cleanup(ctx context.Context) error {
 
 // RemoteCommands methods
 func (s *LocalSandboxInstance) Grep(ctx context.Context, pattern, path, glob string) (string, error) {
-	targetPath, err := sandbox.ResolveRepoPath(s.repoDir, path)
+	targetPath, err := pathguard.ResolveExisting(s.repoDir, path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("security violation: %w", err)
+	}
+	if strings.HasPrefix(strings.TrimSpace(glob), "-") {
+		return "", errors.New("invalid glob pattern")
 	}
 
 	// Check if ripgrep (rg) is available
@@ -304,7 +328,7 @@ func (s *LocalSandboxInstance) Grep(ctx context.Context, pattern, path, glob str
 		if glob != "" {
 			args = append(args, "--glob", glob)
 		}
-		args = append(args, pattern, targetPath)
+		args = append(args, "--", pattern, targetPath)
 
 		cmd := exec.CommandContext(ctx, "rg", args...)
 		cmd.Dir = s.repoDir
@@ -389,9 +413,9 @@ func (s *LocalSandboxInstance) Read(ctx context.Context, path string, start, end
 }
 
 func (s *LocalSandboxInstance) ListDir(ctx context.Context, path string, maxDepth int) (string, error) {
-	targetPath, err := sandbox.ResolveRepoPath(s.repoDir, path)
+	targetPath, err := pathguard.ResolveExisting(s.repoDir, path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("security violation: %w", err)
 	}
 
 	if maxDepth <= 0 {
@@ -454,4 +478,27 @@ func (s *LocalSandboxInstance) RunCommand(ctx context.Context, req sandbox.Comma
 
 func (s *LocalSandboxInstance) Destroy(ctx context.Context) error {
 	return s.Cleanup(ctx)
+}
+
+func sandboxGitEnv(repoDir, cloneURL string) []string {
+	pathEnv := os.Getenv("PATH")
+	if pathEnv == "" {
+		pathEnv = "/usr/local/bin:/usr/bin:/bin"
+	}
+	allowProto := "https:http:ssh"
+	// Local test/CLI directory checkouts rely on git's internal local/file transport;
+	// explicit file:// URLs are still rejected by contracts.ValidateCloneURL.
+	if cloneURL != "" && !strings.Contains(cloneURL, "://") {
+		allowProto = "https:http:ssh:file"
+	}
+	return []string{
+		"PATH=" + pathEnv,
+		"HOME=" + repoDir,
+		"TMPDIR=" + repoDir,
+		"LC_ALL=C",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ALLOW_PROTOCOL=" + allowProto,
+	}
 }

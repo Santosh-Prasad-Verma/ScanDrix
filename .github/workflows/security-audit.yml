@@ -9,20 +9,20 @@ on:
     - cron: '0 0 * * 1' # Weekly on Mondays
 
 permissions:
-  security-events: write
   contents: read
-  actions: read
 
 jobs:
   govulncheck:
     name: "Google Govulncheck Audit"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: 'stable'
           cache: true
@@ -37,12 +37,15 @@ jobs:
   gosec-sast:
     name: "Gosec AST Security Scan"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -64,14 +67,14 @@ jobs:
           gosec -severity=high -confidence=high -fmt=sarif -out=gosec-results.sarif -exclude-dir=test ./cmd/... ./internal/...
 
       - name: Upload SARIF Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: gosec-security-report
           path: gosec-results.sarif
 
       - name: Upload SARIF to GitHub Security Tab
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@945b7d9e1ef2ede408e4a42d45f0579c33fc53ec # v3
         if: always()
         continue-on-error: true
         with:
@@ -80,9 +83,11 @@ jobs:
   repo-hygiene:
     name: "Tracked Secrets & Dockerignore Check"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Reject Tracked Keys, PEMs, or Env Files
         run: |

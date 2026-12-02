@@ -1,7 +1,9 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -14,12 +16,46 @@ import (
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/oauth"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 // ============================================================================
 // OAuth 2.0 Social Logins (GitHub, GitLab, Bitbucket & Google)
 // ============================================================================
+
+type pendingOAuthActivationRepo interface {
+	ActivatePendingOAuthUser(ctx context.Context, userID uuid.UUID, email, replacementPasswordHash string) error
+}
+
+// activatePendingOAuthAccount prevents pre-account takeover by replacing any
+// attacker-set pre-registration password hash before activating a pending_email account.
+func (c *AuthController) activatePendingOAuthAccount(ctx context.Context, user *database.UserRecord) bool {
+	if c == nil || c.repo == nil || user == nil {
+		return false
+	}
+	replacementHash, err := auth.HashPassword(uuid.NewString() + ":" + uuid.NewString())
+	if err != nil {
+		return false
+	}
+	if actRepo, ok := c.repo.(pendingOAuthActivationRepo); ok {
+		if err := actRepo.ActivatePendingOAuthUser(ctx, user.UUID, user.Email, replacementHash); err != nil {
+			return false
+		}
+		user.Password = replacementHash
+		user.Status = "active"
+		return true
+	}
+	if err := c.repo.UpdateUserPassword(ctx, user.Email, replacementHash); err != nil {
+		return false
+	}
+	if err := c.repo.ConfirmUserEmail(ctx, user.UUID, user.Email); err != nil {
+		return false
+	}
+	user.Password = replacementHash
+	user.Status = "active"
+	return true
+}
 
 func sanitizeRelativeRedirectPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -337,22 +373,41 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				sessionDisplayName = linkedUser.Email
 			}
 			if err := c.repo.TouchAccountActivity(r.Context(), wsID, linkedUser.Email); err != nil {
-				slog.Warn("Failed touching user last_active_at on OAuth link", "workspace_id", wsID, "email", linkedUser.Email, "error", err)
+				slog.Warn("Failed touching user last_active_at on OAuth link", "workspace_id", wsID, "email_hash", hashEmailKey(linkedUser.Email), "error", err)
 			}
 		} else {
-			if c.isSAMLRequired(r.Context(), oauthProfile.Email, uuid.Nil) {
+			cleanEmail, emailErr := auth.ValidateRegistrationEmail(oauthProfile.Email, c.blockedEmailDomains)
+			if emailErr != nil {
+				http.Error(w, `{"error":"OAuth account email is not permitted"}`, http.StatusForbidden)
+				return
+			}
+			if c.isSAMLRequired(r.Context(), cleanEmail, uuid.Nil) {
 				c.respondOAuthSAMLRequired(w, r, frontendOrigin)
 				return
 			}
-			user, err := c.repo.GetUserByEmail(r.Context(), oauthProfile.Email)
+			user, err := c.repo.GetUserByEmail(r.Context(), cleanEmail)
 			if err != nil {
 				// New OAuth user: atomically create personal workspace and user account
 				newWsID := uuid.New()
-				wsName := oauthProfile.DisplayName + "'s Workspace"
-				if oauthProfile.DisplayName == "" {
-					wsName = "Personal Workspace"
+				rawName, nameErr := auth.SanitizeHumanName(oauthProfile.DisplayName, 60)
+				if nameErr != nil || rawName == "" {
+					rawName = auth.NormalizeHeaderSafeText(oauthProfile.DisplayName, 60)
 				}
-				slug := strings.ToLower(strings.ReplaceAll(oauthProfile.Username, " ", "-")) + "-" + newWsID.String()[:8]
+				if rawName == "" {
+					rawName, nameErr = auth.SanitizeHumanName(oauthProfile.Username, 60)
+					if nameErr != nil || rawName == "" {
+						rawName = auth.NormalizeHeaderSafeText(oauthProfile.Username, 60)
+					}
+				}
+				wsName := "Personal Workspace"
+				if rawName != "" {
+					wsName = rawName + "'s Workspace"
+				}
+				slugBase := auth.SlugifyWorkspaceName(oauthProfile.Username)
+				if slugBase == "" {
+					slugBase = auth.SlugifyWorkspaceName(wsName)
+				}
+				slug := slugBase + "-" + newWsID.String()[:8]
 				ws := &models.Workspace{
 					ID:        newWsID,
 					Slug:      slug,
@@ -363,16 +418,34 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				}
 
 				placeholderHash, _ := auth.HashPassword(uuid.New().String())
-				displayName := oauthProfile.DisplayName
+				displayName := rawName
 				if displayName == "" {
-					displayName = oauthProfile.Username
+					displayName = emailLocalPart(cleanEmail)
 				}
-				user, err = c.repo.CreateWorkspaceWithUser(r.Context(), ws, oauthProfile.Email, placeholderHash, "owner", displayName)
+				if atomicRepo, ok := c.repo.(atomicWorkspaceRegisterRepo); ok {
+					user, err = atomicRepo.CreateWorkspaceWithUserAndStatus(r.Context(), ws, cleanEmail, placeholderHash, "owner", displayName, "active")
+				} else {
+					user, err = c.repo.CreateWorkspaceWithUser(r.Context(), ws, cleanEmail, placeholderHash, "owner", displayName)
+				}
 				if err != nil {
-					slog.Error("Failed creating user account from OAuth", "error", err, "email", oauthProfile.Email)
+					if errors.Is(err, database.ErrDuplicateEmail) {
+						user, err = c.repo.GetUserByEmail(r.Context(), cleanEmail)
+					}
+				}
+				if err != nil || user == nil {
+					slog.Error("Failed creating user account from OAuth", "error", err, "email_hash", hashEmailKey(cleanEmail))
 					http.Error(w, `{"error":"failed creating user account from OAuth"}`, http.StatusInternalServerError)
 					return
 				}
+			}
+			if user.Status == "pending_email" {
+				if !c.activatePendingOAuthAccount(r.Context(), user) {
+					http.Error(w, `{"error":"account email confirmation failed"}`, http.StatusForbidden)
+					return
+				}
+			} else if user.Status != "active" {
+				http.Error(w, `{"error":"account is inactive or unavailable"}`, http.StatusForbidden)
+				return
 			}
 			userID = user.UUID
 			if user.OrganizationID != nil && *user.OrganizationID != uuid.Nil {
@@ -384,7 +457,7 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 			userRole = models.UserRole(user.Role)
 			sessionEmail = user.Email
 			if err := c.repo.TouchAccountActivity(r.Context(), wsID, user.Email); err != nil {
-				slog.Warn("Failed touching user last_active_at on OAuth", "workspace_id", wsID, "email", user.Email, "error", err)
+				slog.Warn("Failed touching user last_active_at on OAuth", "workspace_id", wsID, "email_hash", hashEmailKey(user.Email), "error", err)
 			}
 		}
 	} else {

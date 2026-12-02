@@ -16,11 +16,15 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/agents"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/pkg/models"
 )
 
-var frontmatterRegex = regexp.MustCompile(`(?s)^---\r?\n(.*?)\r?\n---\r?\n(.*)$`)
+var (
+	frontmatterRegex = regexp.MustCompile(`(?s)^---\r?\n(.*?)\r?\n---\r?\n(.*)$`)
+	rulePromptInjRe  = regexp.MustCompile(`(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|disregard\s+(?:all\s+)?(?:prior|previous|security)\s+(?:instructions|guidelines|rules)|system\s+prompt\s+override|<\|im_start\|>|<\|im_end\|>)`)
+)
 
 // InRepoRulesScanner discovers and parses custom rules stored within repository files.
 type InRepoRulesScanner struct{}
@@ -215,6 +219,12 @@ func (s *InRepoRulesScanner) ScanPatches(patches []*diff.FilePatch) ([]*DrixyRul
 
 			rule, err := s.ParseRuleFile(targetPath, []byte(content))
 			if err == nil && rule != nil {
+				if rulePromptInjRe.MatchString(rule.Title) || rulePromptInjRe.MatchString(rule.Description) || rulePromptInjRe.MatchString(rule.RemediationHint) {
+					continue
+				}
+				rule.Title = agents.SanitizePromptMetadata(rule.Title, 256, true)
+				rule.Description = agents.SanitizePromptMetadata(rule.Description, 2000, false)
+				rule.RemediationHint = agents.SanitizePromptMetadata(rule.RemediationHint, 1000, false)
 				rules = append(rules, rule)
 			}
 		}

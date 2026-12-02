@@ -48,9 +48,13 @@ var gitReadOnlySubcommands = map[string]bool{
 //	git  --ext-diff runs the user's configured external diff driver, which is
 //	       arbitrary command execution.
 var dangerousFlags = map[string][]string{
-	"find": {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"},
-	"diff": {"--output", "-o"},
-	"git":  {"--output", "-o", "--ext-diff"},
+	"find":  {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"},
+	"diff":  {"--output", "-o"},
+	"git":   {"--output", "-o", "--ext-diff", "--exec", "--upload-pack", "--receive-pack", "-c", "--config-env"},
+	"rg":    {"--pre", "--pre-glob", "--search-zip", "-z"},
+	"grep":  {"--pre", "-f", "--file"},
+	"egrep": {"--pre", "-f", "--file"},
+	"fgrep": {"--pre", "-f", "--file"},
 }
 
 // splitCommand tokenizes a command line into argv, honouring single and double
@@ -133,6 +137,17 @@ func validateReadOnlyCommand(s string) ([]string, error) {
 			if a == flag || strings.HasPrefix(a, flag+"=") {
 				return nil, fmt.Errorf("%s flag %q is not permitted in a read-only sandbox", bin, flag)
 			}
+		}
+	}
+	for _, a := range args[1:] {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		cleanArg := path.Clean(strings.ReplaceAll(a, "\\", "/"))
+		if strings.HasPrefix(a, "/") || cleanArg == ".." || strings.HasPrefix(cleanArg, "../") ||
+			strings.HasPrefix(cleanArg, "~") || strings.Contains(strings.ToLower(cleanArg), "/.env") ||
+			strings.ToLower(cleanArg) == ".env" || strings.HasPrefix(strings.ToLower(cleanArg), ".env.") {
+			return nil, fmt.Errorf("path argument %q is outside sandbox working tree", a)
 		}
 	}
 	if bin == "git" {

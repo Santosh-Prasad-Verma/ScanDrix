@@ -141,7 +141,8 @@ func (r *Repository) fetchPendingOutboxEventsWhere(ctx context.Context, limit in
 		WHERE id IN (
 			SELECT id
 			FROM outbox_events
-			WHERE (status = 'PENDING'
+			WHERE status IN ('PENDING', 'PROCESSING')
+			  AND (status = 'PENDING'
 			   OR (status = 'PROCESSING' AND visibility_timeout < NOW()))` + extraCondition + `
 			ORDER BY created_at ASC
 			LIMIT $1

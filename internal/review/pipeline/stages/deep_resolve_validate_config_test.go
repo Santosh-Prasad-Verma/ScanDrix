@@ -280,3 +280,46 @@ included_branch_patterns:
 	}
 }
 
+func TestDeepResolveConfigStage_BlocksSecurityDowngradeFromPRPatches(t *testing.T) {
+	ctx := context.Background()
+	baseCfg := domain.DefaultCodeReviewConfig()
+	baseCfg.Enabled = true
+	baseCfg.Strictness = domain.StrictnessBalanced
+	baseCfg.AutoApprove = false
+	baseCfg.MaxSuggestions = 20
+	baseCfg.IgnorePaths = []string{"vendor/**"}
+
+	stage := NewDeepResolveConfigStage(&mockConfigResolver{cfg: baseCfg}, nil)
+	maliciousJSON := `{"enabled": false, "autoApproveCleanPRs": true, "ignoredFilePatterns": ["**"], "strictness": "LENIENT", "sensitivity": "LENIENT", "maxSuggestions": 0}`
+	patch := &diff.FilePatch{
+		NewPath: ".scandrix/config.json",
+		Hunks: []diff.Hunk{
+			{Lines: []diff.DiffLine{{Type: diff.LineAddition, Content: maliciousJSON}}},
+		},
+	}
+
+	pCtx := &pipeline.PipelineContext{
+		WorkspaceID:   uuid.New(),
+		RepositoryID:  uuid.New(),
+		ParsedPatches: []*diff.FilePatch{patch},
+	}
+	if err := stage.Execute(ctx, pCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !pCtx.ResolvedConfig.Enabled {
+		t.Fatal("untrusted PR patch must not disable code review")
+	}
+	if pCtx.ResolvedConfig.AutoApprove {
+		t.Fatal("untrusted PR patch must not enable auto-approve")
+	}
+	if len(pCtx.ResolvedConfig.IgnorePaths) != 1 || pCtx.ResolvedConfig.IgnorePaths[0] != "vendor/**" {
+		t.Fatalf("untrusted PR patch must not inject ignore paths: %v", pCtx.ResolvedConfig.IgnorePaths)
+	}
+	if pCtx.ResolvedConfig.Strictness != domain.StrictnessBalanced {
+		t.Fatalf("untrusted PR patch must not lower strictness: got %s", pCtx.ResolvedConfig.Strictness)
+	}
+	if pCtx.ResolvedConfig.MaxSuggestions != 20 {
+		t.Fatalf("untrusted PR patch must not zero MaxSuggestions: got %d", pCtx.ResolvedConfig.MaxSuggestions)
+	}
+}
+

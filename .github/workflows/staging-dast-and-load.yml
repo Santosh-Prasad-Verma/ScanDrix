@@ -1,0 +1,314 @@
+name: "Post-Staging DAST, Load & UI Gate"
+
+on:
+  workflow_run:
+    workflows: [ "Deploy Staging (ECS Fargate)" ]
+    types: [ completed ]
+    branches: [ main, develop ]
+  workflow_dispatch:
+    inputs:
+      staging_api_url:
+        description: "Staging API base URL (overrides vars.STAGING_API_URL)"
+        required: false
+        type: string
+      staging_dashboard_url:
+        description: "Staging Dashboard URL (overrides vars.STAGING_DASHBOARD_URL)"
+        required: false
+        type: string
+      staging_website_url:
+        description: "Staging Website URL (overrides vars.STAGING_WEBSITE_URL)"
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-target:
+    name: "Resolve Staging Targets"
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      run_live: ${{ steps.resolve.outputs.run_live }}
+      api_url: ${{ steps.resolve.outputs.api_url }}
+      dashboard_url: ${{ steps.resolve.outputs.dashboard_url }}
+      website_url: ${{ steps.resolve.outputs.website_url }}
+      allowed_hosts: ${{ steps.resolve.outputs.allowed_hosts }}
+    steps:
+      - name: Resolve and Validate Staging Origins
+        id: resolve
+        env:
+          INPUT_API_URL: ${{ inputs.staging_api_url }}
+          INPUT_DASHBOARD_URL: ${{ inputs.staging_dashboard_url }}
+          INPUT_WEBSITE_URL: ${{ inputs.staging_website_url }}
+          VAR_API_URL: ${{ vars.STAGING_API_URL }}
+          VAR_DASHBOARD_URL: ${{ vars.STAGING_DASHBOARD_URL }}
+          VAR_WEBSITE_URL: ${{ vars.STAGING_WEBSITE_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          API_URL="${INPUT_API_URL:-${VAR_API_URL:-}}"
+          DASH_URL="${INPUT_DASHBOARD_URL:-${VAR_DASHBOARD_URL:-}}"
+          WEB_URL="${INPUT_WEBSITE_URL:-${VAR_WEBSITE_URL:-}}"
+
+          if [ -z "$API_URL" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::No staging_api_url input or vars.STAGING_API_URL configured for manual verification run."
+              exit 1
+            fi
+            echo "::notice::vars.STAGING_API_URL is not configured yet; skipping live staging DAST/load gates."
+            echo "run_live=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          for url in "$API_URL" "$DASH_URL" "$WEB_URL"; do
+            [ -z "$url" ] && continue
+            case "$url" in
+              https://*) ;;
+              *)
+                echo "::error::Staging verification URL must use https:// (got: $url)"
+                exit 1
+                ;;
+            esac
+            host=$(printf '%s' "$url" | sed -E 's#^https?://([^/:]+).*#\1#' | tr '[:upper:]' '[:lower:]')
+            case "$host" in
+              localhost|127.0.0.1|::1|scandrix.dev|www.scandrix.dev|app.scandrix.dev|api.scandrix.dev)
+                echo "::error::Refusing to run staging DAST/load tests against production or loopback host: $host"
+                exit 1
+                ;;
+            esac
+          done
+
+          API_HOST=$(printf '%s' "$API_URL" | sed -E 's#^https?://([^/:]+).*#\1#')
+          {
+            echo "run_live=true"
+            echo "api_url=${API_URL%/}"
+            echo "dashboard_url=${DASH_URL%/}"
+            echo "website_url=${WEB_URL%/}"
+            echo "allowed_hosts=${API_HOST},localhost,127.0.0.1"
+          } >> "$GITHUB_OUTPUT"
+
+  k6-load:
+    name: "Bounded k6 Load Gate"
+    needs: resolve-target
+    if: needs.resolve-target.outputs.run_live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up k6
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+
+      - name: Run Bounded Staging k6 Suite
+        env:
+          API_BASE_URL: ${{ needs.resolve-target.outputs.api_url }}
+          ALLOWED_HOSTS: ${{ needs.resolve-target.outputs.allowed_hosts }}
+          STAGE_RATE: "20"
+          STAGE_DURATION: "30s"
+          STAGE_RAMP: "10s"
+          SERVICES: "api"
+          RESULTS_DIR: "tests/load/results"
+        run: |
+          mkdir -p tests/load/results
+          k6 run tests/load/k6/scenarios.js
+
+      - name: Upload k6 Results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-k6-results
+          path: tests/load/results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  playwright-smoke-and-e2e:
+    name: "Playwright Staging E2E & Header Smoke"
+    needs: resolve-target
+    if: needs.resolve-target.outputs.run_live == 'true' && (needs.resolve-target.outputs.dashboard_url != '' || needs.resolve-target.outputs.website_url != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright Chromium
+        run: npx --yes playwright@1.52.0 install chromium --with-deps
+
+      - name: Run Staging Security & Mobile Viewport Smoke Check
+        env:
+          DASHBOARD_URL: ${{ needs.resolve-target.outputs.dashboard_url }}
+          WEBSITE_URL: ${{ needs.resolve-target.outputs.website_url }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { chromium } from "playwright";
+
+          const dashboardUrl = process.env.DASHBOARD_URL || "";
+          const websiteUrl = process.env.WEBSITE_URL || "";
+          const browser = await chromium.launch();
+          const failures = [];
+
+          try {
+            if (dashboardUrl) {
+              const ctx = await browser.newContext({ viewport: { width: 393, height: 851 } });
+              const page = await ctx.newPage();
+              page.on("pageerror", (err) => failures.push(`Dashboard pageerror: ${err.message}`));
+
+              const billingRes = await page.goto(`${dashboardUrl}/billing`, { waitUntil: "domcontentloaded" });
+              if (!billingRes || billingRes.status() >= 500) {
+                failures.push(`Dashboard /billing returned unexpected status: ${billingRes?.status()}`);
+              }
+              if (!page.url().includes("/sign-in")) {
+                failures.push(`Unauthenticated /billing did not redirect to /sign-in (landed on ${page.url()})`);
+              }
+
+              const headers = billingRes ? billingRes.headers() : {};
+              if (headers["x-content-type-options"] !== "nosniff") {
+                failures.push("Dashboard missing X-Content-Type-Options: nosniff");
+              }
+
+              const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+              if (overflow) {
+                failures.push("Dashboard /sign-in has horizontal overflow at 393px viewport");
+              }
+              await ctx.close();
+            }
+
+            if (websiteUrl) {
+              const ctx = await browser.newContext({ viewport: { width: 393, height: 851 } });
+              const page = await ctx.newPage();
+              page.on("pageerror", (err) => failures.push(`Website pageerror: ${err.message}`));
+
+              const res = await page.goto(`${websiteUrl}/pricing`, { waitUntil: "domcontentloaded" });
+              if (!res || res.status() >= 400) {
+                failures.push(`Website /pricing returned HTTP ${res?.status()}`);
+              }
+              const headers = res ? res.headers() : {};
+              if (headers["x-content-type-options"] !== "nosniff") {
+                failures.push("Website missing X-Content-Type-Options: nosniff");
+              }
+              await ctx.close();
+            }
+          } finally {
+            await browser.close();
+          }
+
+          if (failures.length > 0) {
+            console.error(failures.join("\n"));
+            process.exit(1);
+          }
+          console.log("Staging Playwright smoke verification passed.");
+          EOF
+
+      - name: Checkout ScanDrix-Dashboard E2E Suite (Optional Cross-Repo)
+        if: needs.resolve-target.outputs.dashboard_url != '' && env.HAS_CROSS_REPO_TOKEN == 'true'
+        env:
+          HAS_CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Santosh-Prasad-Verma/ScanDrix-Dashboard
+          token: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          path: _dashboard_e2e
+
+      - name: Run Full Dashboard Playwright E2E Against Staging
+        if: needs.resolve-target.outputs.dashboard_url != '' && hashFiles('_dashboard_e2e/package.json') != ''
+        working-directory: _dashboard_e2e
+        env:
+          E2E_BASE_URL: ${{ needs.resolve-target.outputs.dashboard_url }}
+          E2E_SKIP_WEBSERVER: "1"
+        run: |
+          npm ci --ignore-scripts
+          npm run test:e2e
+
+  lighthouse-perf:
+    name: "Mobile Lighthouse Audit"
+    needs: resolve-target
+    if: needs.resolve-target.outputs.run_live == 'true' && (needs.resolve-target.outputs.website_url != '' || needs.resolve-target.outputs.dashboard_url != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+
+      - name: Run Mobile Lighthouse Against Staging
+        env:
+          DASHBOARD_URL: ${{ needs.resolve-target.outputs.dashboard_url }}
+          WEBSITE_URL: ${{ needs.resolve-target.outputs.website_url }}
+        run: |
+          if [ -n "$WEBSITE_URL" ]; then
+            LIGHTHOUSE_OUT=".lighthouse-reports/website" node scripts/perf/lighthouse.mjs "$WEBSITE_URL"
+          fi
+          if [ -n "$DASHBOARD_URL" ]; then
+            LIGHTHOUSE_OUT=".lighthouse-reports/dashboard" node scripts/perf/lighthouse.mjs "${DASHBOARD_URL}/sign-in"
+          fi
+
+      - name: Upload Lighthouse Reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-lighthouse-reports
+          path: .lighthouse-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  dast-tls-and-zap:
+    name: "Staging TLS & OWASP ZAP Passive Scan"
+    needs: resolve-target
+    if: needs.resolve-target.outputs.run_live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Checkout testssl.sh
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: drwetter/testssl.sh
+          ref: 24efe86cebe7fd643d256acefc3ca49b45dbdfe8 # 3.2
+          path: .testssl
+
+      - name: Run testssl.sh TLS Baseline Audit
+        env:
+          API_URL: ${{ needs.resolve-target.outputs.api_url }}
+        run: |
+          HOST=$(printf '%s' "$API_URL" | sed -E 's#^https?://([^/:]+).*#\1#')
+          mkdir -p dast-reports
+          set +e
+          .testssl/testssl.sh --warnings=off --fast --sneaky --severity HIGH --jsonfile dast-reports/testssl-api.json "${HOST}:443"
+          STATUS=$?
+          set -e
+          echo "testssl.sh exited with status ${STATUS}"
+          test -f dast-reports/testssl-api.json
+
+      - name: Run OWASP ZAP Baseline Scan (API)
+        uses: zaproxy/action-baseline@9bc383d5ae83eabf38a8c94da709e2d614d701eb # master
+        with:
+          target: ${{ needs.resolve-target.outputs.api_url }}
+          cmd_options: "-j"
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: staging-zap-api-scan
+
+      - name: Upload TLS Audit Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-testssl-report
+          path: dast-reports/
+          retention-days: 14

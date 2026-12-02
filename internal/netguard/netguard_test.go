@@ -203,6 +203,27 @@ func TestValidatePrivateNetworkResolution(t *testing.T) {
 	}
 }
 
+func TestRedirectPolicyStripsSensitiveHeadersCrossOrigin(t *testing.T) {
+	policy := netguard.RedirectPolicy(netguard.Options{AllowHTTPLoopback: true}, 3)
+
+	origReq := httptest.NewRequest(http.MethodGet, "https://api.example.com/v1/resource", nil)
+	nextReq := httptest.NewRequest(http.MethodGet, "https://cdn.other.com/file", nil)
+	nextReq.Header.Set("Authorization", "Bearer super-secret")
+	nextReq.Header.Set("Cookie", "sid=abc")
+	nextReq.Header.Set("X-Api-Key", "key-123")
+	nextReq.Header.Set("Accept", "application/json")
+
+	if err := policy(nextReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nextReq.Header.Get("Authorization") != "" || nextReq.Header.Get("Cookie") != "" || nextReq.Header.Get("X-Api-Key") != "" {
+		t.Fatal("expected sensitive headers to be stripped on cross-origin redirect")
+	}
+	if nextReq.Header.Get("Accept") != "application/json" {
+		t.Fatal("expected non-sensitive Accept header to remain intact")
+	}
+}
+
 // FuzzNetGuardValidate tests netguard with arbitrary inputs to ensure it never panics.
 func FuzzNetGuardValidate(f *testing.F) {
 	f.Add("https://api.github.com/repos")

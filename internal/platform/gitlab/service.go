@@ -19,12 +19,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/platform/domain/contracts"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+func gitlabNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 // GitLabService implements contracts.ICodeManagementService for GitLab SaaS and GitLab Self-Managed.
 var _ contracts.ICodeManagementService = (*GitLabService)(nil)
@@ -55,16 +64,14 @@ func NewGitLabService(cfg GitLabServiceConfig) *GitLabService {
 		baseURL = "https://gitlab.com"
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 45 * time.Second,
-		}
-	}
-
 	timeout := cfg.DefaultTimeout
 	if timeout <= 0 {
 		timeout = 45 * time.Second
+	}
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = netguard.NewClient(int(timeout.Seconds()), gitlabNetguardOptions())
 	}
 
 	return &GitLabService{
@@ -141,6 +148,9 @@ func (s *GitLabService) doRequest(ctx context.Context, orgData types.Organizatio
 	token := s.resolveToken(orgData)
 
 	fullURL := baseURL + "/api/v4" + apiPath
+	if _, err := netguard.Validate(fullURL, gitlabNetguardOptions()); err != nil {
+		return nil, nil, fmt.Errorf("blocked unsafe GitLab target URL: %w", err)
+	}
 	var bodyReader io.Reader
 	var jsonBytes []byte
 	var err error

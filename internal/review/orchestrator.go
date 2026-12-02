@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -1082,22 +1083,33 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 // 10. COMMENT SANITIZATION & MARKDOWN FORMATTERS (XSS prevention & suggestions)
 
 // SanitizeMarkdownComment neutralizes dangerous HTML tags, event handlers, and scripts in PR comments.
+var (
+	dangerousHTMLTagCloseRe = regexp.MustCompile(`(?is)<\s*/\s*(script|iframe|object|embed|svg|math|form|input|button|meta|link|style|base)\s*>`)
+	dangerousHTMLTagOpenRe  = regexp.MustCompile(`(?is)<\s*(/?)\s*(script|iframe|object|embed|svg|math|form|input|button|meta|link|style|base)\b`)
+	dangerousEventErrRe     = regexp.MustCompile(`(?is)\bonerror\s*=`)
+	dangerousEventLoadRe    = regexp.MustCompile(`(?is)\bonload\s*=`)
+	dangerousEventClickRe   = regexp.MustCompile(`(?is)\bonclick\s*=`)
+	dangerousEventHoverRe   = regexp.MustCompile(`(?is)\bonmouseover\s*=`)
+	dangerousEventToggleRe  = regexp.MustCompile(`(?is)\bontoggle\s*=`)
+	dangerousEventAttrRe    = regexp.MustCompile(`(?is)\bon[a-z]+\s*=`)
+	dangerousURISchemeRe    = regexp.MustCompile(`(?is)(?:j[\s\x00-\x1f]*a[\s\x00-\x1f]*v[\s\x00-\x1f]*a[\s\x00-\x1f]*s[\s\x00-\x1f]*c[\s\x00-\x1f]*r[\s\x00-\x1f]*i[\s\x00-\x1f]*p[\s\x00-\x1f]*t|v[\s\x00-\x1f]*b[\s\x00-\x1f]*s[\s\x00-\x1f]*c[\s\x00-\x1f]*r[\s\x00-\x1f]*i[\s\x00-\x1f]*p[\s\x00-\x1f]*t|data\s*:\s*text/html)\s*:`)
+	mermaidDirectiveLineRe  = regexp.MustCompile(`(?im)^([ \t]*)(?:click|call)\b[^\n]*`)
+	mermaidKeywordRe        = regexp.MustCompile(`(?i)\b(?:click|call)\b`)
+)
+
 func SanitizeMarkdownComment(input string) string {
-	// Neutralize dangerous HTML tags & event handlers in PR comments
-	sanitized := strings.ReplaceAll(input, "<script", "&lt;script")
-	sanitized = strings.ReplaceAll(sanitized, "</script>", "&lt;/script&gt;")
-	sanitized = strings.ReplaceAll(sanitized, "<iframe", "&lt;iframe")
-	sanitized = strings.ReplaceAll(sanitized, "</iframe", "&lt;/iframe")
-	sanitized = strings.ReplaceAll(sanitized, "<object", "&lt;object")
-	sanitized = strings.ReplaceAll(sanitized, "<embed", "&lt;embed")
-	sanitized = strings.ReplaceAll(sanitized, "javascript:", "about:blank#blocked:")
-	sanitized = strings.ReplaceAll(sanitized, "onerror=", "data-blocked-err=")
-	sanitized = strings.ReplaceAll(sanitized, "onload=", "data-blocked-load=")
-	sanitized = strings.ReplaceAll(sanitized, "onclick=", "data-blocked-click=")
-	sanitized = strings.ReplaceAll(sanitized, "onmouseover=", "data-blocked-hover=")
-	sanitized = strings.ReplaceAll(sanitized, "ontoggle=", "data-blocked-toggle=")
-	// Mermaid script/click injection neutralization
-	sanitized = strings.ReplaceAll(sanitized, `call `, `noop `)
+	sanitized := dangerousHTMLTagCloseRe.ReplaceAllString(input, "&lt;/$1&gt;")
+	sanitized = dangerousHTMLTagOpenRe.ReplaceAllString(sanitized, "&lt;$1$2")
+	sanitized = dangerousEventErrRe.ReplaceAllString(sanitized, "data-blocked-err=")
+	sanitized = dangerousEventLoadRe.ReplaceAllString(sanitized, "data-blocked-load=")
+	sanitized = dangerousEventClickRe.ReplaceAllString(sanitized, "data-blocked-click=")
+	sanitized = dangerousEventHoverRe.ReplaceAllString(sanitized, "data-blocked-hover=")
+	sanitized = dangerousEventToggleRe.ReplaceAllString(sanitized, "data-blocked-toggle=")
+	sanitized = dangerousEventAttrRe.ReplaceAllString(sanitized, "data-blocked-attr=")
+	sanitized = dangerousURISchemeRe.ReplaceAllString(sanitized, "about:blank#blocked:")
+	sanitized = mermaidDirectiveLineRe.ReplaceAllStringFunc(sanitized, func(line string) string {
+		return mermaidKeywordRe.ReplaceAllString(line, "noop")
+	})
 	return sanitized
 }
 

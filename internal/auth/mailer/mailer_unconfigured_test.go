@@ -102,6 +102,9 @@ func TestUnconfiguredSenderFailsEveryPath(t *testing.T) {
 		"credits purchased": func() error {
 			return s.SendCreditsPurchasedEmail(ctx, "u@example.test", templates.CreditsPurchasedDetails{RecipientName: "U", OrgName: "Org", CreditAmountUSD: 25})
 		},
+		"checkout cancelled": func() error {
+			return s.SendCheckoutCancelledEmail(ctx, "u@example.test", templates.CheckoutCancelledDetails{RecipientName: "U", OrgName: "Org", PlanTier: "Teams Plan"})
+		},
 	}
 
 	for name, send := range cases {

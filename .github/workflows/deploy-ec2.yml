@@ -13,6 +13,9 @@ on:
       - '**.md'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-ec2-${{ github.ref }}
   cancel-in-progress: true
@@ -23,29 +26,51 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: "Checkout Code"
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: "Configure SSH Key"
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
           mkdir -p ~/.ssh
-          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2_key
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
           chmod 600 ~/.ssh/ec2_key
-          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+          if [ -n "${EC2_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 5 -H "$EC2_HOST" > ~/.ssh/known_hosts 2>/dev/null || true
+          fi
+          chmod 600 ~/.ssh/known_hosts
 
       - name: "Check EC2 Host Reachability"
         id: check_host
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
         run: |
-          echo "Checking reachability of ${{ secrets.EC2_HOST }}..."
-          if ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${{ secrets.EC2_USER || 'ubuntu' }}@${{ secrets.EC2_HOST }} "uptime" 2>&1; then
-            echo "reachable=true" >> $GITHUB_OUTPUT
+          if [ ! -s ~/.ssh/known_hosts ]; then
+            echo "reachable=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::EC2 host key unavailable (host may be offline/stopped). Skipping deployment."
+            exit 0
+          fi
+          echo "Checking EC2 host reachability..."
+          if ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=10 "${EC2_USER}@${EC2_HOST}" "uptime" >/dev/null 2>&1; then
+            echo "reachable=true" >> "$GITHUB_OUTPUT"
             echo "✅ EC2 host is online and reachable."
           else
-            echo "reachable=false" >> $GITHUB_OUTPUT
-            echo "::notice::EC2 host ${{ secrets.EC2_HOST }} is currently offline/stopped (wake-on-request idle). Deployment skipped until instance is started."
+            echo "reachable=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::EC2 host is currently offline/stopped (wake-on-request idle). Deployment skipped until instance is started."
           fi
 
       - name: "Sync Codebase to EC2 via Rsync"
         if: steps.check_host.outputs.reachable == 'true'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
         run: |
           echo "📦 Syncing repository to EC2..."
           rsync -avz --delete \
@@ -56,14 +81,17 @@ jobs:
             --exclude 'ScanDrix-website' \
             --exclude 'scandrix-dashboard' \
             --exclude '.agents' \
-            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=no" \
-            ./ ${{ secrets.EC2_USER || 'ubuntu' }}@${{ secrets.EC2_HOST }}:/home/ubuntu/ScanDrix/
+            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts" \
+            ./ "${EC2_USER}@${EC2_HOST}:/home/ubuntu/ScanDrix/"
 
       - name: "Rebuild & Restart Backend Containers"
         if: steps.check_host.outputs.reachable == 'true'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
         run: |
           echo "🚀 Executing deployment on EC2..."
-          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=no ${{ secrets.EC2_USER || 'ubuntu' }}@${{ secrets.EC2_HOST }} << 'EOF'
+          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts "${EC2_USER}@${EC2_HOST}" << 'EOF'
             set -e
             cd /home/ubuntu/ScanDrix
 

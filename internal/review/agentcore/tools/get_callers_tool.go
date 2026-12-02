@@ -167,8 +167,11 @@ func searchCallGraphBlocks(blocks []CallGraphBlock, fnName, filePath string) []C
 }
 
 func execGrepCallers(ctx context.Context, sandbox SandboxExecutor, fnName string) (contracts.ToolResult, bool, error) {
+	if strings.ContainsAny(fnName, "\r\n\x00") || strings.HasPrefix(strings.TrimSpace(fnName), "-") {
+		return contracts.ToolResult{}, false, nil
+	}
 	pattern := fmt.Sprintf(`%s\(`, fnName)
-	cmd := fmt.Sprintf("rg '%s' -n -C 1 2>/dev/null | head -n 30", pattern)
+	cmd := fmt.Sprintf("rg -n -C 1 -- %s . 2>/dev/null | head -n 30", ShellQuote(pattern))
 	stdout, _, exitCode, err := sandbox.Exec(ctx, cmd)
 	if err == nil && exitCode == 0 && strings.TrimSpace(stdout) != "" {
 		lines := strings.Split(strings.TrimSpace(stdout), "\n")

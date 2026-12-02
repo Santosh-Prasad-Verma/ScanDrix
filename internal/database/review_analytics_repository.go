@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -72,39 +73,79 @@ func (r *PostgresAnalyticsRepository) GetReviewAnalytics(ctx context.Context, ws
 	}
 	args := []any{wsID, filter.RepositoryID, filter.Start, filter.End}
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, scopedReviewsSQL+`SELECT COUNT(*)::int,
-			COUNT(*) FILTER (WHERE state = 'COMPLETED')::int,
-			COUNT(*) FILTER (WHERE state = 'FAILED')::int,
-			COUNT(*) FILTER (WHERE state IN ('QUEUED','PROCESSING','RECEIVED'))::int,
-			AVG(EXTRACT(EPOCH FROM (completed_at-created_at))/60.0) FILTER (WHERE state='COMPLETED' AND completed_at >= created_at),
-			(SELECT COUNT(*)::int FROM code_findings f JOIN reviews r ON f.review_id=r.id WHERE f.workspace_id=$1)
-			FROM reviews`, args...).Scan(&out.Total, &out.Completed, &out.Failed, &out.Active, &out.MeanMinutes, &out.Findings); err != nil {
+		const singleAnalyticsQuery = scopedReviewsSQL + `,
+			summary AS (
+				SELECT
+					COUNT(*)::int AS total,
+					COUNT(*) FILTER (WHERE state = 'COMPLETED')::int AS completed,
+					COUNT(*) FILTER (WHERE state = 'FAILED')::int AS failed,
+					COUNT(*) FILTER (WHERE state IN ('QUEUED','PROCESSING','RECEIVED'))::int AS active,
+					AVG(EXTRACT(EPOCH FROM (completed_at-created_at))/60.0) FILTER (WHERE state='COMPLETED' AND completed_at >= created_at) AS mean_minutes,
+					(SELECT COUNT(*)::int FROM code_findings f JOIN reviews r ON f.review_id=r.id WHERE f.workspace_id=$1) AS findings
+				FROM reviews
+			),
+			weekly AS (
+				SELECT COALESCE(json_agg(json_build_object('label', label, 'count', cnt) ORDER BY label), '[]'::json) AS data
+				FROM (
+					SELECT to_char(date_trunc('week', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS label, COUNT(*)::int AS cnt
+					FROM reviews
+					GROUP BY 1
+				) w
+			),
+			severity AS (
+				SELECT COALESCE(json_agg(json_build_object('label', label, 'count', cnt) ORDER BY cnt DESC, label), '[]'::json) AS data
+				FROM (
+					SELECT f.severity AS label, COUNT(*)::int AS cnt
+					FROM code_findings f JOIN reviews r ON f.review_id=r.id
+					WHERE f.workspace_id=$1
+					GROUP BY 1
+				) s
+			),
+			categories AS (
+				SELECT COALESCE(json_agg(json_build_object('label', label, 'count', cnt) ORDER BY cnt DESC, label), '[]'::json) AS data
+				FROM (
+					SELECT f.category AS label, COUNT(*)::int AS cnt
+					FROM code_findings f JOIN reviews r ON f.review_id=r.id
+					WHERE f.workspace_id=$1
+					GROUP BY 1
+				) c
+			),
+			repositories AS (
+				SELECT COALESCE(json_agg(json_build_object('label', label, 'count', cnt) ORDER BY cnt DESC, label), '[]'::json) AS data
+				FROM (
+					SELECT t.namespace_path AS label, COUNT(*)::int AS cnt
+					FROM reviews r JOIN tracked_repositories t ON t.id=r.repository_id AND t.workspace_id=$1
+					GROUP BY 1
+				) rp
+			)
+			SELECT s.total, s.completed, s.failed, s.active, s.mean_minutes, s.findings,
+			       w.data, sv.data, c.data, rp.data
+			FROM summary s, weekly w, severity sv, categories c, repositories rp;`
+
+		var weeklyJSON, severityJSON, categoryJSON, repoJSON []byte
+		if err := tx.QueryRow(ctx, singleAnalyticsQuery, args...).Scan(
+			&out.Total, &out.Completed, &out.Failed, &out.Active, &out.MeanMinutes, &out.Findings,
+			&weeklyJSON, &severityJSON, &categoryJSON, &repoJSON,
+		); err != nil {
 			return err
 		}
-		queries := []struct {
-			sql    string
-			target *[]models.ReviewAnalyticsBucket
-		}{
-			{`SELECT to_char(date_trunc('week', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), COUNT(*)::int FROM reviews GROUP BY 1 ORDER BY 1`, &out.Weekly},
-			{`SELECT f.severity, COUNT(*)::int FROM code_findings f JOIN reviews r ON f.review_id=r.id WHERE f.workspace_id=$1 GROUP BY 1 ORDER BY 2 DESC, 1`, &out.Severity},
-			{`SELECT f.category, COUNT(*)::int FROM code_findings f JOIN reviews r ON f.review_id=r.id WHERE f.workspace_id=$1 GROUP BY 1 ORDER BY 2 DESC, 1`, &out.Categories},
-			{`SELECT t.namespace_path, COUNT(*)::int FROM reviews r JOIN tracked_repositories t ON t.id=r.repository_id AND t.workspace_id=$1 GROUP BY 1 ORDER BY 2 DESC, 1`, &out.Repositories},
-		}
-		for _, q := range queries {
-			rows, err := tx.Query(ctx, scopedReviewsSQL+q.sql, args...)
-			if err != nil {
+		if len(weeklyJSON) > 0 {
+			if err := json.Unmarshal(weeklyJSON, &out.Weekly); err != nil {
 				return err
 			}
-			for rows.Next() {
-				var bucket models.ReviewAnalyticsBucket
-				if err := rows.Scan(&bucket.Label, &bucket.Count); err != nil {
-					rows.Close()
-					return err
-				}
-				*q.target = append(*q.target, bucket)
+		}
+		if len(severityJSON) > 0 {
+			if err := json.Unmarshal(severityJSON, &out.Severity); err != nil {
+				return err
 			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
+		}
+		if len(categoryJSON) > 0 {
+			if err := json.Unmarshal(categoryJSON, &out.Categories); err != nil {
+				return err
+			}
+		}
+		if len(repoJSON) > 0 {
+			if err := json.Unmarshal(repoJSON, &out.Repositories); err != nil {
 				return err
 			}
 		}

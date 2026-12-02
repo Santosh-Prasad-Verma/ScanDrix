@@ -17,8 +17,8 @@ func TestMCPServeStdioAndBuiltinTools(t *testing.T) {
 	requests := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scandrix_validate_syntax","role":"admin","arguments":{"code":"x := 10 + 20"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scandrix_scan","role":"admin","arguments":{"path":".","fast":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scandrix_validate_syntax","arguments":{"code":"x := 10 + 20"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scandrix_scan","arguments":{"path":".","fast":true}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"scandrix://rules/catalog"}}`,
 	}
 

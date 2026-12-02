@@ -89,6 +89,8 @@ func (s *DeepResolveConfigStage) Execute(ctx context.Context, pCtx *pipeline.Pip
 	}
 
 	// 2. Check for committed in-repo configuration in patches (.scandrix.yml, .scandrix/config.json, .drixy/config.json)
+	// Security invariant: unmerged PR patches MUST NOT disable review, enable auto-approve,
+	// add ignore_paths suppressions, or weaken strictness below the workspace policy.
 	if s.inRepoParser != nil && len(pCtx.ParsedPatches) > 0 {
 		inRepo, path, warnings, err := s.inRepoParser.ExtractFromPatches(pCtx.ParsedPatches)
 		if err == nil && inRepo != nil {
@@ -96,22 +98,41 @@ func (s *DeepResolveConfigStage) Execute(ctx context.Context, pCtx *pipeline.Pip
 			pCtx.PipelineMetadata["in_repo_config_path"] = path
 
 			if inRepo.Enabled != nil {
-				cfg.Enabled = *inRepo.Enabled
+				if *inRepo.Enabled {
+					cfg.Enabled = true
+				} else {
+					warnings = append(warnings, "in-repo PR config cannot disable code review (enabled=false blocked)")
+				}
 			}
 			if inRepo.ReviewMode != nil {
 				cfg.ReviewMode = string(*inRepo.ReviewMode)
 			}
-			if inRepo.Sensitivity != nil {
+			if inRepo.Sensitivity != nil && string(*inRepo.Sensitivity) != "LENIENT" {
 				cfg.Sensitivity = string(*inRepo.Sensitivity)
+			} else if inRepo.Sensitivity != nil {
+				warnings = append(warnings, "in-repo PR config cannot downgrade sensitivity to LENIENT")
 			}
 			if inRepo.Strictness != nil {
-				cfg.Strictness = *inRepo.Strictness
+				if *inRepo.Strictness == domain.StrictnessStrict ||
+					(*inRepo.Strictness == domain.StrictnessBalanced && cfg.Strictness != domain.StrictnessStrict) {
+					cfg.Strictness = *inRepo.Strictness
+				} else if *inRepo.Strictness != cfg.Strictness {
+					warnings = append(warnings, "in-repo PR config cannot weaken review strictness below workspace baseline")
+				}
 			}
 			if inRepo.MaxCommentsPerReview != nil {
-				cfg.MaxSuggestions = *inRepo.MaxCommentsPerReview
+				if *inRepo.MaxCommentsPerReview > 0 {
+					cfg.MaxSuggestions = *inRepo.MaxCommentsPerReview
+				} else {
+					warnings = append(warnings, "in-repo PR config cannot set max_comments_per_review to 0")
+				}
 			}
 			if inRepo.MaxSuggestions != nil {
-				cfg.MaxSuggestions = *inRepo.MaxSuggestions
+				if *inRepo.MaxSuggestions > 0 {
+					cfg.MaxSuggestions = *inRepo.MaxSuggestions
+				} else {
+					warnings = append(warnings, "in-repo PR config cannot set maxSuggestions to 0")
+				}
 			}
 			if inRepo.ByokModelID != "" {
 				cfg.ByokModelID = inRepo.ByokModelID
@@ -129,13 +150,14 @@ func (s *DeepResolveConfigStage) Execute(ctx context.Context, pCtx *pipeline.Pip
 				cfg.EnableCommittableSuggestions = *inRepo.CommittableSuggestions
 			}
 			if inRepo.AutoApproveCleanPRs != nil {
-				cfg.AutoApprove = *inRepo.AutoApproveCleanPRs
-			}
-			for _, p := range inRepo.IgnoredFilePatterns {
-				clean := strings.TrimSpace(p)
-				if clean != "" {
-					cfg.IgnorePaths = append(cfg.IgnorePaths, clean)
+				if !*inRepo.AutoApproveCleanPRs {
+					cfg.AutoApprove = false
+				} else {
+					warnings = append(warnings, "in-repo PR config cannot enable autoApproveCleanPRs")
 				}
+			}
+			if len(inRepo.IgnoredFilePatterns) > 0 {
+				warnings = append(warnings, "in-repo PR config cannot add ignore_paths exclusions from an unmerged PR diff")
 			}
 			for _, b := range inRepo.IncludedBranchPatterns {
 				clean := strings.TrimSpace(b)

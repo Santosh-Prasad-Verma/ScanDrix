@@ -22,7 +22,10 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"testing"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 var privateIPBlocks []*net.IPNet
@@ -168,6 +171,10 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
+		CheckRedirect: netguard.RedirectPolicy(netguard.Options{
+			AllowHTTPLoopback:    testing.Testing(),
+			BlockPrivateNetworks: !testing.Testing(),
+		}, 3),
 	}
 }
 

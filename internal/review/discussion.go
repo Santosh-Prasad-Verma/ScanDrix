@@ -107,7 +107,9 @@ Provide an expert, concise, and technically accurate reply. Include exact code s
 	replyText := resp.Summary
 
 	greeting := drixy.FormatDrixyGreeting(event.Author)
-	formattedReply := fmt.Sprintf("⚡ **%s** (ScanDrix Assistant)\n\n%s\n\n%s%s", drixy.Name, greeting, replyText, drixy.PRCommentFooter())
+	formattedReply := SanitizeMarkdownComment(
+		fmt.Sprintf("⚡ **%s** (ScanDrix Assistant)\n\n%s\n\n%s%s", drixy.Name, greeting, replyText, drixy.PRCommentFooter()),
+	)
 
 	// Publish reply back to GitHub/GitLab
 	if d.scmPublisher != nil && event.RepoNamespace != "" && event.PullNumber > 0 && event.CommentID > 0 {

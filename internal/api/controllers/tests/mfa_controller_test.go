@@ -239,15 +239,40 @@ func TestAuthController_TOTP_MFA_FullLifecycleAndAntiBypass(t *testing.T) {
 	require.NotEmpty(t, chalOKResp.AccessToken)
 	require.NotEmpty(t, chalOKResp.RefreshToken)
 
-	// 6. Complete challenge with single-use backup code -> succeeds once, replay fails
+	// 6. Log in again for a fresh MFA challenge, then complete step-2 with single-use backup code
+	// (single-use challenge tokens cannot be replayed across multiple sessions).
+	loginForBackup := func(ip string) string {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"mfa-user@acme.dev","password":"`+userPassword+`"}`))
+		req.Header.Set("X-Forwarded-For", ip)
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			MFAChallengeToken string `json:"mfaChallengeToken"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.NotEmpty(t, resp.MFAChallengeToken)
+		return resp.MFAChallengeToken
+	}
+
+	chalTok2 := loginForBackup("198.51.100.161")
 	recBackupOK := httptest.NewRecorder()
-	reqBackupOK := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
+	reqBackupOK := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+chalTok2+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
 	reqBackupOK.RemoteAddr = "198.51.100.17:12345"
 	r.ServeHTTP(recBackupOK, reqBackupOK)
 	require.Equal(t, http.StatusOK, recBackupOK.Code, recBackupOK.Body.String())
 
+	// Replaying an already-completed MFA challenge JWT must fail even with valid TOTP
+	recChallengeReplay := httptest.NewRecorder()
+	reqChallengeReplay := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+chalTok2+`","code":"`+validCode+`"}`))
+	reqChallengeReplay.RemoteAddr = "198.51.100.18:12345"
+	r.ServeHTTP(recChallengeReplay, reqChallengeReplay)
+	require.Equal(t, http.StatusUnauthorized, recChallengeReplay.Code)
+
+	// Using the consumed backup code against a fresh MFA challenge must also fail
+	chalTok3 := loginForBackup("198.51.100.181")
 	recBackupReplay := httptest.NewRecorder()
-	reqBackupReplay := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
+	reqBackupReplay := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+chalTok3+`","code":"`+enrollResp.BackupCodes[0]+`"}`))
 	reqBackupReplay.RemoteAddr = "198.51.100.18:12345"
 	r.ServeHTTP(recBackupReplay, reqBackupReplay)
 	require.Equal(t, http.StatusUnauthorized, recBackupReplay.Code)
@@ -283,13 +308,13 @@ func TestAuthController_TOTP_MFA_FullLifecycleAndAntiBypass(t *testing.T) {
 
 	// Old unconsumed backup code[1] must no longer work, while /auth/mfa/verify alias accepts new code[0]
 	recOldBackup := httptest.NewRecorder()
-	reqOldBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+enrollResp.BackupCodes[1]+`"}`))
+	reqOldBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+chalTok3+`","code":"`+enrollResp.BackupCodes[1]+`"}`))
 	reqOldBackup.RemoteAddr = "198.51.100.20:12345"
 	r.ServeHTTP(recOldBackup, reqOldBackup)
 	require.Equal(t, http.StatusUnauthorized, recOldBackup.Code)
 
 	recNewBackup := httptest.NewRecorder()
-	reqNewBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+loginResp.MFAChallengeToken+`","code":"`+regenResp.BackupCodes[0]+`"}`))
+	reqNewBackup := httptest.NewRequest(http.MethodPost, "/auth/mfa/verify", strings.NewReader(`{"mfaChallengeToken":"`+chalTok3+`","code":"`+regenResp.BackupCodes[0]+`"}`))
 	reqNewBackup.RemoteAddr = "198.51.100.21:12345"
 	r.ServeHTTP(recNewBackup, reqNewBackup)
 	require.Equal(t, http.StatusOK, recNewBackup.Code, recNewBackup.Body.String())

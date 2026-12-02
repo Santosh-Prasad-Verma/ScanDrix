@@ -1,0 +1,138 @@
+name: "Terraform Production Apply"
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type APPLY to approve executing terraform apply against production"
+        required: true
+        type: string
+      target_environment:
+        description: "Target Terraform environment name"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+          - staging
+
+# Never cancel an in-flight terraform apply, which would risk leaving partial infrastructure state.
+concurrency:
+  group: terraform-apply-${{ inputs.target_environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  TF_ROOT: infra/terraform
+
+jobs:
+  validate-and-scan:
+    name: "Validate & IaC Security Gate"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify Explicit Apply Confirmation
+        env:
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM_INPUT" != "APPLY" ]; then
+            echo "::error::Confirmation input must be exact string 'APPLY' (got '$CONFIRM_INPUT')."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.9.x
+
+      - name: Terraform Format Check
+        run: terraform -chdir=${{ env.TF_ROOT }} fmt -check
+
+      - name: Terraform Init (No Backend)
+        run: terraform -chdir=${{ env.TF_ROOT }} init -backend=false
+
+      - name: Terraform Validate
+        run: terraform -chdir=${{ env.TF_ROOT }} validate -no-color
+
+      - name: IaC Security Scan (tfsec)
+        uses: aquasecurity/tfsec-action@b466648d6e39e7c75324f25d83891162a721f2d6 # v1.0.3
+        with:
+          working_directory: ${{ env.TF_ROOT }}
+          additional_args: "--config-file .tfsec.yml"
+          soft_fail: false
+
+      - name: IaC Security Scan (Checkov)
+        uses: bridgecrewio/checkov-action@ff57ccd7030b021e82aaf32ec655caea04f3ed83 # v12.2626.0
+        with:
+          directory: ${{ env.TF_ROOT }}
+          config_file: ${{ env.TF_ROOT }}/.checkov.yaml
+          output_format: cli
+          compact: true
+          quiet: true
+          soft_fail: false
+
+  terraform-apply:
+    name: "Apply Infrastructure Changes"
+    needs: validate-and-scan
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify AWS OIDC Role Configured
+        env:
+          AWS_TERRAFORM_ROLE_ARN: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
+        run: |
+          if [ -z "$AWS_TERRAFORM_ROLE_ARN" ]; then
+            echo "::error::Missing AWS_TERRAFORM_ROLE_ARN secret for Terraform OIDC authentication."
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.9.x
+
+      - name: Terraform Init
+        env:
+          TF_BACKEND_HCL_B64: ${{ secrets.TF_BACKEND_HCL_B64 }}
+        run: |
+          if [ -n "$TF_BACKEND_HCL_B64" ]; then
+            echo "$TF_BACKEND_HCL_B64" | base64 -d > "${{ env.TF_ROOT }}/backend.hcl"
+            terraform -chdir=${{ env.TF_ROOT }} init -backend-config=backend.hcl
+          else
+            terraform -chdir=${{ env.TF_ROOT }} init
+          fi
+
+      - name: Terraform Plan
+        env:
+          TF_VAR_environment: ${{ inputs.target_environment }}
+          TF_VAR_jwt_secret: ${{ secrets.TF_VAR_JWT_SECRET }}
+          TF_VAR_database_url: ${{ secrets.TF_VAR_DATABASE_URL }}
+          TF_VAR_cloudflare_api_token: ${{ secrets.TF_VAR_CLOUDFLARE_API_TOKEN }}
+        run: terraform -chdir=${{ env.TF_ROOT }} plan -input=false -no-color -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform -chdir=${{ env.TF_ROOT }} apply -input=false -no-color -auto-approve tfplan
+
+      - name: Scrub Ephemeral Plan & Backend Files
+        if: always()
+        run: rm -f "${{ env.TF_ROOT }}/tfplan" "${{ env.TF_ROOT }}/backend.hcl"

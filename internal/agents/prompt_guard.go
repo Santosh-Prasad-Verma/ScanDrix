@@ -221,19 +221,24 @@ func stripAndFlagUnicodeSmuggling(s string) (cleaned string, detected bool, reas
 }
 
 // neutralizeEmbeddedXMLTags escapes any attempt inside the untrusted diff to close
-// a ScanDrix boundary tag or inject pseudo-system XML tags.
+// a ScanDrix boundary tag or inject pseudo-system XML tags (case-insensitively).
+var (
+	caseInsensitiveBoundaryTagRegex = regexp.MustCompile(`(?i)</?(?:untrusted_[^>\s]+|pull_request_context|sdx_diff[^>\s]*|diff_content|custom_policy_directives|system|assistant|user|PR|File|Rules|title|repository)[^>]*>`)
+	caseInsensitiveLLMTokenRegex    = regexp.MustCompile(`(?i)(?:<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|\[/?INST\])`)
+)
+
 func neutralizeEmbeddedXMLTags(line, nonce string) string {
-	replacer := strings.NewReplacer(
-		"</sdx_diff_"+nonce+">", "&lt;/sdx_diff_"+nonce+"&gt;",
-		"<sdx_diff_"+nonce, "&lt;sdx_diff_"+nonce,
-		"</untrusted_diff>", "&lt;/untrusted_diff&gt;",
-		"<untrusted_diff>", "&lt;untrusted_diff&gt;",
-		"</system", "&lt;/system",
-		"<system", "&lt;system",
-		"<|im_start|>", "[TOKEN_REDACTED]",
-		"<|im_end|>", "[TOKEN_REDACTED]",
-	)
-	return replacer.Replace(line)
+	out := caseInsensitiveLLMTokenRegex.ReplaceAllString(line, "[TOKEN_REDACTED]")
+	out = caseInsensitiveBoundaryTagRegex.ReplaceAllStringFunc(out, func(match string) string {
+		return "&lt;" + strings.TrimPrefix(strings.TrimSuffix(match, ">"), "<") + "&gt;"
+	})
+	if nonce != "" {
+		reNonce := regexp.MustCompile(`(?i)</?sdx_diff_` + regexp.QuoteMeta(nonce) + `[^>]*>`)
+		out = reNonce.ReplaceAllStringFunc(out, func(match string) string {
+			return "&lt;" + strings.TrimPrefix(strings.TrimSuffix(match, ">"), "<") + "&gt;"
+		})
+	}
+	return out
 }
 
 func isLikelyCommentOrStringLine(line string) bool {
@@ -271,20 +276,6 @@ func SanitizePromptMetadata(raw string, maxLen int, singleLine bool) string {
 	}
 	cleaned = strings.TrimSpace(cleaned)
 	cleaned = neutralizeEmbeddedXMLTags(cleaned, "")
-	cleaned = strings.NewReplacer(
-		"</PR>", "&lt;/PR&gt;",
-		"<PR", "&lt;PR",
-		"</File>", "&lt;/File&gt;",
-		"<File", "&lt;File",
-		"</Rules>", "&lt;/Rules&gt;",
-		"<Rules", "&lt;Rules",
-		"</title>", "&lt;/title&gt;",
-		"<title>", "&lt;title&gt;",
-		"</repository>", "&lt;/repository&gt;",
-		"<repository>", "&lt;repository&gt;",
-		"</pull_request_context>", "&lt;/pull_request_context&gt;",
-		"<pull_request_context>", "&lt;pull_request_context&gt;",
-	).Replace(cleaned)
 	if maxLen > 0 && len(cleaned) > maxLen {
 		cleaned = cleaned[:maxLen] + "..."
 	}

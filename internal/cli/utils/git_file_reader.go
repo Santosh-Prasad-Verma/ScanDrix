@@ -138,12 +138,23 @@ func (r *SafeRepoFileReader) ReadFileContent(relPath string) (string, error) {
 
 // ReadFileAtRef reads file content at a specific Git ref using git show <ref>:<path>.
 func (r *SafeRepoFileReader) ReadFileAtRef(ctx context.Context, ref, relPath string) (string, error) {
-	if _, err := r.ValidateRelativePath(relPath); err != nil {
+	trimmedRef := strings.TrimSpace(ref)
+	if trimmedRef == "" || strings.HasPrefix(trimmedRef, "-") || strings.Contains(trimmedRef, "..") ||
+		strings.ContainsAny(trimmedRef, " \t\r\n\x00:~^@{}\\") {
+		return "", fmt.Errorf("invalid git ref %q", ref)
+	}
+	cleanRel, err := r.ValidateRelativePath(relPath)
+	if err != nil {
 		return "", err
 	}
+	// Derive clean repo-relative path after symlink validation
+	relToRoot, err := filepath.Rel(r.repoRoot, cleanRel)
+	if err != nil || strings.HasPrefix(relToRoot, "..") {
+		return "", fmt.Errorf("path escapes repository root: %s", relPath)
+	}
 
-	spec := fmt.Sprintf("%s:%s", ref, filepath.ToSlash(relPath))
-	cmd := exec.CommandContext(ctx, "git", "show", spec)
+	spec := fmt.Sprintf("%s:%s", trimmedRef, filepath.ToSlash(relToRoot))
+	cmd := exec.CommandContext(ctx, "git", "show", "--", spec)
 	cmd.Dir = r.repoRoot
 
 	out, err := cmd.Output()

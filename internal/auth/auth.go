@@ -45,6 +45,7 @@ type TokenClaims struct {
 	WorkspaceID uuid.UUID       `json:"ws"`
 	Role        models.UserRole `json:"role"`
 	Email       string          `json:"email,omitempty"`
+	JTI         string          `json:"jti,omitempty"`
 	IssuedAt    int64           `json:"iat"`
 	ExpiresAt   int64           `json:"exp"`
 	NotBefore   int64           `json:"nbf,omitempty"`
@@ -141,6 +142,26 @@ func (a *Authenticator) AccessTokenTTL() time.Duration {
 // AccessTokenExpiresIn returns the expiration in seconds (e.g. 900 for 15m).
 func (a *Authenticator) AccessTokenExpiresIn() int64 {
 	return int64(a.AccessTokenTTL().Seconds())
+}
+
+// DerivePurposeSecret derives a domain-separated signing secret via HMAC-SHA256
+// so callers never reuse raw JWT signing keys directly for secondary tokens.
+func DerivePurposeSecret(baseSecret, purpose string) string {
+	if strings.TrimSpace(baseSecret) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(baseSecret))
+	mac.Write([]byte(purpose))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// EmailChangeSecret returns a domain-separated signing secret derived from the
+// authenticator's JWT secret without exposing raw key material.
+func (a *Authenticator) EmailChangeSecret() string {
+	if a == nil || len(a.jwtSecret) == 0 {
+		return ""
+	}
+	return DerivePurposeSecret(string(a.jwtSecret), "scandrix:email-change:v1")
 }
 
 // SetCLIVerifier injects CLI token lifecycle management.

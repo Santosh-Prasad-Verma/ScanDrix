@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
 var (
@@ -97,6 +99,10 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
+		CheckRedirect: netguard.RedirectPolicy(netguard.Options{
+			AllowHTTPLoopback:    allowLoopback,
+			BlockPrivateNetworks: !allowLoopback,
+		}, 3),
 	}
 }
 

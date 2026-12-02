@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/providers"
@@ -42,6 +43,7 @@ type OrgParametersRepository interface {
 // OrganizationParametersController manages organization-level settings, BYOK, models, and metric visibility.
 type OrganizationParametersController struct {
 	repo                   OrgParametersRepository
+	cache                  *cache.Client
 	findByKeyUC            *orgparamusecases.FindByKeyUseCase
 	createOrUpdateUC       *orgparamusecases.CreateOrUpdateUseCase
 	getCockpitMetricsVisUC *orgparamusecases.GetCockpitMetricsVisibilityUseCase
@@ -66,6 +68,13 @@ func NewOrganizationParametersController(repo OrgParametersRepository) *Organiza
 	return &OrganizationParametersController{
 		repo:       repo,
 		httpClient: orgparamusecases.NewSafeHTTPClient(10 * time.Second),
+	}
+}
+
+// SetCacheClient attaches a Redis cache client for sanitized workspace parameter & LLM status caching.
+func (c *OrganizationParametersController) SetCacheClient(client *cache.Client) {
+	if c != nil {
+		c.cache = client
 	}
 }
 
@@ -697,6 +706,10 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save organization parameter", err)
 			return
 		}
+		if c.cache != nil && wsID != uuid.Nil {
+			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":org_param:"+key)
+		}
 
 		if auditLogger, ok := c.repo.(interface {
 			InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
@@ -826,6 +839,9 @@ func (c *OrganizationParametersController) handleDeleteBYOK(w http.ResponseWrite
 			cfg.Models = updatedModels
 			valBytes, _ := json.Marshal(cfg)
 			_ = c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig, valBytes, param.Description)
+			if c.cache != nil && wsID != uuid.Nil {
+				_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+			}
 
 			if auditLogger, ok := c.repo.(interface {
 				InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
@@ -852,6 +868,9 @@ func (c *OrganizationParametersController) handleDeleteBYOK(w http.ResponseWrite
 
 	// Last model or full teardown: delete entire BYOK config
 	_ = c.repo.DeleteOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig)
+	if c.cache != nil && wsID != uuid.Nil {
+		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+	}
 	if auditLogger, ok := c.repo.(interface {
 		InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
 	}); ok {
@@ -1472,12 +1491,41 @@ func (c *OrganizationParametersController) handleClearModelOverrides(w http.Resp
 	if c.repo != nil {
 		_ = c.repo.DeleteOrganizationParameter(r.Context(), wsID, models.OrgParamKeyModelOverrides)
 	}
+	if c.cache != nil && wsID != uuid.Nil {
+		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"statusCode": http.StatusOK,
 		"data":       map[string]any{"success": true},
 	})
+}
+
+func (c *OrganizationParametersController) loadLLMConfigStatus(ctx context.Context, wsID uuid.UUID) llm.LLMConfigStatus {
+	cKey := ""
+	if wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":llm_config_status"
+		if cached, ok := cache.GetJSON[llm.LLMConfigStatus](ctx, c.cache, cKey); ok {
+			return cached
+		}
+	}
+
+	var cfg byok.BYOKConfig
+	if c.repo != nil && wsID != uuid.Nil {
+		param, _ := c.repo.GetOrganizationParameter(ctx, wsID, models.OrgParamKeyBYOKConfig)
+		if param != nil && len(param.ConfigValue) > 0 {
+			if migrated, err := byok.MigrateLegacyToV2(param.ConfigValue); err == nil && migrated != nil {
+				cfg = *migrated
+			}
+		}
+	}
+
+	status := llm.DescribeLLMConfigStatus(&cfg)
+	if cKey != "" {
+		cache.SetJSON(ctx, c.cache, cKey, status, 60*time.Second)
+	}
+	return status
 }
 
 func (c *OrganizationParametersController) handleLLMConfigStatus(w http.ResponseWriter, r *http.Request) {
@@ -1487,17 +1535,7 @@ func (c *OrganizationParametersController) handleLLMConfigStatus(w http.Response
 		return
 	}
 
-	var cfg byok.BYOKConfig
-	if c.repo != nil {
-		param, _ := c.repo.GetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig)
-		if param != nil && len(param.ConfigValue) > 0 {
-			if migrated, err := byok.MigrateLegacyToV2(param.ConfigValue); err == nil && migrated != nil {
-				cfg = *migrated
-			}
-		}
-	}
-
-	status := llm.DescribeLLMConfigStatus(&cfg)
+	status := c.loadLLMConfigStatus(r.Context(), wsID)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

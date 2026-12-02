@@ -10,8 +10,7 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -90,9 +89,9 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 1. SCANDRIX_LIST_REPOSITORIES
 	listReposHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		repoStoreMu.RLock()
@@ -100,7 +99,7 @@ func GetCodeManagementTools() []MCPTool {
 
 		var matched []RepositoryRecord
 		for _, r := range repoStore {
-			if r.WorkspaceID == orgID || r.OrganizationName == orgID || orgID == "*" {
+			if r.WorkspaceID == orgID {
 				matched = append(matched, r)
 			}
 		}
@@ -156,9 +155,9 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 2. SCANDRIX_LIST_PULL_REQUESTS
 	listPRsHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		prStoreMu.RLock()
@@ -166,7 +165,7 @@ func GetCodeManagementTools() []MCPTool {
 
 		var matched []PullRequestRecord
 		for _, pr := range prStore {
-			if pr.OrganizationID == orgID || orgID == "*" {
+			if pr.OrganizationID == orgID {
 				matched = append(matched, pr)
 			}
 		}
@@ -219,9 +218,8 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 3. SCANDRIX_LIST_COMMITS
 	listCommitsHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		if _, err := ResolveAuthorizedOrganizationID(ctx, args, true); err != nil {
+			return nil, err
 		}
 
 		// Real query or empty slice
@@ -264,9 +262,9 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 4. SCANDRIX_GET_PULL_REQUEST
 	getPRHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		prID, _ := args["pullRequestId"].(string)
@@ -276,6 +274,9 @@ func GetCodeManagementTools() []MCPTool {
 		defer prStoreMu.RUnlock()
 
 		for _, pr := range prStore {
+			if pr.OrganizationID != orgID {
+				continue
+			}
 			if (prID != "" && pr.ID == prID) || (prNumFloat > 0 && pr.Number == int(prNumFloat)) {
 				return map[string]any{
 					"success": true,
@@ -324,36 +325,16 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 5. SCANDRIX_GET_REPOSITORY_FILES
 	getRepoFilesHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		if _, err := ResolveAuthorizedOrganizationID(ctx, args, true); err != nil {
+			return nil, err
 		}
 
 		pathFilter, _ := args["path"].(string)
 		extFilter, _ := args["extension"].(string)
 
-		// Check local filesystem if executed within repo workspace
-		var files []string
-		searchRoot := "."
-		if pathFilter != "" && !strings.Contains(pathFilter, "..") {
-			searchRoot = filepath.Clean(pathFilter)
-		}
-
-		if stat, err := os.Stat(searchRoot); err == nil && stat.IsDir() {
-			_ = filepath.Walk(searchRoot, func(p string, info os.FileInfo, err error) error {
-				if err != nil || info.IsDir() {
-					return nil
-				}
-				if extFilter != "" && !strings.HasSuffix(p, extFilter) {
-					return nil
-				}
-				files = append(files, filepath.ToSlash(p))
-				return nil
-			})
-		}
-
-		if files == nil {
-			files = []string{}
+		files, err := SafeListRepoFiles(pathFilter, extFilter)
+		if err != nil {
+			return nil, err
 		}
 
 		return map[string]any{
@@ -396,28 +377,22 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 6. SCANDRIX_GET_REPOSITORY_CONTENT
 	getRepoContentHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
+		if _, err := ResolveAuthorizedOrganizationID(ctx, args, true); err != nil {
+			return nil, err
+		}
 		filePath, _ := args["filePath"].(string)
-		if orgID == "" || filePath == "" {
+		if strings.TrimSpace(filePath) == "" {
 			return nil, fmt.Errorf("organizationId and filePath are required")
 		}
 
-		cleanPath := filepath.Clean(filePath)
-		if strings.Contains(cleanPath, "..") {
-			return nil, fmt.Errorf("invalid file path: directory traversal prohibited")
-		}
-
-		content, err := os.ReadFile(cleanPath)
+		cleanRel, content, err := SafeReadRepoFile(filePath)
 		if err != nil {
-			return map[string]any{
-				"success": false,
-				"error":   fmt.Sprintf("failed reading file %s: %v", cleanPath, err),
-			}, nil
+			return nil, err
 		}
 
 		return map[string]any{
 			"success":  true,
-			"filePath": cleanPath,
+			"filePath": cleanRel,
 			"content":  string(content),
 			"size":     len(content),
 		}, nil
@@ -456,16 +431,44 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 7. SCANDRIX_GET_REPOSITORY_LANGUAGES
 	getRepoLangsHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
-		languages := map[string]int{"Go": 85, "TypeScript": 15}
-		return map[string]any{
+		repoStoreMu.RLock()
+		counts := make(map[string]int)
+		total := 0
+		for _, r := range repoStore {
+			if r.WorkspaceID == orgID && r.Project != nil {
+				if lang, ok := r.Project["language"].(string); ok && strings.TrimSpace(lang) != "" {
+					counts[strings.TrimSpace(lang)]++
+					total++
+				}
+			}
+		}
+		repoStoreMu.RUnlock()
+
+		languages := make(map[string]int, len(counts))
+		if total > 0 {
+			keys := make([]string, 0, len(counts))
+			for k := range counts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, lang := range keys {
+				languages[lang] = (counts[lang] * 100) / total
+			}
+		}
+
+		resp := map[string]any{
 			"success": true,
 			"data":    languages,
-		}, nil
+		}
+		if total == 0 {
+			resp["unavailable"] = []string{"no_data_source"}
+		}
+		return resp, nil
 	}
 
 	toolList = append(toolList,
@@ -533,9 +536,11 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 9. SCANDRIX_GET_DIFF_FOR_FILE
 	getDiffForFileHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
+		if _, err := ResolveAuthorizedOrganizationID(ctx, args, true); err != nil {
+			return nil, err
+		}
 		filePath, _ := args["filePath"].(string)
-		if orgID == "" || filePath == "" {
+		if strings.TrimSpace(filePath) == "" {
 			return nil, fmt.Errorf("organizationId and filePath are required")
 		}
 
@@ -577,9 +582,8 @@ func GetCodeManagementTools() []MCPTool {
 
 	// 10. SCANDRIX_GET_PULL_REQUEST_DIFF
 	getPRDiffHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		if _, err := ResolveAuthorizedOrganizationID(ctx, args, true); err != nil {
+			return nil, err
 		}
 
 		return map[string]any{

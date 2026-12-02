@@ -61,16 +61,23 @@ const (
 	DrixyMascotWalkingBackpack  = "drixy_walking_backpack.png"
 )
 
+func resolveAssetBaseURL() string {
+	for _, raw := range []string{
+		os.Getenv("CDN_BASE_URL"),
+		os.Getenv("ASSET_CDN_URL"),
+		os.Getenv("EMAIL_ASSET_BASE_URL"),
+		os.Getenv("ASSET_BASE_URL"),
+	} {
+		if v := strings.TrimSpace(raw); v != "" {
+			return strings.TrimRight(v, "/")
+		}
+	}
+	return "https://www.scandrix.dev"
+}
+
 // GetAssetURL returns the absolute URL for a template asset.
 func GetAssetURL(assetPath string) string {
-	base := os.Getenv("EMAIL_ASSET_BASE_URL")
-	if base == "" {
-		base = os.Getenv("ASSET_BASE_URL")
-	}
-	if base == "" {
-		base = "https://www.scandrix.dev"
-	}
-	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(assetPath, "/")
+	return resolveAssetBaseURL() + "/" + strings.TrimLeft(assetPath, "/")
 }
 
 // GetDrixyURL returns the asset URL for a Drixy mascot image.
@@ -78,14 +85,7 @@ func GetDrixyURL(imageName string) string {
 	if imageName == "" {
 		return ""
 	}
-	base := os.Getenv("EMAIL_ASSET_BASE_URL")
-	if base == "" {
-		base = os.Getenv("ASSET_BASE_URL")
-	}
-	if base == "" {
-		base = "https://www.scandrix.dev"
-	}
-	return strings.TrimRight(base, "/") + "/drixy/" + strings.TrimLeft(imageName, "/")
+	return resolveAssetBaseURL() + "/drixy/" + strings.TrimLeft(imageName, "/")
 }
 
 // InvoiceDetails encapsulates full tax and itemized subscription billing data.

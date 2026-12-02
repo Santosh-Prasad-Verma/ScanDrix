@@ -63,13 +63,24 @@ func (r *RuleLearningCron) Run(ctx context.Context) error {
 		return nil
 	}
 
+	reports, err := r.repo.GetRepositoryReportsData(ctx, time.Now().AddDate(0, 0, -14))
+	if err != nil {
+		slog.Error("RuleLearningCron failed querying repository reports", "error", err)
+		return err
+	}
+
+	reportsByWS := make(map[uuid.UUID][]database.RepoReportData)
+	for _, rep := range reports {
+		reportsByWS[rep.WorkspaceID] = append(reportsByWS[rep.WorkspaceID], rep)
+	}
+
 	totalSynthesized := 0
 	for _, ws := range workspaces {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		synthesized, err := r.learnRulesForWorkspace(ctx, ws.ID)
+		synthesized, err := r.learnRulesForWorkspace(ctx, ws.ID, reportsByWS[ws.ID])
 		if err != nil {
 			slog.Warn("Rule learning failed for workspace", "workspace_id", ws.ID, "error", err)
 			continue
@@ -87,14 +98,7 @@ func (r *RuleLearningCron) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *RuleLearningCron) learnRulesForWorkspace(ctx context.Context, wsID uuid.UUID) (int, error) {
-	// Look back 14 days for accepted review findings with remediations
-	since := time.Now().AddDate(0, 0, -14)
-	findings, err := r.repo.GetRepositoryReportsData(ctx, since)
-	if err != nil {
-		return 0, err
-	}
-
+func (r *RuleLearningCron) learnRulesForWorkspace(ctx context.Context, wsID uuid.UUID, findings []database.RepoReportData) (int, error) {
 	synthesizedCount := 0
 	for _, f := range findings {
 		if f.TotalFindings > 5 && f.PassRate < 80.0 {

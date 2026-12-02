@@ -100,6 +100,32 @@ e2b-sandbox/
 evals/results/
 scratch/
 
+# ---- Sibling repos, non-Go assets, and compiled local binaries ----
+/scandrix-dashboard/
+/ScanDrix-website/
+/kodus-ai/
+/infra/
+/email_previews/
+/evals/
+/skills/
+/bruno/
+/assets/
+/audits/
+/scripts/
+/tests/
+/test/
+/inventory/
+/hunk-extension/
+/.cursor/
+/.scandrix/
+/.test-companion/
+/cli
+/loadtest
+/envcheck
+/scandrix-keygen
+**/.next/
+*.jsonl
+
 # ---- Docs, agent config and local tooling (not needed to compile) ----
 docs/
 site/

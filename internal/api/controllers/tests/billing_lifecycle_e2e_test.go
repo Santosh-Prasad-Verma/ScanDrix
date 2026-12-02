@@ -169,6 +169,20 @@ func (r *statefulLifecycleBillingRepo) MarkWorkspaceTrialStartedEmailSent(_ cont
 	return false, nil
 }
 
+func (r *statefulLifecycleBillingRepo) LookupBillingTransactionByOrderID(_ context.Context, orderID string) (*models.BillingTransaction, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if orderID == "order_e2e_001" && r.mockBillingRepo != nil && r.mockBillingRepo.planDetails != nil {
+		return &models.BillingTransaction{
+			WorkspaceID: r.mockBillingRepo.planDetails.WorkspaceID,
+			OrderID:     orderID,
+			PlanTier:    "TEAM",
+			Status:      "created",
+		}, nil
+	}
+	return nil, nil
+}
+
 func TestBillingLifecycle_FullEndToEndAndEntitlements(t *testing.T) {
 	const rzpKeySecret = "rzp_lifecycle_key_secret"
 	const webhookSecret = "rzp_lifecycle_wh_secret"

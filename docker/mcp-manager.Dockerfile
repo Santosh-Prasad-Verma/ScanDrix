@@ -4,7 +4,7 @@
 # Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 # ═══════════════════════════════════════════════════════════════
 
-FROM golang:alpine AS builder
+FROM golang:1.25.3-alpine AS builder
 ENV GOTOOLCHAIN=auto
 RUN apk add --no-cache git ca-certificates tzdata
 WORKDIR /build

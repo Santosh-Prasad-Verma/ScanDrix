@@ -54,6 +54,7 @@ type EmailSender interface {
 	SendTrialExpiringEmail(ctx context.Context, recipientEmail string, details templates.TrialExpiringDetails) error
 	SendTrialEndedEmail(ctx context.Context, recipientEmail string, details templates.TrialEndedDetails) error
 	SendCreditsPurchasedEmail(ctx context.Context, recipientEmail string, details templates.CreditsPurchasedDetails) error
+	SendCheckoutCancelledEmail(ctx context.Context, recipientEmail string, details templates.CheckoutCancelledDetails) error
 }
 
 // SMTPConfig holds credentials and server connection details for SMTP or Resend HTTP transport.
@@ -572,6 +573,11 @@ func (s *SMTPSender) SendCreditsPurchasedEmail(ctx context.Context, recipientEma
 	return s.sendHTML(ctx, recipientEmail, subj, body)
 }
 
+func (s *SMTPSender) SendCheckoutCancelledEmail(ctx context.Context, recipientEmail string, details templates.CheckoutCancelledDetails) error {
+	subj, body := templates.RenderCheckoutCancelled(details)
+	return s.sendCategorizedHTML(ctx, recipientEmail, subj, body, CategoryBillingReminders)
+}
+
 func buildMIMEMessage(fromHeader, toHeader, subjectHeader, plainBody, htmlBody string, attachments []emailAttachment) []byte {
 	altBoundary := randomMIMEBoundary()
 	altBody := fmt.Sprintf(
@@ -957,6 +963,10 @@ func (UnconfiguredSender) SendCreditsPurchasedEmail(context.Context, string, tem
 	return ErrSMTPNotConfigured
 }
 
+func (UnconfiguredSender) SendCheckoutCancelledEmail(context.Context, string, templates.CheckoutCancelledDetails) error {
+	return ErrSMTPNotConfigured
+}
+
 // NoopSender records the last message instead of sending it.
 //
 // It is intended for tests only. It must never be returned by NewSender in a
@@ -1141,6 +1151,12 @@ func (n *NoopSender) SendTrialEndedEmail(_ context.Context, recipientEmail strin
 func (n *NoopSender) SendCreditsPurchasedEmail(_ context.Context, recipientEmail string, details templates.CreditsPurchasedDetails) error {
 	subj, _ := templates.RenderCreditsPurchased(details)
 	return n.recordLifecycle(recipientEmail, subj, "credits_purchased")
+}
+
+func (n *NoopSender) SendCheckoutCancelledEmail(_ context.Context, recipientEmail string, details templates.CheckoutCancelledDetails) error {
+	subj, _ := templates.RenderCheckoutCancelled(details)
+	n.LastPlanTier = details.PlanTier
+	return n.recordLifecycle(recipientEmail, subj, "checkout_cancelled")
 }
 
 func hasResendCredentials(cfg SMTPConfig) bool {

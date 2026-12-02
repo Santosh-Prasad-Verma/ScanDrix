@@ -165,11 +165,21 @@ func (s *MCPServer) HandleRequest(ctx context.Context, req JSONRPCRequest) *JSON
 			}
 		}
 
-		// Enforce role-based access control (fail-closed)
-		callerRole := params.Role
-		if callerRole == "" {
-			if ctxRole, ok := ctx.Value(ContextKeyRole).(AgentRole); ok {
-				callerRole = ctxRole
+		// Enforce role-based access control strictly from authenticated context (fail-closed)
+		callerRole, hasCtxRole := ctx.Value(ContextKeyRole).(AgentRole)
+		if !hasCtxRole || callerRole == "" {
+			if params.Role != "" {
+				return &JSONRPCResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &JSONRPCError{Code: CodeInvalidRequest, Message: "role spoofing prohibited: role must originate from authenticated context"},
+				}
+			}
+		} else if params.Role != "" && params.Role != callerRole {
+			return &JSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &JSONRPCError{Code: CodeInvalidRequest, Message: fmt.Sprintf("role spoofing prohibited: caller role '%s' cannot assert '%s'", callerRole, params.Role)},
 			}
 		}
 
@@ -288,6 +298,9 @@ func (s *MCPServer) HandleRequest(ctx context.Context, req JSONRPCRequest) *JSON
 
 // ServeStdio starts a JSON-RPC 2.0 transport loop over standard input and output.
 func (s *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	if _, ok := ctx.Value(ContextKeyRole).(AgentRole); !ok {
+		ctx = WithCallerRole(ctx, RoleReviewer)
+	}
 	scanner := bufio.NewScanner(in)
 	buf := make([]byte, 1024*1024)
 	scanner.Buffer(buf, 10*1024*1024)

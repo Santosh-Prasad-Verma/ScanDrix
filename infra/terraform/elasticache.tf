@@ -32,7 +32,7 @@ resource "aws_elasticache_replication_group" "redis" {
   num_cache_clusters         = 1
   automatic_failover_enabled = false
   at_rest_encryption_enabled = true
-  transit_encryption_enabled = false
+  transit_encryption_enabled = true
   apply_immediately          = true
 
   tags = {

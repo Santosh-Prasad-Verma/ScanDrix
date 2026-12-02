@@ -2,11 +2,18 @@ package middleware_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/middleware"
@@ -594,6 +601,106 @@ func TestCSRFRejectsArbitraryVercelPreviewOrigin(t *testing.T) {
 	csrf.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for exact allowed origin, got %d", recOK.Code)
+	}
+}
+
+type failingRateLimiter struct{}
+
+func (failingRateLimiter) Allow(ctx context.Context, key string, tokens float64) (*limiter.RateLimitResult, error) {
+	return nil, errors.New("redis connection refused")
+}
+
+func TestRateLimitMiddlewareFailsClosedOnLimiterError(t *testing.T) {
+	called := false
+	handler := middleware.RateLimit(failingRateLimiter{})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	req.RemoteAddr = "203.0.113.10:44321"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if called {
+		t.Fatal("next handler must NOT execute when rate limiter fails")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable on rate limiter error, got %d", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("expected Retry-After: 5 header, got %q", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestExtractClientIPCloudflareHeaderDeniedUnderPrivateProxyWithoutOptIn(t *testing.T) {
+	middleware.ResetTrustedProxies()
+	defer middleware.ResetTrustedProxies()
+
+	t.Setenv("TRUST_PRIVATE_PROXIES", "true")
+	t.Setenv("TRUST_CLOUDFLARE_HEADERS", "")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", nil)
+	req.RemoteAddr = "10.0.1.5:4321"
+	req.Header.Set("CF-Connecting-IP", "1.2.3.4")
+	req.Header.Set("True-Client-IP", "5.6.7.8")
+	req.Header.Set("X-Forwarded-For", "198.51.100.77, 10.0.1.20")
+
+	if got := middleware.ExtractClientIP(req); got != "198.51.100.77" {
+		t.Fatalf("expected spoofed CF/True-Client-IP to be ignored under TRUST_PRIVATE_PROXIES without opt-in, got %q", got)
+	}
+
+	middleware.ResetTrustedProxies()
+	t.Setenv("TRUST_CLOUDFLARE_HEADERS", "true")
+	if got := middleware.ExtractClientIP(req); got != "1.2.3.4" {
+		t.Fatalf("expected CF-Connecting-IP when TRUST_CLOUDFLARE_HEADERS=true, got %q", got)
+	}
+}
+
+func signTestBFFIP(secret, clientIP string, ts int64) string {
+	kMac := hmac.New(sha256.New, []byte(secret))
+	kMac.Write([]byte("scandrix-bff-client-ip-v1"))
+	derivedKey := kMac.Sum(nil)
+
+	sigMac := hmac.New(sha256.New, derivedKey)
+	sigMac.Write([]byte(fmt.Sprintf("%d:%s", ts, clientIP)))
+	return hex.EncodeToString(sigMac.Sum(nil))
+}
+
+func TestExtractClientIPSignedBFFHeader(t *testing.T) {
+	const testSecret = "super-secret-internal-proxy-signing-key"
+	t.Setenv("INTERNAL_PROXY_HMAC_SECRET", testSecret)
+
+	now := time.Now().UTC().Unix()
+	clientIP := "198.51.100.42"
+	sig := signTestBFFIP(testSecret, clientIP, now)
+
+	// Valid HMAC signature must restore true client IP
+	reqValid := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	reqValid.RemoteAddr = "172.17.0.5:50000"
+	reqValid.Header.Set("X-ScanDrix-Client-IP", clientIP)
+	reqValid.Header.Set("X-ScanDrix-Client-IP-Ts", strconv.FormatInt(now, 10))
+	reqValid.Header.Set("X-ScanDrix-Client-IP-Sig", sig)
+	if got := middleware.ExtractClientIP(reqValid); got != clientIP {
+		t.Fatalf("expected valid signed BFF IP %q, got %q", clientIP, got)
+	}
+
+	// Tampered IP must fail HMAC verification and fall back to RemoteAddr
+	reqTampered := reqValid.Clone(context.Background())
+	reqTampered.Header.Set("X-ScanDrix-Client-IP", "203.0.113.99")
+	if got := middleware.ExtractClientIP(reqTampered); got != "172.17.0.5" {
+		t.Fatalf("expected tampered signed header to fall back to 172.17.0.5, got %q", got)
+	}
+
+	// Expired timestamp (>120s) must fail verification and fall back to RemoteAddr
+	expiredTs := now - 180
+	reqExpired := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	reqExpired.RemoteAddr = "172.17.0.5:50000"
+	reqExpired.Header.Set("X-ScanDrix-Client-IP", clientIP)
+	reqExpired.Header.Set("X-ScanDrix-Client-IP-Ts", strconv.FormatInt(expiredTs, 10))
+	reqExpired.Header.Set("X-ScanDrix-Client-IP-Sig", signTestBFFIP(testSecret, clientIP, expiredTs))
+	if got := middleware.ExtractClientIP(reqExpired); got != "172.17.0.5" {
+		t.Fatalf("expected expired signed header to fall back to 172.17.0.5, got %q", got)
 	}
 }
 

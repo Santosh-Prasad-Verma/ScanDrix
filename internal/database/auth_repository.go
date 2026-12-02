@@ -19,11 +19,25 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	internalauth "github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/cliauth"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/crypto"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+// ErrDuplicateEmail is returned when a registration or provisioning request
+// collides with the PostgreSQL canonical_email/email unique index (SQLSTATE 23505).
+var ErrDuplicateEmail = errors.New("account already exists")
+
+func canonicalEmailForDB(email string) string {
+	return internalauth.CanonicalizeEmail(email)
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
 
 // UserRecord mirrors the users entity in the PostgreSQL database.
 type UserRecord struct {
@@ -64,22 +78,24 @@ func hashRefreshToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// GetUserByEmail fetches a user record by email.
-// GetUserByEmail fetches a user record by email. Runs with system elevation to allow pre-auth authentication under RLS.
+// GetUserByEmail fetches a user record by canonicalized or case-folded email.
+// Runs with system elevation to allow pre-auth authentication under RLS.
 func (r *Repository) GetUserByEmail(ctx context.Context, email string) (*UserRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, errors.New("database repository unavailable")
 	}
 
+	canon := canonicalEmailForDB(email)
 	query := `
 		SELECT uuid, email, password, role, status, organization_id, "createdAt", "updatedAt"
 		FROM users
-		WHERE LOWER(email) = LOWER($1)
+		WHERE canonical_email = $1 OR LOWER(email) = LOWER($2)
+		ORDER BY (canonical_email = $1) DESC, "createdAt" ASC
 		LIMIT 1;
 	`
 	var u UserRecord
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, query, email).Scan(
+		return tx.QueryRow(ctx, query, canon, email).Scan(
 			&u.UUID, &u.Email, &u.Password, &u.Role, &u.Status, &u.OrganizationID, &u.CreatedAt, &u.UpdatedAt,
 		)
 	})
@@ -178,15 +194,16 @@ func (r *Repository) GetOrganizationByEmailDomain(ctx context.Context, domain st
 	return &orgID, nil
 }
 
-// CreateUser persists a new user with bcrypt password into the users table.
+// CreateUser persists a new user with hashed password and canonical_email into the users table.
 func (r *Repository) CreateUser(ctx context.Context, email, passwordHash, role string, orgID *uuid.UUID) (*UserRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, errors.New("database repository unavailable")
 	}
 
+	canon := canonicalEmailForDB(email)
 	query := `
-		INSERT INTO users (uuid, email, password, role, status, organization_id, "createdAt", "updatedAt")
-		VALUES ($1, $2, $3, $4::users_role_enum, 'active', $5, now(), now())
+		INSERT INTO users (uuid, email, canonical_email, password, role, status, organization_id, "createdAt", "updatedAt")
+		VALUES ($1, $2, $3, $4, $5::users_role_enum, 'active', $6, now(), now())
 		RETURNING uuid, email, password, role, status, organization_id, "createdAt", "updatedAt";
 	`
 	newID := uuid.New()
@@ -194,11 +211,14 @@ func (r *Repository) CreateUser(ctx context.Context, email, passwordHash, role s
 	// Identity lookup: no tenant exists yet, so this runs as a system
 	// worker. It still filters on an explicit identity predicate.
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, query, newID, email, passwordHash, role, orgID).Scan(
+		return tx.QueryRow(ctx, query, newID, email, canon, passwordHash, role, orgID).Scan(
 			&u.UUID, &u.Email, &u.Password, &u.Role, &u.Status, &u.OrganizationID, &u.CreatedAt, &u.UpdatedAt,
 		)
 	})
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: %v", ErrDuplicateEmail, err)
+		}
 		return nil, err
 	}
 	return &u, nil
@@ -216,6 +236,7 @@ func (r *Repository) AllocateSeatAndCreateUserTx(ctx context.Context, email, pas
 	}
 
 	wsID := *orgID
+	canon := canonicalEmailForDB(email)
 	newID := uuid.New()
 	var u UserRecord
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
@@ -238,14 +259,17 @@ func (r *Repository) AllocateSeatAndCreateUserTx(ctx context.Context, email, pas
 			}
 		}
 		return tx.QueryRow(ctx, `
-			INSERT INTO users (uuid, email, password, role, status, organization_id, "createdAt", "updatedAt")
-			VALUES ($1, $2, $3, $4::users_role_enum, 'active', $5, now(), now())
+			INSERT INTO users (uuid, email, canonical_email, password, role, status, organization_id, "createdAt", "updatedAt")
+			VALUES ($1, $2, $3, $4, $5::users_role_enum, 'active', $6, now(), now())
 			RETURNING uuid, email, password, role, status, organization_id, "createdAt", "updatedAt";
-		`, newID, email, passwordHash, role, orgID).Scan(
+		`, newID, email, canon, passwordHash, role, orgID).Scan(
 			&u.UUID, &u.Email, &u.Password, &u.Role, &u.Status, &u.OrganizationID, &u.CreatedAt, &u.UpdatedAt,
 		)
 	})
 	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: %v", ErrDuplicateEmail, err)
+		}
 		return nil, err
 	}
 	r.InvalidateWorkspaceCache(ctx, wsID, "seats", "teams", "checklist")
@@ -916,18 +940,39 @@ func (r *Repository) ConsumeCLISessionByDeviceCode(ctx context.Context, deviceCo
 	return sess, nil
 }
 
-// UpdateUserPassword updates the bcrypt hash for an active user in the users table.
+// UpdateUserPassword updates the password hash for a user matched by canonical_email or email.
 func (r *Repository) UpdateUserPassword(ctx context.Context, email, passwordHash string) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil
 	}
 
+	canon := canonicalEmailForDB(email)
 	query := `
 		UPDATE users
 		SET password = $1, "updatedAt" = now()
-		WHERE LOWER(email) = LOWER($2);
+		WHERE canonical_email = $2 OR LOWER(email) = LOWER($3)
+		RETURNING uuid;
 	`
-	_, err := r.execSystem(ctx, query, passwordHash, email)
+	var updated []uuid.UUID
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, query, passwordHash, canon, email)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var uid uuid.UUID
+			if scanErr := rows.Scan(&uid); scanErr == nil {
+				updated = append(updated, uid)
+			}
+		}
+		return rows.Err()
+	})
+	if err == nil {
+		for _, uid := range updated {
+			r.InvalidateUserCache(ctx, uid, "identity")
+		}
+	}
 	return err
 }
 
@@ -946,7 +991,7 @@ func (r *Repository) InvalidateAllUserRefreshTokens(ctx context.Context, userUUI
 	return err
 }
 
-// UpdateUserStatus changes a user's status (e.g. "active", "suspended", "inactive") for IdP deprovisioning.
+// UpdateUserStatus changes a user's status (e.g. "active", "inactive", "removed", "pending_email") for lifecycle/SCIM management.
 func (r *Repository) UpdateUserStatus(ctx context.Context, userUUID uuid.UUID, status string) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil
@@ -967,6 +1012,7 @@ func (r *Repository) UpdateUserStatus(ctx context.Context, userUUID uuid.UUID, s
 		// nil on zero rows, which made a failed suspension look successful.
 		return fmt.Errorf("no user with uuid %s", userUUID)
 	}
+	r.InvalidateUserCache(ctx, userUUID, "identity")
 	return nil
 }
 
@@ -1524,4 +1570,61 @@ func (r *Repository) DisableUserMFA(ctx context.Context, userID uuid.UUID) error
 		`, userID)
 		return err
 	})
+}
+
+// VerifyAndConsumeMFABackupCode atomically locks the user row, validates a single-use
+// backup recovery code against mfa_backup_codes, removes the matched digest, and commits
+// inside one transaction so concurrent replays of the same code cannot both succeed.
+func (r *Repository) VerifyAndConsumeMFABackupCode(ctx context.Context, userID uuid.UUID, rawCode string) (bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || userID == uuid.Nil {
+		return false, errors.New("invalid repository or user id")
+	}
+	if strings.TrimSpace(rawCode) == "" {
+		return false, nil
+	}
+	matched := false
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		var enabled bool
+		var rawCodes []byte
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(mfa_enabled, false), COALESCE(mfa_backup_codes, '[]'::jsonb)
+			FROM users
+			WHERE uuid = $1
+			FOR UPDATE;
+		`, userID).Scan(&enabled, &rawCodes); err != nil {
+			return err
+		}
+		if !enabled {
+			return nil
+		}
+		var stored []string
+		if len(rawCodes) > 0 {
+			_ = json.Unmarshal(rawCodes, &stored)
+		}
+		remaining, ok := internalauth.VerifyAndConsumeBackupCode(rawCode, stored)
+		if !ok {
+			return nil
+		}
+		if remaining == nil {
+			remaining = []string{}
+		}
+		encoded, err := json.Marshal(remaining)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE users
+			SET mfa_backup_codes = $2::jsonb,
+			    "updatedAt" = NOW()
+			WHERE uuid = $1;
+		`, userID, string(encoded)); err != nil {
+			return err
+		}
+		matched = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return matched, nil
 }

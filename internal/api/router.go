@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -206,6 +208,49 @@ func (s billingLicenseStore) GetActiveLicense(ctx context.Context, wsID uuid.UUI
 // ═══════════════════════════════════════════════════════════════
 
 // BuildRouter constructs the master Chi HTTP router mounting all domain controllers.
+func metricsAuthMiddleware() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			expectedToken := strings.TrimSpace(os.Getenv("METRICS_SCRAPE_TOKEN"))
+			if expectedToken != "" {
+				authHeader := r.Header.Get("Authorization")
+				const bearerPrefix = "Bearer "
+				if !strings.HasPrefix(authHeader, bearerPrefix) {
+					http.Error(w, `{"error":"metrics scrape authentication required"}`, http.StatusUnauthorized)
+					return
+				}
+				provided := strings.TrimSpace(strings.TrimPrefix(authHeader, bearerPrefix))
+				if len(provided) != len(expectedToken) || subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) != 1 {
+					http.Error(w, `{"error":"invalid metrics scrape token"}`, http.StatusForbidden)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			isProd := false
+			for _, envKey := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
+				if strings.EqualFold(strings.TrimSpace(os.Getenv(envKey)), "production") {
+					isProd = true
+					break
+				}
+			}
+			if !isProd {
+				host, _, splitErr := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+				if splitErr != nil {
+					host = strings.TrimSpace(r.RemoteAddr)
+				}
+				if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			http.Error(w, `{"error":"metrics endpoint requires METRICS_SCRAPE_TOKEN"}`, http.StatusForbidden)
+		})
+	}
+}
+
 func BuildRouter(cfg RouterConfig) chi.Router {
 	r := chi.NewRouter()
 
@@ -216,6 +261,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	// Base Middlewares (Order: Recoverer -> RequestID -> RequestBodyLimit -> SecurityHeaders -> CORS -> RateLimit -> CSRF -> Metrics -> Logger -> Timeout)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RequestID)
+	r.Use(scandrixMiddleware.Tracing(nil))
 	r.Use(scandrixMiddleware.RequestBodyLimit(10 * 1024 * 1024))
 	r.Use(scandrixMiddleware.SecurityHeaders)
 	corsCfg := scandrixMiddleware.DefaultCORSConfig()
@@ -270,6 +316,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 
 	r.Use(scandrixMiddleware.CSRFProtection(corsCfg.AllowedOrigins))
 	r.Use(telemetry.MeasureHTTP)
+	r.Use(scandrixMiddleware.Compress(5))
 	r.Use(middleware.Logger)
 	// Skip the 60s request timeout on Server-Sent Events (SSE) streams so live
 	// execution telemetry connections remain open cleanly.
@@ -289,8 +336,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	// 4. OBSERVABILITY & SYSTEM PROBES (Health checks, livez & Prometheus metrics)
 	// ═══════════════════════════════════════════════════════════════
 
-	// Prometheus Metrics
-	r.Handle("/metrics", telemetry.Handler())
+	// Prometheus Metrics (requires METRICS_SCRAPE_TOKEN, or loopback in non-production)
+	r.With(metricsAuthMiddleware()).Handle("/metrics", telemetry.Handler())
 
 	// Probes
 	//
@@ -785,6 +832,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		orgModule.TestBYOKConnectionUC,
 		orgModule.TestBYOKModelUC,
 	)
+	orgParamCtrl.SetCacheClient(cfg.CacheClient)
 	integCtrl := controllers.NewIntegrationController(integRepo)
 	integCtrl.SetCacheClient(cfg.CacheClient)
 	permCtrl := controllers.NewPermissionsController(cfg.Repo)
@@ -805,7 +853,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	issuesCtrl := controllers.NewIssuesController(issuesRepo)
 	automationCtrl := controllers.NewAutomationController(autoRepo)
 	billingCtrl := controllers.NewBillingController(cfg.BillingService, billingRepo, cfg.BudgetLimiter, cfg.BillingWebhookSecret).
-		WithCreditsRepo(cfg.Repo)
+		WithCreditsRepo(cfg.Repo).
+		WithLicenseResolver(cfg.EntitlementResolver())
 	billingCtrl.SetCacheClient(cfg.CacheClient)
 	billingCtrl.SetOnTierChanged(func(wsID uuid.UUID) {
 		if tierLimiter != nil {
@@ -837,6 +886,16 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			orgModule.GetReleaseTrackUC,
 		)
 	orgCtrl.SetCacheClient(cfg.CacheClient)
+	bootstrapCtrl := controllers.NewBootstrapController(controllers.BootstrapConfig{
+		Teams:        teamCtrl,
+		Parameters:   paramCtrl,
+		OrgParams:    orgParamCtrl,
+		Organization: orgCtrl,
+		Permissions:  permCtrl,
+		Capabilities: capsCtrl,
+		License:      licCtrl,
+		Billing:      billingCtrl,
+	})
 
 	// PR Dashboard & Management Controllers
 	prCtrl := controllers.NewPullRequestController(cfg.Repo, cfg.StreamHub)
@@ -883,7 +942,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		configureSpendLimitUC,
 		getSpendLimitConfigUC,
 	)
-	systemCtrl := controllers.NewSystemController(cfg.Repo)
+	systemCtrl := controllers.NewSystemController(cfg.Repo).WithAuth(authCtrl)
 	skillsCtrl := controllers.NewSkillsController()
 	userLogCtrl := controllers.NewUserLogController(cfg.Repo)
 	userCtrl := controllers.NewUserController(authCtrl, authRepo).
@@ -1259,6 +1318,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 				reviewWorkGroup.Mount("/findings", feedCtrl.Routes())
 				reviewWorkGroup.Mount("/issues", issuesCtrl.Routes())
 			})
+			authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceWorkspace)).
+				Mount("/workspace", bootstrapCtrl.Routes())
 			authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceWorkspace)).
 				Get("/onboarding/checklist-status", workspaceCtrl.HandleGetChecklistStatus)
 			authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionUpdate, rbac.ResourceWorkspace)).

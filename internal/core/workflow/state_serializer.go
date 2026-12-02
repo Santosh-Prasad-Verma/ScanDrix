@@ -120,9 +120,13 @@ func (s *StateSerializer) deserializeCompressed(encoded string) (map[string]any,
 	}
 	defer gz.Close()
 
-	decompressed, err := io.ReadAll(gz)
+	const maxDecompressedStateBytes = 5 * 1024 * 1024
+	decompressed, err := io.ReadAll(io.LimitReader(gz, maxDecompressedStateBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed decompressing state: %w", err)
+	}
+	if len(decompressed) > maxDecompressedStateBytes {
+		return nil, fmt.Errorf("decompressed workflow state exceeds limit (%d bytes)", maxDecompressedStateBytes)
 	}
 
 	var state map[string]any

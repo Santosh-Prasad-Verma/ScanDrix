@@ -4,31 +4,48 @@
 package utils
 
 import (
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
 )
 
+func isSafeBrowserURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00\"'`&|;<>^$(){}") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "https" || scheme == "http") && u.Hostname() != ""
+}
+
 // CROSS-PLATFORM BROWSER LAUNCHER WITH WINDOW RAISING
 
 // OpenBrowser attempts to open the specified URL in the user's default browser.
 // On Linux/X11/Wayland, it also attempts to bring the browser window to focus.
-func OpenBrowser(url string) {
+func OpenBrowser(rawURL string) {
+	if !isSafeBrowserURL(rawURL) {
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
 		// macOS: "open" resolves user default browser
-		cmd = exec.Command("open", url)
+		cmd = exec.Command("open", rawURL)
 	case "windows":
-		// Windows: "start" resolves user default browser
-		cmd = exec.Command("cmd", "/c", "start", url)
+		// Avoid cmd.exe /c start metacharacter interpretation; invoke FileProtocolHandler directly
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
 	default:
 		// Linux/FreeBSD standard default browser handlers
 		if path, err := exec.LookPath("xdg-open"); err == nil {
-			cmd = exec.Command(path, url)
+			cmd = exec.Command(path, rawURL)
 		} else if path, err := exec.LookPath("gio"); err == nil {
-			cmd = exec.Command(path, "open", url)
+			cmd = exec.Command(path, "open", rawURL)
 		}
 
 		// Raise default browser window if wmctrl is available

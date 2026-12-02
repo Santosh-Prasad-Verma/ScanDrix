@@ -241,3 +241,38 @@ func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
 	}
 }
 
+func TestConfigNoUnsafeProductionFallbacks(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
+	t.Setenv("SMTP_HOST", "smtp.example.test")
+	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "prod-test-encryption-key-32-bytes!!")
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("SUPABASE_SERVICE_ROLE_KEY", "")
+	t.Setenv("SUPABASE_SECRET_KEY", "")
+	t.Setenv("SUPABASE_ANON_KEY", "public-anon-key-must-never-become-service-key")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error loading production config: %v", err)
+	}
+	if cfg.RedisURL != "" {
+		t.Fatalf("production must not fall back to %q when REDIS_URL is unset", cfg.RedisURL)
+	}
+	if cfg.SupabaseServiceKey != "" {
+		t.Fatalf("SupabaseServiceKey must not fall back to SUPABASE_ANON_KEY")
+	}
+
+	t.Setenv("APP_ENV", "development")
+	cfgDev, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error loading development config: %v", err)
+	}
+	if cfgDev.RedisURL != "redis://localhost:6379" {
+		t.Fatalf("expected development default redis://localhost:6379, got %q", cfgDev.RedisURL)
+	}
+}
+
+

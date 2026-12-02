@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -166,10 +167,13 @@ func (g *AirGapGate) isHostAllowed(host string) bool {
 	return false
 }
 
-// WrapClient wraps an http.Client's transport with the AirGapGate.
+// WrapClient wraps an http.Client's transport with the AirGapGate and ensures
+// a bounded network timeout so outbound calls cannot hang indefinitely.
 func (g *AirGapGate) WrapClient(client *http.Client) *http.Client {
 	if client == nil {
-		client = &http.Client{}
+		client = &http.Client{Timeout: 30 * time.Second}
+	} else if client.Timeout <= 0 {
+		client.Timeout = 30 * time.Second
 	}
 	client.Transport = g
 	return client

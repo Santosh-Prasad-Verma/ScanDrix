@@ -103,20 +103,31 @@ func (c *RazorpayClient) CreateOrder(ctx context.Context, req OrderRequest) (*Or
 	return &orderResp, nil
 }
 
+// PaymentCardMetadata captures non-sensitive card fingerprint metadata returned by Razorpay.
+type PaymentCardMetadata struct {
+	ID          string `json:"id"`
+	Fingerprint string `json:"fingerprint"`
+	Last4       string `json:"last4"`
+	Network     string `json:"network"`
+}
+
 // PaymentResponse represents a fetched Razorpay payment object.
 type PaymentResponse struct {
-	ID          string            `json:"id"`
-	Entity      string            `json:"entity"`
-	Amount      int64             `json:"amount"`
-	Currency    string            `json:"currency"`
-	Status      string            `json:"status"` // "created", "authorized", "captured", "refunded", "failed"
-	OrderID     string            `json:"order_id"`
-	Method      string            `json:"method"`
-	Description string            `json:"description"`
-	Email       string            `json:"email"`
-	Contact     string            `json:"contact"`
-	Notes       map[string]string `json:"notes"`
-	CreatedAt   int64             `json:"created_at"`
+	ID          string               `json:"id"`
+	Entity      string               `json:"entity"`
+	Amount      int64                `json:"amount"`
+	Currency    string               `json:"currency"`
+	Status      string               `json:"status"` // "created", "authorized", "captured", "refunded", "failed"
+	OrderID     string               `json:"order_id"`
+	Method      string               `json:"method"`
+	CardID      string               `json:"card_id,omitempty"`
+	Card        *PaymentCardMetadata `json:"card,omitempty"`
+	VPA         string               `json:"vpa,omitempty"`
+	Description string               `json:"description"`
+	Email       string               `json:"email"`
+	Contact     string               `json:"contact"`
+	Notes       map[string]string    `json:"notes"`
+	CreatedAt   int64                `json:"created_at"`
 }
 
 // FetchPayment retrieves payment status directly from Razorpay API.

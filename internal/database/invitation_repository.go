@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	internalauth "github.com/scandrix/backend/internal/auth"
 )
 
 var (
@@ -156,7 +157,7 @@ func (r *Repository) AcceptTeamInvitation(ctx context.Context, invID, callerUser
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(strings.TrimSpace(callerEmail), strings.TrimSpace(inv.Email)) {
+	if internalauth.CanonicalizeEmail(callerEmail) != internalauth.CanonicalizeEmail(inv.Email) {
 		return nil, ErrInvitationForbidden
 	}
 	if inv.Status == "expired" || (!inv.ExpiresAt.IsZero() && time.Now().UTC().After(inv.ExpiresAt)) {
@@ -172,6 +173,53 @@ func (r *Repository) AcceptTeamInvitation(ctx context.Context, invID, callerUser
 	}
 
 	err = r.client.ExecWithTenant(ctx, inv.WorkspaceID, func(tx pgx.Tx) error {
+		var lockedWS uuid.UUID
+		if lockErr := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, inv.WorkspaceID).Scan(&lockedWS); lockErr != nil {
+			return fmt.Errorf("failed locking workspace for invitation acceptance: %w", lockErr)
+		}
+
+		// Re-check invitation row inside locked workspace transaction.
+		var curStatus string
+		_ = tx.QueryRow(ctx, `
+			SELECT status FROM team_invitations
+			WHERE id = $1 OR (team_id = $2 AND LOWER(email) = LOWER($3))
+			LIMIT 1
+			FOR UPDATE;
+		`, inv.ID, inv.TeamID, inv.Email).Scan(&curStatus)
+		if curStatus == "declined" || curStatus == "expired" {
+			return ErrInvitationAlreadyProcessed
+		}
+
+		// Verify seat cap strictly when activating a member who doesn't already occupy a seat.
+		limited, maxSeats, capErr := ResolveLockedWorkspaceSeatCapTx(ctx, tx, inv.WorkspaceID)
+		if capErr != nil {
+			return fmt.Errorf("failed checking seat cap during invitation accept: %w", capErr)
+		}
+		if limited && callerUserID != uuid.Nil {
+			var alreadyActiveInTeamOrWS bool
+			_ = tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id
+					WHERE t.workspace_id = $1
+					  AND (tm.user_id = $2 OR LOWER(tm.email) = LOWER($3))
+					  AND COALESCE(tm.status, false) = true
+				);
+			`, inv.WorkspaceID, callerUserID, inv.Email).Scan(&alreadyActiveInTeamOrWS)
+			if !alreadyActiveInTeamOrWS {
+				var used int
+				if cntErr := tx.QueryRow(ctx, `
+					SELECT COUNT(DISTINCT COALESCE(NULLIF(tm.user_id::text, ''), LOWER(tm.email)))::int
+					FROM team_members tm JOIN teams t ON t.id = tm.team_id
+					WHERE t.workspace_id = $1 AND COALESCE(tm.status, false) = true;
+				`, inv.WorkspaceID).Scan(&used); cntErr != nil {
+					return cntErr
+				}
+				if used+1 > maxSeats {
+					return fmt.Errorf("%w: %d of %d seats used", ErrSeatQuotaExceeded, used, maxSeats)
+				}
+			}
+		}
+
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO team_invitations (
 				id, workspace_id, team_id, team_member_id, email, role, inviter_email, status, expires_at, responded_at, created_at, updated_at

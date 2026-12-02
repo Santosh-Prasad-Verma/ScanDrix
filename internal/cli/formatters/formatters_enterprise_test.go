@@ -106,3 +106,40 @@ func TestFormatCSV(t *testing.T) {
 		t.Errorf("unexpected CSV record: %s", lines[1])
 	}
 }
+
+func TestFormatCSV_NeutralizesFormulaInjection(t *testing.T) {
+	res := &types.ReviewResult{
+		Issues: []types.ReviewIssue{
+			{
+				ID:             "=1+1",
+				Severity:       "high",
+				Category:       "+cmd|' /C calc'!A0",
+				File:           "-2+3",
+				Line:           10,
+				EndLine:        12,
+				Message:        "@SUM(1+1)*cmd\r\ninjected",
+				Recommendation: "\t=HYPERLINK(\"http://evil.test\",\"click\")",
+				Suggestion:     " =evil()",
+				Fixable:        false,
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := FormatCSV(&buf, res); err != nil {
+		t.Fatalf("FormatCSV failed: %v", err)
+	}
+	out := buf.String()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines (newlines sanitized), got %d: %q", len(lines), out)
+	}
+	if !strings.Contains(lines[1], "'=1+1") ||
+		!strings.Contains(lines[1], "'+cmd") ||
+		!strings.Contains(lines[1], "'-2+3") ||
+		!strings.Contains(lines[1], "'@SUM") ||
+		!strings.Contains(lines[1], "'\t=HYPERLINK") ||
+		!strings.Contains(lines[1], "' =evil()") {
+		t.Fatalf("expected formula prefixes to be neutralized with leading quote, got: %s", lines[1])
+	}
+}

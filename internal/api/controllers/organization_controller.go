@@ -242,22 +242,29 @@ func (c *OrganizationController) Routes() chi.Router {
 	return r
 }
 
-func (c *OrganizationController) handleGetName(w http.ResponseWriter, r *http.Request) {
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
-
+func (c *OrganizationController) loadOrganizationName(ctx context.Context, wsID uuid.UUID) string {
 	name := "Workspace"
+	if c == nil {
+		return name
+	}
 	if c.getNameUC != nil && wsID != uuid.Nil {
-		if fetchedName, err := c.getNameUC.Execute(r.Context(), wsID); err == nil && fetchedName != "" {
+		if fetchedName, err := c.getNameUC.Execute(ctx, wsID); err == nil && fetchedName != "" {
 			name = fetchedName
 		}
 	} else if c.repo != nil {
 		// Scoped to the caller: an unscoped list would leak another tenant name.
-		if email, e := auth.CallerEmail(r.Context()); e == nil {
-			if wsList, err := c.repo.ListWorkspacesForUser(r.Context(), email); err == nil && len(wsList) > 0 {
+		if email, e := auth.CallerEmail(ctx); e == nil {
+			if wsList, err := c.repo.ListWorkspacesForUser(ctx, email); err == nil && len(wsList) > 0 {
 				name = wsList[0].Name
 			}
 		}
 	}
+	return name
+}
+
+func (c *OrganizationController) handleGetName(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	name := c.loadOrganizationName(r.Context(), wsID)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -334,6 +341,14 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 	if newName == "" {
 		newName = payload.Name
 	}
+	if strings.TrimSpace(newName) != "" {
+		cleanOrgName, nameErr := auth.SanitizeHumanName(newName, 120)
+		if nameErr != nil {
+			http.Error(w, `{"error":"organization name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+			return
+		}
+		newName = cleanOrgName
+	}
 
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	var userID *uuid.UUID
@@ -353,7 +368,7 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 	}
 	if c.cache != nil && wsID != uuid.Nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -428,7 +443,7 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 		if actorID != uuid.Nil {
 			_ = c.cache.Delete(r.Context(), "scandrix:v1:user:"+actorID.String()+":identity")
 		}
@@ -438,18 +453,36 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "deleted": true})
 }
 
-func (c *OrganizationController) handleGetReleaseTrack(w http.ResponseWriter, r *http.Request) {
-	wsID, _ := auth.WorkspaceFromContext(r.Context())
+func (c *OrganizationController) loadReleaseTrack(ctx context.Context, wsID uuid.UUID) string {
 	track := orgdomain.DefaultReleaseTrack
-	if c.getReleaseTrackUC != nil && wsID != uuid.Nil {
-		if t, err := c.getReleaseTrackUC.Execute(r.Context(), wsID); err == nil {
-			track = t
+	if c == nil {
+		return string(track)
+	}
+	cKey := ""
+	if wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":release_track"
+		if cached, ok := cache.GetJSON[string](ctx, c.cache, cKey); ok && cached != "" {
+			return cached
 		}
 	}
+	if c.getReleaseTrackUC != nil && wsID != uuid.Nil {
+		if t, err := c.getReleaseTrackUC.Execute(ctx, wsID); err == nil {
+			track = t
+			if cKey != "" {
+				cache.SetJSON(ctx, c.cache, cKey, string(track), 120*time.Second)
+			}
+		}
+	}
+	return string(track)
+}
+
+func (c *OrganizationController) handleGetReleaseTrack(w http.ResponseWriter, r *http.Request) {
+	wsID, _ := auth.WorkspaceFromContext(r.Context())
+	trackStr := c.loadReleaseTrack(r.Context(), wsID)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"data":         string(track),
-		"releaseTrack": string(track),
+		"data":         trackStr,
+		"releaseTrack": trackStr,
 	})
 }

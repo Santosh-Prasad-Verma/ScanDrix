@@ -22,6 +22,7 @@ var RLS_TABLES = map[string]bool{
 	"code_ast_edges": true, "code_ast_nodes": true, "code_chunks": true, "code_findings": true, "code_symbols": true,
 	"custom_agent_runs": true, "custom_agent_try_runs": true,
 	"drixy_rule_likes": true, "drixy_rules": true,
+	"email_verification_tokens": true,
 	"in_app_notifications":                 true,
 	"materialized_dora_daily_rollups":      true,
 	"workspace_notification_routing_rules": true,

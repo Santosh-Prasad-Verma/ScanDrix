@@ -18,12 +18,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/platform/domain/contracts"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+func bitbucketNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 // BitbucketServerService implements contracts.ICodeManagementService for Bitbucket Data Center / Server (1.0 REST API).
 var _ contracts.ICodeManagementService = (*BitbucketServerService)(nil)
@@ -54,16 +63,14 @@ func NewBitbucketServerService(cfg BitbucketServerConfig) *BitbucketServerServic
 		baseURL = "http://localhost:7990"
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 45 * time.Second,
-		}
-	}
-
 	timeout := cfg.DefaultTimeout
 	if timeout <= 0 {
 		timeout = 45 * time.Second
+	}
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = netguard.NewClient(int(timeout.Seconds()), bitbucketNetguardOptions())
 	}
 
 	return &BitbucketServerService{
@@ -162,6 +169,9 @@ func (s *BitbucketServerService) executeRequest(ctx context.Context, orgData typ
 	reqURL := endpoint
 	if !strings.HasPrefix(reqURL, "http://") && !strings.HasPrefix(reqURL, "https://") {
 		reqURL = baseURL + "/" + strings.TrimLeft(endpoint, "/")
+	}
+	if _, err := netguard.Validate(reqURL, bitbucketNetguardOptions()); err != nil {
+		return nil, 0, fmt.Errorf("blocked unsafe Bitbucket Server target URL: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)

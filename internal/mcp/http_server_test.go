@@ -38,6 +38,11 @@ func newAuthenticatedMCPHandler(t *testing.T) (http.Handler, *auth.Authenticator
 // authedRequest adds a valid session token to a request.
 func authedRequest(t *testing.T, method, target string, body io.Reader, authSvc *auth.Authenticator) *http.Request {
 	t.Helper()
+	return authedRequestForWorkspace(t, method, target, body, authSvc, uuid.New(), models.RoleOwner)
+}
+
+func authedRequestForWorkspace(t *testing.T, method, target string, body io.Reader, authSvc *auth.Authenticator, wsID uuid.UUID, role models.UserRole) *http.Request {
+	t.Helper()
 	var req *http.Request
 	if body != nil {
 		req = httptest.NewRequest(method, target, body)
@@ -45,7 +50,7 @@ func authedRequest(t *testing.T, method, target string, body io.Reader, authSvc 
 		req = httptest.NewRequest(method, target, nil)
 	}
 	tok, _, err := authSvc.GenerateTokenPairWithEmail(
-		uuid.New(), uuid.New(), models.RoleOwner, "mcp-test@example.test")
+		uuid.New(), wsID, role, "mcp-test@example.test")
 	if err != nil {
 		t.Fatalf("mint token: %v", err)
 	}
@@ -207,11 +212,12 @@ func TestStreamableHTTPServerProtocol(t *testing.T) {
 		}
 	}
 
-	// 5. POST /mcp with tools/call for SCANDRIX_CREATE_ISSUE
+	// 5. POST /mcp with tools/call for SCANDRIX_CREATE_ISSUE (tenant-scoped)
+	wsID := uuid.New()
 	callParams, _ := json.Marshal(map[string]any{
 		"name": "SCANDRIX_CREATE_ISSUE",
 		"arguments": map[string]any{
-			"organizationId": "org-test-uuid",
+			"organizationId": wsID.String(),
 			"title":          "Hardcoded secret detected in auth_config.go",
 			"severity":       "CRITICAL",
 			"category":       "SECURITY",
@@ -226,7 +232,7 @@ func TestStreamableHTTPServerProtocol(t *testing.T) {
 		Params:  callParams,
 	}
 	callBody, _ := json.Marshal(callReq)
-	reqCall := authedRequest(t, http.MethodPost, "/mcp", bytes.NewReader(callBody), authSvc)
+	reqCall := authedRequestForWorkspace(t, http.MethodPost, "/mcp", bytes.NewReader(callBody), authSvc, wsID, models.RoleOwner)
 	rrCall := httptest.NewRecorder()
 	handler.ServeHTTP(rrCall, reqCall)
 
@@ -343,5 +349,97 @@ func TestMcpServerFailsClosedWithoutAuthenticator(t *testing.T) {
 
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 with no authenticator configured, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestMCPMultiTenantIsolationAndPathConfinement(t *testing.T) {
+	t.Setenv("SCANDRIX_MCP_SERVER_ENABLED", "true")
+	handler, authSvc := newAuthenticatedMCPHandler(t)
+
+	wsA := uuid.New()
+	wsB := uuid.New()
+
+	invoke := func(wsID uuid.UUID, toolName string, args map[string]any) map[string]any {
+		params, _ := json.Marshal(map[string]any{
+			"name":      toolName,
+			"arguments": args,
+		})
+		body, _ := json.Marshal(JSONRPCRequest{
+			JSONRPC: "2.0",
+			ID:      1,
+			Method:  "tools/call",
+			Params:  params,
+		})
+		req := authedRequestForWorkspace(t, http.MethodPost, "/mcp", bytes.NewReader(body), authSvc, wsID, models.RoleOwner)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("unexpected HTTP %d on %s: %s", rr.Code, toolName, rr.Body.String())
+		}
+		var resp JSONRPCResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		m, _ := resp.Result.(map[string]any)
+		return m
+	}
+
+	// 1. Tenant A creates an issue and rule
+	createIssue := invoke(wsA, "SCANDRIX_CREATE_ISSUE", map[string]any{
+		"organizationId": wsA.String(),
+		"title":          "Tenant A secret",
+	})
+	if isErr, _ := createIssue["isError"].(bool); isErr {
+		t.Fatalf("Tenant A issue create failed: %+v", createIssue)
+	}
+	issueData := createIssue["structuredContent"].(map[string]any)["data"].(map[string]any)
+	issueID := issueData["id"].(string)
+
+	createRule := invoke(wsA, "SCANDRIX_CREATE_RULE", map[string]any{
+		"organizationId": wsA.String(),
+		"name":           "Tenant A rule",
+		"prompt":         "Check invariants",
+	})
+	if isErr, _ := createRule["isError"].(bool); isErr {
+		t.Fatalf("Tenant A rule create failed: %+v", createRule)
+	}
+	ruleData := createRule["structuredContent"].(map[string]any)["data"].(map[string]any)
+	ruleID := ruleData["uuid"].(string)
+
+	// 2. Wildcard organizationId "*" must be rejected
+	wildcardRes := invoke(wsB, "list_rules", map[string]any{"organizationId": "*"})
+	if isErr, _ := wildcardRes["isError"].(bool); !isErr {
+		t.Fatalf("expected wildcard '*' organizationId to be rejected, got: %+v", wildcardRes)
+	}
+
+	// 3. Cross-tenant organizationId spoofing must be rejected
+	spoofRes := invoke(wsB, "SCANDRIX_LIST_ISSUES", map[string]any{"organizationId": wsA.String()})
+	if isErr, _ := spoofRes["isError"].(bool); !isErr {
+		t.Fatalf("expected cross-tenant organizationId spoof to be rejected, got: %+v", spoofRes)
+	}
+
+	// 4. Tenant B attempting to mutate/delete Tenant A's issue or rule by ID must not succeed
+	delIssue := invoke(wsB, "SCANDRIX_DELETE_ISSUE", map[string]any{"issueId": issueID})
+	if delData, ok := delIssue["structuredContent"].(map[string]any); ok {
+		if succ, _ := delData["success"].(bool); succ {
+			t.Fatalf("Tenant B deleted Tenant A's issue %s", issueID)
+		}
+	}
+	updRule := invoke(wsB, "SCANDRIX_UPDATE_RULE", map[string]any{"ruleId": ruleID, "title": "Pwned"})
+	if updData, ok := updRule["structuredContent"].(map[string]any); ok {
+		if succ, _ := updData["success"].(bool); succ {
+			t.Fatalf("Tenant B updated Tenant A's rule %s", ruleID)
+		}
+	}
+
+	// 5. Host file disclosure attempts must be rejected
+	for _, badPath := range []string{"/etc/passwd", "../../etc/passwd", ".env"} {
+		readRes := invoke(wsA, "SCANDRIX_GET_REPOSITORY_CONTENT", map[string]any{
+			"organizationId": wsA.String(),
+			"filePath":       badPath,
+		})
+		if isErr, _ := readRes["isError"].(bool); !isErr {
+			t.Fatalf("expected path confinement rejection for %q, got: %+v", badPath, readRes)
+		}
 	}
 }

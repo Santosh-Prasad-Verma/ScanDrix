@@ -148,10 +148,15 @@ func (c *SQSConsumer) processMessage(ctx context.Context, msg SQSMessage) error 
 	return c.enqueuer.EnqueueRawEvent(ctx, models.ProviderGitHub, eventType, rawPayload, msg.DeliveryID)
 }
 
+const maxSQSDecompressedBytes = 5 * 1024 * 1024
+
 // DecodeSQSBody handles decompression and decoding of SQS payloads.
 func DecodeSQSBody(body string, isCompressed bool) ([]byte, error) {
 	trimmed := strings.TrimSpace(body)
 	if isCompressed || strings.HasPrefix(trimmed, "H4sI") {
+		if len(trimmed) > 8*1024*1024 {
+			return nil, fmt.Errorf("compressed SQS body exceeds maximum allowed size")
+		}
 		decoded, err := base64.StdEncoding.DecodeString(trimmed)
 		if err != nil {
 			return nil, fmt.Errorf("base64 decode: %w", err)
@@ -163,9 +168,12 @@ func DecodeSQSBody(body string, isCompressed bool) ([]byte, error) {
 		}
 		defer gz.Close()
 
-		decompressed, err := io.ReadAll(gz)
+		decompressed, err := io.ReadAll(io.LimitReader(gz, maxSQSDecompressedBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("gzip decompress: %w", err)
+		}
+		if len(decompressed) > maxSQSDecompressedBytes {
+			return nil, fmt.Errorf("decompressed SQS body exceeds limit (%d bytes)", maxSQSDecompressedBytes)
 		}
 		return decompressed, nil
 	}

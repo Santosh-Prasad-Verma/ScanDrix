@@ -83,12 +83,14 @@ func (r *Repository) InsertAnalyticsPREvent(ctx context.Context, ev *AnalyticsPR
 			$11, $12, $13, $14
 		)
 	`
-	_, err := r.client.Pool.Exec(ctx, query,
-		ev.ID, ev.WorkspaceID, ev.RepositoryID, ev.PRNumber, ev.PRTitle,
-		ev.Category, ev.AuthorEmail, ev.LinesAdded, ev.LinesDeleted, ev.FilesChanged,
-		ev.TurnaroundSeconds, ev.ReviewStatus, ev.CreatedAt, ev.MergedAt,
-	)
-	return err
+	return r.client.ExecWithTenant(ctx, ev.WorkspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query,
+			ev.ID, ev.WorkspaceID, ev.RepositoryID, ev.PRNumber, ev.PRTitle,
+			ev.Category, ev.AuthorEmail, ev.LinesAdded, ev.LinesDeleted, ev.FilesChanged,
+			ev.TurnaroundSeconds, ev.ReviewStatus, ev.CreatedAt, ev.MergedAt,
+		)
+		return err
+	})
 }
 
 // ComputeAndStoreDORARollups processes PR events into daily rollups across active workspaces.
@@ -191,10 +193,12 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 		rowCount      int
 	)
 
-	err := r.client.Pool.QueryRow(ctx, query, workspaceID, since.UTC().Truncate(24*time.Hour)).Scan(
-		&deployFreq, &leadTime, &leadTimeP90, &failureRate, &mttr,
-		&totalReviews, &totalFindings, &rowCount,
-	)
+	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, workspaceID, since.UTC().Truncate(24*time.Hour)).Scan(
+			&deployFreq, &leadTime, &leadTimeP90, &failureRate, &mttr,
+			&totalReviews, &totalFindings, &rowCount,
+		)
+	})
 	if err != nil {
 		report.Unavailable = append(report.Unavailable, "insufficient_data")
 		return report, nil

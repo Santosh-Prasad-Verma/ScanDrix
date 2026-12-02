@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/netguard"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 // SystemController provides system introspection, build information, and cluster status.
@@ -28,8 +30,15 @@ type SystemStatusRepository interface {
 
 type SystemController struct {
 	repo     SystemStatusRepository
+	authCtrl *AuthController
 	bootTime time.Time
 	version  string
+}
+
+// WithAuth attaches an AuthController so /system/info is gated behind authentication + admin role.
+func (c *SystemController) WithAuth(authCtrl *AuthController) *SystemController {
+	c.authCtrl = authCtrl
+	return c
 }
 
 // NewSystemController creates the system controller.
@@ -49,7 +58,12 @@ func NewSystemController(repo SystemStatusRepository) *SystemController {
 func (c *SystemController) Routes() chi.Router {
 	r := chi.NewRouter()
 
-	r.Get("/info", c.handleGetInfo)
+	r.Group(func(pr chi.Router) {
+		if c.authCtrl != nil {
+			pr.Use(c.authCtrl.AuthMiddleware())
+		}
+		pr.Get("/info", c.handleGetInfo)
+	})
 	r.Get("/version", c.handleGetVersion)
 	r.Get("/version-status", c.handleGetVersionStatus)
 	r.Get("/status", c.handleGetStatus)
@@ -297,7 +311,18 @@ func resolveBuildSHA() string {
 }
 
 func (c *SystemController) handleGetInfo(w http.ResponseWriter, r *http.Request) {
+	profile, ok := r.Context().Value(auth.AccountContextKey).(*models.AccountProfile)
+	if !ok || profile == nil {
+		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		return
+	}
+	if profile.Role != models.RoleOwner && profile.Role != models.RoleAdmin {
+		http.Error(w, `{"error":"forbidden: owner or admin role required"}`, http.StatusForbidden)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"service":     "scandrix-api",
 		"version":     c.version,

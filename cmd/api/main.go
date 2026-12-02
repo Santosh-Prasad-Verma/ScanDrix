@@ -24,6 +24,7 @@ import (
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
+	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/enterprise/scim"
@@ -43,6 +44,38 @@ func main() {
 	slog.SetDefault(logger)
 
 	slog.Info("Starting ScanDrix Primary REST & Streaming API")
+
+	// Wire OpenTelemetry tracer (with optional OTLP HTTP exporter when configured).
+	var batchSpanProc *observability.BatchSpanProcessor
+	otlpEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	if otlpEndpoint == "" {
+		otlpEndpoint = strings.TrimSpace(os.Getenv("OTLP_ENDPOINT"))
+	}
+	if otlpEndpoint != "" {
+		headers := make(map[string]string)
+		for _, pair := range strings.Split(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"), ",") {
+			if k, v, ok := strings.Cut(pair, "="); ok && strings.TrimSpace(k) != "" {
+				headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+		exporter := observability.NewOTLPExporter(observability.OTLPConfig{
+			Endpoint: otlpEndpoint,
+			Headers:  headers,
+			Timeout:  5 * time.Second,
+		})
+		batchSpanProc = observability.NewBatchSpanProcessor(exporter)
+		slog.Info("OpenTelemetry OTLP exporter enabled", "endpoint", otlpEndpoint)
+	}
+	tracer := observability.NewTracer("scandrix-api", func(tc *observability.TracerConfig) {
+		if tc.Resource == nil {
+			tc.Resource = map[string]string{}
+		}
+		tc.Resource["service.name"] = "scandrix-api"
+		if batchSpanProc != nil {
+			tc.Processors = []observability.SpanProcessor{batchSpanProc}
+		}
+	})
+	observability.SetGlobalTracer(tracer)
 
 	// ═══════════════════════════════════════════════════════════════
 	// 2. RUNTIME CONFIGURATION (.env loading and validation)
@@ -401,4 +434,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 	_ = server.Shutdown(shutdownCtx)
+	if batchSpanProc != nil {
+		_ = batchSpanProc.Shutdown(shutdownCtx)
+	}
 }

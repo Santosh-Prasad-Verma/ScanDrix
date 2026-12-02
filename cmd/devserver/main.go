@@ -39,6 +39,14 @@ func main() {
 	_ = godotenv.Load(".env")
 	_ = godotenv.Load("../.env")
 
+	for _, envKey := range []string{"APP_ENV", "ENVIRONMENT", "SCANDRIX_ENV", "GO_ENV"} {
+		val := strings.ToLower(strings.TrimSpace(os.Getenv(envKey)))
+		if val == "production" || val == "prod" || val == "staging" || val == "stage" {
+			slog.Error("Refusing to run devserver in production/staging environment", "env_key", envKey, "value", val)
+			os.Exit(1)
+		}
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 

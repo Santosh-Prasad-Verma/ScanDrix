@@ -142,6 +142,23 @@ func RedirectPolicy(opts Options, maxHops int) func(req *http.Request, via []*ht
 		if _, err := Validate(req.URL.String(), opts); err != nil {
 			return fmt.Errorf("refusing redirect to %q: %w", req.URL.Redacted(), err)
 		}
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+			if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) ||
+				!strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) ||
+				req.URL.Port() != via[0].URL.Port() {
+				for _, h := range []string{
+					"Authorization",
+					"Proxy-Authorization",
+					"Cookie",
+					"X-Api-Key",
+					"X-Auth-Token",
+					"Private-Token",
+					"Job-Token",
+				} {
+					req.Header.Del(h)
+				}
+			}
+		}
 		return nil
 	}
 }
@@ -150,6 +167,9 @@ func RedirectPolicy(opts Options, maxHops int) func(req *http.Request, via []*ht
 // to every redirect hop. When BlockPrivateNetworks is set, it also installs a
 // dial-time Control hook to prevent DNS rebinding against private/metadata IPs.
 func NewClient(timeoutSeconds int, opts Options) *http.Client {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 15
+	}
 	redirectPolicy := RedirectPolicy(opts, 3)
 	if opts.DisableRedirects {
 		redirectPolicy = func(req *http.Request, via []*http.Request) error {

@@ -397,9 +397,10 @@ type BillingTransaction struct {
 	BillingInterval string    `json:"billing_interval,omitempty" db:"billing_interval"`
 	Quantity        int       `json:"quantity" db:"quantity"`
 	Status          string    `json:"status" db:"status"`
-	Receipt     string    `json:"receipt" db:"receipt"`
-	CreatedAt   time.Time `json:"created_at" db:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
+	Receipt         string    `json:"receipt" db:"receipt"`
+	IdempotencyKey  string    `json:"idempotency_key,omitempty" db:"idempotency_key"`
+	CreatedAt       time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at" db:"updated_at"`
 }
 
 // PlanConfiguration defines database-driven pricing, quotas, models and features.

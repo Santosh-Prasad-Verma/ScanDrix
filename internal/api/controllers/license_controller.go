@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -35,11 +39,24 @@ type LicenseVerifier interface {
 
 // LicenseController manages enterprise seat allocations, subscriptions, and air-gapped license files.
 type LicenseController struct {
-	repo          LicenseRepository
-	verifier      LicenseVerifier
-	resolver      *license.Resolver
-	cache         *cache.Client
-	onTierChanged func(wsID uuid.UUID)
+	repo             LicenseRepository
+	verifier         LicenseVerifier
+	resolver         *license.Resolver
+	cache            *cache.Client
+	onTierChanged    func(wsID uuid.UUID)
+	extCooldownMu    sync.Mutex
+	extCooldownUntil map[uuid.UUID]time.Time
+}
+
+type trialExtensionRequestRecorder interface {
+	RecordTrialExtensionRequestWithCooldown(
+		ctx context.Context,
+		wsID, requestedBy uuid.UUID,
+		teamID string,
+		teamSize int,
+		message string,
+		cooldown time.Duration,
+	) (bool, time.Duration, error)
 }
 
 // NewLicenseController initializes the license controller with repository persistence.
@@ -379,6 +396,10 @@ type SeatAssignmentStore interface {
 	RevokeLicenseSeatAssignment(ctx context.Context, wsID uuid.UUID, idOrGitID string) (bool, error)
 }
 
+type atomicBatchSeatStore interface {
+	AssignLicenseSeatsBatchAtomic(ctx context.Context, wsID uuid.UUID, items []models.LicenseSeatAssignment) (assigned []models.LicenseSeatAssignment, quotaRejected []models.LicenseSeatAssignment, err error)
+}
+
 type persistedSeatAssignment struct {
 	ID             string `json:"id"`
 	GitID          string `json:"gitId"`
@@ -498,6 +519,63 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 	var req assignLicenseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		return
+	}
+
+	if batchStore, ok := c.repo.(atomicBatchSeatStore); ok && batchStore != nil {
+		var items []models.LicenseSeatAssignment
+		var successful []assignUserItem
+		var failed []assignUserItem
+		now := time.Now().UTC()
+		for _, u := range req.Users {
+			handle := normalizeGitHandle(u.GitID)
+			if handle == "" {
+				failed = append(failed, u)
+				continue
+			}
+			tool := strings.ToLower(strings.TrimSpace(u.GitTool))
+			if tool == "" {
+				tool = "github"
+			}
+			status := strings.ToLower(strings.TrimSpace(u.LicenseStatus))
+			if status == "" {
+				status = "active"
+			}
+			items = append(items, models.LicenseSeatAssignment{
+				ID:             uuid.New(),
+				WorkspaceID:    wsID,
+				GitID:          handle,
+				GitTool:        tool,
+				LicenseStatus:  status,
+				AutoRetain:     true,
+				AssignedAt:     now,
+				LastActivityAt: &now,
+			})
+		}
+
+		assignedRows, rejectedRows, bErr := batchStore.AssignLicenseSeatsBatchAtomic(r.Context(), wsID, items)
+		if bErr != nil {
+			http.Error(w, `{"error":"failed persisting seat assignments"}`, http.StatusInternalServerError)
+			return
+		}
+		for _, a := range assignedRows {
+			successful = append(successful, assignUserItem{GitID: a.GitID, GitTool: a.GitTool, LicenseStatus: a.LicenseStatus})
+		}
+		for _, rej := range rejectedRows {
+			failed = append(failed, assignUserItem{GitID: rej.GitID, GitTool: rej.GitTool, LicenseStatus: rej.LicenseStatus})
+		}
+		if len(successful) > 0 {
+			c.invalidateLicenseCache(r.Context(), wsID)
+		}
+		if len(successful) == 0 && len(failed) > 0 && failed[0].LicenseStatus == "seat_limit_reached" {
+			http.Error(w, `{"error":"seat quota reached for your current plan"}`, http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"successful": successful,
+			"failed":     failed,
+		})
 		return
 	}
 
@@ -783,14 +861,105 @@ type trialExtensionRequestPayload struct {
 	Message  string `json:"message,omitempty"`
 }
 
+const trialExtensionCooldown = 24 * time.Hour
+
+func sanitizeDiscordText(raw string, maxLen int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == '\n' || r == '\r' || r == '\t' {
+			b.WriteRune(' ')
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	cleaned = strings.NewReplacer(
+		"@everyone", "@\u200beveryone",
+		"@here", "@\u200bhere",
+		"@", "@\u200b",
+		"<@", "<\u200b@",
+		"<#", "<\u200b#",
+		"<&", "<\u200b&",
+		"```", "`\u200b`\u200b`",
+		"[", "\\[",
+		"]", "\\]",
+		"http://", "http\\://",
+		"https://", "https\\://",
+	).Replace(cleaned)
+	if maxLen > 0 && len(cleaned) > maxLen {
+		cleaned = cleaned[:maxLen]
+	}
+	return cleaned
+}
+
 func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r *http.Request) {
-	if _, err := auth.WorkspaceFromContext(r.Context()); err != nil {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
 		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
 		return
 	}
+	var userID uuid.UUID
+	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
+		userID = profile.ID
+	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req trialExtensionRequestPayload
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if decErr := json.NewDecoder(r.Body).Decode(&req); decErr != nil && decErr != io.EOF {
+		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		return
+	}
+
+	safeTeamID := sanitizeDiscordText(req.TeamID, 128)
+	note := sanitizeDiscordText(req.Message, 1500)
+	if req.TeamSize < 0 {
+		req.TeamSize = 0
+	}
+	if req.TeamSize > 100000 {
+		req.TeamSize = 100000
+	}
+
+	if recorder, ok := c.repo.(trialExtensionRequestRecorder); ok && c.repo != nil {
+		allowed, retryAfter, recErr := recorder.RecordTrialExtensionRequestWithCooldown(
+			r.Context(), wsID, userID, safeTeamID, req.TeamSize, note, trialExtensionCooldown,
+		)
+		if recErr != nil {
+			slog.Error("Failed recording trial extension request", "workspace_id", wsID, "error", recErr)
+			http.Error(w, `{"error":"could not process trial extension request"}`, http.StatusInternalServerError)
+			return
+		}
+		if !allowed {
+			secs := int(retryAfter.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			http.Error(w, `{"error":"trial extension already requested recently; please wait before retrying"}`, http.StatusTooManyRequests)
+			return
+		}
+	} else {
+		c.extCooldownMu.Lock()
+		if c.extCooldownUntil == nil {
+			c.extCooldownUntil = make(map[uuid.UUID]time.Time)
+		}
+		now := time.Now().UTC()
+		if until, exists := c.extCooldownUntil[wsID]; exists && now.Before(until) {
+			secs := int(until.Sub(now).Seconds())
+			c.extCooldownMu.Unlock()
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			http.Error(w, `{"error":"trial extension already requested recently; please wait before retrying"}`, http.StatusTooManyRequests)
+			return
+		}
+		c.extCooldownUntil[wsID] = now.Add(trialExtensionCooldown)
+		c.extCooldownMu.Unlock()
+	}
 
 	webhookURL := strings.TrimSpace(os.Getenv("API_DISCORD_TRIAL_REQUEST_WEBHOOK_URL"))
 	if webhookURL == "" {
@@ -807,22 +976,21 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 		return
 	}
 
-	note := strings.TrimSpace(req.Message)
-	if len(note) > 1500 {
-		note = note[:1500]
-	}
-
 	lines := []string{
 		"**New trial extension request**",
-		fmt.Sprintf("**Team:** %s", req.TeamID),
+		fmt.Sprintf("**Workspace:** %s", wsID.String()),
+		fmt.Sprintf("**Team:** %s", safeTeamID),
 		fmt.Sprintf("**Team size:** %d", req.TeamSize),
 	}
 	if note != "" {
 		lines = append(lines, fmt.Sprintf("**Message:** %s", note))
 	}
 
-	bodyBytes, _ := json.Marshal(map[string]string{
+	bodyBytes, _ := json.Marshal(map[string]any{
 		"content": strings.Join(lines, "\n"),
+		"allowed_mentions": map[string]any{
+			"parse": []string{},
+		},
 	})
 
 	// The webhook URL comes from the environment, so it is validated before the

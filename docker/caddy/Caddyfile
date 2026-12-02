@@ -4,6 +4,15 @@
 # ═══════════════════════════════════════════════════════════════
 
 :8080 {
+    encode zstd gzip
+
+    header {
+        -Server
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
     # Health check endpoint for the load balancer itself
     handle /lb-health {
         respond "ScanDrix Load Balancer Healthy" 200
@@ -21,7 +30,14 @@
         health_timeout 2s
         health_status 200
 
-        # Header forwarding
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 60s
+        }
+
+        # Strip spoofable edge IP headers & forward authenticated proxy metadata
+        header_up -CF-Connecting-IP
+        header_up -True-Client-IP
         header_up X-Forwarded-Proto {scheme}
         header_up X-Forwarded-Host {host}
         header_up X-Real-IP {remote_host}

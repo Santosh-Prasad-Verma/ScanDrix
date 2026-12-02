@@ -17,6 +17,7 @@ import (
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/pkg/models"
@@ -789,5 +790,60 @@ func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
 	if len(repoSched.upgradePlanCalls) != 0 {
 		t.Fatalf("scheduled downgrade must not immediately mutate organization_licenses tier, got %d calls", len(repoSched.upgradePlanCalls))
 	}
+}
+
+func TestBillingControllerCancelCheckout(t *testing.T) {
+	wsID := uuid.New()
+	limiter := llm.NewTokenBudgetLimiter()
+	noopMail := mailer.NewNoopSender()
+	billingSvc := razorpay.NewBillingService(nil, limiter, noopMail, "https://app.scandrix.dev", "rzp_test_123", "sec_123", "wh_123")
+	ctrl := controllers.NewBillingController(billingSvc, nil, limiter)
+	router := ctrl.ProtectedRoutes()
+
+	t.Run("rejects empty razorpay_order_id", func(t *testing.T) {
+		body, _ := json.Marshal(dtos.CancelCheckoutDTO{OrderID: "  "})
+		req := httptest.NewRequest(http.MethodPost, "/razorpay/cancel", bytes.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), auth.WorkspaceContextKey, wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for empty order id, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("dispatches checkout reminder to authenticated actor", func(t *testing.T) {
+		body, _ := json.Marshal(dtos.CancelCheckoutDTO{
+			OrderID:         "order_ctrl_exit_1",
+			Reason:          "modal_dismissed",
+			PlanTier:        "TEAM",
+			BillingInterval: "monthly",
+			Quantity:        3,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/razorpay/cancel", bytes.NewReader(body))
+		ctx := auth.WithWorkspaceContext(req.Context(), wsID)
+		ctx = auth.WithAccountContext(ctx, &models.AccountProfile{
+			ID:          uuid.New(),
+			WorkspaceID: wsID,
+			Email:       "buyer@acme.dev",
+			DisplayName: "Tarun Buyer",
+		})
+		req = req.WithContext(ctx)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on cancel checkout, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp["email_sent"] != true {
+			t.Fatalf("expected email_sent=true, got %+v", resp)
+		}
+		if noopMail.LastRecipient != "buyer@acme.dev" || noopMail.LastLifecycleAction != "checkout_cancelled" {
+			t.Fatalf("expected checkout_cancelled mail to buyer@acme.dev, got recipient=%s action=%s", noopMail.LastRecipient, noopMail.LastLifecycleAction)
+		}
+	})
 }
 

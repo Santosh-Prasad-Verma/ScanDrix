@@ -105,6 +105,29 @@ func TestSnowflakeDriver_DDL_And_Formatting(t *testing.T) {
 	assert.Contains(t, payload, "pr-101")
 	assert.Contains(t, payload, "OWASP-A01")
 
+	// 2b. Injection hardening: backslashes, quotes, and NULs must be neutralized safely
+	injBatch := &WarehouseBatch{
+		WorkspaceID: wsID,
+		PRs: []PRRecord{
+			{
+				ID:          "pr-inj",
+				WorkspaceID: wsID.String(),
+				RepoID:      "repo-1",
+				PRNumber:    43,
+				Title:       "evil\\' OR 1=1;\x00--",
+				Author:      "a\\b'c",
+				State:       "OPEN",
+				CreatedAt:   now,
+			},
+		},
+		GeneratedAt: now,
+	}
+	injPayload, err := driver.FormatBatchPayload(injBatch)
+	require.NoError(t, err)
+	assert.Contains(t, injPayload, "evil\\\\'' OR 1=1;--")
+	assert.NotContains(t, injPayload, "\x00")
+	assert.Contains(t, injPayload, "a\\\\b''c")
+
 	// 3. ExportBatch (dry-run mode)
 	res, err := driver.ExportBatch(context.Background(), cfg, batch)
 	require.NoError(t, err)

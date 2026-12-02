@@ -43,7 +43,7 @@ services:
       - DATABASE_MAX_CONNS=${API_DATABASE_MAX_CONNS:-15}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
       - AWS_ENDPOINT_URL=http://scandrix-localstack:4566
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
@@ -92,7 +92,7 @@ services:
       - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-8}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
       - AWS_ENDPOINT_URL=http://scandrix-localstack:4566
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
@@ -139,7 +139,7 @@ services:
       - DATABASE_MAX_CONNS=${API_DATABASE_MAX_CONNS:-15}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
       - AWS_ENDPOINT_URL=http://scandrix-localstack:4566
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
@@ -188,7 +188,7 @@ services:
       - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-8}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
       - AWS_ENDPOINT_URL=http://scandrix-localstack:4566
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
@@ -227,8 +227,8 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER must be set in .env}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set in .env}
     ports:
-      - "5672:5672"    # AMQP Wire Protocol
-      - "15672:15672"  # Management Dashboard GUI
+      - "127.0.0.1:5672:5672"    # AMQP Wire Protocol
+      - "127.0.0.1:15672:15672"  # Management Dashboard GUI
     volumes:
       - cluster_rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -243,13 +243,22 @@ services:
     image: redis:7.2-alpine
     container_name: scandrix-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      - --protected-mode
+      - "yes"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - cluster_redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD-SHELL', 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -273,7 +282,7 @@ services:
       - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-8}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
     depends_on:
       scandrix-postgres:
@@ -300,7 +309,7 @@ services:
       - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-8}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
     depends_on:
       scandrix-postgres:
@@ -354,7 +363,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"  # Available for pgAdmin GUI connection!
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"  # Bound to loopback only
     volumes:
       - cluster_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -436,7 +445,7 @@ services:
       - DATABASE_MAX_CONNS=${WEBHOOKS_DATABASE_MAX_CONNS:-12}
       - DATABASE_MIN_CONNS=1
       - DATABASE_ACQUIRE_TIMEOUT=3s
-      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://scandrix-redis:6379/0}
+      - REDIS_URL=${CLUSTER_REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@scandrix-redis:6379/0}
       - RABBITMQ_URL=${CLUSTER_RABBITMQ_URL:-amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@scandrix-rabbitmq:5672/}
       - AWS_ENDPOINT_URL=http://scandrix-localstack:4566
       - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}

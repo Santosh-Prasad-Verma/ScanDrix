@@ -71,31 +71,48 @@ type AuthRepository interface {
 	RotateRefreshTokenSession(ctx context.Context, oldToken, newToken string, expiry time.Time) (*database.UserRecord, error)
 }
 
+// atomicWorkspaceRegisterRepo is optionally implemented by *database.Repository
+// to provision a workspace and user with an explicit initial status in one TX.
+type atomicWorkspaceRegisterRepo interface {
+	CreateWorkspaceWithUserAndStatus(ctx context.Context, ws *models.Workspace, email, passwordHash, role, displayName, initialStatus string) (*database.UserRecord, error)
+}
+
+type verificationTokenRepo interface {
+	CreateEmailVerificationToken(ctx context.Context, userID uuid.UUID, email, rawToken string, ttl time.Duration) error
+	ConsumeEmailVerificationTokenAndConfirm(ctx context.Context, rawToken string) (*database.UserRecord, error)
+}
+
+type atomicPasswordResetRepo interface {
+	ResetUserPassword(ctx context.Context, userID uuid.UUID, expectedHash, newHash string) error
+}
+
 // AuthController handles identity, login, tokens, CLI API keys, OAuth, SAML, and device flows.
 type AuthController struct {
-	authService         *auth.Authenticator
-	rateLimiter         limiter.RateLimiter
-	registerRateLimiter limiter.RateLimiter
-	accountLimiter      limiter.RateLimiter
-	cacheClient         *cache.Client
-	failedLock          sync.Mutex
-	failedLogins        map[string]*failedLoginEntry
-	repo                AuthRepository
-	deviceFlow          *cliauth.DeviceFlowManager
-	oauthService        *oauth.OAuthService
-	oauthStateStore     *oauth.StateStore
-	samlHandler         *sso.SAMLHandler
-	mailer              mailer.EmailSender
-	appBaseURL          string
-	jwtSecret           string
-	cliTokenService     *clitokens.TokenService
-	loopbackMgr         *cliauth.LoopbackManager
-	helpdeskSvc         *auth.HelpdeskTokenService
-	deviceQuota         *auth.DeviceManager
-	domainVerifier      *sso.DomainVerifierService
-	testWorkbench       *sso.SSOTestSessionWorkbench
-	samlReplayLock        sync.Mutex
-	samlReplayCache       map[string]time.Time
+	authService            *auth.Authenticator
+	rateLimiter            limiter.RateLimiter
+	registerRateLimiter    limiter.RateLimiter
+	accountLimiter         limiter.RateLimiter
+	cacheClient            *cache.Client
+	failedLock             sync.Mutex
+	failedLogins           map[string]*failedLoginEntry
+	mfaChallengeLock       sync.Mutex
+	mfaChallengeUsed       map[string]int64
+	repo                   AuthRepository
+	deviceFlow             *cliauth.DeviceFlowManager
+	oauthService           *oauth.OAuthService
+	oauthStateStore        *oauth.StateStore
+	samlHandler            *sso.SAMLHandler
+	mailer                 mailer.EmailSender
+	appBaseURL             string
+	jwtSecret              string
+	cliTokenService        *clitokens.TokenService
+	loopbackMgr            *cliauth.LoopbackManager
+	helpdeskSvc            *auth.HelpdeskTokenService
+	deviceQuota            *auth.DeviceManager
+	domainVerifier         *sso.DomainVerifierService
+	testWorkbench          *sso.SSOTestSessionWorkbench
+	samlReplayLock         sync.Mutex
+	samlReplayCache        map[string]time.Time
 	samlRequirementChecker func(ctx context.Context, email string, wsID uuid.UUID) (bool, error)
 	trialStarter           AuthTrialStarter
 
@@ -355,6 +372,22 @@ func (c *AuthController) SetJWTSecret(secret string) {
 	c.jwtSecret = secret
 }
 
+// emailChangeSigningSecret returns a domain-separated secret for single-use
+// email-change confirmation tokens, falling back to Authenticator key material
+// when SetJWTSecret was omitted (e.g. minimal unit-test wiring).
+func (c *AuthController) emailChangeSigningSecret() string {
+	if c == nil {
+		return ""
+	}
+	if s := auth.DerivePurposeSecret(c.jwtSecret, "scandrix:email-change:v1"); s != "" {
+		return s
+	}
+	if c.authService != nil {
+		return c.authService.EmailChangeSecret()
+	}
+	return ""
+}
+
 // SetRateLimiter allows customizing or injecting a test rate limiter.
 func (c *AuthController) SetRateLimiter(tb limiter.RateLimiter) {
 	c.rateLimiter = tb
@@ -445,35 +478,38 @@ func (c *AuthController) DomainVerifier() *sso.DomainVerifierService {
 func (c *AuthController) Routes() chi.Router {
 	r := chi.NewRouter()
 
-	// CLI key validation & health check
-	r.Get("/cli/validate-key", c.HandleValidateCLIKey)
-	r.Post("/cli/validate-key", c.HandleValidateCLIKey)
+	// Rate-limited CLI & SSO public endpoints (Master Rule 4.5)
+	r.Group(func(rl chi.Router) {
+		rl.Use(c.rateLimitMiddleware)
 
-	// CLI auth session info for confirmation UI
-	r.Get("/cli/auth/login-info", c.HandleCLILoginInfo)
-	r.Get("/cli/login-info", c.HandleCLILoginInfo)
+		// CLI key validation & health check
+		rl.Get("/cli/validate-key", c.HandleValidateCLIKey)
+		rl.Post("/cli/validate-key", c.HandleValidateCLIKey)
 
-	// SSO check
-	r.With(c.RateLimitMiddleware()).Get("/sso/check", c.HandleSSOCheck)
-	r.With(c.RateLimitMiddleware()).Get("/auth/sso/check", c.HandleSSOCheck)
-	r.Get("/sso/login/{organizationId}", c.HandleSAMLLogin)
-	r.Post("/sso/saml/callback/{organizationId}", c.HandleSAMLACS)
+		// CLI auth session info for confirmation UI
+		rl.Get("/cli/auth/login-info", c.HandleCLILoginInfo)
+		rl.Get("/cli/login-info", c.HandleCLILoginInfo)
 
-	// SSO Connection Test IdP Callback (public because external IdPs POST directly here)
-	r.Post("/sso/test-connection/callback", c.HandleSSOConnectionTestCallback)
+		// SSO check & SAML bindings
+		rl.Get("/sso/check", c.HandleSSOCheck)
+		rl.Get("/auth/sso/check", c.HandleSSOCheck)
+		rl.Get("/sso/login/{organizationId}", c.HandleSAMLLogin)
+		rl.Post("/sso/saml/callback/{organizationId}", c.HandleSAMLACS)
+		rl.Post("/sso/test-connection/callback", c.HandleSSOConnectionTestCallback)
 
-	// RFC 8628 CLI Device Authorization (public polling)
-	r.Post("/cli/device/initiate", c.handleDeviceInitiate)
-	r.Get("/cli/device/poll", c.handleDevicePoll)
-	r.Get("/cli/authorize", c.HandleCLIAuthorizePage)
-	r.Post("/cli/authorize/approve", c.HandleCLIAuthorizeApprove)
+		// RFC 8628 CLI Device Authorization (public polling)
+		rl.Post("/cli/device/initiate", c.handleDeviceInitiate)
+		rl.Get("/cli/device/poll", c.handleDevicePoll)
+		rl.Get("/cli/authorize", c.HandleCLIAuthorizePage)
+		rl.Post("/cli/authorize/approve", c.HandleCLIAuthorizeApprove)
 
-	// RFC 8252 CLI Loopback Authentication (public polling)
-	r.Post("/cli/loopback/initiate", c.handleLoopbackInitiate)
-	r.Get("/cli/loopback/poll", c.handleLoopbackPoll)
-	r.Post("/cli/auth/login-init", c.handleLoopbackInitiate)
-	r.Post("/cli/auth/device-init", c.HandleCLIDeviceInit)
-	r.Get("/cli/auth/login-poll", c.HandleCLILoginPoll)
+		// RFC 8252 CLI Loopback Authentication (public polling)
+		rl.Post("/cli/loopback/initiate", c.handleLoopbackInitiate)
+		rl.Get("/cli/loopback/poll", c.handleLoopbackPoll)
+		rl.Post("/cli/auth/login-init", c.handleLoopbackInitiate)
+		rl.Post("/cli/auth/device-init", c.HandleCLIDeviceInit)
+		rl.Get("/cli/auth/login-poll", c.HandleCLILoginPoll)
+	})
 
 	// Rate-limited public authentication endpoints (Master Rule 4.5)
 	r.Group(func(public chi.Router) {
@@ -633,10 +669,10 @@ func (c *AuthController) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	// Update last_active_at activity timestamp
 	if err := c.repo.TouchAccountActivity(r.Context(), wsID, user.Email); err != nil {
-		slog.Warn("Failed touching user last_active_at on login", "workspace_id", wsID, "email", user.Email, "error", err)
+		slog.Warn("Failed touching user last_active_at on login", "workspace_id", wsID, "email_hash", hashEmailKey(user.Email), "error", err)
 	}
 
-	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, req.Email)
+	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, user.Email)
 	if err != nil {
 		http.Error(w, `{"error":"failed generating authentication tokens"}`, http.StatusInternalServerError)
 		return
@@ -724,18 +760,33 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, msg), http.StatusBadRequest)
 		return
 	}
-	if len(req.Password) > auth.MaxBcryptPasswordLength {
+	if auth.GetHashAlgo() == auth.AlgoBcrypt && len(req.Password) > auth.MaxBcryptPasswordLength {
 		http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
 		return
 	}
 
-	// 2. Email syntax & disposable email domain check: Reject throwaway/temporary inboxes and sanitize canonical address
+	// 2. Email syntax & disposable email domain check: Reject throwaway/temporary inboxes and sanitize delivery address
 	canonicalEmail, err := auth.ValidateRegistrationEmail(req.Email, c.blockedEmailDomains)
 	if err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
 		return
 	}
 	req.Email = canonicalEmail
+
+	// Per-canonical-email throttling defeats rotating proxy blasts against a single inbox.
+	if allowed, retryAfter, unavail := c.allowAccountAction(r.Context(), "register_email", hashEmailKey(req.Email)); unavail {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+		return
+	} else if !allowed {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		http.Error(w, `{"error":"too many registration attempts for this email, please retry later"}`, http.StatusTooManyRequests)
+		return
+	}
 
 	// 3. Cloudflare Turnstile bot verification.
 	//
@@ -765,11 +816,16 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 	wsID := uuid.New()
 	userRole := models.RoleOwner
 
-	wsName := req.WorkspaceName
-	if wsName == "" {
-		wsName = "Primary Workspace"
+	wsName := "Primary Workspace"
+	if strings.TrimSpace(req.WorkspaceName) != "" {
+		cleanWS, wsErr := auth.SanitizeHumanName(req.WorkspaceName, 80)
+		if wsErr != nil {
+			http.Error(w, `{"error":"workspace name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+			return
+		}
+		wsName = cleanWS
 	}
-	slug := strings.ToLower(strings.ReplaceAll(wsName, " ", "-")) + "-" + wsID.String()[:8]
+	slug := auth.SlugifyWorkspaceName(wsName) + "-" + wsID.String()[:8]
 
 	ws := &models.Workspace{
 		ID:        wsID,
@@ -782,13 +838,22 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 
 	pwHash, err := auth.HashPassword(req.Password)
 	if err != nil {
+		if errors.Is(err, auth.ErrPasswordTooLong) {
+			http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
+			return
+		}
 		http.Error(w, `{"error":"failed processing credentials"}`, http.StatusInternalServerError)
 		return
 	}
 
-	displayName := req.DisplayName
-	if displayName == "" {
-		displayName = req.Email
+	displayName := emailLocalPart(req.Email)
+	if strings.TrimSpace(req.DisplayName) != "" {
+		cleanName, nameErr := auth.SanitizeHumanName(req.DisplayName, 80)
+		if nameErr != nil {
+			http.Error(w, `{"error":"display name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+			return
+		}
+		displayName = cleanName
 	}
 
 	if c.isSAMLRequired(r.Context(), req.Email, uuid.Nil) {
@@ -796,16 +861,31 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	user, err := c.repo.CreateWorkspaceWithUser(r.Context(), ws, req.Email, pwHash, "owner", displayName)
+	initialStatus := "active"
+	if c.requireEmailVerification {
+		initialStatus = "pending_email"
+	}
+
+	var user *database.UserRecord
+	if atomicRepo, ok := c.repo.(atomicWorkspaceRegisterRepo); ok {
+		user, err = atomicRepo.CreateWorkspaceWithUserAndStatus(r.Context(), ws, req.Email, pwHash, "owner", displayName, initialStatus)
+	} else {
+		user, err = c.repo.CreateWorkspaceWithUser(r.Context(), ws, req.Email, pwHash, "owner", displayName)
+		if err == nil && c.requireEmailVerification {
+			if statusErr := c.repo.UpdateUserStatus(r.Context(), user.UUID, "pending_email"); statusErr != nil {
+				slog.Error("Failed setting user status to pending_email", "user_id", user.UUID, "error", statusErr)
+			}
+		}
+	}
 	if err != nil {
 		slog.Warn("User registration failed", "email_hash", hashEmailKey(req.Email), "error", err)
 		if c.requireEmailVerification {
-			// Constant neutral response prevents unauthenticated account enumeration via signup.
+			// Constant neutral response (identical schema & status) prevents unauthenticated account enumeration via signup.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statusCode":                http.StatusCreated,
-				"message":                   "Please check your inbox for verification instructions to continue.",
+				"message":                   "If this email is eligible, please check your inbox for verification instructions to continue.",
 				"requiresEmailVerification": true,
 			})
 			return
@@ -815,42 +895,39 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 	}
 	userID := user.UUID
 
-	// 4. Email Verification Gating: When enabled, user status starts pending and no JWTs are issued until email is clicked
+	// 4. Email Verification Gating: When enabled, user status starts pending_email atomically and no JWTs are issued until verified
 	if c.requireEmailVerification {
-		if err := c.repo.UpdateUserStatus(r.Context(), userID, "pending_email"); err != nil {
-			slog.Error("Failed setting user status to pending_email", "user_id", userID, "error", err)
-		}
-
 		if c.jwtSecret != "" {
-			token, err := auth.CreateEmailConfirmationToken(userID, req.Email, c.jwtSecret, 24*time.Hour)
-			if err == nil && c.mailer != nil {
-				confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
-				// A failed send must be visible. The HTTP response stays
-				// generic (no user enumeration), but the operator needs to know
-				// mail is not leaving the system (AUDIT F-04).
-				if mailErr := c.mailer.SendEmailConfirmation(r.Context(), req.Email, confirmURL); mailErr != nil {
-					slog.Error("auth.email.confirmation_send_failed",
-						"event", "auth.email.confirmation_send_failed",
-						"error", mailErr,
-					)
+			token, tokErr := auth.CreateEmailConfirmationToken(userID, req.Email, c.jwtSecret, 24*time.Hour)
+			if tokErr == nil {
+				if vRepo, ok := c.repo.(verificationTokenRepo); ok {
+					if storeErr := vRepo.CreateEmailVerificationToken(r.Context(), userID, req.Email, token, 24*time.Hour); storeErr != nil {
+						slog.Error("auth.email.verification_token_store_failed", "user_id", userID, "error", storeErr)
+					}
+				}
+				if c.mailer != nil {
+					confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
+					// A failed send must be visible. The HTTP response stays
+					// generic (no user enumeration), but the operator needs to know
+					// mail is not leaving the system (AUDIT F-04).
+					if mailErr := c.mailer.SendEmailConfirmation(r.Context(), req.Email, confirmURL); mailErr != nil {
+						slog.Error("auth.email.confirmation_send_failed",
+							"event", "auth.email.confirmation_send_failed",
+							"email_hash", hashEmailKey(req.Email),
+							"error", mailErr,
+						)
+					}
 				}
 			}
 		}
 
+		// Identical uniform response body as duplicate attempt (zero user.id / enum oracle)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"statusCode":                http.StatusCreated,
-			"message":                   "Account created successfully. Please check your email to activate your account.",
+			"message":                   "If this email is eligible, please check your inbox for verification instructions to continue.",
 			"requiresEmailVerification": true,
-			"user": map[string]any{
-				"id":             userID,
-				"organizationId": wsID,
-				"email":          req.Email,
-				"name":           displayName,
-				"role":           userRole,
-				"status":         "pending_email",
-			},
 		})
 		return
 	}
@@ -870,7 +947,7 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		if mailErr := c.mailer.SendNewUserWelcomeEmail(r.Context(), req.Email, displayName, dashURL); mailErr != nil {
 			slog.Error("auth.email.welcome_send_failed",
 				"event", "auth.email.welcome_send_failed",
-				"recipient", req.Email,
+				"email_hash", hashEmailKey(req.Email),
 				"error", mailErr,
 			)
 		}
@@ -959,7 +1036,7 @@ func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Reque
 
 	// Update last_active_at
 	if err := c.repo.TouchAccountActivity(r.Context(), wsID, user.Email); err != nil {
-		slog.Warn("Failed touching user last_active_at on refresh", "workspace_id", wsID, "email", user.Email, "error", err)
+		slog.Warn("Failed touching user last_active_at on refresh", "workspace_id", wsID, "email_hash", hashEmailKey(user.Email), "error", err)
 	}
 
 	newAccess, err := c.authService.GenerateTokenWithEmail(userID, wsID, userRole, user.Email)
@@ -1165,7 +1242,7 @@ func (c *AuthController) handleForgotPassword(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	email := strings.ToLower(strings.TrimSpace(req.Email))
+	email := strings.TrimSpace(req.Email)
 	if email == "" {
 		http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
 		return
@@ -1175,23 +1252,43 @@ func (c *AuthController) handleForgotPassword(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Content-Type", "application/json")
 	successMsg := `{"status":"if that email exists, a password reset link has been sent"}`
 
+	_, cleanEmail, syntaxErr := auth.ValidateEmailSyntax(email)
+	if syntaxErr != nil {
+		_, _ = w.Write([]byte(successMsg))
+		return
+	}
+
+	if allowed, retryAfter, unavail := c.allowAccountAction(r.Context(), "forgot_email", hashEmailKey(cleanEmail)); unavail {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+		return
+	} else if !allowed {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		http.Error(w, `{"error":"too many password reset requests for this email, please retry later"}`, http.StatusTooManyRequests)
+		return
+	}
+
 	if c.repo == nil || c.jwtSecret == "" {
 		slog.Warn("auth.password_reset_unconfigured", "has_repo", c.repo != nil, "has_secret", c.jwtSecret != "")
 		_, _ = w.Write([]byte(successMsg))
 		return
 	}
 
-	user, err := c.repo.GetUserByEmail(r.Context(), email)
+	user, err := c.repo.GetUserByEmail(r.Context(), cleanEmail)
 	if err != nil {
 		// Don't reveal whether email exists (Master Rule 5.7)
-		slog.Warn("auth.password_reset_user_not_found", "email", email, "error", err)
+		slog.Warn("auth.password_reset_user_not_found", "email_hash", hashEmailKey(cleanEmail), "error", err)
 		_, _ = w.Write([]byte(successMsg))
 		return
 	}
 
 	token, err := auth.CreatePasswordResetToken(user.UUID, user.Email, user.Password, c.jwtSecret, 15*time.Minute)
 	if err != nil {
-		slog.Error("auth.password_reset_token_create_failed", "recipient", user.Email, "error", err)
+		slog.Error("auth.password_reset_token_create_failed", "email_hash", hashEmailKey(user.Email), "user_id", user.UUID, "error", err)
 		_, _ = w.Write([]byte(successMsg))
 		return
 	}
@@ -1333,7 +1430,7 @@ func (c *AuthController) handleResetPassword(w http.ResponseWriter, r *http.Requ
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, msg), http.StatusBadRequest)
 		return
 	}
-	if len(req.NewPassword) > auth.MaxBcryptPasswordLength {
+	if auth.GetHashAlgo() == auth.AlgoBcrypt && len(req.NewPassword) > auth.MaxBcryptPasswordLength {
 		http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
 		return
 	}
@@ -1348,13 +1445,25 @@ func (c *AuthController) handleResetPassword(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if err := c.repo.UpdateUserPassword(r.Context(), claims.Email, newHash); err != nil {
-		http.Error(w, `{"error":"failed updating password"}`, http.StatusInternalServerError)
-		return
-	}
+	if prRepo, ok := c.repo.(atomicPasswordResetRepo); ok {
+		if resetErr := prRepo.ResetUserPassword(r.Context(), claims.UserID, user.Password, newHash); resetErr != nil {
+			if errors.Is(resetErr, database.ErrInvalidRefreshToken) {
+				http.Error(w, `{"error":"password was already changed; request a new reset link"}`, http.StatusConflict)
+				return
+			}
+			http.Error(w, `{"error":"failed updating password"}`, http.StatusInternalServerError)
+			return
+		}
+	} else {
+		if err := c.repo.UpdateUserPassword(r.Context(), claims.Email, newHash); err != nil {
+			http.Error(w, `{"error":"failed updating password"}`, http.StatusInternalServerError)
+			return
+		}
 
-	// Invalidate all existing refresh tokens (force re-login everywhere)
-	_ = c.repo.InvalidateAllUserRefreshTokens(r.Context(), claims.UserID)
+		// Invalidate all existing sessions (refresh + outstanding access tokens)
+		_ = c.repo.InvalidateAllUserRefreshTokens(r.Context(), claims.UserID)
+		_ = c.repo.RevokeAccessTokensUpTo(r.Context(), claims.UserID, time.Now().UTC().Unix())
+	}
 
 	if c.mailer != nil && strings.TrimSpace(claims.Email) != "" {
 		lockURL := normalizeMailBaseURL(c.resolveFrontendURL(r)) + "/settings/profile"
@@ -1408,26 +1517,43 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 	}
 
 	if c.repo != nil {
-		user, err := c.repo.GetUserByEmail(r.Context(), claims.Email)
-		if err != nil || user == nil {
-			http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
-			return
-		}
-		if user.Status == "active" {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Email already confirmed"})
-			return
-		}
-		if err := c.repo.ConfirmUserEmail(r.Context(), user.UUID, user.Email); err != nil {
-			_ = c.repo.UpdateUserStatus(r.Context(), user.UUID, "active")
+		var user *database.UserRecord
+		if vRepo, ok := c.repo.(verificationTokenRepo); ok {
+			verifiedUser, consumeErr := vRepo.ConsumeEmailVerificationTokenAndConfirm(r.Context(), req.Token)
+			if consumeErr != nil || verifiedUser == nil {
+				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				return
+			}
+			user = verifiedUser
+		} else {
+			u, getErr := c.repo.GetUserByEmail(r.Context(), claims.Email)
+			if getErr != nil || u == nil {
+				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				return
+			}
+			if u.Status == "active" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Email already confirmed"})
+				return
+			}
+			if u.Status != "pending_email" {
+				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				return
+			}
+			if confirmErr := c.repo.ConfirmUserEmail(r.Context(), u.UUID, u.Email); confirmErr != nil {
+				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				return
+			}
+			user = u
 		}
 		if c.mailer != nil {
 			dashURL := fmt.Sprintf("%s/dashboard", c.appBaseURL)
-			recipientName := strings.Split(user.Email, "@")[0]
+			recipientName := emailLocalPart(user.Email)
 			if mailErr := c.mailer.SendNewUserWelcomeEmail(r.Context(), user.Email, recipientName, dashURL); mailErr != nil {
 				slog.Error("auth.email.welcome_send_failed",
 					"event", "auth.email.welcome_send_failed",
-					"recipient", user.Email,
+					"email_hash", hashEmailKey(user.Email),
+					"user_id", user.UUID,
 					"error", mailErr,
 				)
 			}
@@ -1450,17 +1576,36 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
 		http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
 		return
 	}
 
-	email := strings.TrimSpace(strings.ToLower(req.Email))
+	_, cleanEmail, syntaxErr := auth.ValidateEmailSyntax(req.Email)
+	if syntaxErr != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Verification email sent"})
+		return
+	}
+
+	if allowed, retryAfter, unavail := c.allowAccountAction(r.Context(), "resend_email", hashEmailKey(cleanEmail)); unavail {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+		return
+	} else if !allowed {
+		sec := int(retryAfter.Seconds())
+		if sec < 1 {
+			sec = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		http.Error(w, `{"error":"too many verification email requests, please retry later"}`, http.StatusTooManyRequests)
+		return
+	}
 
 	if c.repo != nil {
-		user, err := c.repo.GetUserByEmail(r.Context(), email)
-		if err != nil || user == nil || user.Status == "active" {
-			// Fail closed with constant message to prevent account enumeration
+		user, err := c.repo.GetUserByEmail(r.Context(), cleanEmail)
+		if err != nil || user == nil || user.Status != "pending_email" {
+			// Fail closed with constant message to prevent account enumeration and never mail non-pending accounts.
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Verification email sent"})
 			return
@@ -1474,13 +1619,21 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 		}
 
 		token, err := auth.CreateEmailConfirmationToken(user.UUID, user.Email, secret, 24*time.Hour)
-		if err == nil && c.mailer != nil {
-			confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
-			if mailErr := c.mailer.SendEmailConfirmation(r.Context(), user.Email, confirmURL); mailErr != nil {
-				slog.Error("auth.email.confirmation_resend_failed",
-					"event", "auth.email.confirmation_resend_failed",
-					"error", mailErr,
-				)
+		if err == nil {
+			if vRepo, ok := c.repo.(verificationTokenRepo); ok {
+				if storeErr := vRepo.CreateEmailVerificationToken(r.Context(), user.UUID, user.Email, token, 24*time.Hour); storeErr != nil {
+					slog.Error("auth.email.verification_token_store_failed", "user_id", user.UUID, "error", storeErr)
+				}
+			}
+			if c.mailer != nil {
+				confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
+				if mailErr := c.mailer.SendEmailConfirmation(r.Context(), user.Email, confirmURL); mailErr != nil {
+					slog.Error("auth.email.confirmation_resend_failed",
+						"event", "auth.email.confirmation_resend_failed",
+						"email_hash", hashEmailKey(user.Email),
+						"error", mailErr,
+					)
+				}
 			}
 		}
 	}

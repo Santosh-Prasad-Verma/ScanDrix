@@ -162,10 +162,23 @@ scratch.md
 *.tfstate
 *.tfstate.*
 *.tfvars
+*.tfplan
+tfplan
 !*.tfvars.example
 
 # Terraform backend config: environment-specific endpoints and credentials
 infra/terraform/backend.hcl
+
+# Python caches (wake-gateway Lambda tests & Locust scripts)
+__pycache__/
+*.py[cod]
+
+# Lighthouse & DAST local scan reports
+.lighthouse-reports/
+.lighthouseci/
+zap_report.html
+zap_report.json
+zap_report.md
 
 # Test Companion onboarding (local, per-machine)
 .test-companion/

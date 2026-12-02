@@ -10,8 +10,9 @@ type CreateOrderDTO struct {
 	// Empty is treated as monthly.
 	BillingInterval string `json:"billing_interval"` // "monthly", "annual"
 	// Quantity is the number of developer license seats (>= 1). Empty/0 defaults to 1.
-	Quantity   int    `json:"quantity,omitempty"`
-	CouponCode string `json:"coupon_code,omitempty"`
+	Quantity       int    `json:"quantity,omitempty"`
+	CouponCode     string `json:"coupon_code,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // ValidateCouponDTO validates a promo coupon against plan subtotal before checkout.
@@ -90,4 +91,14 @@ type ConfirmDowngradeResponse struct {
 	NewTotalSeats        int       `json:"new_total_seats"`
 	NewMonthlyTokenLimit int64     `json:"new_monthly_token_limit"`
 }
+
+// CancelCheckoutDTO reports that a user closed or cancelled an open checkout order.
+type CancelCheckoutDTO struct {
+	OrderID         string `json:"razorpay_order_id"`
+	Reason          string `json:"reason,omitempty"`
+	PlanTier        string `json:"plan_tier,omitempty"`
+	BillingInterval string `json:"billing_interval,omitempty"`
+	Quantity        int    `json:"quantity,omitempty"`
+}
+
 

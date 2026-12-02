@@ -82,15 +82,19 @@ func initSharedTestDB() {
 		"043_billing_intervals", "045_billing_webhook_integrity",
 		"046_billing_seats_single_row_per_workspace", "047_plan_annual_pricing",
 		"050_enable_tenant_rls", "056_razorpay_finops_ledger",
+		"070_dashboard_completeness", "071_storage_buckets_and_trial_emails",
 		"072_scandrix_tier_seat_pricing", "073_remediation_hardening",
-		"075_email_dlq_and_trial_stages",
+		"075_email_dlq_and_trial_stages", "077_billing_checkout_cancelled_email",
+		"078_auth_billing_concurrency_hardening",
 	} {
 		body, err := os.ReadFile("../../../migrations/" + migration + ".sql")
 		if err != nil {
 			sharedInitErr = err
 			return
 		}
-		_, err = setup.Exec(ctx, string(body))
+		sqlText := strings.ReplaceAll(string(body), `"public".`, "")
+		sqlText = strings.ReplaceAll(sqlText, "public.", "")
+		_, err = setup.Exec(ctx, sqlText)
 		if err != nil {
 			sharedInitErr = err
 			return

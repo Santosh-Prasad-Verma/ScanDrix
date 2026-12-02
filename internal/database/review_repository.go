@@ -636,6 +636,13 @@ func (r *Repository) TimeoutStaleReviews(ctx context.Context, olderThanMinutes i
 
 // CreateWorkspaceWithUser atomically provisions a workspace, owner user account, and profile in a single transaction.
 func (r *Repository) CreateWorkspaceWithUser(ctx context.Context, ws *models.Workspace, email, passwordHash, role, displayName string) (*UserRecord, error) {
+	return r.CreateWorkspaceWithUserAndStatus(ctx, ws, email, passwordHash, role, displayName, "active")
+}
+
+// CreateWorkspaceWithUserAndStatus atomically provisions a workspace, owner user account
+// with the requested initial status ("active" or "pending_email"), canonical_email uniqueness,
+// profile, baseline Community license, and complimentary trial in one transaction.
+func (r *Repository) CreateWorkspaceWithUserAndStatus(ctx context.Context, ws *models.Workspace, email, passwordHash, role, displayName, initialStatus string) (*UserRecord, error) {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil, errors.New("database repository unavailable")
 	}
@@ -652,9 +659,16 @@ func (r *Repository) CreateWorkspaceWithUser(ctx context.Context, ws *models.Wor
 	if role == "" {
 		role = "owner"
 	}
-	if displayName == "" {
+	if strings.TrimSpace(displayName) == "" {
 		displayName = email
 	}
+	if strings.TrimSpace(initialStatus) == "" {
+		initialStatus = "active"
+	}
+	if initialStatus != "active" && initialStatus != "pending_email" {
+		return nil, fmt.Errorf("invalid initial user status: %q", initialStatus)
+	}
+	canonicalEmail := canonicalEmailForDB(email)
 
 	var userRecord UserRecord
 	err := r.client.ExecWithTenant(ctx, ws.ID, func(tx pgx.Tx) error {
@@ -667,18 +681,21 @@ func (r *Repository) CreateWorkspaceWithUser(ctx context.Context, ws *models.Wor
 			return fmt.Errorf("failed creating workspace: %w", err)
 		}
 
-		// 2. Insert User linked to Workspace
+		// 2. Insert User linked to Workspace with canonical_email uniqueness and explicit initial status
 		newUserID := uuid.New()
 		queryUser := `
-			INSERT INTO users (uuid, email, password, role, status, organization_id, "createdAt", "updatedAt")
-			VALUES ($1, $2, $3, $4::users_role_enum, 'active', $5, now(), now())
+			INSERT INTO users (uuid, email, canonical_email, password, role, status, organization_id, "createdAt", "updatedAt")
+			VALUES ($1, $2, $3, $4, $5::users_role_enum, $6::users_status_enum, $7, now(), now())
 			RETURNING uuid, email, password, role, status, organization_id, "createdAt", "updatedAt";
 		`
-		err := tx.QueryRow(ctx, queryUser, newUserID, email, passwordHash, role, ws.ID).Scan(
+		err := tx.QueryRow(ctx, queryUser, newUserID, email, canonicalEmail, passwordHash, role, initialStatus, ws.ID).Scan(
 			&userRecord.UUID, &userRecord.Email, &userRecord.Password, &userRecord.Role,
 			&userRecord.Status, &userRecord.OrganizationID, &userRecord.CreatedAt, &userRecord.UpdatedAt,
 		)
 		if err != nil {
+			if isUniqueViolation(err) {
+				return fmt.Errorf("%w: %v", ErrDuplicateEmail, err)
+			}
 			return fmt.Errorf("failed creating user account: %w", err)
 		}
 

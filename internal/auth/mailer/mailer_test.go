@@ -78,6 +78,24 @@ func TestNoopSender(t *testing.T) {
 	if sender.LastRecipient != "colleague@scandrix.dev" {
 		t.Errorf("unexpected recipient: %s", sender.LastRecipient)
 	}
+
+	// Test checkout cancelled reminder
+	err = sender.SendCheckoutCancelledEmail(ctx, "buyer@scandrix.dev", templates.CheckoutCancelledDetails{
+		RecipientName:   "Buyer",
+		OrgName:         "Acme",
+		PlanTier:        "Teams Plan",
+		BillingInterval: "monthly",
+		Quantity:        2,
+		AmountFormatted: "$16.00 USD",
+		OrderID:         "order_cancel_test",
+		ResumeURL:       "https://app.scandrix.dev/choose-plan",
+	})
+	if err != nil {
+		t.Fatalf("unexpected checkout cancelled error: %v", err)
+	}
+	if sender.LastRecipient != "buyer@scandrix.dev" || sender.LastLifecycleAction != "checkout_cancelled" {
+		t.Errorf("unexpected checkout cancelled state: recipient=%s action=%s", sender.LastRecipient, sender.LastLifecycleAction)
+	}
 }
 
 func TestNewSenderFactory(t *testing.T) {

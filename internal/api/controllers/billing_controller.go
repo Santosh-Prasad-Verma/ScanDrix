@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -89,12 +90,21 @@ type BillingController struct {
 	db                   *database.Repository
 	trialStore           trialCompletenessStore
 	limiter              *llm.TokenBudgetLimiter
+	resolver             *license.Resolver
 	cache                *cache.Client
 	mailer               mailer.EmailSender
 	appBaseURL           string
 	onTierChanged        func(wsID uuid.UUID)
 	sem                  chan struct{}
 	billingWebhookSecret string
+}
+
+// WithLicenseResolver attaches the shared entitlement resolver for summary lookups.
+func (c *BillingController) WithLicenseResolver(r *license.Resolver) *BillingController {
+	if c != nil {
+		c.resolver = r
+	}
+	return c
 }
 
 // WithTrialStore injects a trial store implementation (used primarily for isolated unit testing).
@@ -152,7 +162,7 @@ func (c *BillingController) invalidateWorkspaceBillingCache(ctx context.Context,
 	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(ctx, prefix+"plan_details", prefix+"license", prefix+"capabilities", prefix+"checklist")
+		_ = c.cache.Delete(ctx, prefix+"plan_details", prefix+"license", prefix+"capabilities", prefix+"checklist", prefix+"trial_status")
 	}
 	if c.onTierChanged != nil {
 		c.onTierChanged(wsID)
@@ -215,6 +225,10 @@ func (c *BillingController) Routes() chi.Router {
 	r.Post("/verify", c.handleVerifyPayment)
 	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
+	r.Post("/cancel", c.handleCancelCheckout)
+	r.Post("/billing/cancel", c.handleCancelCheckout)
+	r.Post("/razorpay/cancel", c.handleCancelCheckout)
+	r.Post("/billing/razorpay/cancel", c.handleCancelCheckout)
 	r.Get("/plan", c.handleGetPlan)
 	r.Get("/billing/plan", c.handleGetPlan)
 	r.Get("/invoices", c.handleListInvoices)
@@ -231,6 +245,8 @@ func (c *BillingController) Routes() chi.Router {
 	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
 	r.Post("/billing/downgrade/confirm", c.handleConfirmDowngrade)
+	r.Get("/entitlement-summary", c.HandleGetEntitlementSummary)
+	r.Get("/billing/entitlement-summary", c.HandleGetEntitlementSummary)
 
 	// ScanDrix billing webhook lifecycle endpoints
 	r.Post("/webhook/payment-failed", c.handlePaymentFailed)
@@ -256,6 +272,10 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/verify", c.handleVerifyPayment)
 	r.Post("/billing/verify", c.handleVerifyPayment)
 	r.Post("/razorpay/verify", c.handleVerifyPayment)
+	r.Post("/cancel", c.handleCancelCheckout)
+	r.Post("/billing/cancel", c.handleCancelCheckout)
+	r.Post("/razorpay/cancel", c.handleCancelCheckout)
+	r.Post("/billing/razorpay/cancel", c.handleCancelCheckout)
 	r.Get("/plan", c.handleGetPlan)
 	r.Get("/billing/plan", c.handleGetPlan)
 	r.Get("/invoices", c.handleListInvoices)
@@ -266,6 +286,8 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/billing/downgrade/calculate", c.handleCalculateDowngradeProration)
 	r.Post("/downgrade/confirm", c.handleConfirmDowngrade)
 	r.Post("/billing/downgrade/confirm", c.handleConfirmDowngrade)
+	r.Get("/entitlement-summary", c.HandleGetEntitlementSummary)
+	r.Get("/billing/entitlement-summary", c.HandleGetEntitlementSummary)
 	r.Get("/credits/balance", c.HandleGetCreditBalance)
 	r.Get("/credits/charges", c.HandleGetCreditCharges)
 	r.Post("/credits/checkout", c.HandleCreateCreditCheckout)
@@ -280,29 +302,23 @@ func (c *BillingController) ProtectedRoutes() chi.Router {
 	r.Post("/trial/start", c.HandleStartTrial)
 	r.Post("/trial/unlocks/recalculate", c.HandleRecalculateTrialUnlocks)
 	r.Post("/trial-review-credit/consume", c.HandleConsumeTrialReviewCredit)
+	r.Get("/entitlement-summary", c.HandleGetEntitlementSummary)
+	r.Get("/billing/entitlement-summary", c.HandleGetEntitlementSummary)
 	r.Post("/manage-link", c.HandleCreateManageBillingLink)
 	r.Get("/manage-link", c.HandleCreateManageBillingLink)
 
 	return r
 }
 
-// HandleGetCreditBalance returns the workspace's prepaid credit balance, commercial terms, and auto top-up settings.
-func (c *BillingController) HandleGetCreditBalance(w http.ResponseWriter, r *http.Request) {
-	wsID, err := auth.WorkspaceFromContext(r.Context())
-	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
-		return
+func (c *BillingController) buildCreditBalancePayload(ctx context.Context, wsID uuid.UUID) (map[string]any, error) {
+	if c == nil || c.db == nil {
+		return nil, errors.New("credit ledger database unavailable")
 	}
-	if c.db == nil {
-		http.Error(w, `{"error":"credit ledger database unavailable"}`, http.StatusServiceUnavailable)
-		return
-	}
-	bal, qErr := c.db.GetWorkspaceCreditBalanceUSD(r.Context(), wsID)
+	bal, qErr := c.db.GetWorkspaceCreditBalanceUSD(ctx, wsID)
 	if qErr != nil {
-		http.Error(w, `{"error":"failed querying credit balance"}`, http.StatusInternalServerError)
-		return
+		return nil, qErr
 	}
-	lifetimePurchased, lastPurchaseAt, autoTopUp, sumErr := c.db.GetCreditSummaryState(r.Context(), wsID)
+	lifetimePurchased, lastPurchaseAt, autoTopUp, sumErr := c.db.GetCreditSummaryState(ctx, wsID)
 	if sumErr != nil {
 		slog.Warn("Failed reading credit auto top-up state", "workspace_id", wsID, "error", sumErr)
 	}
@@ -335,6 +351,25 @@ func (c *BillingController) HandleGetCreditBalance(w http.ResponseWriter, r *htt
 			"lastAt":        nil,
 			"lastError":     nil,
 		}
+	}
+	return resp, nil
+}
+
+// HandleGetCreditBalance returns the workspace's prepaid credit balance, commercial terms, and auto top-up settings.
+func (c *BillingController) HandleGetCreditBalance(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.db == nil {
+		http.Error(w, `{"error":"credit ledger database unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	resp, qErr := c.buildCreditBalancePayload(r.Context(), wsID)
+	if qErr != nil {
+		http.Error(w, `{"error":"failed querying credit balance"}`, http.StatusInternalServerError)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -642,6 +677,32 @@ func (c *BillingController) HandleGetTrialTerms(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (c *BillingController) loadTrialStatusPayload(ctx context.Context, wsID uuid.UUID) (any, error) {
+	if c == nil || c.db == nil {
+		return nil, errors.New("database service unavailable")
+	}
+	cKey := "scandrix:v1:ws:" + wsID.String() + ":trial_status"
+	if cached, ok := cache.GetJSON[database.WorkspaceTrialState](ctx, c.cache, cKey); ok {
+		return &cached, nil
+	}
+	state, err := c.db.GetWorkspaceTrialState(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil {
+		return map[string]any{
+			"valid":                       false,
+			"subscriptionStatus":          "none",
+			"trialReviewCreditsTotal":     0,
+			"trialReviewCreditsUsed":      0,
+			"trialReviewCreditsRemaining": 0,
+			"trialUnlocks":                []any{},
+		}, nil
+	}
+	cache.SetJSON(ctx, c.cache, cKey, state, 30*time.Second)
+	return state, nil
+}
+
 // HandleGetTrialStatus returns the workspace's persisted trial status and milestone unlocks.
 func (c *BillingController) HandleGetTrialStatus(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
@@ -653,24 +714,13 @@ func (c *BillingController) HandleGetTrialStatus(w http.ResponseWriter, r *http.
 		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
-	state, err := c.db.GetWorkspaceTrialState(r.Context(), wsID)
+	payload, err := c.loadTrialStatusPayload(r.Context(), wsID)
 	if err != nil {
 		http.Error(w, `{"error":"failed reading trial status"}`, http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if state == nil {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"valid":                       false,
-			"subscriptionStatus":          "none",
-			"trialReviewCreditsTotal":     0,
-			"trialReviewCreditsUsed":      0,
-			"trialReviewCreditsRemaining": 0,
-			"trialUnlocks":                []any{},
-		})
-		return
-	}
-	_ = json.NewEncoder(w).Encode(state)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 // HandleConsumeTrialReviewCredit idempotently consumes 1 complimentary PR review credit for an active trial.
@@ -701,6 +751,7 @@ func (c *BillingController) HandleConsumeTrialReviewCredit(w http.ResponseWriter
 		http.Error(w, `{"error":"failed consuming trial review credit"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	if !allowed {
 		w.WriteHeader(http.StatusPaymentRequired)
@@ -767,6 +818,7 @@ func (c *BillingController) HandleStartTrial(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(state)
 }
@@ -788,6 +840,7 @@ func (c *BillingController) HandleRecalculateTrialUnlocks(w http.ResponseWriter,
 		http.Error(w, `{"error":"failed recalculating trial unlocks"}`, http.StatusInternalServerError)
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(state)
 }
@@ -861,10 +914,19 @@ func (c *BillingController) handleCreateOrder(w http.ResponseWriter, r *http.Req
 		qty = req.Quantity
 	}
 
-	orderResp, err := c.billingSvc.CreateSubscriptionOrderWithCoupon(r.Context(), wsID, normTier, req.Currency, req.BillingInterval, qty, req.CouponCode)
+	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+	}
+	if len(idempotencyKey) > 128 {
+		writeJSONError(w, r, http.StatusBadRequest, "Idempotency-Key exceeds 128 characters", nil)
+		return
+	}
+
+	orderResp, err := c.billingSvc.CreateSubscriptionOrderWithIdempotency(r.Context(), wsID, normTier, req.Currency, req.BillingInterval, qty, req.CouponCode, idempotencyKey)
 	if err != nil {
 		slog.Error("Failed creating subscription order", "workspace_id", wsID, "plan", normTier, "quantity", qty, "error", err)
-		if strings.Contains(err.Error(), "coupon") || strings.Contains(err.Error(), "minimum") || strings.Contains(err.Error(), "quantity") {
+		if strings.Contains(err.Error(), "coupon") || strings.Contains(err.Error(), "minimum") || strings.Contains(err.Error(), "quantity") || strings.Contains(err.Error(), "idempotency") {
 			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
@@ -997,6 +1059,159 @@ func (c *BillingController) handleVerifyPayment(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (c *BillingController) handleCancelCheckout(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+	if c.billingSvc == nil {
+		http.Error(w, `{"error":"billing service unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	var req dtos.CancelCheckoutDTO
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.OrderID) == "" {
+		http.Error(w, `{"error":"razorpay_order_id is required"}`, http.StatusBadRequest)
+		return
+	}
+
+	actorEmail := actorEmailFromContext(r.Context())
+	actorName := ""
+	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
+		actorName = strings.TrimSpace(profile.DisplayName)
+	}
+
+	res, err := c.billingSvc.CancelCheckoutOrder(r.Context(), wsID, razorpay.CancelCheckoutRequest{
+		OrderID:         req.OrderID,
+		Reason:          req.Reason,
+		PlanTier:        req.PlanTier,
+		BillingInterval: req.BillingInterval,
+		Quantity:        req.Quantity,
+		RecipientEmail:  actorEmail,
+		RecipientName:   actorName,
+	})
+	if err != nil {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "not found for workspace") {
+			http.Error(w, `{"error":"billing order not found for workspace"}`, http.StatusNotFound)
+			return
+		}
+		if strings.Contains(lowerErr, "required") {
+			http.Error(w, `{"error":"valid razorpay_order_id is required"}`, http.StatusBadRequest)
+			return
+		}
+		slog.Warn("Checkout cancellation recording failed", "workspace_id", wsID, "order_id", req.OrderID, "error", err)
+		http.Error(w, `{"error":"failed recording checkout cancellation"}`, http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success":          true,
+		"order_id":         res.OrderID,
+		"status":           res.Status,
+		"email_sent":       res.EmailSent,
+		"already_notified": res.AlreadyNotified,
+	})
+}
+
+func (c *BillingController) loadWorkspacePlanPayload(ctx context.Context, wsID uuid.UUID) (*models.WorkspacePlanDetails, error) {
+	if c == nil || c.repo == nil {
+		return nil, errors.New("database service unavailable")
+	}
+	planDetails, err := c.repo.GetWorkspacePlanDetails(ctx, wsID)
+	if err != nil || planDetails == nil {
+		return nil, err
+	}
+	if c.limiter != nil {
+		_, _, usedMin, _, exists := c.limiter.GetUsage(wsID)
+		if exists && usedMin > planDetails.BurstTokensUsed {
+			planDetails.BurstTokensUsed = usedMin
+		}
+	}
+	return planDetails, nil
+}
+
+func (c *BillingController) loadOrgStatusPayload(ctx context.Context, wsID uuid.UUID) map[string]any {
+	var ent *license.Entitlement
+	if c != nil && c.resolver != nil {
+		ent = c.resolver.Resolve(ctx, wsID)
+	} else {
+		ent = license.CommunityEntitlement()
+	}
+	subStatus := "active"
+	if !ent.Valid {
+		subStatus = "expired"
+	}
+	return map[string]any{
+		"valid":              ent.Valid,
+		"subscriptionStatus": subStatus,
+		"plan":               string(ent.Tier),
+	}
+}
+
+// BuildEntitlementSummary consolidates license status, plan details, trial state, and credit balance
+// into one concurrent payload so callers do not need 4 separate HTTP round-trips.
+func (c *BillingController) BuildEntitlementSummary(ctx context.Context, wsID uuid.UUID) map[string]any {
+	var (
+		wg          sync.WaitGroup
+		orgStatus   map[string]any
+		planDetails *models.WorkspacePlanDetails
+		trialState  any
+		creditBal   map[string]any
+	)
+
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		orgStatus = c.loadOrgStatusPayload(ctx, wsID)
+	}()
+	go func() {
+		defer wg.Done()
+		if p, err := c.loadWorkspacePlanPayload(ctx, wsID); err == nil {
+			planDetails = p
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if t, err := c.loadTrialStatusPayload(ctx, wsID); err == nil {
+			trialState = t
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if cb, err := c.buildCreditBalancePayload(ctx, wsID); err == nil {
+			creditBal = cb
+		}
+	}()
+	wg.Wait()
+
+	return map[string]any{
+		"orgStatus":     orgStatus,
+		"workspacePlan": planDetails,
+		"trialStatus":   trialState,
+		"creditBalance": creditBal,
+	}
+}
+
+// HandleGetEntitlementSummary serves combined org entitlement, plan details, trial status, and credit balance in 1 hop.
+func (c *BillingController) HandleGetEntitlementSummary(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		return
+	}
+
+	summary := c.BuildEntitlementSummary(r.Context(), wsID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(summary)
+}
+
 func (c *BillingController) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
@@ -1009,18 +1224,12 @@ func (c *BillingController) handleGetPlan(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	planDetails, err := c.repo.GetWorkspacePlanDetails(r.Context(), wsID)
+	planDetails, err := c.loadWorkspacePlanPayload(r.Context(), wsID)
 	if err != nil || planDetails == nil {
 		http.Error(w, `{"error":"failed querying workspace plan details"}`, http.StatusInternalServerError)
 		return
 	}
 
-	if c.limiter != nil {
-		_, _, usedMin, _, exists := c.limiter.GetUsage(wsID)
-		if exists && usedMin > planDetails.BurstTokensUsed {
-			planDetails.BurstTokensUsed = usedMin
-		}
-	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(planDetails)
 }
@@ -1051,6 +1260,10 @@ func (c *BillingController) HandleWebhook(w http.ResponseWriter, r *http.Request
 	c.handleWebhook(w, r)
 }
 
+type webhookOrderResolver interface {
+	LookupBillingTransactionByOrderID(ctx context.Context, orderID string) (*models.BillingTransaction, error)
+}
+
 func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	signature := r.Header.Get("X-Razorpay-Signature")
 
@@ -1075,16 +1288,11 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 1b. Deduplicate event ID if present (e.g., X-Razorpay-Event-Id header)
-	eventID := r.Header.Get("X-Razorpay-Event-Id")
-	if eventID != "" && c.repo != nil {
-		inserted, err := c.repo.RecordWebhookEvent(r.Context(), eventID, "", "razorpay_webhook")
-		if err == nil && !inserted {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"already_processed"}`))
-			return
-		}
+	// 1b. Resolve deterministic event ID (falling back to SHA-256 of verified body if header omitted).
+	eventID := strings.TrimSpace(r.Header.Get("X-Razorpay-Event-Id"))
+	if eventID == "" {
+		sum := sha256.Sum256(body)
+		eventID = "sha256:" + hex.EncodeToString(sum[:])
 	}
 
 	// 2. Prepare verified webhook: resolve true workspace from stored order and sanitize PII
@@ -1094,63 +1302,96 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 		var prepErr error
 		wsID, sanitizedBody, prepErr = c.billingSvc.PrepareVerifiedWebhook(r.Context(), body)
 		if prepErr != nil {
-			slog.Warn("Failed to resolve webhook order from database; falling back to payload notes", "error", prepErr)
+			if resolver, ok := c.repo.(webhookOrderResolver); ok && !c.billingSvc.HasRepository() {
+				var hdr struct {
+					Payload struct {
+						Payment struct {
+							Entity struct {
+								OrderID string `json:"order_id"`
+							} `json:"entity"`
+						} `json:"payment"`
+						Order struct {
+							Entity struct {
+								ID string `json:"id"`
+							} `json:"entity"`
+						} `json:"order"`
+					} `json:"payload"`
+				}
+				_ = json.Unmarshal(body, &hdr)
+				orderID := strings.TrimSpace(hdr.Payload.Payment.Entity.OrderID)
+				if orderID == "" {
+					orderID = strings.TrimSpace(hdr.Payload.Order.Entity.ID)
+				}
+				if orderID != "" {
+					if tx, lkErr := resolver.LookupBillingTransactionByOrderID(r.Context(), orderID); lkErr == nil && tx != nil && tx.WorkspaceID != uuid.Nil {
+						wsID = tx.WorkspaceID
+						prepErr = nil
+					}
+				}
+			}
+		}
+		if prepErr != nil {
+			slog.Warn("Failed to resolve webhook order from database", "event_id", eventID, "error", prepErr)
+			if c.repo != nil {
+				http.Error(w, `{"error":"unrecognized billing order"}`, http.StatusUnprocessableEntity)
+				return
+			}
 		}
 	}
-	if wsID == uuid.Nil {
-		var rawEvent struct {
-			Payload struct {
-				Payment struct {
-					Entity struct {
-						Notes map[string]string `json:"notes"`
-					} `json:"entity"`
-				} `json:"payment"`
-				Order struct {
-					Entity struct {
-						Notes map[string]string `json:"notes"`
-					} `json:"entity"`
-				} `json:"order"`
-				PaymentLink struct {
-					Entity struct {
-						Notes map[string]string `json:"notes"`
-					} `json:"entity"`
-				} `json:"payment_link"`
-				Subscription struct {
-					Entity struct {
-						Notes map[string]string `json:"notes"`
-					} `json:"entity"`
-				} `json:"subscription"`
-			} `json:"payload"`
-		}
-		_ = json.Unmarshal(body, &rawEvent)
-		wsIDStr := rawEvent.Payload.Payment.Entity.Notes["workspace_id"]
-		if wsIDStr == "" {
-			wsIDStr = rawEvent.Payload.Order.Entity.Notes["workspace_id"]
-		}
-		if wsIDStr == "" {
-			wsIDStr = rawEvent.Payload.PaymentLink.Entity.Notes["workspace_id"]
-		}
-		if wsIDStr == "" {
-			wsIDStr = rawEvent.Payload.Subscription.Entity.Notes["workspace_id"]
-		}
-		if parsed, err := uuid.Parse(wsIDStr); err == nil {
-			wsID = parsed
-		}
+	if c.repo != nil && wsID == uuid.Nil {
+		slog.Warn("Rejected webhook without database-verified workspace identity", "event_id", eventID)
+		http.Error(w, `{"error":"unrecognized billing order"}`, http.StatusUnprocessableEntity)
+		return
 	}
 
-	// 3. Persist billing event into outbox for guaranteed transactional delivery
-	if c.repo != nil && wsID != uuid.Nil {
-		outboxID := uuid.NewSHA1(uuid.NameSpaceOID, sanitizedBody)
-		outboxRecord := &models.OutboxRecord{
-			ID:          outboxID,
-			WorkspaceID: wsID,
-			EventType:   "billing.razorpay.webhook",
-			Payload:     sanitizedBody,
+	// 3. Atomically deduplicate webhook event_id and persist billing event into outbox.
+	if c.repo != nil {
+		var outboxRecord *models.OutboxRecord
+		if wsID != uuid.Nil {
+			outboxID := uuid.NewSHA1(uuid.NameSpaceOID, sanitizedBody)
+			outboxRecord = &models.OutboxRecord{
+				ID:          outboxID,
+				WorkspaceID: wsID,
+				EventType:   "billing.razorpay.webhook",
+				Payload:     sanitizedBody,
+			}
 		}
-		if err := c.repo.InsertOutboxEvent(r.Context(), outboxRecord); err != nil {
-			slog.Error("Failed to record billing webhook in outbox", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"storage service unavailable"}`, http.StatusServiceUnavailable)
-			return
+		if exactRepo, isDirectRepo := c.repo.(*database.Repository); isDirectRepo {
+			inserted, err := exactRepo.EnqueueVerifiedWebhookTx(r.Context(), eventID, "", "razorpay_webhook", outboxRecord)
+			if err != nil {
+				slog.Error("Failed to atomically deduplicate and enqueue billing webhook", "workspace_id", wsID, "event_id", eventID, "error", err)
+				http.Error(w, `{"error":"storage service unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			if !inserted {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"already_processed"}`))
+				return
+			}
+		} else {
+			inserted, err := c.repo.RecordWebhookEvent(r.Context(), eventID, "", "razorpay_webhook")
+			if err != nil {
+				slog.Error("Failed to record billing webhook deduplication event", "workspace_id", wsID, "event_id", eventID, "error", err)
+				http.Error(w, `{"error":"storage service unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			if !inserted {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"already_processed"}`))
+				return
+			}
+			if outboxRecord != nil {
+				if err := c.repo.InsertOutboxEvent(r.Context(), outboxRecord); err != nil {
+					if compensable, ok := c.repo.(interface{ DeleteWebhookEvent(context.Context, string) error }); ok {
+						_ = compensable.DeleteWebhookEvent(r.Context(), eventID)
+					}
+					slog.Error("Failed to record billing webhook in outbox", "workspace_id", wsID, "error", err)
+					http.Error(w, `{"error":"storage service unavailable"}`, http.StatusServiceUnavailable)
+					return
+				}
+			}
 		}
 	}
 
@@ -1178,7 +1419,7 @@ func (c *BillingController) handleWebhook(w http.ResponseWriter, r *http.Request
 					c.invalidateWorkspaceBillingCache(asyncCtx, wsID)
 				}
 			}
-		}(body)
+		}(sanitizedBody)
 	default:
 		slog.Warn("Billing webhook worker pool saturated; relying on transactional outbox relay for asynchronous processing", "workspace_id", wsID)
 	}
@@ -1360,6 +1601,23 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 
 	disabledCount := 0
 	if c.repo != nil && wsID != uuid.Nil {
+		eventID := strings.TrimSpace(r.Header.Get("X-Webhook-Event-Id"))
+		if eventID == "" {
+			sum := sha256.Sum256(body)
+			eventID = "plan_changed:" + hex.EncodeToString(sum[:])
+		}
+		inserted, dedupErr := c.repo.RecordWebhookEvent(r.Context(), eventID, "", "billing.plan_changed")
+		if dedupErr != nil {
+			http.Error(w, `{"error":"storage service unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if !inserted {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"already_processed"}`))
+			return
+		}
+
 		// Sync custom rules quota
 		var err error
 		disabledCount, err = c.repo.SyncRulesWithPlanLimit(r.Context(), wsID, maxRules)
@@ -1381,6 +1639,7 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 			planName = string(tier)
 		}
 		_ = c.repo.UpgradeWorkspacePlan(r.Context(), wsID, planName, maxSeats, expiresAt, features)
+		c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 		if tier != license.TierCommunity {
 			if c.db != nil {
 				_ = c.db.MarkWorkspaceTrialConverted(r.Context(), wsID)
@@ -1403,9 +1662,9 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 			}
 		}
 
-		// Record outbox event
+		// Record deterministic outbox event
 		if err := c.repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
-			ID:          uuid.New(),
+			ID:          uuid.NewSHA1(uuid.NameSpaceOID, body),
 			WorkspaceID: wsID,
 			EventType:   "billing.plan_changed",
 			Payload:     body,

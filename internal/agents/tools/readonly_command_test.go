@@ -156,3 +156,23 @@ func TestValidateReadOnlyCommandStillAllowsReadOnlyInvocations(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateReadOnlyCommandRejectsArbitraryExecAndSensitiveReads(t *testing.T) {
+	rejected := []string{
+		"rg --pre=id TODO .",
+		"rg --search-zip secret .",
+		"grep -f /etc/shadow .",
+		"git -c core.fsmonitor=id status",
+		"git --upload-pack=id log",
+		"cat /etc/passwd",
+		"cat .env",
+		"cat ../../etc/passwd",
+	}
+	for _, cmd := range rejected {
+		t.Run(cmd, func(t *testing.T) {
+			if _, err := validateReadOnlyCommand(cmd); err == nil {
+				t.Fatalf("expected %q to be rejected, but it was allowed", cmd)
+			}
+		})
+	}
+}

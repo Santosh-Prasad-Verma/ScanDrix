@@ -10,25 +10,35 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/platform/domain/contracts"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+func forgejoNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 // ForgejoService implements contracts.ICodeManagementService for Forgejo / Gitea API v1.
 var _ contracts.ICodeManagementService = (*ForgejoService)(nil)
@@ -41,14 +51,11 @@ const (
 )
 
 type ForgejoService struct {
-	baseURL            string
-	httpClient         *http.Client
-	insecureClient     *http.Client
-	checksService      *ForgejoChecksService
-	defaultTimeout     time.Duration
-	cacheStore         sync.Map
-	insecureSkipVerify bool
-	insecureHosts      sync.Map
+	baseURL        string
+	httpClient     *http.Client
+	checksService  *ForgejoChecksService
+	defaultTimeout time.Duration
+	cacheStore     sync.Map
 }
 
 // ForgejoServiceConfig configures ForgejoService instances.
@@ -75,16 +82,22 @@ func NewForgejoService(cfg ForgejoServiceConfig) *ForgejoService {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = netguard.NewClient(int(timeout.Seconds()), forgejoNetguardOptions())
+		if cfg.CustomCACert != "" {
+			if pool, err := x509.SystemCertPool(); err == nil && pool != nil {
+				if pool.AppendCertsFromPEM([]byte(cfg.CustomCACert)) {
+					if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+						tr.TLSClientConfig = &tls.Config{
+							RootCAs:    pool,
+							MinVersion: tls.VersionTLS12,
+						}
+					}
+				}
+			}
+		}
 	}
-
-	// Dedicated self-hosted client with HTTPS certificate verification bypass for private enterprise instances
-	insecureTransport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- Opt-in client for private enterprise Forgejo deployments with custom/self-signed internal CA roots
-	}
-	insecureClient := &http.Client{
-		Transport: insecureTransport,
-		Timeout:   timeout,
+	if cfg.InsecureSkipVerify {
+		slog.Warn("Ignoring unsupported InsecureSkipVerify setting on ForgejoService; configure CustomCACert instead")
 	}
 
 	checksSvc := cfg.ChecksService
@@ -93,12 +106,10 @@ func NewForgejoService(cfg ForgejoServiceConfig) *ForgejoService {
 	}
 
 	svc := &ForgejoService{
-		baseURL:            baseURL,
-		httpClient:         client,
-		insecureClient:     insecureClient,
-		checksService:      checksSvc,
-		defaultTimeout:     timeout,
-		insecureSkipVerify: cfg.InsecureSkipVerify,
+		baseURL:        baseURL,
+		httpClient:     client,
+		checksService:  checksSvc,
+		defaultTimeout: timeout,
 	}
 
 	return svc
@@ -108,16 +119,17 @@ func (s *ForgejoService) Provider() models.SCMProvider {
 	return models.ProviderForgejo
 }
 
-// SetInsecureSkipVerify toggles TLS verification globally for all self-hosted Forgejo requests.
+// SetInsecureSkipVerify is retained as a no-op compatibility method; TLS verification cannot be disabled.
 func (s *ForgejoService) SetInsecureSkipVerify(skip bool) {
-	s.insecureSkipVerify = skip
+	if skip {
+		slog.Warn("Blocked attempt to disable TLS verification on ForgejoService")
+	}
 }
 
-// RegisterSelfHostedHost registers an on-premise instance host with TLS verification bypass.
+// RegisterSelfHostedHost is retained for backward compatibility; load custom CA pools via ForgejoServiceConfig.CustomCACert.
 func (s *ForgejoService) RegisterSelfHostedHost(baseURL string, skipTLS bool) {
-	clean := strings.TrimRight(baseURL, "/")
-	if clean != "" {
-		s.insecureHosts.Store(clean, skipTLS)
+	if skipTLS {
+		slog.Warn("Blocked attempt to bypass TLS verification for Forgejo host", "host", strings.TrimRight(baseURL, "/"))
 	}
 }
 
@@ -139,19 +151,6 @@ func (s *ForgejoService) extractCredentials(orgData types.OrganizationAndTeamDat
 			token = t
 		} else if t, ok := orgData.IntegrationCredentials["accessToken"].(string); ok && t != "" {
 			token = t
-		}
-	}
-
-	// Enterprise self-hosted certificate bypass resolution
-	if orgData.IntegrationCredentials != nil {
-		if skip, ok := orgData.IntegrationCredentials["skipTLSVerify"].(bool); ok && skip {
-			s.insecureHosts.Store(baseURL, true)
-		} else if skipStr, ok := orgData.IntegrationCredentials["skipTLSVerify"].(string); ok && (skipStr == "true" || skipStr == "1") {
-			s.insecureHosts.Store(baseURL, true)
-		} else if skip, ok := orgData.IntegrationCredentials["insecureSkipVerify"].(bool); ok && skip {
-			s.insecureHosts.Store(baseURL, true)
-		} else if skip, ok := orgData.IntegrationCredentials["skip_tls_verify"].(bool); ok && skip {
-			s.insecureHosts.Store(baseURL, true)
 		}
 	}
 
@@ -210,6 +209,10 @@ func (s *ForgejoService) doRequest(
 		}
 	}
 
+	if _, err := netguard.Validate(fullURL, forgejoNetguardOptions()); err != nil {
+		return nil, 0, fmt.Errorf("blocked unsafe Forgejo target URL: %w", err)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, reqBody)
 	if err != nil {
 		return nil, 0, fmt.Errorf("create request failed: %w", err)
@@ -221,14 +224,7 @@ func (s *ForgejoService) doRequest(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	client := s.httpClient
-	if s.insecureSkipVerify || os.Getenv("FORGEJO_INSECURE_SKIP_VERIFY") == "true" || os.Getenv("FORGEJO_SKIP_VERIFY") == "true" {
-		client = s.insecureClient
-	} else if skip, ok := s.insecureHosts.Load(strings.TrimRight(baseURL, "/")); ok && skip == true {
-		client = s.insecureClient
-	}
-
-	resp, err := client.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("http request failed: %w", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,4 +52,30 @@ func TestSIEMExporter_StreamingFormats(t *testing.T) {
 	assert.True(t, atomic.LoadInt64(&receivedCount) >= 1)
 	assert.Contains(t, lastBody, "CEF:0|Scandrix|EnterprisePlatform")
 	assert.Contains(t, lastBody, "user@scandrix.dev")
+}
+
+func TestSIEMFormatters_PreventLogInjection(t *testing.T) {
+	ev := EnterpriseAuditEvent{
+		EventID:      uuid.New(),
+		WorkspaceID:  uuid.New(),
+		ActorEmail:   "bad\"actor\r\n=evil@example.com",
+		ClientIP:     "1.2.3.4\nmsg=pwned",
+		Action:       "UPDATE|INJECT\nNEWLINE",
+		ResourceType: "Rule]",
+		ResourceID:   "r-1] foo=bar",
+		OldValue:     "a=1\nb|2",
+		NewValue:     "c=3\rd\\4",
+		Timestamp:    time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+		Hash:         "deadbeef\"",
+	}
+
+	cef := FormatCEF(ev)
+	assert.False(t, strings.ContainsAny(cef, "\r\n"), "CEF must strip newlines")
+	assert.Contains(t, cef, "UPDATE\\|INJECT NEWLINE")
+	assert.Contains(t, cef, "a\\=1")
+
+	rfc := FormatRFC5424(ev)
+	assert.False(t, strings.ContainsAny(rfc, "\r\n"), "RFC5424 must strip newlines")
+	assert.Contains(t, rfc, "actor=\"bad\\\"actor  =evil@example.com\"")
+	assert.NotContains(t, rfc, `actor="bad"actor`)
 }

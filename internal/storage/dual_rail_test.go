@@ -9,15 +9,19 @@ import (
 )
 
 type mockDriver struct {
-	uploadErr   error
-	downloadErr error
-	uploadedID  string
-	downloadRes []byte
-	calls       int
+	uploadErr    error
+	downloadErr  error
+	uploadedID   string
+	downloadRes  []byte
+	calls        int
+	uploadedBody []byte
 }
 
 func (m *mockDriver) UploadArtifact(ctx context.Context, bucketID, fileID, filename string, data io.Reader) (string, error) {
 	m.calls++
+	if data != nil {
+		m.uploadedBody, _ = io.ReadAll(data)
+	}
 	if m.uploadErr != nil {
 		return "", m.uploadErr
 	}
@@ -75,6 +79,9 @@ func TestDualRailStorage_Upload_FallbackOnPrimaryFailure(t *testing.T) {
 	}
 	if fallback.calls != 1 {
 		t.Errorf("expected fallback calls == 1, got %d", fallback.calls)
+	}
+	if string(fallback.uploadedBody) != "test diff content" {
+		t.Errorf("expected fallback to receive full payload after primary consumed stream, got %q", string(fallback.uploadedBody))
 	}
 }
 

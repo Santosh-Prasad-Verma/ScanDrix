@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	internalauth "github.com/scandrix/backend/internal/auth"
 )
 
 var (
-	ErrInvalidRefreshToken = errors.New("invalid or expired session")
-	ErrRefreshTokenReuse   = errors.New("refresh token has already been consumed")
+	ErrInvalidRefreshToken      = errors.New("invalid or expired session")
+	ErrRefreshTokenReuse        = errors.New("refresh token has already been consumed")
+	ErrVerificationTokenInvalid = errors.New("verification link is invalid or has expired")
 )
 
 // ValidateAuthSession rechecks the persisted identity and session on every request.
@@ -208,12 +211,19 @@ func (r *Repository) RevokeUserSessions(ctx context.Context, userID uuid.UUID, c
 	if userID == uuid.Nil || cutoff <= 0 {
 		return ErrInvalidRefreshToken
 	}
-	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
 		if _, err := lockSessionUser(ctx, tx, userID); err != nil {
 			return err
 		}
 		return revokeUserSessions(ctx, tx, userID, cutoff)
 	})
+	if err == nil {
+		if r.cache != nil {
+			_ = r.cache.Set(ctx, userCacheKey(userID, "revoked_cutoff"), strconv.FormatInt(cutoff, 10), accessTokenRevocationRetention)
+		}
+		r.InvalidateUserCache(ctx, userID, "identity")
+	}
+	return err
 }
 
 // ResetUserPassword consumes the current-hash-bound proof with the password
@@ -222,7 +232,8 @@ func (r *Repository) ResetUserPassword(ctx context.Context, userID uuid.UUID, ex
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return ErrRevocationStoreUnavailable
 	}
-	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+	cutoff := time.Now().UTC().Unix()
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
 		user, err := lockSessionUser(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -233,17 +244,178 @@ func (r *Repository) ResetUserPassword(ctx context.Context, userID uuid.UUID, ex
 		if _, err := tx.Exec(ctx, `UPDATE users SET password=$1,"updatedAt"=now() WHERE uuid=$2`, newHash, userID); err != nil {
 			return err
 		}
-		return revokeUserSessions(ctx, tx, userID, time.Now().Unix())
+		return revokeUserSessions(ctx, tx, userID, cutoff)
 	})
+	if err == nil {
+		if r.cache != nil {
+			_ = r.cache.Set(ctx, userCacheKey(userID, "revoked_cutoff"), strconv.FormatInt(cutoff, 10), accessTokenRevocationRetention)
+		}
+		r.InvalidateUserCache(ctx, userID, "identity")
+	}
+	return err
+}
+
+// CreateEmailVerificationToken revokes prior unconsumed tokens for userID and
+// stores a new SHA-256 verification token digest with explicit expiry.
+func (r *Repository) CreateEmailVerificationToken(ctx context.Context, userID uuid.UUID, email, rawToken string, ttl time.Duration) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return ErrRevocationStoreUnavailable
+	}
+	if userID == uuid.Nil || strings.TrimSpace(rawToken) == "" {
+		return ErrVerificationTokenInvalid
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	canon := internalauth.CanonicalizeEmail(email)
+	tokenHash := hashRefreshToken(rawToken)
+	expiresAt := time.Now().UTC().Add(ttl)
+
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if _, err := lockSessionUser(ctx, tx, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE email_verification_tokens
+			SET revoked_at = clock_timestamp()
+			WHERE user_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL
+		`, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO email_verification_tokens (user_id, token_hash, canonical_email, expires_at)
+			VALUES ($1, $2, $3, $4)
+		`, userID, tokenHash, canon, expiresAt)
+		return err
+	})
+}
+
+// ConsumeEmailVerificationTokenAndConfirm atomically validates, burns (consumed_at),
+// and activates a pending_email account inside one locked PostgreSQL transaction.
+func (r *Repository) ConsumeEmailVerificationTokenAndConfirm(ctx context.Context, rawToken string) (*UserRecord, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, ErrRevocationStoreUnavailable
+	}
+	trimmed := strings.TrimSpace(rawToken)
+	if trimmed == "" {
+		return nil, ErrVerificationTokenInvalid
+	}
+	tokenHash := hashRefreshToken(trimmed)
+
+	var verified *UserRecord
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		var tokID, userID uuid.UUID
+		var tokCanonEmail string
+		var expiresAt time.Time
+		var consumedAt, revokedAt *time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT id, user_id, canonical_email, expires_at, consumed_at, revoked_at
+			FROM email_verification_tokens
+			WHERE token_hash = $1
+			FOR UPDATE
+		`, tokenHash).Scan(&tokID, &userID, &tokCanonEmail, &expiresAt, &consumedAt, &revokedAt); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrVerificationTokenInvalid
+			}
+			return err
+		}
+		if consumedAt != nil || revokedAt != nil || !expiresAt.After(time.Now().UTC()) {
+			return ErrVerificationTokenInvalid
+		}
+
+		user, err := lockSessionUser(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if internalauth.CanonicalizeEmail(user.Email) != tokCanonEmail {
+			return ErrVerificationTokenInvalid
+		}
+		if user.Status != "pending_email" {
+			return ErrVerificationTokenInvalid
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE email_verification_tokens
+			SET consumed_at = clock_timestamp()
+			WHERE id = $1
+		`, tokID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE users
+			SET status = 'active', "updatedAt" = now()
+			WHERE uuid = $1 AND status::text = 'pending_email'
+		`, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrVerificationTokenInvalid
+		}
+		user.Status = "active"
+		verified = user
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if verified != nil {
+		r.InvalidateUserCache(ctx, verified.UUID, "identity")
+	}
+	return verified, nil
 }
 
 func (r *Repository) ConfirmUserEmail(ctx context.Context, userID uuid.UUID, email string) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return ErrRevocationStoreUnavailable
 	}
-	tag, err := r.execSystem(ctx, `UPDATE users SET status='active',"updatedAt"=now() WHERE uuid=$1 AND LOWER(email)=LOWER($2) AND status='pending_email'`, userID, email)
+	canon := internalauth.CanonicalizeEmail(email)
+	tag, err := r.execSystem(ctx, `UPDATE users SET status='active',"updatedAt"=now() WHERE uuid=$1 AND (canonical_email=$2 OR LOWER(email)=LOWER($3)) AND status::text='pending_email'`, userID, canon, email)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrInvalidRefreshToken
+	}
+	if err == nil {
+		r.InvalidateUserCache(ctx, userID, "identity")
+	}
+	return err
+}
+
+// ActivatePendingOAuthUser atomically promotes a pending_email account upon verified
+// OAuth login while rotating any pre-registered password hash and revoking prior pending
+// email verification tokens to prevent pre-account takeover attacks.
+func (r *Repository) ActivatePendingOAuthUser(ctx context.Context, userID uuid.UUID, email, replacementPasswordHash string) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return ErrRevocationStoreUnavailable
+	}
+	if userID == uuid.Nil || strings.TrimSpace(replacementPasswordHash) == "" {
+		return ErrInvalidRefreshToken
+	}
+	canon := internalauth.CanonicalizeEmail(email)
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE users
+			SET status = 'active',
+			    password = $4,
+			    "updatedAt" = now()
+			WHERE uuid = $1
+			  AND (canonical_email = $2 OR LOWER(email) = LOWER($3))
+			  AND status::text = 'pending_email'
+		`, userID, canon, email, replacementPasswordHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrInvalidRefreshToken
+		}
+		_, _ = tx.Exec(ctx, `
+			UPDATE email_verification_tokens
+			SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+			WHERE user_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL
+		`, userID)
+		return nil
+	})
+	if err == nil {
+		r.InvalidateUserCache(ctx, userID, "identity")
 	}
 	return err
 }

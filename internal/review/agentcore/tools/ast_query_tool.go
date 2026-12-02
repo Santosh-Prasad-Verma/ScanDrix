@@ -144,6 +144,9 @@ func execSandboxAstQuery(
 	sandbox SandboxExecutor,
 	path, queryType, name string,
 ) (contracts.ToolResult, bool, error) {
+	if strings.HasPrefix(strings.TrimSpace(path), "-") {
+		return contracts.ToolResult{}, false, nil
+	}
 	safePath := ShellQuote(path)
 	var pattern string
 
@@ -158,7 +161,7 @@ func execSandboxAstQuery(
 		pattern = name
 	}
 
-	cmd := fmt.Sprintf("rg '%s' -n %s 2>/dev/null | head -n 30", pattern, safePath)
+	cmd := fmt.Sprintf("rg -n -- %s %s 2>/dev/null | head -n 30", ShellQuote(pattern), safePath)
 	stdout, _, exitCode, err := sandbox.Exec(ctx, cmd)
 	if err == nil && exitCode == 0 && strings.TrimSpace(stdout) != "" {
 		return contracts.ToolResult{Output: strings.TrimSpace(stdout)}, true, nil

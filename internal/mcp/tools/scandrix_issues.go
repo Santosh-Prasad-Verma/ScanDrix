@@ -35,8 +35,9 @@ type ScanDrixIssueRecord struct {
 
 // SCMIssueRecord represents an issue on GitHub, GitLab, Bitbucket or Forgejo in ScanDrix.
 type SCMIssueRecord struct {
-	ID        string         `json:"id"`
-	Number    int            `json:"number"`
+	ID             string         `json:"id"`
+	OrganizationID string         `json:"organizationId"`
+	Number         int            `json:"number"`
 	Title     string         `json:"title"`
 	Body      string         `json:"body"`
 	State     string         `json:"state"` // "open", "closed"
@@ -60,9 +61,9 @@ var (
 // GetSCMIssuesTools returns SCM issue tracker tools for repositories.
 func GetSCMIssuesTools() []MCPTool {
 	listIssuesHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		scmIssuesMu.RLock()
@@ -70,7 +71,9 @@ func GetSCMIssuesTools() []MCPTool {
 
 		var matched []SCMIssueRecord
 		for _, iss := range scmIssues {
-			matched = append(matched, *iss)
+			if iss.OrganizationID == orgID {
+				matched = append(matched, *iss)
+			}
 		}
 		if matched == nil {
 			matched = []SCMIssueRecord{}
@@ -84,9 +87,9 @@ func GetSCMIssuesTools() []MCPTool {
 	}
 
 	getIssueHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		issueNumFloat, _ := args["issueNumber"].(float64)
@@ -94,7 +97,7 @@ func GetSCMIssuesTools() []MCPTool {
 		defer scmIssuesMu.RUnlock()
 
 		for _, iss := range scmIssues {
-			if iss.Number == int(issueNumFloat) {
+			if iss.OrganizationID == orgID && iss.Number == int(issueNumFloat) {
 				return map[string]any{
 					"success": true,
 					"data":    iss,
@@ -196,9 +199,12 @@ func GetSCMIssuesTools() []MCPTool {
 // GetReviewIssuesTools returns review finding tools for ScanDrix.
 func GetReviewIssuesTools() []MCPTool {
 	createHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
+		}
 		title, _ := args["title"].(string)
-		if orgID == "" || title == "" {
+		if title == "" {
 			return nil, fmt.Errorf("organizationId and title are required")
 		}
 
@@ -246,9 +252,9 @@ func GetReviewIssuesTools() []MCPTool {
 	}
 
 	listHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		statusFilter, _ := args["status"].(string)
@@ -259,7 +265,7 @@ func GetReviewIssuesTools() []MCPTool {
 
 		var matched []*ScanDrixIssueRecord
 		for _, iss := range issuesStore {
-			if iss.OrganizationID == orgID || orgID == "*" {
+			if iss.OrganizationID == orgID {
 				if statusFilter != "" && iss.Status != statusFilter {
 					continue
 				}
@@ -282,6 +288,10 @@ func GetReviewIssuesTools() []MCPTool {
 	}
 
 	getHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		issueID, _ := args["issueId"].(string)
 		if issueID == "" {
 			return nil, fmt.Errorf("issueId is required")
@@ -290,7 +300,7 @@ func GetReviewIssuesTools() []MCPTool {
 		issuesStoreMu.RLock()
 		defer issuesStoreMu.RUnlock()
 
-		if iss, ok := issuesStore[issueID]; ok {
+		if iss, ok := issuesStore[issueID]; ok && (orgID == "" || iss.OrganizationID == orgID) {
 			return map[string]any{
 				"success": true,
 				"data":    iss,
@@ -305,16 +315,25 @@ func GetReviewIssuesTools() []MCPTool {
 	}
 
 	updateStatusHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		issueID, _ := args["issueId"].(string)
 		status, _ := args["status"].(string)
 		if issueID == "" || status == "" {
 			return nil, fmt.Errorf("issueId and status are required")
 		}
+		switch status {
+		case "OPEN", "RESOLVED", "WONT_FIX", "IGNORED":
+		default:
+			return nil, fmt.Errorf("invalid issue status %q", status)
+		}
 
 		issuesStoreMu.Lock()
 		defer issuesStoreMu.Unlock()
 
-		if iss, ok := issuesStore[issueID]; ok {
+		if iss, ok := issuesStore[issueID]; ok && (orgID == "" || iss.OrganizationID == orgID) {
 			iss.Status = status
 			iss.UpdatedAt = time.Now().UTC()
 			return map[string]any{
@@ -330,6 +349,10 @@ func GetReviewIssuesTools() []MCPTool {
 	}
 
 	updateCategoryHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		issueID, _ := args["issueId"].(string)
 		category, _ := args["category"].(string)
 		if issueID == "" || category == "" {
@@ -339,7 +362,7 @@ func GetReviewIssuesTools() []MCPTool {
 		issuesStoreMu.Lock()
 		defer issuesStoreMu.Unlock()
 
-		if iss, ok := issuesStore[issueID]; ok {
+		if iss, ok := issuesStore[issueID]; ok && (orgID == "" || iss.OrganizationID == orgID) {
 			iss.Category = category
 			iss.UpdatedAt = time.Now().UTC()
 			return map[string]any{
@@ -355,6 +378,10 @@ func GetReviewIssuesTools() []MCPTool {
 	}
 
 	deleteHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		issueID, _ := args["issueId"].(string)
 		if issueID == "" {
 			return nil, fmt.Errorf("issueId is required")
@@ -363,7 +390,7 @@ func GetReviewIssuesTools() []MCPTool {
 		issuesStoreMu.Lock()
 		defer issuesStoreMu.Unlock()
 
-		if _, ok := issuesStore[issueID]; ok {
+		if iss, ok := issuesStore[issueID]; ok && (orgID == "" || iss.OrganizationID == orgID) {
 			delete(issuesStore, issueID)
 			return map[string]any{"success": true}, nil
 		}

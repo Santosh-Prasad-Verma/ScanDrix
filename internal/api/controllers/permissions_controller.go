@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -58,16 +59,21 @@ func (c *PermissionsController) Routes() chi.Router {
 	return r
 }
 
-func (c *PermissionsController) handleGetMyPermissions(w http.ResponseWriter, r *http.Request) {
+func (c *PermissionsController) loadRoleAndPermissions(ctx context.Context) (models.UserRole, []string) {
 	role := models.RoleMember
-	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil && profile.Role != "" {
+	if profile, ok := auth.AccountProfileFromContext(ctx); ok && profile != nil && profile.Role != "" {
 		role = profile.Role
 	}
+	return role, c.policyEngine.GetRolePermissions(role)
+}
+
+func (c *PermissionsController) handleGetMyPermissions(w http.ResponseWriter, r *http.Request) {
+	role, perms := c.loadRoleAndPermissions(r.Context())
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"role":        role,
-		"permissions": c.policyEngine.GetRolePermissions(role),
+		"permissions": perms,
 	})
 }
 

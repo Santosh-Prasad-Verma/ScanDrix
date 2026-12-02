@@ -68,6 +68,32 @@ func TestAgentFirewallTiersAndPromptInjection(t *testing.T) {
 	if err := fw.ApproveTicket(ticketID, "alice@acme.com", sigHex, pubKey); err != nil {
 		t.Fatalf("expected valid approval signature to succeed: %v", err)
 	}
+
+	// Missing key/signature must fail closed
+	res4b, err := fw.Evaluate(ctx, mutateReq)
+	if err != nil || res4b.ApprovalTicket == nil {
+		t.Fatalf("expected Tier 4 ticket, got err=%v", err)
+	}
+	if err := fw.ApproveTicket(res4b.ApprovalTicket.ID, "alice@acme.com", "", nil); err == nil {
+		t.Fatal("expected ApproveTicket without signature/publicKey to fail closed")
+	}
+
+	// Hostname suffix/substring spoofing in Tier 3 URL must be blocked
+	for _, spoofURL := range []string{
+		"https://evil.test/?ref=github.com",
+		"https://github.com.evil.test/api",
+		"https://user@github.com/repo",
+	} {
+		resSpoof, evalErr := fw.Evaluate(ctx, agentfirewall.ToolCallRequest{
+			ToolName:    "http_probe",
+			WorkspaceID: wsID,
+			AgentID:     "agent-1",
+			TargetURL:   spoofURL,
+		})
+		if evalErr != nil || resSpoof.Allowed {
+			t.Fatalf("expected spoofed target URL %q to be blocked, got allowed=%v err=%v", spoofURL, resSpoof.Allowed, evalErr)
+		}
+	}
 }
 
 func TestAgentFirewallAllowsLegitimateCodeConstructs(t *testing.T) {

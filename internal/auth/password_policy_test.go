@@ -103,3 +103,26 @@ func TestPasswordLengthCountsRunes(t *testing.T) {
 		t.Fatalf("a 10-rune passphrase must be rejected, got %v", err)
 	}
 }
+
+func TestValidatePasswordBlocksZeroWidthWhitespaceAndKeyboardWalks(t *testing.T) {
+	rejected := []struct {
+		name     string
+		password string
+		want     error
+	}{
+		{"zero-width padded length bypass", "Zr7\u200b\u200b\u200b\u200b\u200b\u200b\u200b\u200b\u200b", ErrPasswordTooShort},
+		{"trailing whitespace on short password", "Abc!xyz     ", ErrPasswordTooShort},
+		{"whitespace-padded common root", "secret      ", ErrPasswordTooShort},
+		{"breached root with digits", "secret123456!", ErrPasswordInBlocklist},
+		{"keyboard walk", "1qaz2wsx3edc", ErrPasswordInBlocklist},
+		{"zero-width split sequential digits", "1\u200b2\u200b3\u200b4\u200b5\u200b6\u200b7\u200b8\u200b9\u200b0\u200b1\u200b2", ErrPasswordTooSimple},
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePassword(tc.password); err != tc.want {
+				t.Fatalf("ValidatePassword(%q) = %v, want %v", tc.password, err, tc.want)
+			}
+		})
+	}
+}

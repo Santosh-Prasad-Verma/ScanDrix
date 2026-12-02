@@ -274,10 +274,17 @@ func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request
 	}
 
 	var req dtos.CreateTeamRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
 		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
 		return
 	}
+	cleanName, nameErr := auth.SanitizeHumanName(req.Name, 80)
+	if nameErr != nil {
+		http.Error(w, `{"error":"team name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+		return
+	}
+	req.Name = cleanName
+	req.Description = auth.NormalizeHeaderSafeText(req.Description, 500)
 
 	if c.repo == nil {
 		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
@@ -288,7 +295,7 @@ func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request
 		team, err := c.createTeamUC.Execute(r.Context(), wsID, req.Name, req.Description, "least_busy")
 		if err != nil {
 			errMsg := err.Error()
-			if strings.Contains(errMsg, "already exists") {
+			if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(errMsg, "already exists") {
 				http.Error(w, fmt.Sprintf(`{"error":%q}`, errMsg), http.StatusConflict)
 				return
 			}
@@ -316,6 +323,10 @@ func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request
 
 	team, err := c.repo.CreateTeam(r.Context(), wsID, req.Name, req.Description)
 	if err != nil {
+		if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(err.Error(), "already exists") {
+			http.Error(w, fmt.Sprintf(`{"error":%q}`, database.ErrTeamAlreadyExists.Error()), http.StatusConflict)
+			return
+		}
 		http.Error(w, `{"error":"failed creating team"}`, http.StatusInternalServerError)
 		return
 	}
@@ -404,8 +415,18 @@ func (c *TeamController) applyTeamUpdate(w http.ResponseWriter, r *http.Request,
 		http.Error(w, `{"error":"team update is unavailable on this repository"}`, http.StatusServiceUnavailable)
 		return
 	}
-	updated, err := updater.UpdateTeam(r.Context(), wsID, teamID, strings.TrimSpace(name), strings.TrimSpace(description))
+	cleanName, nameErr := auth.SanitizeHumanName(name, 80)
+	if nameErr != nil {
+		http.Error(w, `{"error":"team name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+		return
+	}
+	cleanDesc := auth.NormalizeHeaderSafeText(description, 500)
+	updated, err := updater.UpdateTeam(r.Context(), wsID, teamID, cleanName, cleanDesc)
 	if err != nil {
+		if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(err.Error(), "already exists") {
+			http.Error(w, fmt.Sprintf(`{"error":%q}`, database.ErrTeamAlreadyExists.Error()), http.StatusConflict)
+			return
+		}
 		http.Error(w, `{"error":"failed updating team"}`, http.StatusInternalServerError)
 		return
 	}
@@ -655,6 +676,24 @@ func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *ht
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "role": normRole})
 }
 
+func (c *TeamController) loadTeamsCached(ctx context.Context, wsID uuid.UUID) ([]dtos.TeamResponse, error) {
+	cKey := ""
+	if wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":teams_list"
+		if cached, ok := cache.GetJSON[[]dtos.TeamResponse](ctx, c.cache, cKey); ok {
+			return cached, nil
+		}
+	}
+	res, err := c.resolveWorkspaceTeamResponses(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	if cKey != "" {
+		cache.SetJSON(ctx, c.cache, cKey, res, 30*time.Second)
+	}
+	return res, nil
+}
+
 func (c *TeamController) handleListTeams(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
@@ -662,24 +701,13 @@ func (c *TeamController) handleListTeams(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cKey := ""
-	if wsID != uuid.Nil {
-		cKey = "scandrix:v1:ws:" + wsID.String() + ":teams_list"
-		if cached, ok := cache.GetJSON[[]dtos.TeamResponse](r.Context(), c.cache, cKey); ok {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(cached)
-			return
-		}
-	}
-
-	res, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
+	res, err := c.loadTeamsCached(r.Context(), wsID)
 	if err != nil {
 		slog.Error("Failed to list teams", "workspace_id", wsID, "error", err)
 		http.Error(w, `{"error":"failed listing teams"}`, http.StatusInternalServerError)
 		return
 	}
 
-	cache.SetJSON(r.Context(), c.cache, cKey, res, 30*time.Second)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
@@ -820,7 +848,7 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 			{Email: req.Email, TeamRole: role, Active: true},
 		}, inviterEmail)
 		if err != nil {
-			slog.Error("CreateOrUpdateTeamMembers failed", "workspace_id", wsID, "team_id", teamID, "email", req.Email, "error", err)
+			slog.Error("CreateOrUpdateTeamMembers failed", "workspace_id", wsID, "team_id", teamID, "email_hash", hashEmailKey(req.Email), "error", err)
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return
 		}
@@ -828,7 +856,7 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 			res := results.Results[0]
 			switch res.Status {
 			case memberdomain.StatusError:
-				slog.Error("Team member persistence failed", "workspace_id", wsID, "team_id", teamID, "email", res.Email, "error", res.Message)
+				slog.Error("Team member persistence failed", "workspace_id", wsID, "team_id", teamID, "email_hash", hashEmailKey(res.Email), "error", res.Message)
 				http.Error(w, fmt.Sprintf(`{"error":%q}`, res.Message), http.StatusInternalServerError)
 				return
 			case memberdomain.StatusUserAlreadyRegisteredInOtherOrg:
@@ -1043,6 +1071,24 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 	if c.createMemberUC != nil && wsID != uuid.Nil {
 		memberItems := make([]memberdomain.MemberItem, 0, len(req.Members))
 		for _, m := range req.Members {
+			cleanEmail := strings.TrimSpace(m.Email)
+			if cleanEmail != "" {
+				var emailErr error
+				_, cleanEmail, emailErr = auth.ValidateEmailSyntax(cleanEmail)
+				if emailErr != nil {
+					http.Error(w, fmt.Sprintf(`{"error":%q}`, emailErr.Error()), http.StatusBadRequest)
+					return
+				}
+			}
+			cleanMemberName := ""
+			if strings.TrimSpace(m.Name) != "" {
+				var nameErr error
+				cleanMemberName, nameErr = auth.SanitizeHumanName(m.Name, 80)
+				if nameErr != nil {
+					http.Error(w, `{"error":"member name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+					return
+				}
+			}
 			role := memberdomain.RoleMember
 			if m.Role == "admin" || m.Role == "lead" || m.TeamRole == "admin" || m.TeamRole == "lead" {
 				role = memberdomain.RoleAdmin
@@ -1058,17 +1104,21 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 				TeamRole:          role,
 				Role:              m.Role,
 				Avatar:            m.Avatar,
-				Name:              m.Name,
+				Name:              cleanMemberName,
 				Communication:     m.Communication,
 				CodeManagement:    m.CodeManagement,
 				ProjectManagement: m.ProjectManagement,
-				Email:             m.Email,
+				Email:             cleanEmail,
 				UserID:            m.UserID,
 			})
 		}
 
 		results, err := c.createMemberUC.Execute(r.Context(), wsID, teamID, memberItems, inviterEmail)
 		if err != nil {
+			if errors.Is(err, database.ErrSeatQuotaExceeded) || strings.Contains(strings.ToLower(err.Error()), "seat") {
+				writeSeatError(w, err)
+				return
+			}
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return
 		}
@@ -1543,13 +1593,17 @@ func (c *TeamController) handleAcceptInvitation(w http.ResponseWriter, r *http.R
 		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(profile.Email), strings.TrimSpace(inv.Email)) {
+	if auth.CanonicalizeEmail(profile.Email) != auth.CanonicalizeEmail(inv.Email) {
 		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
 		return
 	}
 
 	accepted, err := store.AcceptTeamInvitation(r.Context(), invID, profile.ID, profile.Email)
 	if err != nil {
+		if errors.Is(err, database.ErrSeatQuotaExceeded) {
+			writeSeatError(w, err)
+			return
+		}
 		writeInvitationStoreError(w, err)
 		return
 	}

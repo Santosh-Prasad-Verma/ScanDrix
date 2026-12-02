@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/platform/domain/contracts"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
@@ -54,16 +55,14 @@ func NewBitbucketCloudService(cfg BitbucketCloudConfig) *BitbucketCloudService {
 		baseURL = "https://api.bitbucket.org/2.0"
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 45 * time.Second,
-		}
-	}
-
 	timeout := cfg.DefaultTimeout
 	if timeout <= 0 {
 		timeout = 45 * time.Second
+	}
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = netguard.NewClient(int(timeout.Seconds()), bitbucketNetguardOptions())
 	}
 
 	return &BitbucketCloudService{

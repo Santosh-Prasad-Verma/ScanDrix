@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
 	"time"
 
@@ -109,6 +110,7 @@ func (c *UserController) Routes() chi.Router {
 		pr.Post("/referral/invite", c.handleSendReferralInvite)
 		pr.Get("/{targetUserId}/invitation-token", c.handleGetInvitationToken)
 		pr.Patch("/{targetUserId}", c.handleUpdateTargetUser)
+		pr.Post("/email-change/confirm", c.handleConfirmEmailChange)
 	})
 
 	return r
@@ -382,10 +384,11 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req struct {
-		Name        string `json:"name"`
-		DisplayName string `json:"displayName"`
-		FullName    string `json:"fullName"`
-		Email       string `json:"email"`
+		Name            string `json:"name"`
+		DisplayName     string `json:"displayName"`
+		FullName        string `json:"fullName"`
+		Email           string `json:"email"`
+		CurrentPassword string `json:"currentPassword"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid JSON request body","persisted":false}`, http.StatusBadRequest)
@@ -423,9 +426,48 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	var (
+		emailChangeRequested bool
+		canonNewEmail        string
+		cleanNewEmail        string
+		curUserRecord        *database.UserRecord
+	)
+	if nextEmail != "" {
+		if !isSelf {
+			http.Error(w, `{"error":"forbidden: admins cannot change another user's email address"}`, http.StatusForbidden)
+			return
+		}
+		var valErr error
+		canonNewEmail, cleanNewEmail, valErr = auth.ValidateEmailSyntax(nextEmail)
+		if valErr != nil {
+			http.Error(w, `{"error":"invalid email address"}`, http.StatusBadRequest)
+			return
+		}
+		if c.repo != nil {
+			curUserRecord, _ = c.repo.GetUserByID(r.Context(), targetID)
+		}
+		currentAddr := profile.Email
+		if curUserRecord != nil && strings.TrimSpace(curUserRecord.Email) != "" {
+			currentAddr = curUserRecord.Email
+		}
+		if currentAddr == "" || auth.CanonicalizeEmail(currentAddr) != canonNewEmail {
+			emailChangeRequested = true
+			if curUserRecord != nil && strings.TrimSpace(curUserRecord.Password) != "" {
+				if req.CurrentPassword == "" {
+					http.Error(w, `{"error":"current password is required to change your email address"}`, http.StatusUnauthorized)
+					return
+				}
+				if !auth.VerifyPassword(req.CurrentPassword, curUserRecord.Password) {
+					http.Error(w, `{"error":"invalid current password"}`, http.StatusUnauthorized)
+					return
+				}
+			}
+		}
+	}
+
+	// Only persist displayName here; primary email mutations require out-of-band token confirmation.
 	updated, err := updater.UpdateUserProfile(r.Context(), profile.WorkspaceID, targetID, database.UserProfileUpdate{
 		DisplayName: nextName,
-		Email:       nextEmail,
 	})
 	if err != nil {
 		switch {
@@ -440,21 +482,77 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if updated.PreviousEmail != "" && !strings.EqualFold(updated.PreviousEmail, updated.Email) && c.mailer != nil {
-		recipientName := updated.DisplayName
-		if recipientName == "" {
-			recipientName = emailLocalPart(updated.Email)
+	if emailChangeRequested {
+		ecRepo, ok := c.repo.(emailChangeRepo)
+		signingSecret := c.authCtrl.emailChangeSigningSecret()
+		if !ok || signingSecret == "" {
+			http.Error(w, `{"error":"email change verification is not configured on this server"}`, http.StatusServiceUnavailable)
+			return
 		}
-		go func(oldEmail, newEmail, recName string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = c.mailer.SendEmailChangeVerificationEmail(ctx, newEmail, templates.EmailChangeVerificationDetails{
-				RecipientName: recName,
-				OldEmail:      oldEmail,
-				NewEmail:      newEmail,
-				VerifyURL:     normalizeMailBaseURL(c.appBaseURL) + "/settings/profile",
-			})
-		}(updated.PreviousEmail, updated.Email, recipientName)
+
+		oldEmail := strings.TrimSpace(updated.Email)
+		if oldEmail == "" && curUserRecord != nil {
+			oldEmail = strings.TrimSpace(curUserRecord.Email)
+		}
+		if oldEmail == "" {
+			oldEmail = strings.TrimSpace(profile.Email)
+		}
+
+		rawToken, tokErr := auth.CreateEmailChangeToken(targetID, profile.WorkspaceID, oldEmail, cleanNewEmail, signingSecret, time.Hour)
+		if tokErr != nil {
+			http.Error(w, `{"error":"failed to create email verification token"}`, http.StatusInternalServerError)
+			return
+		}
+		if storeErr := ecRepo.CreateEmailChangeToken(r.Context(), profile.WorkspaceID, targetID, oldEmail, cleanNewEmail, canonNewEmail, rawToken, time.Hour); storeErr != nil {
+			switch {
+			case errors.Is(storeErr, database.ErrEmailAlreadyInUse):
+				http.Error(w, `{"error":"email address is already registered to another user"}`, http.StatusConflict)
+			case errors.Is(storeErr, database.ErrUserNotFoundInWorkspace):
+				http.Error(w, `{"error":"user not found in workspace"}`, http.StatusNotFound)
+			default:
+				http.Error(w, `{"error":"failed to initiate email change"}`, http.StatusInternalServerError)
+			}
+			return
+		}
+
+		if c.mailer != nil {
+			recipientName := updated.DisplayName
+			if recipientName == "" {
+				recipientName = emailLocalPart(oldEmail)
+			}
+			verifyURL := normalizeMailBaseURL(c.appBaseURL) + "/settings/profile?emailChangeToken=" + url.QueryEscape(rawToken)
+			alertURL := normalizeMailBaseURL(c.appBaseURL) + "/settings/profile"
+			go func(prevEmail, nextAddr, recName, vURL, aURL string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = c.mailer.SendEmailChangeVerificationEmail(ctx, nextAddr, templates.EmailChangeVerificationDetails{
+					RecipientName:               recName,
+					OldEmail:                    prevEmail,
+					NewEmail:                    nextAddr,
+					VerifyURL:                   vURL,
+					IsSecurityNoticeForOldInbox: false,
+				})
+				if prevEmail != "" && !strings.EqualFold(prevEmail, nextAddr) {
+					_ = c.mailer.SendEmailChangeVerificationEmail(ctx, prevEmail, templates.EmailChangeVerificationDetails{
+						RecipientName:               recName,
+						OldEmail:                    prevEmail,
+						NewEmail:                    nextAddr,
+						VerifyURL:                   aURL,
+						IsSecurityNoticeForOldInbox: true,
+					})
+				}
+			}(oldEmail, cleanNewEmail, recipientName, verifyURL, alertURL)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user":               updated,
+			"emailChangePending": true,
+			"pendingEmail":       cleanNewEmail,
+		})
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -907,5 +1005,81 @@ func (c *UserController) handleUpdateEmailPreferences(w http.ResponseWriter, r *
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"unsubscribedCategories": req.UnsubscribedCategories,
+	})
+}
+
+type emailChangeRepo interface {
+	CreateEmailChangeToken(ctx context.Context, wsID, userID uuid.UUID, oldEmail, newEmail, canonicalNewEmail, rawToken string, ttl time.Duration) error
+	ConsumeEmailChangeTokenAndUpdateEmail(ctx context.Context, wsID, userID uuid.UUID, rawToken string) (*database.UpdatedUserProfile, error)
+}
+
+func (c *UserController) handleConfirmEmailChange(w http.ResponseWriter, r *http.Request) {
+	profile, ok := authenticatedProfile(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		return
+	}
+	req.Token = strings.TrimSpace(req.Token)
+	if req.Token == "" {
+		http.Error(w, `{"error":"token is required"}`, http.StatusBadRequest)
+		return
+	}
+
+	signingSecret := c.authCtrl.emailChangeSigningSecret()
+	if signingSecret == "" {
+		http.Error(w, `{"error":"email change verification is not configured"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	claims, err := auth.VerifyEmailChangeToken(req.Token, signingSecret)
+	if err != nil {
+		http.Error(w, `{"error":"invalid or expired email change token"}`, http.StatusBadRequest)
+		return
+	}
+	if claims.UserID != profile.ID || claims.WorkspaceID != profile.WorkspaceID {
+		http.Error(w, `{"error":"email change token does not match the authenticated account"}`, http.StatusForbidden)
+		return
+	}
+
+	ecRepo, ok := c.repo.(emailChangeRepo)
+	if !ok || ecRepo == nil {
+		http.Error(w, `{"error":"email change repository unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+
+	updated, err := ecRepo.ConsumeEmailChangeTokenAndUpdateEmail(r.Context(), profile.WorkspaceID, profile.ID, req.Token)
+	if err != nil {
+		switch {
+		case errors.Is(err, database.ErrEmailAlreadyInUse):
+			http.Error(w, `{"error":"email address is already registered to another user"}`, http.StatusConflict)
+		case errors.Is(err, database.ErrEmailChangeTokenInvalid):
+			http.Error(w, `{"error":"invalid, expired, or already used email change token"}`, http.StatusBadRequest)
+		case errors.Is(err, database.ErrUserNotFoundInWorkspace):
+			http.Error(w, `{"error":"user not found in workspace"}`, http.StatusNotFound)
+		default:
+			http.Error(w, `{"error":"failed completing email change"}`, http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if c.authCtrl != nil && c.authCtrl.repo != nil {
+		_ = c.authCtrl.repo.RevokeAccessTokensUpTo(r.Context(), profile.ID, time.Now().Unix())
+		_ = c.authCtrl.repo.InvalidateAllUserRefreshTokens(r.Context(), profile.ID)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"user":           updated,
+		"emailChanged":   true,
+		"reauthRequired": true,
 	})
 }

@@ -112,6 +112,9 @@ func execSandboxGrep(
 	namesOnly, excludeTests bool,
 	maxMatches, maxGroups int,
 ) (contracts.ToolResult, bool, error) {
+	if strings.HasPrefix(strings.TrimSpace(searchPath), "-") || strings.HasPrefix(strings.TrimSpace(glob), "-") {
+		return contracts.ToolResult{Output: "Error: invalid search argument", IsError: true}, true, nil
+	}
 	safePattern := ShellQuote(pattern)
 	safePath := ShellQuote(searchPath)
 
@@ -130,7 +133,7 @@ func execSandboxGrep(
 		modeArg = " -l"
 	}
 
-	cmd := fmt.Sprintf("rg %s%s%s%s %s", safePattern, globArg, excludeTestsArg, modeArg, safePath)
+	cmd := fmt.Sprintf("rg%s%s%s -- %s %s", globArg, excludeTestsArg, modeArg, safePattern, safePath)
 	stdout, _, exitCode, err := sandbox.Exec(ctx.Context, cmd)
 	if err != nil {
 		return contracts.ToolResult{}, false, err

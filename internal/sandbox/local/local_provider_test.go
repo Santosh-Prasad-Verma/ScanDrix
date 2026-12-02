@@ -234,3 +234,41 @@ func TestLocalSandboxEnvironmentIsolation(t *testing.T) {
 	}
 }
 
+func TestLocalSandboxRejectsUnsafeCloneAndSymlinkEscape(t *testing.T) {
+	ctx := context.Background()
+	provider := local.NewLocalSandboxProvider()
+
+	for _, badURL := range []string{
+		"ext::sh -c touch /tmp/pwned",
+		"-uext::sh -c id",
+		"file:///etc/passwd",
+		"https://github.com/org/repo\nid",
+	} {
+		if _, err := provider.CreateSandboxWithRepo(ctx, contracts.CreateSandboxParams{
+			CloneURL: badURL,
+			Branch:   "main",
+		}); err == nil {
+			t.Fatalf("expected CloneURL %q to be rejected", badURL)
+		}
+	}
+
+	sourceRepo := setupTestRepo(t)
+	inst, err := provider.CreateSandboxWithRepo(ctx, contracts.CreateSandboxParams{
+		CloneURL: sourceRepo,
+		Branch:   "main",
+		Platform: models.ProviderGitHub,
+	})
+	if err != nil {
+		t.Fatalf("CreateSandboxWithRepo failed: %v", err)
+	}
+	defer func() { _ = inst.Cleanup(ctx) }()
+
+	outsideSecret := filepath.Join(t.TempDir(), "host_secret.txt")
+	_ = os.WriteFile(outsideSecret, []byte("TOP_SECRET"), 0600)
+	_ = os.Symlink(outsideSecret, filepath.Join(inst.GetRepoDir(), "escape.txt"))
+
+	if _, err := inst.ReadFile("escape.txt"); err == nil {
+		t.Fatal("expected symlink escape outside repoDir to be rejected")
+	}
+}
+

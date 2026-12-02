@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -19,6 +20,70 @@ import (
 // mfaRepository captures per-user TOTP enrollment & recovery persistence.
 // Defined as a narrow optional interface so existing AuthRepository test mocks
 // continue compiling untouched while database.AuthRepository persists to PG.
+type atomicBackupCodeVerifier interface {
+	VerifyAndConsumeMFABackupCode(ctx context.Context, userID uuid.UUID, rawCode string) (bool, error)
+}
+
+func (c *AuthController) isMFAChallengeConsumed(ctx context.Context, jti string) (bool, error) {
+	if strings.TrimSpace(jti) == "" {
+		return false, nil
+	}
+	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
+		exists, err := c.cacheClient.RawClient().Exists(ctx, "auth:mfa_jti:"+jti).Result()
+		if err == nil {
+			return exists > 0, nil
+		}
+		if limiter.DistributedRequired() {
+			return true, err
+		}
+	}
+	c.mfaChallengeLock.Lock()
+	defer c.mfaChallengeLock.Unlock()
+	if exp, ok := c.mfaChallengeUsed[jti]; ok && time.Now().UTC().Unix() <= exp {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (c *AuthController) consumeMFAChallengeJTI(ctx context.Context, jti string, expiresAt int64) (bool, error) {
+	if strings.TrimSpace(jti) == "" {
+		return true, nil
+	}
+	now := time.Now().UTC()
+	ttl := time.Until(time.Unix(expiresAt, 0))
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
+		set, err := c.cacheClient.RawClient().SetNX(ctx, "auth:mfa_jti:"+jti, "1", ttl).Result()
+		if err == nil {
+			return set, nil
+		}
+		if limiter.DistributedRequired() {
+			return false, err
+		}
+	}
+	c.mfaChallengeLock.Lock()
+	defer c.mfaChallengeLock.Unlock()
+	if c.mfaChallengeUsed == nil {
+		c.mfaChallengeUsed = make(map[string]int64)
+	}
+	nowUnix := now.Unix()
+	for k, exp := range c.mfaChallengeUsed {
+		if nowUnix > exp {
+			delete(c.mfaChallengeUsed, k)
+		}
+	}
+	if exp, exists := c.mfaChallengeUsed[jti]; exists && nowUnix <= exp {
+		return false, nil
+	}
+	if expiresAt <= nowUnix {
+		expiresAt = nowUnix + int64(ttl.Seconds())
+	}
+	c.mfaChallengeUsed[jti] = expiresAt
+	return true, nil
+}
+
 type mfaRepository interface {
 	GetUserMFAState(ctx context.Context, userID uuid.UUID) (*database.UserMFAState, error)
 	SetPendingMFASetup(ctx context.Context, userID uuid.UUID, plainSecret string, backupHashes []string) error
@@ -273,6 +338,13 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 		http.Error(w, `{"error":"invalid MFA challenge"}`, status)
 		return
 	}
+	if consumed, jtiErr := c.isMFAChallengeConsumed(r.Context(), claims.JTI); jtiErr != nil {
+		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		return
+	} else if consumed {
+		http.Error(w, `{"error":"MFA challenge has already been used; please log in again"}`, http.StatusUnauthorized)
+		return
+	}
 
 	user, err := c.repo.GetUserByID(r.Context(), claims.UserID)
 	if err != nil || user == nil || user.Status != "active" {
@@ -308,30 +380,66 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 	totpOK, _ := auth.VerifyTOTPCode(state.Secret, req.Code, time.Now().UTC())
 	usedBackup := false
 	if !totpOK {
-		remaining, backupOK := auth.VerifyAndConsumeBackupCode(req.Code, state.BackupCodeHashes)
-		if !backupOK {
-			locked, retryAfter := c.RecordFailedLogin(r.Context(), user.Email)
-			slog.Warn("auth.mfa.challenge_failed",
-				"client_ip", clientIP,
-				"email_hash", hashEmailKey(user.Email),
-				"user_id", user.UUID,
-				"locked", locked,
-			)
-			if locked {
-				writeCredentialAuthFailure(w, CredentialAuthResult{
-					Status:     CredentialAuthLocked,
-					RetryAfter: retryAfter,
-				})
+		if atomicMR, hasAtomic := mr.(atomicBackupCodeVerifier); hasAtomic {
+			backupOK, bErr := atomicMR.VerifyAndConsumeMFABackupCode(r.Context(), user.UUID, req.Code)
+			if bErr != nil {
+				http.Error(w, `{"error":"failed verifying backup code"}`, http.StatusInternalServerError)
 				return
 			}
-			http.Error(w, `{"error":"invalid authenticator or backup code"}`, http.StatusUnauthorized)
-			return
+			if !backupOK {
+				locked, retryAfter := c.RecordFailedLogin(r.Context(), user.Email)
+				slog.Warn("auth.mfa.challenge_failed",
+					"client_ip", clientIP,
+					"email_hash", hashEmailKey(user.Email),
+					"user_id", user.UUID,
+					"locked", locked,
+				)
+				if locked {
+					writeCredentialAuthFailure(w, CredentialAuthResult{
+						Status:     CredentialAuthLocked,
+						RetryAfter: retryAfter,
+					})
+					return
+				}
+				http.Error(w, `{"error":"invalid authenticator or backup code"}`, http.StatusUnauthorized)
+				return
+			}
+			usedBackup = true
+		} else {
+			remaining, backupOK := auth.VerifyAndConsumeBackupCode(req.Code, state.BackupCodeHashes)
+			if !backupOK {
+				locked, retryAfter := c.RecordFailedLogin(r.Context(), user.Email)
+				slog.Warn("auth.mfa.challenge_failed",
+					"client_ip", clientIP,
+					"email_hash", hashEmailKey(user.Email),
+					"user_id", user.UUID,
+					"locked", locked,
+				)
+				if locked {
+					writeCredentialAuthFailure(w, CredentialAuthResult{
+						Status:     CredentialAuthLocked,
+						RetryAfter: retryAfter,
+					})
+					return
+				}
+				http.Error(w, `{"error":"invalid authenticator or backup code"}`, http.StatusUnauthorized)
+				return
+			}
+			usedBackup = true
+			if err := mr.UpdateMFABackupCodes(r.Context(), user.UUID, remaining); err != nil {
+				http.Error(w, `{"error":"failed recording backup code usage"}`, http.StatusInternalServerError)
+				return
+			}
 		}
-		usedBackup = true
-		if err := mr.UpdateMFABackupCodes(r.Context(), user.UUID, remaining); err != nil {
-			http.Error(w, `{"error":"failed recording backup code usage"}`, http.StatusInternalServerError)
-			return
-		}
+	}
+
+	// Atomically burn the MFA challenge JTI so step-2 cannot be replayed across concurrent requests.
+	if claimed, cErr := c.consumeMFAChallengeJTI(r.Context(), claims.JTI, claims.ExpiresAt); cErr != nil {
+		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		return
+	} else if !claimed {
+		http.Error(w, `{"error":"MFA challenge has already been used; please log in again"}`, http.StatusUnauthorized)
+		return
 	}
 
 	c.ClearFailedLogins(r.Context(), user.Email)

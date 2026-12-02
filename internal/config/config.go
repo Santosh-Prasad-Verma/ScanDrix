@@ -341,7 +341,7 @@ func Load() (*Config, error) {
 		AppwriteProjectID:          os.Getenv("APPWRITE_PROJECT_ID"),
 		AppwriteAPIKey:             os.Getenv("APPWRITE_API_KEY"),
 		SupabaseURL:                os.Getenv("SUPABASE_URL"),
-		SupabaseServiceKey:         firstNonEmptyEnv("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_ANON_KEY"),
+		SupabaseServiceKey:         firstNonEmptyEnv("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY"),
 		SupabaseStorageBucket:      getEnvOrDefault("SUPABASE_STORAGE_BUCKET", "scandrix-artifacts"),
 		GitHubToken:                os.Getenv("GITHUB_TOKEN"),
 		GitLabToken:                os.Getenv("GITLAB_TOKEN"),
@@ -464,6 +464,10 @@ func Load() (*Config, error) {
 	}
 
 	if appEnv == EnvProduction || appEnv == EnvStaging {
+		// Never silently dial localhost Redis in deployed environments when REDIS_URL is unset.
+		if strings.TrimSpace(os.Getenv("REDIS_URL")) == "" {
+			cfg.RedisURL = ""
+		}
 		if strings.TrimSpace(cfg.JWTSecret) == "" {
 			validationErrors = append(validationErrors, "JWT_SECRET is required in production and staging (Master Rule 1.1 & 1.6)")
 		}

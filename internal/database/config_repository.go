@@ -176,10 +176,30 @@ func (r *Repository) TrackRepository(ctx context.Context, wsID uuid.UUID, provid
 	return &res, nil
 }
 
+type cachedWorkspaceParameters struct {
+	ReviewParams json.RawMessage `json:"review_params"`
+	OrgParams    json.RawMessage `json:"org_params"`
+}
+
 // GetWorkspaceParameters loads the review and organization parameters JSON payloads.
 func (r *Repository) GetWorkspaceParameters(ctx context.Context, wsID uuid.UUID) (reviewParams, orgParams []byte, err error) {
 	if r == nil || r.client == nil {
 		return []byte("{}"), []byte("{}"), nil
+	}
+
+	cKey := wsCacheKey(wsID, "workspace_params")
+	if cKey != "" {
+		if cached, ok := cache.GetJSON[cachedWorkspaceParameters](ctx, r.cache, cKey); ok {
+			rev := []byte(cached.ReviewParams)
+			if len(rev) == 0 {
+				rev = []byte("{}")
+			}
+			org := []byte(cached.OrgParams)
+			if len(org) == 0 {
+				org = []byte("{}")
+			}
+			return rev, org, nil
+		}
 	}
 
 	query := `SELECT review_params, org_params FROM workspace_parameters WHERE workspace_id = $1;`
@@ -189,9 +209,29 @@ func (r *Repository) GetWorkspaceParameters(ctx context.Context, wsID uuid.UUID)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return []byte("{}"), []byte("{}"), nil
+			reviewParams = []byte("{}")
+			orgParams = []byte("{}")
+			if cKey != "" {
+				cache.SetJSON(ctx, r.cache, cKey, cachedWorkspaceParameters{
+					ReviewParams: reviewParams,
+					OrgParams:    orgParams,
+				}, 60*time.Second)
+			}
+			return reviewParams, orgParams, nil
 		}
 		return nil, nil, err
+	}
+	if len(reviewParams) == 0 {
+		reviewParams = []byte("{}")
+	}
+	if len(orgParams) == 0 {
+		orgParams = []byte("{}")
+	}
+	if cKey != "" {
+		cache.SetJSON(ctx, r.cache, cKey, cachedWorkspaceParameters{
+			ReviewParams: reviewParams,
+			OrgParams:    orgParams,
+		}, 60*time.Second)
 	}
 	return reviewParams, orgParams, nil
 }
@@ -211,10 +251,14 @@ func (r *Repository) UpdateWorkspaceReviewParameters(ctx context.Context, wsID u
 	if len(reviewParams) == 0 {
 		reviewParams = []byte("{}")
 	}
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, wsID, string(reviewParams))
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "workspace_params", "checklist")
+	}
+	return err
 }
 
 // UpdateWorkspaceOrgParameters stores updated organizational governance thresholds.
@@ -232,10 +276,14 @@ func (r *Repository) UpdateWorkspaceOrgParameters(ctx context.Context, wsID uuid
 	if len(orgParams) == 0 {
 		orgParams = []byte("{}")
 	}
-	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query, wsID, string(orgParams))
 		return err
 	})
+	if err == nil {
+		r.InvalidateWorkspaceCache(ctx, wsID, "workspace_params", "checklist")
+	}
+	return err
 }
 
 // ListNotificationChannels retrieves configured alert destinations.
@@ -780,6 +828,17 @@ func (r *Repository) GetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		return nil, nil
 	}
 
+	canCache := r.cache != nil && wsID != uuid.Nil && key != models.OrgParamKeyBYOKConfig
+	cKey := wsCacheKey(wsID, "org_param:"+key)
+	if canCache && cKey != "" {
+		if cached, ok := cache.GetJSON[models.OrganizationParameter](ctx, r.cache, cKey); ok {
+			if cached.ConfigKey == "" {
+				return nil, nil
+			}
+			return &cached, nil
+		}
+	}
+
 	if key == models.OrgParamKeyCockpitMetricsVisibility {
 		if normalized, err := r.GetOrganizationCockpitConfig(ctx, wsID); err != nil {
 			return nil, err
@@ -788,13 +847,17 @@ func (r *Repository) GetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 			if mErr != nil {
 				return nil, fmt.Errorf("failed marshaling normalized cockpit config: %w", mErr)
 			}
-			return &models.OrganizationParameter{
+			out := &models.OrganizationParameter{
 				WorkspaceID: wsID,
 				ConfigKey:   key,
 				ConfigValue: raw,
 				Description: "Cockpit metrics visibility",
 				IsActive:    true,
-			}, nil
+			}
+			if canCache && cKey != "" {
+				cache.SetJSON(ctx, r.cache, cKey, out, 60*time.Second)
+			}
+			return out, nil
 		}
 	}
 
@@ -814,9 +877,15 @@ func (r *Repository) GetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			if canCache && cKey != "" {
+				cache.SetJSON(ctx, r.cache, cKey, models.OrganizationParameter{}, 30*time.Second)
+			}
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed fetching organization parameter %s: %w", key, err)
+	}
+	if canCache && cKey != "" {
+		cache.SetJSON(ctx, r.cache, cKey, param, 60*time.Second)
 	}
 	return &param, nil
 }
@@ -878,7 +947,7 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		return nil
 	})
 	if err == nil {
-		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status")
 	}
 	return err
 }
@@ -922,7 +991,7 @@ func (r *Repository) DeleteOrganizationParameter(ctx context.Context, wsID uuid.
 		return nil
 	})
 	if err == nil {
-		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users")
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status")
 	}
 	return err
 }

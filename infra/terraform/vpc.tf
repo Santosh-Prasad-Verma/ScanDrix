@@ -316,6 +316,7 @@ resource "aws_security_group" "endpoints" {
   vpc_id      = aws_vpc.main.id
 
   ingress {
+    description = "Allow HTTPS traffic from VPC CIDR to interface endpoints"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"

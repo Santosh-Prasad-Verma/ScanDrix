@@ -199,6 +199,7 @@ func (a *Authenticator) GenerateMFAChallengeToken(userID, wsID uuid.UUID, role m
 			WorkspaceID: wsID,
 			Role:        role,
 			Email:       strings.TrimSpace(email),
+			JTI:         uuid.NewString(),
 			IssuedAt:    now.Unix(),
 			ExpiresAt:   now.Add(mfaChallengeTTL).Unix(),
 			NotBefore:   now.Unix(),

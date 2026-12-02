@@ -2,10 +2,16 @@ package middleware
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -275,9 +281,10 @@ func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 }
 
 var (
-	trustedProxiesLock sync.RWMutex
-	trustedProxyNets   []*net.IPNet
-	trustedProxiesOnce sync.Once
+	trustedProxiesLock      sync.RWMutex
+	trustedProxyNets        []*net.IPNet
+	trustedProxiesOnce      sync.Once
+	trustedWildcardPrivate  bool
 )
 
 func initTrustedProxies() {
@@ -295,7 +302,10 @@ func initTrustedProxies() {
 	if len(entries) == 0 && !trustPrivate {
 		_, ipv4Loopback, _ := net.ParseCIDR("127.0.0.0/8")
 		_, ipv6Loopback, _ := net.ParseCIDR("::1/128")
+		trustedProxiesLock.Lock()
 		trustedProxyNets = []*net.IPNet{ipv4Loopback, ipv6Loopback}
+		trustedWildcardPrivate = false
+		trustedProxiesLock.Unlock()
 		return
 	}
 
@@ -325,6 +335,9 @@ func initTrustedProxies() {
 	}
 
 	SetTrustedProxies(finalEntries)
+	trustedProxiesLock.Lock()
+	trustedWildcardPrivate = addPrivate
+	trustedProxiesLock.Unlock()
 }
 
 // ResetTrustedProxies clears cached proxy CIDRs and forces re-evaluation on next request.
@@ -333,6 +346,7 @@ func ResetTrustedProxies() {
 	defer trustedProxiesLock.Unlock()
 	trustedProxiesOnce = sync.Once{}
 	trustedProxyNets = nil
+	trustedWildcardPrivate = false
 }
 
 // SetTrustedProxies configures the list of trusted proxy CIDRs/IPs.
@@ -363,6 +377,76 @@ func SetTrustedProxies(entries []string) {
 		}
 	}
 	trustedProxyNets = nets
+	trustedWildcardPrivate = false
+}
+
+func resolveBFFProxySigningKey() []byte {
+	if explicit := strings.TrimSpace(os.Getenv("INTERNAL_PROXY_HMAC_SECRET")); explicit != "" {
+		mac := hmac.New(sha256.New, []byte(explicit))
+		mac.Write([]byte("scandrix-bff-client-ip-v1"))
+		return mac.Sum(nil)
+	}
+	base := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if base == "" {
+		base = strings.TrimSpace(os.Getenv("API_JWT_SECRET"))
+	}
+	if base == "" {
+		return nil
+	}
+	mac := hmac.New(sha256.New, []byte(base))
+	mac.Write([]byte("scandrix-bff-client-ip-v1"))
+	return mac.Sum(nil)
+}
+
+func extractSignedBFFClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	rawIP := strings.TrimSpace(r.Header.Get("X-ScanDrix-Client-IP"))
+	rawTs := strings.TrimSpace(r.Header.Get("X-ScanDrix-Client-IP-Ts"))
+	rawSig := strings.TrimSpace(r.Header.Get("X-ScanDrix-Client-IP-Sig"))
+	if rawIP == "" || rawTs == "" || rawSig == "" {
+		return ""
+	}
+	parsedIP := net.ParseIP(rawIP)
+	if parsedIP == nil {
+		return ""
+	}
+	ts, err := strconv.ParseInt(rawTs, 10, 64)
+	if err != nil {
+		return ""
+	}
+	now := time.Now().UTC().Unix()
+	diff := now - ts
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 120 {
+		return ""
+	}
+	key := resolveBFFProxySigningKey()
+	if len(key) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(fmt.Sprintf("%d:%s", ts, parsedIP.String())))
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(rawSig)), []byte(expectedSig)) != 1 {
+		return ""
+	}
+	return parsedIP.String()
+}
+
+func trustCloudflareHeaders() bool {
+	if env := strings.TrimSpace(os.Getenv("TRUST_CLOUDFLARE_HEADERS")); env != "" {
+		return strings.EqualFold(env, "true")
+	}
+	trustedProxiesOnce.Do(initTrustedProxies)
+	trustedProxiesLock.RLock()
+	defer trustedProxiesLock.RUnlock()
+	// Under blanket RFC1918 TRUST_PRIVATE_PROXIES without explicit CF opt-in,
+	// do not blindly trust unstripped CF-Connecting-IP headers.
+	return !trustedWildcardPrivate
 }
 
 // isIPInTrustedProxies checks if an IP is within the configured trusted proxies.
@@ -386,6 +470,11 @@ func isIPInTrustedProxies(ip net.IP) bool {
 // X-Real-IP, and right-to-left XFF strictly when the direct connection matches
 // explicitly configured trusted proxies or private VPC ingress networks.
 func ExtractClientIP(r *http.Request) string {
+	// 0. Cryptographically authenticated BFF proxy client IP (Next.js -> Go API)
+	if signedIP := extractSignedBFFClientIP(r); signedIP != "" {
+		return signedIP
+	}
+
 	clientIP := r.RemoteAddr
 	directHost := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
@@ -403,15 +492,17 @@ func ExtractClientIP(r *http.Request) string {
 		return clientIP
 	}
 
-	// 1. Cloudflare or Enterprise CDN verified client IP
-	if cfIP := r.Header.Get("CF-Connecting-IP"); cfIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(cfIP)); ip != nil {
-			return ip.String()
+	// 1. Cloudflare or Enterprise CDN verified client IP (strictly when enabled)
+	if trustCloudflareHeaders() {
+		if cfIP := r.Header.Get("CF-Connecting-IP"); cfIP != "" {
+			if ip := net.ParseIP(strings.TrimSpace(cfIP)); ip != nil {
+				return ip.String()
+			}
 		}
-	}
-	if trueClientIP := r.Header.Get("True-Client-IP"); trueClientIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(trueClientIP)); ip != nil {
-			return ip.String()
+		if trueClientIP := r.Header.Get("True-Client-IP"); trueClientIP != "" {
+			if ip := net.ParseIP(strings.TrimSpace(trueClientIP)); ip != nil {
+				return ip.String()
+			}
 		}
 	}
 
@@ -456,7 +547,14 @@ func RateLimit(tb limiter.RateLimiter) func(http.Handler) http.Handler {
 
 			ip := ExtractClientIP(r)
 			res, err := tb.Allow(r.Context(), ip, 1)
-			if err == nil && res != nil && !res.Allowed {
+			if err != nil {
+				w.Header().Set("Retry-After", "5")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"rate limiter unavailable, please retry shortly"}`))
+				return
+			}
+			if res != nil && !res.Allowed {
 				w.Header().Set("Retry-After", "1")
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusTooManyRequests)

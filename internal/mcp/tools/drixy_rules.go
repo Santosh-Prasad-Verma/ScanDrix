@@ -62,9 +62,9 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 1. DRIXY_GET_RULES / SCANDRIX_GET_RULES
 	getRulesHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
 
 		rulesStoreMu.RLock()
@@ -72,7 +72,7 @@ func GetDrixyRulesTools() []MCPTool {
 
 		var matched []*DrixyRuleRecord
 		for _, r := range rulesStore {
-			if r.OrganizationID == orgID || orgID == "*" {
+			if r.OrganizationID == orgID {
 				matched = append(matched, r)
 			}
 		}
@@ -143,18 +143,18 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 2. DRIXY_GET_RULES_REPOSITORY / SCANDRIX_GET_RULES_REPOSITORY
 	getRepoRulesHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		repoID, _ := args["repositoryId"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
+		repoID, _ := args["repositoryId"].(string)
 
 		rulesStoreMu.RLock()
 		defer rulesStoreMu.RUnlock()
 
 		var matched []*DrixyRuleRecord
 		for _, r := range rulesStore {
-			if (r.OrganizationID == orgID || orgID == "*") && (repoID == "" || r.RepositoryID == repoID || r.Scope == "ORGANIZATION") {
+			if r.OrganizationID == orgID && (repoID == "" || r.RepositoryID == repoID || r.Scope == "ORGANIZATION") {
 				matched = append(matched, r)
 			}
 		}
@@ -229,7 +229,10 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 3. DRIXY_CREATE_RULE / SCANDRIX_CREATE_RULE
 	createRuleHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
+		}
 		title, _ := args["title"].(string)
 		if title == "" {
 			title, _ = args["name"].(string)
@@ -238,7 +241,7 @@ func GetDrixyRulesTools() []MCPTool {
 		if prompt == "" {
 			prompt, _ = args["description"].(string)
 		}
-		if orgID == "" || title == "" || prompt == "" {
+		if title == "" || prompt == "" {
 			return nil, fmt.Errorf("organizationId, title, and prompt are required")
 		}
 
@@ -357,6 +360,10 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 4. DRIXY_UPDATE_RULE / SCANDRIX_UPDATE_RULE
 	updateRuleHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		ruleID, _ := args["ruleUuid"].(string)
 		if ruleID == "" {
 			ruleID, _ = args["ruleId"].(string)
@@ -369,7 +376,7 @@ func GetDrixyRulesTools() []MCPTool {
 		defer rulesStoreMu.Unlock()
 
 		rule, ok := rulesStore[ruleID]
-		if !ok {
+		if !ok || (orgID != "" && rule.OrganizationID != orgID) {
 			return map[string]any{"success": false, "message": "Rule not found"}, nil
 		}
 
@@ -455,6 +462,10 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 5. DRIXY_DELETE_RULE / SCANDRIX_DELETE_RULE
 	deleteRuleHandler := func(ctx context.Context, args map[string]any) (any, error) {
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, false)
+		if err != nil {
+			return nil, err
+		}
 		ruleID, _ := args["ruleUuid"].(string)
 		if ruleID == "" {
 			ruleID, _ = args["ruleId"].(string)
@@ -466,7 +477,8 @@ func GetDrixyRulesTools() []MCPTool {
 		rulesStoreMu.Lock()
 		defer rulesStoreMu.Unlock()
 
-		if _, ok := rulesStore[ruleID]; !ok {
+		rule, ok := rulesStore[ruleID]
+		if !ok || (orgID != "" && rule.OrganizationID != orgID) {
 			return map[string]any{"success": false, "message": "Rule not found"}, nil
 		}
 
@@ -530,9 +542,12 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 6. DRIXY_CREATE_MEMORY / SCANDRIX_CREATE_MEMORY
 	createMemHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
+		}
 		content, _ := args["content"].(string)
-		if orgID == "" || content == "" {
+		if content == "" {
 			return nil, fmt.Errorf("organizationId and content are required")
 		}
 
@@ -625,11 +640,11 @@ func GetDrixyRulesTools() []MCPTool {
 
 	// 7. DRIXY_FIND_MEMORIES / SCANDRIX_FIND_MEMORIES
 	findMemHandler := func(ctx context.Context, args map[string]any) (any, error) {
-		orgID, _ := args["organizationId"].(string)
-		query, _ := args["query"].(string)
-		if orgID == "" {
-			return nil, fmt.Errorf("organizationId is required")
+		orgID, err := ResolveAuthorizedOrganizationID(ctx, args, true)
+		if err != nil {
+			return nil, err
 		}
+		query, _ := args["query"].(string)
 
 		memoryStoreMu.RLock()
 		defer memoryStoreMu.RUnlock()
@@ -637,7 +652,7 @@ func GetDrixyRulesTools() []MCPTool {
 		var matched []*MemoryRecord
 		lowerQ := strings.ToLower(query)
 		for _, m := range memoryStore {
-			if m.OrganizationID == orgID || orgID == "*" {
+			if m.OrganizationID == orgID {
 				if query == "" || strings.Contains(strings.ToLower(m.Content), lowerQ) {
 					matched = append(matched, m)
 				}

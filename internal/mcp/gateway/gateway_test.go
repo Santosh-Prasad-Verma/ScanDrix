@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -136,5 +137,32 @@ func TestMCPGatewayRoleBasedAccessControl(t *testing.T) {
 	resAnon, err := client.CallTool(context.Background(), "scandrix_delete_repo_comments", map[string]any{})
 	if err == nil && !resAnon.IsError {
 		t.Fatalf("expected anonymous roleless caller to be rejected from restricted tool, got: %+v", resAnon)
+	}
+
+	// 5. Role escalation defense: Reviewer asserting "role":"admin" in raw JSON-RPC MUST be rejected
+	spoofParams, _ := json.Marshal(map[string]any{
+		"name":      "scandrix_delete_repo_comments",
+		"role":      "admin",
+		"arguments": map[string]any{},
+	})
+	spoofResp := server.HandleRequest(reviewerCtx, gateway.JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      99,
+		Method:  "tools/call",
+		Params:  spoofParams,
+	})
+	if spoofResp.Error == nil {
+		t.Fatalf("expected role escalation attempt to fail closed, got result: %+v", spoofResp.Result)
+	}
+
+	// 6. Anonymous caller asserting "role":"admin" MUST also be rejected
+	anonSpoofResp := server.HandleRequest(context.Background(), gateway.JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      100,
+		Method:  "tools/call",
+		Params:  spoofParams,
+	})
+	if anonSpoofResp.Error == nil {
+		t.Fatalf("expected anonymous role spoofing attempt to fail closed, got result: %+v", anonSpoofResp.Result)
 	}
 }

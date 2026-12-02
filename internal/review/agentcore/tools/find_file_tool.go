@@ -117,13 +117,24 @@ func execSandboxFindFile(
 		globPattern = "*" + globPattern + "*"
 	}
 
+	if strings.HasPrefix(strings.TrimSpace(searchPath), "-") {
+		return contracts.ToolResult{Output: "Error: invalid search path", IsError: true}, true, nil
+	}
+	if extension != "" {
+		for _, r := range extension {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+				return contracts.ToolResult{Output: "Error: extension contains unsupported characters", IsError: true}, true, nil
+			}
+		}
+	}
+
 	var extArg string
 	if extension != "" {
 		extArg = fmt.Sprintf(" -e %s", ShellQuote(extension))
 	}
 
 	// Try fd first
-	fdCmd := fmt.Sprintf("fd --glob %s%s %s --type f --max-results %d 2>/dev/null",
+	fdCmd := fmt.Sprintf("fd --glob %s%s -- %s --type f --max-results %d 2>/dev/null",
 		ShellQuote(globPattern), extArg, ShellQuote(searchPath), limit)
 	stdout, _, exitCode, err := sandbox.Exec(ctx, fdCmd)
 	if err == nil && exitCode == 0 && strings.TrimSpace(stdout) != "" {
@@ -133,7 +144,7 @@ func execSandboxFindFile(
 	// Fallback to find
 	var extFilter string
 	if extension != "" {
-		extFilter = fmt.Sprintf(" -name '*.%s'", extension)
+		extFilter = fmt.Sprintf(" -name %s", ShellQuote("*."+extension))
 	}
 	findCmd := fmt.Sprintf("find %s -type f -iname %s%s 2>/dev/null | head -n %d",
 		ShellQuote(searchPath), ShellQuote(globPattern), extFilter, limit)
