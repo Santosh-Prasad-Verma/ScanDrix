@@ -55,7 +55,7 @@ jobs:
         if: always()
         run: |
           if [ -f scandrix-summary.md ]; then
-            cat scandrix-summary.md >> $GITHUB_STEP_SUMMARY
+            cat scandrix-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Post or Update PR Comment

@@ -39,7 +39,7 @@ jobs:
 
       - name: Add Publish Summary to Workflow Run
         run: |
-          cat << 'EOF' >> $GITHUB_STEP_SUMMARY
+          cat << 'EOF' >> "$GITHUB_STEP_SUMMARY"
           ### 🚀 Search Engine Fast-Indexing Completed
           * **Protocol**: IndexNow (Bing, Yandex, Seznam, Naver)
           * **Target Host**: `https://www.scandrix.dev`

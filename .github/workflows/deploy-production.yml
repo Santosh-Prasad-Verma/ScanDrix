@@ -192,13 +192,13 @@ jobs:
             '.containerDefinitions | map(if .name == $CONTAINER then .image = $IMAGE else . end)')
 
           NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
-            --family $(echo "$TASK_DEF_JSON" | jq -r '.family') \
-            --task-role-arn $(echo "$TASK_DEF_JSON" | jq -r '.taskRoleArn // empty') \
-            --execution-role-arn $(echo "$TASK_DEF_JSON" | jq -r '.executionRoleArn // empty') \
-            --network-mode $(echo "$TASK_DEF_JSON" | jq -r '.networkMode // empty') \
-            --cpu $(echo "$TASK_DEF_JSON" | jq -r '.cpu // empty') \
-            --memory $(echo "$TASK_DEF_JSON" | jq -r '.memory // empty') \
-            --requires-compatibilities $(echo "$TASK_DEF_JSON" | jq -r '.requiresCompatibilities // empty | join(" ")') \
+            --family "$(echo "$TASK_DEF_JSON" | jq -r '.family')" \
+            --task-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.taskRoleArn // empty')" \
+            --execution-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.executionRoleArn // empty')" \
+            --network-mode "$(echo "$TASK_DEF_JSON" | jq -r '.networkMode // empty')" \
+            --cpu "$(echo "$TASK_DEF_JSON" | jq -r '.cpu // empty')" \
+            --memory "$(echo "$TASK_DEF_JSON" | jq -r '.memory // empty')" \
+            --requires-compatibilities "$(echo "$TASK_DEF_JSON" | jq -r '.requiresCompatibilities // empty | join(" ")')" \
             --container-definitions "$NEW_CONTAINER_DEFS" \
             --region "${AWS_REGION}" \
             --query 'taskDefinition.taskDefinitionArn' \

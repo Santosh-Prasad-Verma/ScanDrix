@@ -126,8 +126,20 @@ jobs:
           # from the *test* directory and instrumented for the *target* -- these
           # differ for suites kept in their own directory, such as
           # internal/api/controllers/tests driving internal/api/controllers.
+          has_non_test_go() {
+            local d="$1"
+            for gf in "$d"/*.go; do
+              [ -e "$gf" ] || continue
+              case "$gf" in
+                *_test.go) ;;
+                *) return 0 ;;
+              esac
+            done
+            return 1
+          }
+
           : > covpairs.txt
-          for f in $(git ls-files '*_test.go'); do
+          while IFS= read -r f; do
             pkg=$(grep -m1 '^package ' "$f" | awk '{print $2}')
             case "$pkg" in
               *_test) ;;
@@ -135,12 +147,12 @@ jobs:
             esac
             dir=$(dirname "$f")
             target="$dir"
-            if [ -z "$(ls "$dir"/*.go 2>/dev/null | grep -v '_test\.go$')" ]; then
+            if ! has_non_test_go "$dir"; then
               target="$(dirname "$dir")"
             fi
-            [ -n "$(ls "$target"/*.go 2>/dev/null | grep -v '_test\.go$')" ] || continue
+            has_non_test_go "$target" || continue
             printf '%s\t%s\n' "$dir" "$target"
-          done | sort -u > covpairs.txt
+          done < <(git ls-files '*_test.go') | sort -u > covpairs.txt
           echo "external test packages needing a cross-package pass: $(wc -l < covpairs.txt)"
 
           mkdir -p covparts
@@ -152,6 +164,7 @@ jobs:
               || rm -f "$out"
           }
           export -f run_one
+          # shellcheck disable=SC2016
           xargs -a covpairs.txt -d '\n' -I{} -P 4 bash -c 'run_one "$1"' _ {}
 
           go run ./cmd/covmerge coverage.out covparts/*.out > coverage.merged.out
