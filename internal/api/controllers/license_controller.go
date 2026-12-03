@@ -428,6 +428,13 @@ func normalizeGitHandle(raw string) string {
 }
 
 func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUID) ([]persistedSeatAssignment, error) {
+	cKey := ""
+	if c.cache != nil && wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":licensed_users"
+		if cached, ok := cache.GetJSON[[]persistedSeatAssignment](ctx, c.cache, cKey); ok {
+			return cached, nil
+		}
+	}
 	if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
 		rows, err := seatStore.ListLicenseSeatAssignments(ctx, wsID)
 		if err != nil {
@@ -449,6 +456,9 @@ func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUI
 				LastActivityAt: lastAct,
 			})
 		}
+		if cKey != "" {
+			cache.SetJSON(ctx, c.cache, cKey, out, 30*time.Second)
+		}
 		return out, nil
 	}
 
@@ -463,6 +473,9 @@ func (c *LicenseController) loadAssignedSeats(ctx context.Context, wsID uuid.UUI
 	var list []persistedSeatAssignment
 	if err := json.Unmarshal(param.ConfigValue, &list); err != nil {
 		return []persistedSeatAssignment{}, nil
+	}
+	if cKey != "" {
+		cache.SetJSON(ctx, c.cache, cKey, list, 30*time.Second)
 	}
 	return list, nil
 }

@@ -520,6 +520,9 @@ func TestOrgParams_CockpitMetricsVisibility_RoundTripAndPayloadCap(t *testing.T)
 		Data struct {
 			ShowMetrics bool                             `json:"showMetrics"`
 			ConfigValue models.OrganizationCockpitConfig `json:"configValue"`
+			Tabs        models.CockpitVisibilityTabs     `json:"tabs"`
+			Summary     models.CockpitVisibilitySummary  `json:"summary"`
+			Details     models.CockpitVisibilityDetails  `json:"details"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(getRec.Body.Bytes(), &parsed); err != nil {
@@ -527,6 +530,69 @@ func TestOrgParams_CockpitMetricsVisibility_RoundTripAndPayloadCap(t *testing.T)
 	}
 	if !parsed.Data.ShowMetrics || len(parsed.Data.ConfigValue.BotPatterns) != 1 || parsed.Data.ConfigValue.BotPatterns[0] != "dependabot[bot]" {
 		t.Fatalf("unexpected cockpit config response: %+v", parsed.Data)
+	}
+	if !parsed.Data.Tabs.ScanDrixReview || !parsed.Data.Summary.DeployFrequency || !parsed.Data.Details.LeadTimeBreakdown {
+		t.Fatalf("expected structured dashboard visibility fields, got tabs=%+v summary=%+v details=%+v", parsed.Data.Tabs, parsed.Data.Summary, parsed.Data.Details)
+	}
+
+	// Update structured visibility sections from dashboard settings payload and verify persistence.
+	sectionBody, _ := json.Marshal(map[string]any{
+		"teamId": wsID.String(),
+		"config": map[string]any{
+			"tabs": map[string]any{
+				"scandrixReview": false,
+				"productivity":   true,
+				"intent":         false,
+			},
+			"summary": map[string]any{
+				"deployFrequency":  false,
+				"prCycleTime":      true,
+				"drixySuggestions": false,
+				"bugRatio":         true,
+				"prSize":           false,
+			},
+			"details": map[string]any{
+				"leadTimeBreakdown":    false,
+				"prCycleTime":          true,
+				"prsOpenedVsClosed":    false,
+				"prsMergedByDeveloper": true,
+				"teamActivity":         false,
+			},
+		},
+	})
+	updateReq := httptest.NewRequest(http.MethodPost, "/cockpit-metrics-visibility", bytes.NewReader(sectionBody))
+	updateReq = updateReq.WithContext(auth.WithWorkspaceContext(updateReq.Context(), wsID))
+	updateRec := httptest.NewRecorder()
+	routes.ServeHTTP(updateRec, updateReq)
+	if updateRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving dashboard visibility sections, got %d: %s", updateRec.Code, updateRec.Body.String())
+	}
+
+	getReq2 := httptest.NewRequest(http.MethodGet, "/cockpit-metrics-visibility", nil)
+	getReq2 = getReq2.WithContext(auth.WithWorkspaceContext(getReq2.Context(), wsID))
+	getRec2 := httptest.NewRecorder()
+	routes.ServeHTTP(getRec2, getReq2)
+	if getRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 reloading cockpit visibility, got %d: %s", getRec2.Code, getRec2.Body.String())
+	}
+	var reloaded struct {
+		Data struct {
+			Tabs    models.CockpitVisibilityTabs    `json:"tabs"`
+			Summary models.CockpitVisibilitySummary `json:"summary"`
+			Details models.CockpitVisibilityDetails `json:"details"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(getRec2.Body.Bytes(), &reloaded); err != nil {
+		t.Fatalf("decode reloaded sections failed: %v", err)
+	}
+	if reloaded.Data.Tabs.ScanDrixReview || !reloaded.Data.Tabs.Productivity || reloaded.Data.Tabs.Intent {
+		t.Fatalf("unexpected reloaded tabs: %+v", reloaded.Data.Tabs)
+	}
+	if reloaded.Data.Summary.DeployFrequency || !reloaded.Data.Summary.PRCycleTime || reloaded.Data.Summary.PRSize {
+		t.Fatalf("unexpected reloaded summary: %+v", reloaded.Data.Summary)
+	}
+	if reloaded.Data.Details.LeadTimeBreakdown || !reloaded.Data.Details.PRCycleTime || reloaded.Data.Details.TeamActivity {
+		t.Fatalf("unexpected reloaded details: %+v", reloaded.Data.Details)
 	}
 
 	// Reject >64 KB payload on /cockpit-metrics-visibility as well

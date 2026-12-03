@@ -11,20 +11,81 @@ import (
 // MaxOrganizationParameterPayloadBytes bounds individual organization config JSON payloads (64 KB).
 const MaxOrganizationParameterPayloadBytes = 64 * 1024
 
+// CockpitVisibilityTabs mirrors dashboard cockpit tab toggles.
+type CockpitVisibilityTabs struct {
+	ScanDrixReview bool `json:"scandrixReview"`
+	Productivity   bool `json:"productivity"`
+	Intent         bool `json:"intent"`
+}
+
+// CockpitVisibilitySummary mirrors dashboard cockpit summary metric toggles.
+type CockpitVisibilitySummary struct {
+	DeployFrequency  bool `json:"deployFrequency"`
+	PRCycleTime      bool `json:"prCycleTime"`
+	DrixySuggestions bool `json:"drixySuggestions"`
+	BugRatio         bool `json:"bugRatio"`
+	PRSize           bool `json:"prSize"`
+}
+
+// CockpitVisibilityDetails mirrors dashboard cockpit detail chart toggles.
+type CockpitVisibilityDetails struct {
+	LeadTimeBreakdown    bool `json:"leadTimeBreakdown"`
+	PRCycleTime          bool `json:"prCycleTime"`
+	PRsOpenedVsClosed    bool `json:"prsOpenedVsClosed"`
+	PRsMergedByDeveloper bool `json:"prsMergedByDeveloper"`
+	TeamActivity         bool `json:"teamActivity"`
+}
+
 // OrganizationCockpitConfig stores normalized Engineering Cockpit visibility and filter preferences.
 type OrganizationCockpitConfig struct {
-	ShowMetrics          bool     `json:"showMetrics"`
-	OverallDORAMetrics   bool     `json:"overallDoraMetrics"`
-	DeploymentFrequency  bool     `json:"deploymentFrequency"`
-	LeadTimeForChanges   bool     `json:"leadTimeForChanges"`
-	ChangeFailureRate    bool     `json:"changeFailureRate"`
-	TimeToRestore        bool     `json:"timeToRestore"`
-	PRVelocity           bool     `json:"prVelocity"`
-	PRSizeMetrics        bool     `json:"prSizeMetrics"`
-	DrixyImpactMetrics   bool     `json:"drixyImpactMetrics"`
-	BotPatterns          []string `json:"botPatterns"`
-	ExcludedAuthors      []string `json:"excludedAuthors"`
-	TargetCycleTimeHours *int     `json:"targetCycleTimeHours,omitempty"`
+	ShowMetrics          bool                      `json:"showMetrics"`
+	OverallDORAMetrics   bool                      `json:"overallDoraMetrics"`
+	DeploymentFrequency  bool                      `json:"deploymentFrequency"`
+	LeadTimeForChanges   bool                      `json:"leadTimeForChanges"`
+	ChangeFailureRate    bool                      `json:"changeFailureRate"`
+	TimeToRestore        bool                      `json:"timeToRestore"`
+	PRVelocity           bool                      `json:"prVelocity"`
+	PRSizeMetrics        bool                      `json:"prSizeMetrics"`
+	DrixyImpactMetrics   bool                      `json:"drixyImpactMetrics"`
+	BotPatterns          []string                  `json:"botPatterns"`
+	ExcludedAuthors      []string                  `json:"excludedAuthors"`
+	TargetCycleTimeHours *int                      `json:"targetCycleTimeHours,omitempty"`
+	Tabs                 *CockpitVisibilityTabs    `json:"tabs,omitempty"`
+	Summary              *CockpitVisibilitySummary `json:"summary,omitempty"`
+	Details              *CockpitVisibilityDetails `json:"details,omitempty"`
+}
+
+// ToDashboardVisibility converts flat or structured cockpit flags into dashboard visibility sections.
+func (c OrganizationCockpitConfig) ToDashboardVisibility() (CockpitVisibilityTabs, CockpitVisibilitySummary, CockpitVisibilityDetails) {
+	tabs := CockpitVisibilityTabs{
+		ScanDrixReview: c.ShowMetrics && c.DrixyImpactMetrics,
+		Productivity:   c.ShowMetrics,
+		Intent:         c.ShowMetrics,
+	}
+	if c.Tabs != nil {
+		tabs = *c.Tabs
+	}
+	summary := CockpitVisibilitySummary{
+		DeployFrequency:  c.DeploymentFrequency,
+		PRCycleTime:      c.LeadTimeForChanges,
+		DrixySuggestions: c.DrixyImpactMetrics,
+		BugRatio:         c.ChangeFailureRate,
+		PRSize:           c.PRSizeMetrics,
+	}
+	if c.Summary != nil {
+		summary = *c.Summary
+	}
+	details := CockpitVisibilityDetails{
+		LeadTimeBreakdown:    c.LeadTimeForChanges,
+		PRCycleTime:          c.PRVelocity,
+		PRsOpenedVsClosed:    c.PRVelocity,
+		PRsMergedByDeveloper: c.OverallDORAMetrics,
+		TeamActivity:         c.OverallDORAMetrics,
+	}
+	if c.Details != nil {
+		details = *c.Details
+	}
+	return tabs, summary, details
 }
 
 // DefaultOrganizationCockpitConfig returns default cockpit config with metrics visible and empty filters.

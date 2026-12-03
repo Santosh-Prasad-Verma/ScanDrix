@@ -143,7 +143,7 @@ func DescribeLLMConfigStatus(config *byok.BYOKConfig) LLMConfigStatus {
 		source = SourceEnv
 	}
 
-	var models []LLMModelStatus
+	models := make([]LLMModelStatus, 0)
 	if config != nil && len(config.Models) > 0 {
 		credMap := make(map[string]*byok.BYOKCredential)
 		for i := range config.Credentials {

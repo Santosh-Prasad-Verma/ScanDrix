@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -202,4 +203,47 @@ func TestBillingController_WebhookSignatureVerification(t *testing.T) {
 	require.Len(t, repo.outboxEvents, 1)
 	assert.Equal(t, wsID, repo.outboxEvents[0].WorkspaceID)
 	assert.Equal(t, "billing.payment_failed", repo.outboxEvents[0].EventType)
+}
+
+func TestBillingController_CreateOrder_ErrorClassification(t *testing.T) {
+	wsID := uuid.New()
+	repo := newMockBillingRepo()
+
+	t.Run("missing Razorpay credentials returns 503 actionable error", func(t *testing.T) {
+		billingSvc := razorpay.NewBillingService(nil, nil, nil, "https://app.scandrix.dev", "", "", "")
+		ctrl := controllers.NewBillingController(billingSvc, repo, nil, "test-secret")
+		routes := ctrl.ProtectedRoutes()
+
+		req := httptest.NewRequest(http.MethodPost, "/razorpay/order", bytes.NewBufferString(`{"plan":"TEAM","currency":"USD","billing_interval":"annual","quantity":1}`))
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Contains(t, rec.Body.String(), "CHECKOUT_UNAVAILABLE")
+	})
+
+	t.Run("provider unsupported USD currency returns 422 actionable error", func(t *testing.T) {
+		mockRzp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"BAD_REQUEST_ERROR","description":"Currency is not supported"}}`))
+		}))
+		defer mockRzp.Close()
+
+		client := razorpay.NewRazorpayClient("rzp_live_testkey", "secret_test")
+		client.SetBaseURL(mockRzp.URL)
+		billingSvc := razorpay.NewBillingService(nil, nil, nil, "https://app.scandrix.dev", "rzp_live_testkey", "secret_test", "")
+		billingSvc.SetClient(client)
+
+		ctrl := controllers.NewBillingController(billingSvc, repo, nil, "test-secret")
+		routes := ctrl.ProtectedRoutes()
+
+		req := httptest.NewRequest(http.MethodPost, "/razorpay/order", bytes.NewBufferString(`{"plan":"TEAM","currency":"USD","billing_interval":"annual","quantity":1}`))
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+		assert.Contains(t, rec.Body.String(), "CURRENCY_UNSUPPORTED")
+	})
 }

@@ -162,7 +162,7 @@ func (c *BillingController) invalidateWorkspaceBillingCache(ctx context.Context,
 	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(ctx, prefix+"plan_details", prefix+"license", prefix+"capabilities", prefix+"checklist", prefix+"trial_status")
+		_ = c.cache.Delete(ctx, prefix+"plan_details", prefix+"license", prefix+"capabilities", prefix+"checklist", prefix+"trial_status", prefix+"credit_balance", prefix+"entitlement_summary")
 	}
 	if c.onTierChanged != nil {
 		c.onTierChanged(wsID)
@@ -314,6 +314,13 @@ func (c *BillingController) buildCreditBalancePayload(ctx context.Context, wsID 
 	if c == nil || c.db == nil {
 		return nil, errors.New("credit ledger database unavailable")
 	}
+	cKey := ""
+	if c.cache != nil && wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":credit_balance"
+		if cached, ok := cache.GetJSON[map[string]any](ctx, c.cache, cKey); ok {
+			return cached, nil
+		}
+	}
 	bal, qErr := c.db.GetWorkspaceCreditBalanceUSD(ctx, wsID)
 	if qErr != nil {
 		return nil, qErr
@@ -351,6 +358,9 @@ func (c *BillingController) buildCreditBalancePayload(ctx context.Context, wsID 
 			"lastAt":        nil,
 			"lastError":     nil,
 		}
+	}
+	if cKey != "" {
+		cache.SetJSON(ctx, c.cache, cKey, resp, 20*time.Second)
 	}
 	return resp, nil
 }
@@ -529,6 +539,7 @@ func (c *BillingController) HandleVerifyCreditCheckout(w http.ResponseWriter, r 
 		writeBillingCodeError(w, http.StatusBadRequest, "VERIFICATION_FAILED", err.Error())
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"verified":  true,
@@ -598,6 +609,7 @@ func (c *BillingController) HandleUpdateCreditAutoTopUp(w http.ResponseWriter, r
 		}
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(updated)
 }
@@ -647,6 +659,7 @@ func (c *BillingController) HandleRemoveCreditPaymentMethod(w http.ResponseWrite
 		writeBillingCodeError(w, http.StatusInternalServerError, "REMOVE_CARD_FAILED", "failed removing payment method")
 		return
 	}
+	c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(updated)
 }
@@ -922,20 +935,57 @@ func (c *BillingController) handleCreateOrder(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, r, http.StatusBadRequest, "Idempotency-Key exceeds 128 characters", nil)
 		return
 	}
+	if c.billingSvc == nil {
+		writeBillingCodeError(w, http.StatusServiceUnavailable, "CHECKOUT_UNAVAILABLE", "Online checkout is temporarily unavailable while payment credentials are configured. Please retry shortly or contact support.")
+		return
+	}
 
 	orderResp, err := c.billingSvc.CreateSubscriptionOrderWithIdempotency(r.Context(), wsID, normTier, req.Currency, req.BillingInterval, qty, req.CouponCode, idempotencyKey)
 	if err != nil {
-		slog.Error("Failed creating subscription order", "workspace_id", wsID, "plan", normTier, "quantity", qty, "error", err)
-		if strings.Contains(err.Error(), "coupon") || strings.Contains(err.Error(), "minimum") || strings.Contains(err.Error(), "quantity") || strings.Contains(err.Error(), "idempotency") {
-			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
-			return
+		slog.Error("Failed creating subscription order", "workspace_id", wsID, "plan", normTier, "currency", req.Currency, "quantity", qty, "error", err)
+		errMsg := err.Error()
+		lowerErr := strings.ToLower(errMsg)
+		switch {
+		case strings.Contains(lowerErr, "coupon") || strings.Contains(lowerErr, "minimum") || strings.Contains(lowerErr, "quantity") || strings.Contains(lowerErr, "idempotency"):
+			writeJSONError(w, r, http.StatusBadRequest, errMsg, nil)
+		case strings.Contains(lowerErr, "credentials not configured") || strings.Contains(lowerErr, "test credentials"):
+			writeBillingCodeError(w, http.StatusServiceUnavailable, "CHECKOUT_UNAVAILABLE", "Online checkout is temporarily unavailable while payment credentials are configured. Please retry shortly or contact support.")
+		case strings.Contains(lowerErr, "currency is not supported") || strings.Contains(lowerErr, "international") && strings.Contains(lowerErr, "not allowed"):
+			writeBillingCodeError(w, http.StatusUnprocessableEntity, "CURRENCY_UNSUPPORTED", "This currency is not enabled for online card checkout yet. Switch currency to INR and try again.")
+		case strings.Contains(lowerErr, "razorpay order creation failed (status 4"):
+			if desc := extractSafeRazorpayErrorDescription(errMsg); desc != "" {
+				writeBillingCodeError(w, http.StatusUnprocessableEntity, "PAYMENT_PROVIDER_REJECTED", desc)
+			} else {
+				writeBillingCodeError(w, http.StatusUnprocessableEntity, "PAYMENT_PROVIDER_REJECTED", "Checkout request could not be initialized. Try switching currency to INR or contact support.")
+			}
+		default:
+			writeBillingCodeError(w, http.StatusInternalServerError, "CHECKOUT_ORDER_FAILED", "Failed creating subscription order. Please try again.")
 		}
-		http.Error(w, `{"error":"failed creating subscription order"}`, http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(orderResp)
+}
+
+func extractSafeRazorpayErrorDescription(errMsg string) string {
+	idx := strings.Index(errMsg, "{")
+	if idx < 0 {
+		return ""
+	}
+	var parsed struct {
+		Error struct {
+			Description string `json:"description"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(errMsg[idx:]), &parsed) != nil {
+		return ""
+	}
+	desc := strings.TrimSpace(parsed.Error.Description)
+	if len(desc) > 180 {
+		desc = desc[:180]
+	}
+	return desc
 }
 
 type billingCouponValidator interface {

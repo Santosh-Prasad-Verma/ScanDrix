@@ -421,6 +421,7 @@ func TestConcurrencyProof_ConfirmEmailRaceAndInactiveUser(t *testing.T) {
 		router.ServeHTTP(regRec, regReq)
 		require.Equal(t, http.StatusCreated, regRec.Code)
 
+		ctrl.WaitPendingEmails()
 		token := mail.firstConfirmToken()
 		require.NotEmpty(t, token, "confirmation email token must be captured")
 

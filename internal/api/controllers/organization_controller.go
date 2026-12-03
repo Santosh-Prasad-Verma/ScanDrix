@@ -247,9 +247,19 @@ func (c *OrganizationController) loadOrganizationName(ctx context.Context, wsID 
 	if c == nil {
 		return name
 	}
+	cKey := ""
+	if c.cache != nil && wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":org_name"
+		if cached, ok := cache.GetJSON[string](ctx, c.cache, cKey); ok && cached != "" {
+			return cached
+		}
+	}
 	if c.getNameUC != nil && wsID != uuid.Nil {
 		if fetchedName, err := c.getNameUC.Execute(ctx, wsID); err == nil && fetchedName != "" {
 			name = fetchedName
+			if cKey != "" {
+				cache.SetJSON(ctx, c.cache, cKey, name, 120*time.Second)
+			}
 		}
 	} else if c.repo != nil {
 		// Scoped to the caller: an unscoped list would leak another tenant name.
@@ -368,7 +378,7 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 	}
 	if c.cache != nil && wsID != uuid.Nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"org_name", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -443,7 +453,7 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"org_name", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 		if actorID != uuid.Nil {
 			_ = c.cache.Delete(r.Context(), "scandrix:v1:user:"+actorID.String()+":identity")
 		}

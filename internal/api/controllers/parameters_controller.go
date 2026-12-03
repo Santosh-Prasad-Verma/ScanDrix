@@ -125,7 +125,11 @@ func (c *ParametersController) invalidateParamCache(ctx context.Context, wsID uu
 	if c == nil || c.cache == nil || wsID == uuid.Nil {
 		return
 	}
-	_ = c.cache.Delete(ctx, "scandrix:v1:ws:"+wsID.String()+":checklist")
+	_ = c.cache.Delete(
+		ctx,
+		"scandrix:v1:ws:"+wsID.String()+":checklist",
+		"scandrix:v1:ws:"+wsID.String()+":formatted_code_review_param",
+	)
 	for _, key := range keys {
 		key = strings.TrimSpace(key)
 		if key == "" {
@@ -473,6 +477,16 @@ func (c *ParametersController) loadTrackedReposForConfig(ctx context.Context, ws
 func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWriter, r *http.Request) {
 	wsID, _ := auth.WorkspaceFromContext(r.Context())
 
+	cKey := ""
+	if c.cache != nil && wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":formatted_code_review_param"
+		if cached, ok := cache.GetJSON[map[string]any](r.Context(), c.cache, cKey); ok {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cached)
+			return
+		}
+	}
+
 	var globalRaw []byte
 	if c.repo != nil && wsID != uuid.Nil {
 		if reviewBytes, _, err := c.repo.GetWorkspaceParameters(r.Context(), wsID); err == nil {
@@ -483,15 +497,20 @@ func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWrite
 
 	formatted := buildFormattedGlobalCodeReviewConfig(globalRaw, trackedRepos, fallbackRepos)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	payload := map[string]any{
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
 			"uuid":        uuid.New().String(),
 			"configKey":   "code_review_config",
 			"configValue": formatted,
 		},
-	})
+	}
+	if cKey != "" {
+		cache.SetJSON(r.Context(), c.cache, cKey, payload, 60*time.Second)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (c *ParametersController) handleCodeReviewScopes(w http.ResponseWriter, r *http.Request) {

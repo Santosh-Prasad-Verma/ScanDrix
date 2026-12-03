@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,12 +24,21 @@ import (
 
 type spyMailer struct {
 	mailer.NoopSender
+	mu           sync.Mutex
 	confirmCalls int
 }
 
 func (m *spyMailer) SendEmailConfirmation(context.Context, string, string) error {
+	m.mu.Lock()
 	m.confirmCalls++
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *spyMailer) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confirmCalls
 }
 
 type enumTestAuthRepo struct {
@@ -200,14 +210,16 @@ func TestEmailEnumerationNeutralityAndProdVerifyDefault(t *testing.T) {
 			t.Fatalf("resend-email(%s): expected 200, got %d", email, wResend.Code)
 		}
 	}
-	if mailer.confirmCalls != 0 {
-		t.Fatalf("expected 0 confirmation emails sent for active/nonexistent accounts, got %d", mailer.confirmCalls)
+	ctrl.WaitPendingEmails()
+	if mailer.calls() != 0 {
+		t.Fatalf("expected 0 confirmation emails sent for active/nonexistent accounts, got %d", mailer.calls())
 	}
 	reqResendPending := httptest.NewRequest(http.MethodPost, "/resend-email", bytes.NewBufferString(`{"email":"pending@gmail.com"}`))
 	wResendPending := httptest.NewRecorder()
 	router.ServeHTTP(wResendPending, reqResendPending)
-	if wResendPending.Code != http.StatusOK || mailer.confirmCalls != 1 {
-		t.Fatalf("expected pending user resend to email once (got calls=%d code=%d)", mailer.confirmCalls, wResendPending.Code)
+	ctrl.WaitPendingEmails()
+	if wResendPending.Code != http.StatusOK || mailer.calls() != 1 {
+		t.Fatalf("expected pending user resend to email once (got calls=%d code=%d)", mailer.calls(), wResendPending.Code)
 	}
 
 	// 4. Production default RequireEmailVerification=true: signup leaves user pending and returns requiresEmailVerification=true,

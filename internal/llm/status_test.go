@@ -7,6 +7,8 @@
 package llm_test
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/scandrix/backend/internal/llm"
@@ -148,6 +150,21 @@ func TestDescribeLLMConfigStatus_EnvInferenceAndVertexLocation(t *testing.T) {
 		}
 		if status.Env.VertexLocation != "us-central1" {
 			t.Errorf("expected VertexLocation us-central1, got %q", status.Env.VertexLocation)
+		}
+	})
+
+	t.Run("serializes empty models as empty JSON array instead of null", func(t *testing.T) {
+		clearEnv()
+		status := llm.DescribeLLMConfigStatus(&byok.BYOKConfig{})
+		if status.Models == nil {
+			t.Fatalf("expected non-nil Models slice")
+		}
+		raw, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshal failed: %v", err)
+		}
+		if !strings.Contains(string(raw), `"models":[]`) {
+			t.Fatalf("expected \"models\":[] in JSON, got %s", string(raw))
 		}
 	})
 }

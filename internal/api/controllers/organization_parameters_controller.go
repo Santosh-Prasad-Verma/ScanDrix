@@ -1507,6 +1507,9 @@ func (c *OrganizationParametersController) loadLLMConfigStatus(ctx context.Conte
 	if wsID != uuid.Nil {
 		cKey = "scandrix:v1:ws:" + wsID.String() + ":llm_config_status"
 		if cached, ok := cache.GetJSON[llm.LLMConfigStatus](ctx, c.cache, cKey); ok {
+			if cached.Models == nil {
+				cached.Models = []llm.LLMModelStatus{}
+			}
 			return cached
 		}
 	}
@@ -1646,11 +1649,23 @@ func (c *OrganizationParametersController) handleBYOKProviders(w http.ResponseWr
 	})
 }
 
+const orgParamKeyCockpitVisibilitySections = "cockpit_metrics_visibility_sections"
+
 func (c *OrganizationParametersController) handleGetCockpitMetricsVisibility(w http.ResponseWriter, r *http.Request) {
 	wsID, err := c.resolveWorkspaceID(r)
 	if err != nil {
 		http.Error(w, `{"error":"organization not found"}`, http.StatusBadRequest)
 		return
+	}
+
+	cKey := ""
+	if c.cache != nil && wsID != uuid.Nil {
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":cockpit_visibility"
+		if cached, ok := cache.GetJSON[map[string]any](r.Context(), c.cache, cKey); ok {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cached)
+			return
+		}
 	}
 
 	cfg := models.DefaultOrganizationCockpitConfig()
@@ -1681,10 +1696,28 @@ func (c *OrganizationParametersController) handleGetCockpitMetricsVisibility(w h
 				}
 			}
 		}
+		if secParam, sErr := c.repo.GetOrganizationParameter(r.Context(), wsID, orgParamKeyCockpitVisibilitySections); sErr == nil && secParam != nil && len(secParam.ConfigValue) > 0 {
+			var sections struct {
+				Tabs    *models.CockpitVisibilityTabs    `json:"tabs"`
+				Summary *models.CockpitVisibilitySummary `json:"summary"`
+				Details *models.CockpitVisibilityDetails `json:"details"`
+			}
+			if json.Unmarshal(secParam.ConfigValue, &sections) == nil {
+				if sections.Tabs != nil {
+					cfg.Tabs = sections.Tabs
+				}
+				if sections.Summary != nil {
+					cfg.Summary = sections.Summary
+				}
+				if sections.Details != nil {
+					cfg.Details = sections.Details
+				}
+			}
+		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	tabs, summary, details := cfg.ToDashboardVisibility()
+	payload := map[string]any{
 		"statusCode": http.StatusOK,
 		"data": map[string]any{
 			"showMetrics":          cfg.ShowMetrics,
@@ -1699,9 +1732,18 @@ func (c *OrganizationParametersController) handleGetCockpitMetricsVisibility(w h
 			"botPatterns":          cfg.BotPatterns,
 			"excludedAuthors":      cfg.ExcludedAuthors,
 			"targetCycleTimeHours": cfg.TargetCycleTimeHours,
+			"tabs":                 tabs,
+			"summary":              summary,
+			"details":              details,
 			"configValue":          cfg,
 		},
-	})
+	}
+	if cKey != "" {
+		cache.SetJSON(r.Context(), c.cache, cKey, payload, 60*time.Second)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (c *OrganizationParametersController) handleUpdateCockpitMetricsVisibility(w http.ResponseWriter, r *http.Request) {
@@ -1716,13 +1758,24 @@ func (c *OrganizationParametersController) handleUpdateCockpitMetricsVisibility(
 		return
 	}
 
-	valBytes, err := json.Marshal(req)
+	rawBodyBytes, err := json.Marshal(req)
 	if err != nil {
 		http.Error(w, `{"error":"invalid payload"}`, http.StatusBadRequest)
 		return
 	}
-	if len(valBytes) > models.MaxOrganizationParameterPayloadBytes {
+	if len(rawBodyBytes) > models.MaxOrganizationParameterPayloadBytes {
 		writeOrgParamPayloadTooLarge(w, "configValue exceeds maximum 64 KB size limit")
+		return
+	}
+
+	effectiveReq := req
+	if nested, ok := req["config"].(map[string]any); ok {
+		effectiveReq = nested
+	}
+
+	valBytes, err := json.Marshal(effectiveReq)
+	if err != nil {
+		http.Error(w, `{"error":"invalid payload"}`, http.StatusBadRequest)
 		return
 	}
 	if _, pErr := models.ParseOrganizationCockpitConfig(valBytes); pErr != nil {
@@ -1730,11 +1783,51 @@ func (c *OrganizationParametersController) handleUpdateCockpitMetricsVisibility(
 		return
 	}
 
+	var sections struct {
+		Tabs    *models.CockpitVisibilityTabs    `json:"tabs"`
+		Summary *models.CockpitVisibilitySummary `json:"summary"`
+		Details *models.CockpitVisibilityDetails `json:"details"`
+	}
+	if json.Unmarshal(valBytes, &sections) == nil && (sections.Tabs != nil || sections.Summary != nil || sections.Details != nil) {
+		flat := make(map[string]any)
+		for k, v := range effectiveReq {
+			flat[k] = v
+		}
+		if sections.Tabs != nil {
+			flat["showMetrics"] = sections.Tabs.Productivity || sections.Tabs.Intent || sections.Tabs.ScanDrixReview
+			flat["drixyImpactMetrics"] = sections.Tabs.ScanDrixReview
+		}
+		if sections.Summary != nil {
+			flat["deploymentFrequency"] = sections.Summary.DeployFrequency
+			flat["leadTimeForChanges"] = sections.Summary.PRCycleTime
+			flat["changeFailureRate"] = sections.Summary.BugRatio
+			flat["prSizeMetrics"] = sections.Summary.PRSize
+			flat["drixyImpactMetrics"] = sections.Summary.DrixySuggestions
+		}
+		if sections.Details != nil {
+			flat["leadTimeForChanges"] = sections.Details.LeadTimeBreakdown
+			flat["prVelocity"] = sections.Details.PRCycleTime || sections.Details.PRsOpenedVsClosed
+			flat["overallDoraMetrics"] = sections.Details.PRsMergedByDeveloper || sections.Details.TeamActivity
+		}
+		if updatedBytes, mErr := json.Marshal(flat); mErr == nil {
+			valBytes = updatedBytes
+		}
+	}
+
 	if c.repo != nil {
 		if err := c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyCockpitMetricsVisibility, valBytes, "Cockpit metrics visibility"); err != nil {
 			writeJSONError(w, r, http.StatusInternalServerError, "Failed to save cockpit metrics visibility", err)
 			return
 		}
+		if sections.Tabs != nil || sections.Summary != nil || sections.Details != nil {
+			if secBytes, mErr := json.Marshal(sections); mErr == nil {
+				_ = c.repo.SetOrganizationParameter(r.Context(), wsID, orgParamKeyCockpitVisibilitySections, secBytes, "Cockpit dashboard visibility sections")
+			}
+		}
+	}
+	if c.cache != nil && wsID != uuid.Nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(r.Context(), prefix+"cockpit_visibility", prefix+"org_cockpit_cfg", prefix+"org_param:"+models.OrgParamKeyCockpitMetricsVisibility, prefix+"org_param:"+orgParamKeyCockpitVisibilitySections)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

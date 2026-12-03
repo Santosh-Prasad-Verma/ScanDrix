@@ -115,6 +115,7 @@ type AuthController struct {
 	samlReplayCache        map[string]time.Time
 	samlRequirementChecker func(ctx context.Context, email string, wsID uuid.UUID) (bool, error)
 	trialStarter           AuthTrialStarter
+	emailWG                sync.WaitGroup
 
 	// Registration anti-abuse & security controls
 	requireEmailVerification bool
@@ -315,6 +316,38 @@ func (c *AuthController) initializeWorkspaceTrialOnActivation(ctx context.Contex
 	}); mailErr != nil {
 		slog.Warn("auth.email.trial_started_failed", "workspace_id", wsID, "error", mailErr)
 	}
+}
+
+// WaitPendingEmails blocks until in-flight asynchronous auth emails settle (used by tests).
+func (c *AuthController) WaitPendingEmails() {
+	if c == nil {
+		return
+	}
+	c.emailWG.Wait()
+}
+
+func (c *AuthController) dispatchEmailConfirmationAsync(recipientEmail, confirmURL, failureEvent string) {
+	if c == nil || c.mailer == nil {
+		return
+	}
+	c.emailWG.Add(1)
+	go func() {
+		defer c.emailWG.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("auth.email.confirmation_panic", "event", failureEvent, "panic", rec)
+			}
+		}()
+		sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if mailErr := c.mailer.SendEmailConfirmation(sendCtx, recipientEmail, confirmURL); mailErr != nil {
+			slog.Error(failureEvent,
+				"event", failureEvent,
+				"email_hash", hashEmailKey(recipientEmail),
+				"error", mailErr,
+			)
+		}
+	}()
 }
 
 // SetSAMLHandler configures the SAML 2.0 Identity Provider handler.
@@ -907,16 +940,10 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 				}
 				if c.mailer != nil {
 					confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
-					// A failed send must be visible. The HTTP response stays
-					// generic (no user enumeration), but the operator needs to know
-					// mail is not leaving the system (AUDIT F-04).
-					if mailErr := c.mailer.SendEmailConfirmation(r.Context(), req.Email, confirmURL); mailErr != nil {
-						slog.Error("auth.email.confirmation_send_failed",
-							"event", "auth.email.confirmation_send_failed",
-							"email_hash", hashEmailKey(req.Email),
-							"error", mailErr,
-						)
-					}
+					// Dispatch confirmation mail asynchronously after DB commit so
+					// slow SMTP handshakes do not stall signup responses while
+					// SMTPSender DLQ/logging still capture any delivery failure (AUDIT F-04).
+					c.dispatchEmailConfirmationAsync(req.Email, confirmURL, "auth.email.confirmation_send_failed")
 				}
 			}
 		}
@@ -1627,13 +1654,7 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 			}
 			if c.mailer != nil {
 				confirmURL := fmt.Sprintf("%s/confirm-email?token=%s", c.appBaseURL, token)
-				if mailErr := c.mailer.SendEmailConfirmation(r.Context(), user.Email, confirmURL); mailErr != nil {
-					slog.Error("auth.email.confirmation_resend_failed",
-						"event", "auth.email.confirmation_resend_failed",
-						"email_hash", hashEmailKey(user.Email),
-						"error", mailErr,
-					)
-				}
+				c.dispatchEmailConfirmationAsync(user.Email, confirmURL, "auth.email.confirmation_resend_failed")
 			}
 		}
 	}
