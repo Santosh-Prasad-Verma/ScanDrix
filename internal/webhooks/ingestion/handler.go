@@ -147,6 +147,7 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve owning WorkspaceID and TrackedRepository for the repository namespace or App installation
 	var repoID uuid.UUID = uuid.Nil
+	closedRecorded := false
 	if h.repo != nil {
 		targetRepo := event.RepoNamespace
 		if targetRepo == "" {
@@ -188,7 +189,7 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					reviewStatus = "CLOSED"
 				}
 			}
-			_ = h.repo.UpsertPlatformPullRequestAndEvent(r.Context(), database.PlatformPRTelemetryInput{
+			if err := h.repo.UpsertPlatformPullRequestAndEvent(r.Context(), database.PlatformPRTelemetryInput{
 				WorkspaceID:    event.WorkspaceID,
 				RepositoryID:   repoID,
 				RepoNamespace:  targetRepo,
@@ -209,14 +210,20 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				OpenedAt:       event.OpenedAt,
 				ClosedAt:       event.ClosedAt,
 				MergedAt:       event.MergedAt,
-			})
+			}); err == nil && event.Action == ActionClosed {
+				closedRecorded = true
+			}
 		}
 	}
 
 	if event.Action == ActionClosed {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded", "reason": "pull request closed state recorded"})
+		if closedRecorded {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded", "reason": "pull request closed state recorded"})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ignored", "reason": "untracked or out-of-order closed event ignored"})
+		}
 		return
 	}
 
