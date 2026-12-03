@@ -158,7 +158,7 @@ func (c *DrixyRulesController) Routes() chi.Router {
 	r.Post("/import-fast-ide-rules", c.handleImportFastIdeRules)
 	r.Post("/review-fast-ide-rules", c.handleReviewFastIdeRules)
 	r.Get("/inherited-rules", c.handleGetInheritedRules)
-	r.Get("/index", c.handleFindByOrganizationID)
+	r.Get("/index", c.handleIndex)
 	r.Post("/resync-ide-rules", c.handleResyncIdeRules)
 	r.Post("/imported/manage", c.handleManageImportedDrixyRules)
 	r.Get("/imported/count", c.handleCountImportedDrixyRules)
@@ -236,6 +236,14 @@ func (c *DrixyRulesController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 	c.jsonResponse(w, http.StatusOK, res)
 }
 
+type drixyRuleIndexEntry struct {
+	UUID         string                    `json:"uuid"`
+	Title        string                    `json:"title"`
+	RepositoryID string                    `json:"repositoryId"`
+	DirectoryID  string                    `json:"directoryId,omitempty"`
+	Type         interfaces.DrixyRulesType `json:"type,omitempty"`
+}
+
 func (c *DrixyRulesController) handleFindByOrganizationID(w http.ResponseWriter, r *http.Request) {
 	orgID, _ := c.getOrgAndUserInfo(r)
 	if orgID == "" {
@@ -250,6 +258,41 @@ func (c *DrixyRulesController) handleFindByOrganizationID(w http.ResponseWriter,
 	}
 
 	c.jsonResponse(w, http.StatusOK, res)
+}
+
+func (c *DrixyRulesController) handleIndex(w http.ResponseWriter, r *http.Request) {
+	orgID, _ := c.getOrgAndUserInfo(r)
+	if orgID == "" {
+		c.jsonError(w, http.StatusUnauthorized, "Organization context required")
+		return
+	}
+	if c.useCases.FindByOrganizationIDUseCase == nil {
+		c.jsonError(w, http.StatusServiceUnavailable, "Rules service unavailable")
+		return
+	}
+
+	res, err := c.useCases.FindByOrganizationIDUseCase.Execute(r.Context(), orgID)
+	if err != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "Failed to process rule request", err)
+		return
+	}
+
+	if res == nil || len(res.Rules) == 0 {
+		c.jsonResponse(w, http.StatusOK, []drixyRuleIndexEntry{})
+		return
+	}
+
+	entries := make([]drixyRuleIndexEntry, 0, len(res.Rules))
+	for _, rule := range res.Rules {
+		entries = append(entries, drixyRuleIndexEntry{
+			UUID:         rule.UUID,
+			Title:        rule.Title,
+			RepositoryID: rule.RepositoryID,
+			DirectoryID:  rule.DirectoryID,
+			Type:         rule.Type,
+		})
+	}
+	c.jsonResponse(w, http.StatusOK, entries)
 }
 
 func (c *DrixyRulesController) handleGetRulesLimitStatus(w http.ResponseWriter, r *http.Request) {

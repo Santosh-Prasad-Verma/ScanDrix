@@ -138,4 +138,31 @@ func TestDrixyRulesController_CreateAndFetch(t *testing.T) {
 	if wBucket.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on library buckets, got %d: %s", wBucket.Code, wBucket.Body.String())
 	}
+
+	// 4. Fetch projected /index array for command palette (with rules + empty org)
+	indexReq := httptest.NewRequest("GET", "/api/v1/drixy-rules/index", nil)
+	indexReq = indexReq.WithContext(auth.WithWorkspaceContext(indexReq.Context(), wsID))
+	wIndex := httptest.NewRecorder()
+	router.ServeHTTP(wIndex, indexReq)
+	if wIndex.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on /index, got %d: %s", wIndex.Code, wIndex.Body.String())
+	}
+	var indexed []map[string]any
+	if err := json.Unmarshal(wIndex.Body.Bytes(), &indexed); err != nil {
+		t.Fatalf("expected JSON array from /index, got error %v: %s", err, wIndex.Body.String())
+	}
+	if len(indexed) != 1 || indexed[0]["title"] != "Enforce Secure Headers" {
+		t.Fatalf("unexpected /index payload: %+v", indexed)
+	}
+	if _, hasBody := indexed[0]["rule"]; hasBody {
+		t.Fatalf("expected /index projection to omit full rule body, got %+v", indexed[0])
+	}
+
+	emptyOrgReq := httptest.NewRequest("GET", "/api/v1/drixy-rules/index", nil)
+	emptyOrgReq = emptyOrgReq.WithContext(auth.WithWorkspaceContext(emptyOrgReq.Context(), uuid.New()))
+	wEmpty := httptest.NewRecorder()
+	router.ServeHTTP(wEmpty, emptyOrgReq)
+	if wEmpty.Code != http.StatusOK || bytes.TrimSpace(wEmpty.Body.Bytes()) == nil || string(bytes.TrimSpace(wEmpty.Body.Bytes())) != "[]" {
+		t.Fatalf("expected [] for empty org on /index, got %d: %s", wEmpty.Code, wEmpty.Body.String())
+	}
 }
