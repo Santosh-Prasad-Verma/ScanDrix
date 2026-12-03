@@ -37,6 +37,17 @@ type NormalizedWebhookEvent struct {
 	Title             string             `json:"title"`
 	HeadSHA           string             `json:"head_sha"`
 	BaseSHA           string             `json:"base_sha"`
+	HeadBranch        string             `json:"head_branch,omitempty"`
+	BaseBranch        string             `json:"base_branch,omitempty"`
+	PRURL             string             `json:"pr_url,omitempty"`
+	Merged            bool               `json:"merged,omitempty"`
+	IsDraft           bool               `json:"is_draft,omitempty"`
+	Additions         int                `json:"additions,omitempty"`
+	Deletions         int                `json:"deletions,omitempty"`
+	ChangedFiles      int                `json:"changed_files,omitempty"`
+	OpenedAt          *time.Time         `json:"opened_at,omitempty"`
+	ClosedAt          *time.Time         `json:"closed_at,omitempty"`
+	MergedAt          *time.Time         `json:"merged_at,omitempty"`
 	Sender            string             `json:"sender"`
 	CommentID         int64              `json:"comment_id,omitempty"`
 	CommentBody       string             `json:"comment_body,omitempty"`

@@ -247,13 +247,24 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		Action      string `json:"action"`
 		Number      int    `json:"number"`
 		PullRequest struct {
-			Number int    `json:"number"`
-			Title  string `json:"title"`
-			Head   struct {
+			Number       int        `json:"number"`
+			Title        string     `json:"title"`
+			HTMLURL      string     `json:"html_url"`
+			Draft        bool       `json:"draft"`
+			Merged       bool       `json:"merged"`
+			Additions    int        `json:"additions"`
+			Deletions    int        `json:"deletions"`
+			ChangedFiles int        `json:"changed_files"`
+			CreatedAt    *time.Time `json:"created_at"`
+			ClosedAt     *time.Time `json:"closed_at"`
+			MergedAt     *time.Time `json:"merged_at"`
+			Head         struct {
 				SHA string `json:"sha"`
+				Ref string `json:"ref"`
 			} `json:"head"`
 			Base struct {
 				SHA string `json:"sha"`
+				Ref string `json:"ref"`
 			} `json:"base"`
 			User struct {
 				Login string `json:"login"`
@@ -292,6 +303,17 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		Title:             data.PullRequest.Title,
 		HeadSHA:           data.PullRequest.Head.SHA,
 		BaseSHA:           data.PullRequest.Base.SHA,
+		HeadBranch:        data.PullRequest.Head.Ref,
+		BaseBranch:        data.PullRequest.Base.Ref,
+		PRURL:             data.PullRequest.HTMLURL,
+		Merged:            data.PullRequest.Merged,
+		IsDraft:           data.PullRequest.Draft,
+		Additions:         data.PullRequest.Additions,
+		Deletions:         data.PullRequest.Deletions,
+		ChangedFiles:      data.PullRequest.ChangedFiles,
+		OpenedAt:          data.PullRequest.CreatedAt,
+		ClosedAt:          data.PullRequest.ClosedAt,
+		MergedAt:          data.PullRequest.MergedAt,
 		Sender:            data.PullRequest.User.Login,
 		RawPayload:        body,
 		ReceivedAt:        time.Now().UTC(),

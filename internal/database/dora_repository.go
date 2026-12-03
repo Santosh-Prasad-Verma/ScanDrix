@@ -2,7 +2,10 @@ package database
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -228,4 +231,248 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 	}
 
 	return report, nil
+}
+
+// PlatformPRTelemetryInput carries real PR metadata and lifecycle telemetry to persist
+// into platform_pull_requests and analytics_pull_request_events for Cockpit metrics.
+type PlatformPRTelemetryInput struct {
+	WorkspaceID       uuid.UUID
+	RepositoryID      uuid.UUID
+	RepoNamespace     string
+	PRNumber          int
+	Title             string
+	Provider          string
+	Status            string // OPEN, CLOSED, MERGED
+	Merged            bool
+	IsDraft           bool
+	URL               string
+	BaseBranchRef     string
+	HeadBranchRef     string
+	AuthorUsername    string
+	Additions         int
+	Deletions         int
+	ChangedFiles      int
+	Category          string // bug_fix, security, feature, refactor
+	ReviewStatus      string // PENDING, APPROVED, CHANGES_REQUESTED, MERGED, CLOSED
+	TurnaroundSeconds *int
+	OpenedAt          *time.Time
+	ClosedAt          *time.Time
+	MergedAt          *time.Time
+}
+
+// UpsertPlatformPullRequestAndEvent persists real PR metadata and DORA telemetry into
+// platform_pull_requests and analytics_pull_request_events within a single tenant tx.
+func (r *Repository) UpsertPlatformPullRequestAndEvent(ctx context.Context, in PlatformPRTelemetryInput) error {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil
+	}
+	if in.WorkspaceID == uuid.Nil || in.RepositoryID == uuid.Nil || in.PRNumber <= 0 {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	provider := strings.ToUpper(strings.TrimSpace(in.Provider))
+	switch provider {
+	case "", "GITHUB":
+		provider = "GITHUB"
+	case "GITLAB":
+		provider = "GITLAB"
+	case "BITBUCKET":
+		provider = "BITBUCKET"
+	case "AZURE", "AZURE_REPOS":
+		provider = "AZURE_REPOS"
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(in.Status))
+	if in.Merged {
+		status = "MERGED"
+	}
+	if status != "OPEN" && status != "CLOSED" && status != "MERGED" {
+		status = "OPEN"
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = fmt.Sprintf("PR #%d", in.PRNumber)
+	}
+	if len(title) > 512 {
+		title = title[:512]
+	}
+
+	prURL := strings.TrimSpace(in.URL)
+	if prURL == "" && strings.Contains(in.RepoNamespace, "/") {
+		switch provider {
+		case "GITLAB":
+			prURL = fmt.Sprintf("https://gitlab.com/%s/-/merge_requests/%d", in.RepoNamespace, in.PRNumber)
+		case "BITBUCKET":
+			prURL = fmt.Sprintf("https://bitbucket.org/%s/pull-requests/%d", in.RepoNamespace, in.PRNumber)
+		default:
+			prURL = fmt.Sprintf("https://github.com/%s/pull/%d", in.RepoNamespace, in.PRNumber)
+		}
+	}
+
+	author := strings.TrimSpace(in.AuthorUsername)
+	userJSON, _ := json.Marshal(map[string]string{
+		"login":    author,
+		"username": author,
+		"name":     author,
+	})
+	orgName := ""
+	repoName := in.RepoNamespace
+	if parts := strings.SplitN(in.RepoNamespace, "/", 2); len(parts) == 2 {
+		orgName = parts[0]
+		repoName = parts[1]
+	}
+	repoJSON, _ := json.Marshal(map[string]string{
+		"id":               in.RepositoryID.String(),
+		"full_name":        in.RepoNamespace,
+		"name":             repoName,
+		"organizationName": orgName,
+	})
+
+	openedAt := now
+	if in.OpenedAt != nil && !in.OpenedAt.IsZero() {
+		openedAt = in.OpenedAt.UTC()
+	}
+	var closedAt *time.Time
+	if in.ClosedAt != nil && !in.ClosedAt.IsZero() {
+		t := in.ClosedAt.UTC()
+		closedAt = &t
+	} else if in.MergedAt != nil && !in.MergedAt.IsZero() {
+		t := in.MergedAt.UTC()
+		closedAt = &t
+	} else if status == "CLOSED" || status == "MERGED" {
+		closedAt = &now
+	}
+
+	totalChanges := in.Additions + in.Deletions
+	if totalChanges == 0 && (in.Additions > 0 || in.Deletions > 0) {
+		totalChanges = in.Additions + in.Deletions
+	}
+
+	category := inferAnalyticsPRCategory(in.Category, title)
+	reviewStatus := strings.ToUpper(strings.TrimSpace(in.ReviewStatus))
+	if reviewStatus == "" {
+		if in.Merged {
+			reviewStatus = "MERGED"
+		} else if status == "CLOSED" {
+			reviewStatus = "CLOSED"
+		} else {
+			reviewStatus = "PENDING"
+		}
+	}
+
+	return r.client.ExecWithTenant(ctx, in.WorkspaceID, func(tx pgx.Tx) error {
+		upsertPR := `
+			INSERT INTO platform_pull_requests (
+				id, workspace_id, repository_id, number, title, status, merged,
+				is_draft, provider, url, base_branch_ref, head_branch_ref,
+				user_data, repository_data, total_added, total_deleted, total_changes,
+				opened_at, closed_at, created_at, updated_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7,
+				$8, $9, $10, $11, $12,
+				$13::jsonb, $14::jsonb, $15, $16, $17,
+				$18, $19, $20, $20
+			)
+			ON CONFLICT (workspace_id, repository_id, number) DO UPDATE SET
+				title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE platform_pull_requests.title END,
+				status = CASE WHEN EXCLUDED.status IN ('CLOSED', 'MERGED') OR platform_pull_requests.status = 'OPEN' THEN EXCLUDED.status ELSE platform_pull_requests.status END,
+				merged = platform_pull_requests.merged OR EXCLUDED.merged,
+				is_draft = EXCLUDED.is_draft,
+				url = CASE WHEN EXCLUDED.url <> '' THEN EXCLUDED.url ELSE platform_pull_requests.url END,
+				base_branch_ref = CASE WHEN EXCLUDED.base_branch_ref <> '' THEN EXCLUDED.base_branch_ref ELSE platform_pull_requests.base_branch_ref END,
+				head_branch_ref = CASE WHEN EXCLUDED.head_branch_ref <> '' THEN EXCLUDED.head_branch_ref ELSE platform_pull_requests.head_branch_ref END,
+				user_data = CASE WHEN EXCLUDED.user_data::text <> '{}' THEN EXCLUDED.user_data ELSE platform_pull_requests.user_data END,
+				repository_data = CASE WHEN EXCLUDED.repository_data::text <> '{}' THEN EXCLUDED.repository_data ELSE platform_pull_requests.repository_data END,
+				total_added = CASE WHEN EXCLUDED.total_added > 0 THEN EXCLUDED.total_added ELSE platform_pull_requests.total_added END,
+				total_deleted = CASE WHEN EXCLUDED.total_deleted > 0 THEN EXCLUDED.total_deleted ELSE platform_pull_requests.total_deleted END,
+				total_changes = CASE WHEN EXCLUDED.total_changes > 0 THEN EXCLUDED.total_changes ELSE platform_pull_requests.total_changes END,
+				opened_at = COALESCE(platform_pull_requests.opened_at, EXCLUDED.opened_at),
+				closed_at = COALESCE(EXCLUDED.closed_at, platform_pull_requests.closed_at),
+				updated_at = EXCLUDED.updated_at
+		`
+		if _, err := tx.Exec(ctx, upsertPR,
+			uuid.New(), in.WorkspaceID, in.RepositoryID.String(), in.PRNumber, title, status, in.Merged,
+			in.IsDraft, provider, prURL, in.BaseBranchRef, in.HeadBranchRef,
+			string(userJSON), string(repoJSON), in.Additions, in.Deletions, totalChanges,
+			openedAt, closedAt, now,
+		); err != nil {
+			return fmt.Errorf("upsert platform_pull_requests: %w", err)
+		}
+
+		// Keep one analytics_pull_request_events row per PR and update lifecycle fields as events progress.
+		var existingID uuid.UUID
+		var existingCreatedAt time.Time
+		findErr := tx.QueryRow(ctx, `
+			SELECT id, created_at
+			FROM analytics_pull_request_events
+			WHERE workspace_id = $1 AND repository_id = $2 AND pr_number = $3
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, in.WorkspaceID, in.RepositoryID, in.PRNumber).Scan(&existingID, &existingCreatedAt)
+
+		if findErr == nil {
+			_, updErr := tx.Exec(ctx, `
+				UPDATE analytics_pull_request_events
+				SET pr_title = CASE WHEN $4 <> '' THEN $4 ELSE pr_title END,
+				    category = CASE WHEN $5 <> '' THEN $5 ELSE category END,
+				    author_email = CASE WHEN $6 <> '' THEN $6 ELSE author_email END,
+				    lines_added = CASE WHEN $7 > 0 THEN $7 ELSE lines_added END,
+				    lines_deleted = CASE WHEN $8 > 0 THEN $8 ELSE lines_deleted END,
+				    files_changed = CASE WHEN $9 > 0 THEN $9 ELSE files_changed END,
+				    turnaround_seconds = COALESCE($10, turnaround_seconds),
+				    review_status = CASE WHEN $11 <> '' THEN $11 ELSE review_status END,
+				    merged_at = COALESCE($12, merged_at)
+				WHERE id = $1 AND created_at = $2 AND workspace_id = $3
+			`, existingID, existingCreatedAt, in.WorkspaceID,
+				title, category, author, in.Additions, in.Deletions, in.ChangedFiles,
+				in.TurnaroundSeconds, reviewStatus, in.MergedAt,
+			)
+			if updErr != nil {
+				return fmt.Errorf("update analytics_pull_request_events: %w", updErr)
+			}
+			return nil
+		}
+		if !errors.Is(findErr, pgx.ErrNoRows) {
+			return fmt.Errorf("lookup analytics_pull_request_events: %w", findErr)
+		}
+
+		_, insErr := tx.Exec(ctx, `
+			INSERT INTO analytics_pull_request_events (
+				id, workspace_id, repository_id, pr_number, pr_title,
+				category, author_email, lines_added, lines_deleted, files_changed,
+				turnaround_seconds, review_status, created_at, merged_at
+			) VALUES (
+				$1, $2, $3, $4, $5,
+				$6, $7, $8, $9, $10,
+				$11, $12, $13, $14
+			)
+		`, uuid.New(), in.WorkspaceID, in.RepositoryID, in.PRNumber, title,
+			category, author, in.Additions, in.Deletions, in.ChangedFiles,
+			in.TurnaroundSeconds, reviewStatus, openedAt, in.MergedAt,
+		)
+		if insErr != nil {
+			return fmt.Errorf("insert analytics_pull_request_events: %w", insErr)
+		}
+		return nil
+	})
+}
+
+func inferAnalyticsPRCategory(explicit, title string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(explicit))
+	if trimmed != "" {
+		return trimmed
+	}
+	lowerTitle := strings.ToLower(title)
+	switch {
+	case strings.Contains(lowerTitle, "fix") || strings.Contains(lowerTitle, "bug") || strings.Contains(lowerTitle, "hotfix"):
+		return "bug_fix"
+	case strings.Contains(lowerTitle, "sec") || strings.Contains(lowerTitle, "cve") || strings.Contains(lowerTitle, "auth"):
+		return "security"
+	case strings.Contains(lowerTitle, "refactor") || strings.Contains(lowerTitle, "cleanup"):
+		return "refactor"
+	default:
+		return "feature"
+	}
 }

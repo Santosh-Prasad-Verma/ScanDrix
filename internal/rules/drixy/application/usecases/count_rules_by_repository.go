@@ -48,8 +48,11 @@ func (uc *CountRulesByRepositoryUseCase) Execute(
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch organization rules: %w", err)
 	}
+	if entity == nil {
+		return []DrixyRuleRepositoryCount{}, nil
+	}
 	rules := entity.Rules()
-	if entity == nil || len(rules) == 0 {
+	if len(rules) == 0 {
 		return []DrixyRuleRepositoryCount{}, nil
 	}
 

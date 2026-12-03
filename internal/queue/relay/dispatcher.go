@@ -53,9 +53,19 @@ func (d *RelayDispatcher) ProcessBatch(ctx context.Context) (int, error) {
 }
 
 // Start begins background polling until context cancellation or Stop() call.
+// Uses adaptive backoff up to 2s when idle so outbox polling does not spin on empty tables.
 func (d *RelayDispatcher) Start(ctx context.Context) {
-	ticker := time.NewTicker(d.config.PollInterval)
-	defer ticker.Stop()
+	base := d.config.PollInterval
+	if base <= 0 {
+		base = 100 * time.Millisecond
+	}
+	maxIdle := 2 * time.Second
+	if maxIdle < base {
+		maxIdle = base
+	}
+	current := base
+	timer := time.NewTimer(current)
+	defer timer.Stop()
 
 	for {
 		select {
@@ -63,8 +73,17 @@ func (d *RelayDispatcher) Start(ctx context.Context) {
 			return
 		case <-d.stopChan:
 			return
-		case <-ticker.C:
-			_, _ = d.ProcessBatch(ctx)
+		case <-timer.C:
+			processed, _ := d.ProcessBatch(ctx)
+			if processed > 0 {
+				current = base
+			} else if current < maxIdle {
+				current *= 2
+				if current > maxIdle {
+					current = maxIdle
+				}
+			}
+			timer.Reset(current)
 		}
 	}
 }

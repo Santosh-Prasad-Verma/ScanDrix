@@ -292,6 +292,47 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 			return nil, err
 		}
 
+		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil &&
+			(isReviewTrigger || event.Action == ingestion.ActionClosed) {
+			if prWriter, ok := s.repo.(interface {
+				UpsertPlatformPullRequestAndEvent(ctx context.Context, in database.PlatformPRTelemetryInput) error
+			}); ok {
+				prStatus := "OPEN"
+				reviewStatus := ""
+				if event.Action == ingestion.ActionClosed {
+					if event.Merged {
+						prStatus = "MERGED"
+						reviewStatus = "MERGED"
+					} else {
+						prStatus = "CLOSED"
+						reviewStatus = "CLOSED"
+					}
+				}
+				_ = prWriter.UpsertPlatformPullRequestAndEvent(ctx, database.PlatformPRTelemetryInput{
+					WorkspaceID:    event.WorkspaceID,
+					RepositoryID:   repoID,
+					RepoNamespace:  event.RepoNamespace,
+					PRNumber:       event.PullRequestNumber,
+					Title:          event.Title,
+					Provider:       string(provider),
+					Status:         prStatus,
+					Merged:         event.Merged,
+					IsDraft:        event.IsDraft,
+					URL:            event.PRURL,
+					BaseBranchRef:  event.BaseBranch,
+					HeadBranchRef:  event.HeadBranch,
+					AuthorUsername: event.Sender,
+					Additions:      event.Additions,
+					Deletions:      event.Deletions,
+					ChangedFiles:   event.ChangedFiles,
+					ReviewStatus:   reviewStatus,
+					OpenedAt:       event.OpenedAt,
+					ClosedAt:       event.ClosedAt,
+					MergedAt:       event.MergedAt,
+				})
+			}
+		}
+
 		// Emit sandbox.invalidate event if PR closed or force-pushed/synchronized
 		if event.PullRequestNumber > 0 && (event.Action == ingestion.ActionClosed || event.Action == ingestion.ActionSynchronize) {
 			reason := contracts.ReasonPRClosed

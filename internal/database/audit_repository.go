@@ -528,19 +528,31 @@ func (r *Repository) AggregateDORARollup(ctx context.Context) error {
 		return nil
 	}
 	query := `
+		WITH rev_counts AS (
+			SELECT workspace_id, COUNT(*)::bigint AS review_count
+			FROM pull_request_reviews
+			GROUP BY workspace_id
+		),
+		finding_counts AS (
+			SELECT workspace_id, COUNT(*)::bigint AS findings_count
+			FROM code_findings
+			GROUP BY workspace_id
+		)
 		INSERT INTO warehouse_domain_events (
 			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at, created_at
 		)
 		SELECT gen_random_uuid(), w.id, w.id, 'workspace', 'dora.metrics.rollup', 1,
 		       json_build_object(
-		           'review_count', (SELECT COUNT(*) FROM pull_request_reviews r WHERE r.workspace_id = w.id),
-		           'findings_count', (SELECT COUNT(*) FROM code_findings f WHERE f.workspace_id = w.id),
+		           'review_count', COALESCE(rc.review_count, 0),
+		           'findings_count', COALESCE(fc.findings_count, 0),
 		           'calculated_at', NOW()
 		       ),
 		       '{}'::jsonb,
 		       NOW(),
 		       NOW()
 		FROM workspaces w
+		LEFT JOIN rev_counts rc ON rc.workspace_id = w.id
+		LEFT JOIN finding_counts fc ON fc.workspace_id = w.id
 		WHERE w.status = 'ACTIVE'
 		ON CONFLICT DO NOTHING;
 	`
@@ -574,22 +586,41 @@ func (r *Repository) GetRepositoryReportsData(ctx context.Context, since time.Ti
 	}
 
 	query := `
-		SELECT 
+		WITH recent_reviews AS (
+			SELECT
+				id,
+				workspace_id,
+				repository_id,
+				findings_count,
+				author_username
+			FROM pull_request_reviews
+			WHERE created_at >= $1
+		),
+		finding_agg AS (
+			SELECT
+				f.review_id,
+				COUNT(*)::int AS total_findings,
+				COUNT(*) FILTER (WHERE UPPER(f.severity) = 'CRITICAL')::int AS critical_findings,
+				COUNT(*) FILTER (WHERE UPPER(f.severity) = 'HIGH')::int AS high_findings
+			FROM code_findings f
+			INNER JOIN recent_reviews rr ON rr.id = f.review_id
+			GROUP BY f.review_id
+		)
+		SELECT
 			repo.workspace_id,
 			repo.id AS repository_id,
 			repo.namespace_path,
-			COUNT(DISTINCT rev.id) AS total_reviews,
-			COUNT(DISTINCT CASE WHEN rev.findings_count = 0 THEN rev.id END) AS clean_reviews_count,
-			COALESCE(COUNT(DISTINCT f.id), 0) AS total_findings,
-			COALESCE(COUNT(DISTINCT CASE WHEN UPPER(f.severity) = 'CRITICAL' THEN f.id END), 0) AS critical_findings,
-			COALESCE(COUNT(DISTINCT CASE WHEN UPPER(f.severity) = 'HIGH' THEN f.id END), 0) AS high_findings,
-			COUNT(DISTINCT rev.author_username) AS active_contributors
+			COUNT(rr.id)::int AS total_reviews,
+			COUNT(rr.id) FILTER (WHERE rr.findings_count = 0)::int AS clean_reviews_count,
+			COALESCE(SUM(fa.total_findings), 0)::int AS total_findings,
+			COALESCE(SUM(fa.critical_findings), 0)::int AS critical_findings,
+			COALESCE(SUM(fa.high_findings), 0)::int AS high_findings,
+			COUNT(DISTINCT NULLIF(rr.author_username, ''))::int AS active_contributors
 		FROM tracked_repositories repo
-		LEFT JOIN pull_request_reviews rev ON rev.repository_id = repo.id AND rev.created_at >= $1
-		LEFT JOIN code_findings f ON f.review_id = rev.id
+		INNER JOIN recent_reviews rr ON rr.repository_id = repo.id AND rr.workspace_id = repo.workspace_id
+		LEFT JOIN finding_agg fa ON fa.review_id = rr.id
 		WHERE repo.is_active = TRUE
-		GROUP BY repo.workspace_id, repo.id, repo.namespace_path
-		HAVING COUNT(DISTINCT rev.id) > 0;
+		GROUP BY repo.workspace_id, repo.id, repo.namespace_path;
 	`
 
 	// Cross-tenant by design: a report over every repository since a date.

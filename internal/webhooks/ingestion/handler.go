@@ -137,8 +137,8 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Ignore events that don't require review
-	if event.Action == ActionIgnored || event.Action == ActionClosed {
+	// Ignore events that don't affect review or PR lifecycle metrics
+	if event.Action == ActionIgnored {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ignored", "reason": "action does not trigger review"})
@@ -175,6 +175,49 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				repoID = tracked.ID
 			}
 		}
+		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil &&
+			(isReviewTrigger || event.Action == ActionClosed) {
+			prStatus := "OPEN"
+			reviewStatus := ""
+			if event.Action == ActionClosed {
+				if event.Merged {
+					prStatus = "MERGED"
+					reviewStatus = "MERGED"
+				} else {
+					prStatus = "CLOSED"
+					reviewStatus = "CLOSED"
+				}
+			}
+			_ = h.repo.UpsertPlatformPullRequestAndEvent(r.Context(), database.PlatformPRTelemetryInput{
+				WorkspaceID:    event.WorkspaceID,
+				RepositoryID:   repoID,
+				RepoNamespace:  targetRepo,
+				PRNumber:       event.PullRequestNumber,
+				Title:          event.Title,
+				Provider:       string(provider),
+				Status:         prStatus,
+				Merged:         event.Merged,
+				IsDraft:        event.IsDraft,
+				URL:            event.PRURL,
+				BaseBranchRef:  event.BaseBranch,
+				HeadBranchRef:  event.HeadBranch,
+				AuthorUsername: event.Sender,
+				Additions:      event.Additions,
+				Deletions:      event.Deletions,
+				ChangedFiles:   event.ChangedFiles,
+				ReviewStatus:   reviewStatus,
+				OpenedAt:       event.OpenedAt,
+				ClosedAt:       event.ClosedAt,
+				MergedAt:       event.MergedAt,
+			})
+		}
+	}
+
+	if event.Action == ActionClosed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded", "reason": "pull request closed state recorded"})
+		return
 	}
 
 	if event.Action == ActionCommentCreated {

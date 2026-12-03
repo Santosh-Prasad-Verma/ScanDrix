@@ -666,7 +666,7 @@ func (c *IntegrationController) handleGetIntegrationConfigsByCategory(w http.Res
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"data": []map[string]any{
 			{
-				"configKey":   "REPOSITORIES",
+				"configKey":   "repositories",
 				"configValue": repos,
 			},
 		},

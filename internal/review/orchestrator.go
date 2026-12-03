@@ -890,6 +890,48 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			return fmt.Errorf("failed finalizing review: %w", err)
 		}
 
+		// Record real PR metrics and lifecycle state for Cockpit & PR Reviews tables.
+		additions, deletions := 0, 0
+		for _, p := range patches {
+			additions += p.Additions
+			deletions += p.Deletions
+		}
+		reviewStatus := "APPROVED"
+		for _, f := range allFindings {
+			if f.Severity == models.SeverityCritical || f.Severity == models.SeverityHigh {
+				reviewStatus = "CHANGES_REQUESTED"
+				break
+			}
+		}
+		if aiSynthesisFailed {
+			reviewStatus = "CHANGES_REQUESTED"
+		}
+		var turnaroundSec *int
+		if existing, revErr := o.repo.GetReview(ctx, task.WorkspaceID, task.ReviewID); revErr == nil && existing != nil && !existing.CreatedAt.IsZero() {
+			sec := int(time.Since(existing.CreatedAt).Seconds())
+			if sec < 0 {
+				sec = 0
+			}
+			turnaroundSec = &sec
+		}
+		_ = o.repo.UpsertPlatformPullRequestAndEvent(ctx, database.PlatformPRTelemetryInput{
+			WorkspaceID:       task.WorkspaceID,
+			RepositoryID:      task.RepositoryID,
+			RepoNamespace:     task.RepoNamespace,
+			PRNumber:          task.PullNumber,
+			Title:             task.Title,
+			Provider:          string(task.Provider),
+			Status:            "OPEN",
+			URL:               scmPullRequestURL(task.Provider, task.RepoNamespace, task.PullNumber),
+			BaseBranchRef:     task.BaseBranch,
+			AuthorUsername:    task.Author,
+			Additions:         additions,
+			Deletions:         deletions,
+			ChangedFiles:      len(patches),
+			ReviewStatus:      reviewStatus,
+			TurnaroundSeconds: turnaroundSec,
+		})
+
 		if o.streamHub != nil {
 			event := "review_completed"
 			status := "COMPLETED"
