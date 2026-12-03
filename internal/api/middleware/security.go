@@ -590,7 +590,7 @@ func NewTierAwareRateLimiter() *TierAwareRateLimiter {
 	return &TierAwareRateLimiter{
 		communityLimiter: limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
 			Capacity:         120,
-			RefillRatePerSec: 2, // 120 requests/minute
+			RefillRatePerSec: 15, // Preserve burst cap while recovering rapidly for active dashboards
 		}),
 		teamLimiter: limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
 			Capacity:         1200,
@@ -673,7 +673,7 @@ func TierRateLimit(tl *TierAwareRateLimiter, resolver TierPlanResolver) func(htt
 			switch normTier {
 			case "ENTERPRISE", "CUSTOM", "ENT":
 				selectedLimiter = tl.enterpriseLimiter
-			case "TEAM", "PLUS", "PRO", "TEAMS", "STARTER":
+			case "TEAM", "PLUS", "PRO", "TEAMS", "STARTER", "TRIAL":
 				selectedLimiter = tl.teamLimiter
 			default:
 				selectedLimiter = tl.communityLimiter

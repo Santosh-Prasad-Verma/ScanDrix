@@ -150,22 +150,28 @@ func (h *IngestionHandler) HandleGitHub(w http.ResponseWriter, r *http.Request) 
 		installationID = payload.Installation.ID
 	}
 
-	// Resolve workspace from tracked_repositories, falling back to installation_id auto-tracking.
+	// Resolve workspace from installation_id FIRST when present, then look up
+	// tracked_repositories scoped to that workspace before falling back across
+	// legacy namespace mappings.
 	var workspaceID uuid.UUID
 	var repositoryID uuid.UUID
 	if h.repo != nil {
-		if tr, err := h.repo.GetTrackedRepositoryByNamespace(r.Context(), models.ProviderGitHub, payload.Repository.FullName); err == nil && tr != nil {
+		if installationID > 0 {
+			if conn, err := h.repo.GetIntegrationConnectionByInstallationID(r.Context(), installationID); err == nil && conn != nil && conn.WorkspaceID != uuid.Nil {
+				workspaceID = conn.WorkspaceID
+			}
+		}
+		if workspaceID != uuid.Nil {
+			if tr, err := h.repo.GetTrackedRepositoryByWorkspaceAndNamespace(r.Context(), workspaceID, models.ProviderGitHub, payload.Repository.FullName); err == nil && tr != nil {
+				repositoryID = tr.ID
+			}
+		} else if tr, err := h.repo.GetTrackedRepositoryByNamespace(r.Context(), models.ProviderGitHub, payload.Repository.FullName); err == nil && tr != nil {
 			workspaceID = tr.WorkspaceID
 			repositoryID = tr.ID
 		} else {
 			workspaceID, err = h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), "github", payload.Repository.FullName)
 			if err != nil {
 				workspaceID = uuid.Nil
-			}
-		}
-		if workspaceID == uuid.Nil && installationID > 0 {
-			if conn, err := h.repo.GetIntegrationConnectionByInstallationID(r.Context(), installationID); err == nil && conn != nil && conn.WorkspaceID != uuid.Nil {
-				workspaceID = conn.WorkspaceID
 			}
 		}
 		if workspaceID == uuid.Nil {

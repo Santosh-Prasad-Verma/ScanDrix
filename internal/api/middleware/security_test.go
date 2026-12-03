@@ -297,11 +297,13 @@ func TestTierRateLimitMiddleware(t *testing.T) {
 
 	communityWs := uuid.New()
 	teamWs := uuid.New()
+	trialWs := uuid.New()
 
 	resolver := &mockTierResolver{
 		plans: map[uuid.UUID]*models.WorkspacePlanDetails{
 			communityWs: {PlanTier: "COMMUNITY"},
 			teamWs:      {PlanTier: "TEAM"},
+			trialWs:     {PlanTier: "TRIAL"},
 		},
 	}
 
@@ -365,6 +367,17 @@ func TestTierRateLimitMiddleware(t *testing.T) {
 		handler.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK on team tier request %d (higher capacity), got %d", i+1, w.Code)
+		}
+	}
+
+	// Trial tier must share Team capacity so active dashboard onboarding never hits 120-req cap storms
+	for i := 0; i < 150; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/pull-requests/executions", nil)
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), trialWs))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on trial tier request %d, got %d", i+1, w.Code)
 		}
 	}
 }

@@ -80,6 +80,37 @@ func (r *Repository) GetTrackedRepositoryByNamespace(ctx context.Context, provid
 	return &tr, nil
 }
 
+// GetTrackedRepositoryByWorkspaceAndNamespace resolves a provider + namespace
+// strictly within the caller/installation workspace so multi-workspace repos
+// cannot leak or hijack webhooks across tenants.
+func (r *Repository) GetTrackedRepositoryByWorkspaceAndNamespace(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, namespacePath string) (*models.TrackedRepository, error) {
+	if r == nil || r.client == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	if wsID == uuid.Nil {
+		return nil, fmt.Errorf("workspace id required")
+	}
+
+	query := `
+		SELECT id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, created_at, updated_at
+		FROM tracked_repositories
+		WHERE workspace_id = $1 AND provider = $2 AND namespace_path = $3 AND is_active = TRUE
+		ORDER BY updated_at DESC
+		LIMIT 1;
+	`
+	var tr models.TrackedRepository
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID, string(provider), namespacePath).Scan(
+			&tr.ID, &tr.WorkspaceID, &tr.Provider, &tr.ExternalID, &tr.NamespacePath,
+			&tr.DefaultBranch, &tr.IsActive, &tr.CreatedAt, &tr.UpdatedAt,
+		)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("no tracked repository for workspace %s %s/%s: %w", wsID, provider, namespacePath, err)
+	}
+	return &tr, nil
+}
+
 func (r *Repository) ListTrackedRepositories(ctx context.Context, wsID uuid.UUID) ([]models.TrackedRepository, error) {
 	if r == nil || r.client == nil {
 		return []models.TrackedRepository{}, nil

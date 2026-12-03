@@ -31,8 +31,8 @@ type BaseUsageContract struct {
 	Output          int64       `json:"output"`
 	Total           int64       `json:"total"`
 	OutputReasoning int64       `json:"outputReasoning"`
-	CacheRead       int64       `json:"cacheRead,omitempty"`
-	CacheWrite      int64       `json:"cacheWrite,omitempty"`
+	CacheRead       int64       `json:"cacheRead"`
+	CacheWrite      int64       `json:"cacheWrite"`
 	ByTier          []TierUsage `json:"byTier,omitempty"`
 }
 
@@ -141,8 +141,8 @@ type TokenUsageBreakdown struct {
 	OutputTokens     int64 `json:"outputTokens"`
 	ReasoningTokens  int64 `json:"reasoningTokens"`
 	TotalTokens      int64 `json:"totalTokens"`
-	CacheReadTokens  int64 `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
+	CacheReadTokens  int64 `json:"cacheReadTokens"`
+	CacheWriteTokens int64 `json:"cacheWriteTokens"`
 }
 
 // CostEstimateContract provides projected costs and developer breakdowns.

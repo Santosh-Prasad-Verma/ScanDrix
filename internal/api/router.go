@@ -840,7 +840,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	capsCtrl.SetCacheClient(cfg.CacheClient)
 	licCtrl := controllers.NewLicenseController(licRepo).
 		WithVerifier(cfg.LicenseManager).
-		WithResolver(cfg.EntitlementResolver())
+		WithResolver(cfg.EntitlementResolver()).
+		WithMailer(cfg.Mailer, cfg.AppBaseURL)
 	licCtrl.SetCacheClient(cfg.CacheClient)
 	licCtrl.SetOnTierChanged(func(wsID uuid.UUID) {
 		if tierLimiter != nil {

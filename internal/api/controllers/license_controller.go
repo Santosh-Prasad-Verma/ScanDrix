@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,9 +44,29 @@ type LicenseController struct {
 	verifier         LicenseVerifier
 	resolver         *license.Resolver
 	cache            *cache.Client
+	mailer           trialRawEmailSender
+	appBaseURL       string
 	onTierChanged    func(wsID uuid.UUID)
 	extCooldownMu    sync.Mutex
 	extCooldownUntil map[uuid.UUID]time.Time
+}
+
+type trialRawEmailSender interface {
+	SendRawHTML(ctx context.Context, recipientEmail, subject, htmlBody, plainBody, category string) error
+}
+
+// WithMailer configures optional alert email delivery for trial extension requests.
+func (c *LicenseController) WithMailer(sender any, appBaseURL ...string) *LicenseController {
+	if c == nil {
+		return nil
+	}
+	if s, ok := sender.(trialRawEmailSender); ok && !isNilInterface(sender) {
+		c.mailer = s
+	}
+	if len(appBaseURL) > 0 {
+		c.appBaseURL = strings.TrimRight(strings.TrimSpace(appBaseURL[0]), "/")
+	}
+	return c
 }
 
 type trialExtensionRequestRecorder interface {
@@ -869,9 +890,10 @@ func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Requ
 }
 
 type trialExtensionRequestPayload struct {
-	TeamID   string `json:"teamId,omitempty"`
-	TeamSize int    `json:"teamSize,omitempty"`
-	Message  string `json:"message,omitempty"`
+	TeamID       string `json:"teamId,omitempty"`
+	ContactEmail string `json:"contactEmail,omitempty"`
+	TeamSize     int    `json:"teamSize,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 const trialExtensionCooldown = 24 * time.Hour
@@ -974,19 +996,26 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 		c.extCooldownMu.Unlock()
 	}
 
+	rawContactEmail := strings.TrimSpace(req.ContactEmail)
+	if rawContactEmail == "" {
+		if callerProfile, ok := auth.AccountProfileFromContext(r.Context()); ok && callerProfile != nil {
+			rawContactEmail = strings.TrimSpace(callerProfile.Email)
+		}
+	}
+	emailSanitized := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, rawContactEmail)
+	if len(emailSanitized) > 160 {
+		emailSanitized = emailSanitized[:160]
+	}
+	discordContactEmail := sanitizeDiscordText(emailSanitized, 160)
+
 	webhookURL := strings.TrimSpace(os.Getenv("API_DISCORD_TRIAL_REQUEST_WEBHOOK_URL"))
 	if webhookURL == "" {
 		webhookURL = strings.TrimSpace(os.Getenv("SCANDRIX_DISCORD_TRIAL_REQUEST_WEBHOOK_URL"))
-	}
-
-	if webhookURL == "" {
-		slog.Warn("Trial extension request received but Discord webhook is not configured")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"success": false,
-			"message": "Trial request channel is not configured yet.",
-		})
-		return
 	}
 
 	lines := []string{
@@ -995,25 +1024,101 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 		fmt.Sprintf("**Team:** %s", safeTeamID),
 		fmt.Sprintf("**Team size:** %d", req.TeamSize),
 	}
+	if discordContactEmail != "" {
+		lines = append(lines, fmt.Sprintf("**Requester email:** %s", discordContactEmail))
+	}
 	if note != "" {
 		lines = append(lines, fmt.Sprintf("**Message:** %s", note))
 	}
 
-	bodyBytes, _ := json.Marshal(map[string]any{
-		"content": strings.Join(lines, "\n"),
-		"allowed_mentions": map[string]any{
-			"parse": []string{},
-		},
-	})
+	deliveredDiscord := false
+	discordConfigured := webhookURL != ""
+	discordMisconfigured := false
+	if discordConfigured {
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"content": strings.Join(lines, "\n"),
+			"allowed_mentions": map[string]any{
+				"parse": []string{},
+			},
+		})
 
-	// The webhook URL comes from the environment, so it is validated before the
-	// server makes a request to it: this is an outbound call originating inside
-	// the trust boundary, and an unvalidated value lets whoever can set the
-	// variable aim it at the cloud metadata endpoint or an internal service.
-	// The destination is Discord, so the host allowlist is the vendor's domain.
-	parsedWebhook, err := netguard.Validate(webhookURL, netguard.Options{AllowHostSuffix: "discord.com"})
-	if err != nil {
-		slog.Error("Trial extension webhook URL rejected", "reason", err)
+		// The webhook URL comes from the environment, so it is validated before the
+		// server makes a request to it: this is an outbound call originating inside
+		// the trust boundary, and an unvalidated value lets whoever can set the
+		// variable aim it at the cloud metadata endpoint or an internal service.
+		// The destination is Discord, so the host allowlist is the vendor's domain.
+		parsedWebhook, err := netguard.Validate(webhookURL, netguard.Options{AllowHostSuffix: "discord.com"})
+		if err != nil {
+			slog.Error("Trial extension webhook URL rejected", "reason", err)
+			discordMisconfigured = true
+		} else {
+			httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, parsedWebhook.String(), bytes.NewReader(bodyBytes)) // #nosec G704 -- webhookURL is validated by netguard.Validate with a discord.com host allowlist before the request is built
+			if err == nil {
+				httpReq.Header.Set("Content-Type", "application/json")
+				client := netguard.NewClient(5, netguard.Options{AllowHostSuffix: "discord.com"})
+				resp, err := client.Do(httpReq) // #nosec G704 -- client is netguard.NewClient, which revalidates every redirect hop
+				if err == nil {
+					resp.Body.Close()
+					if resp.StatusCode < 400 {
+						deliveredDiscord = true
+					}
+				}
+			}
+		}
+	}
+
+	deliveredEmail := false
+	if c.mailer != nil {
+		alertRecipient := strings.TrimSpace(os.Getenv("ZOHO_SUPPORT_EMAIL"))
+		if alertRecipient == "" {
+			alertRecipient = strings.TrimSpace(os.Getenv("SMTP_FROM"))
+		}
+		if alertRecipient == "" {
+			alertRecipient = "support@scandrix.dev"
+		}
+		plainBody := fmt.Sprintf(
+			"New ScanDrix trial review extension request\n\nWorkspace: %s\nTeam: %s\nRequester email: %s\nTeam size: %d\nMessage: %s\n",
+			wsID.String(), safeTeamID, emailSanitized, req.TeamSize, note,
+		)
+		htmlBody := fmt.Sprintf(
+			"<h3>New ScanDrix Trial Review Extension Request</h3><ul><li><strong>Workspace:</strong> %s</li><li><strong>Team:</strong> %s</li><li><strong>Requester Email:</strong> %s</li><li><strong>Team Size:</strong> %d</li><li><strong>Message:</strong> %s</li></ul>",
+			stdhtml.EscapeString(wsID.String()),
+			stdhtml.EscapeString(safeTeamID),
+			stdhtml.EscapeString(emailSanitized),
+			req.TeamSize,
+			stdhtml.EscapeString(note),
+		)
+		if mailErr := c.mailer.SendRawHTML(
+			r.Context(),
+			alertRecipient,
+			fmt.Sprintf("Trial review extension request (%s)", safeTeamID),
+			htmlBody,
+			plainBody,
+			"trial_extension_request",
+		); mailErr == nil {
+			deliveredEmail = true
+		} else {
+			slog.Warn("Trial extension alert email failed", "recipient", alertRecipient, "error", mailErr)
+		}
+	}
+
+	if deliveredDiscord || deliveredEmail {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		return
+	}
+
+	if !discordConfigured && c.mailer == nil {
+		slog.Warn("Trial extension request received but Discord webhook and support mailer are not configured")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"message": "Trial request channel is not configured yet.",
+		})
+		return
+	}
+
+	if discordMisconfigured {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1021,21 +1126,6 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 			"message": "Trial request channel is misconfigured.",
 		})
 		return
-	}
-
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, parsedWebhook.String(), bytes.NewReader(bodyBytes)) // #nosec G704 -- webhookURL is validated by netguard.Validate with a discord.com host allowlist before the request is built
-	if err == nil {
-		httpReq.Header.Set("Content-Type", "application/json")
-		client := netguard.NewClient(5, netguard.Options{AllowHostSuffix: "discord.com"})
-		resp, err := client.Do(httpReq) // #nosec G704 -- client is netguard.NewClient, which revalidates every redirect hop
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode < 400 {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
-				return
-			}
-		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

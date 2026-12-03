@@ -152,21 +152,21 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if targetRepo == "" {
 			targetRepo = repo
 		}
-		if targetRepo != "" {
-			if tr, err := h.repo.GetTrackedRepositoryByNamespace(r.Context(), models.SCMProvider(provider), targetRepo); err == nil && tr != nil {
-				if event.WorkspaceID == uuid.Nil {
-					event.WorkspaceID = tr.WorkspaceID
-				}
-				repoID = tr.ID
-			} else if event.WorkspaceID == uuid.Nil {
-				if wsID, err := h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), string(provider), targetRepo); err == nil && wsID != uuid.Nil {
-					event.WorkspaceID = wsID
-				}
-			}
-		}
 		if event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
 			if conn, err := h.repo.GetIntegrationConnectionByInstallationID(r.Context(), event.InstallationID); err == nil && conn != nil {
 				event.WorkspaceID = conn.WorkspaceID
+			}
+		}
+		if targetRepo != "" {
+			if event.WorkspaceID != uuid.Nil {
+				if tr, err := h.repo.GetTrackedRepositoryByWorkspaceAndNamespace(r.Context(), event.WorkspaceID, models.SCMProvider(provider), targetRepo); err == nil && tr != nil {
+					repoID = tr.ID
+				}
+			} else if tr, err := h.repo.GetTrackedRepositoryByNamespace(r.Context(), models.SCMProvider(provider), targetRepo); err == nil && tr != nil {
+				event.WorkspaceID = tr.WorkspaceID
+				repoID = tr.ID
+			} else if wsID, err := h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), string(provider), targetRepo); err == nil && wsID != uuid.Nil {
+				event.WorkspaceID = wsID
 			}
 		}
 		isReviewTrigger := event.Action == ActionOpened || event.Action == ActionSynchronize || event.Action == ActionReopened || event.Action == ActionCommentCreated

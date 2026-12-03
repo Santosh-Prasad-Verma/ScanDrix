@@ -26,10 +26,20 @@ type repoMetaCacheEntry struct {
 	expiresAt   time.Time
 }
 
+type webhookRepository interface {
+	GetIntegrationConnectionByInstallationID(ctx context.Context, installationID int64) (*models.IntegrationConnection, error)
+	GetTrackedRepositoryByWorkspaceAndNamespace(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, namespacePath string) (*models.TrackedRepository, error)
+	GetTrackedRepositoryByNamespace(ctx context.Context, provider models.SCMProvider, namespacePath string) (*models.TrackedRepository, error)
+	GetWorkspaceIDByRepoNamespace(ctx context.Context, provider, namespacePath string) (uuid.UUID, error)
+	TrackRepository(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error)
+	IngestWebhookEventTx(ctx context.Context, review *models.PullRequestReview, outbox *models.OutboxRecord) error
+	InsertOutboxEvent(ctx context.Context, event *models.OutboxRecord) error
+}
+
 // WebhookEnqueueService encapsulates normalized event creation, deduplication,
 // and transactional outbox persistence across all provider controllers.
 type WebhookEnqueueService struct {
-	repo          *database.Repository
+	repo          webhookRepository
 	outbox        *relay.OutboxStore
 	verifier      *ingestion.WebhookVerifier
 	parser        *ingestion.WebhookParser
@@ -44,8 +54,12 @@ func NewWebhookEnqueueService(
 	outbox *relay.OutboxStore,
 	resolver ingestion.SecretResolver,
 ) *WebhookEnqueueService {
+	var r webhookRepository
+	if repo != nil {
+		r = repo
+	}
 	return &WebhookEnqueueService{
-		repo:     repo,
+		repo:     r,
 		outbox:   outbox,
 		verifier: ingestion.NewWebhookVerifier(),
 		parser:   ingestion.NewWebhookParser(),
@@ -127,10 +141,41 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 	event.TaskID = event.ID
 	event.EventID = event.ID
 
-	// Resolve workspace ID and tracked repository ID if repo namespace is known
+	// Resolve workspace from GitHub App installation_id FIRST when present so a
+	// repository previously tracked in another workspace cannot hijack webhooks
+	// away from the newly installed workspace.
+	if s.repo != nil && event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
+		instKey := fmt.Sprintf("inst:%s:%d", provider, event.InstallationID)
+		now := time.Now()
+		var instCached bool
+		if val, ok := s.repoMetaCache.Load(instKey); ok {
+			if entry, ok := val.(repoMetaCacheEntry); ok && now.Before(entry.expiresAt) && entry.workspaceID != uuid.Nil {
+				event.WorkspaceID = entry.workspaceID
+				instCached = true
+			}
+		}
+		if !instCached {
+			instCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if conn, err := s.repo.GetIntegrationConnectionByInstallationID(instCtx, event.InstallationID); err == nil && conn != nil && conn.WorkspaceID != uuid.Nil {
+				event.WorkspaceID = conn.WorkspaceID
+				s.repoMetaCache.Store(instKey, repoMetaCacheEntry{
+					workspaceID: conn.WorkspaceID,
+					repoID:      uuid.Nil,
+					expiresAt:   now.Add(60 * time.Second),
+				})
+			}
+			cancel()
+		}
+	}
+
+	// Resolve workspace ID (if still unset) and tracked repository ID scoped cleanly.
 	var repoID uuid.UUID
 	if s.repo != nil && event.RepoNamespace != "" {
-		cacheKey := string(provider) + ":" + event.RepoNamespace
+		cacheScope := "global"
+		if event.WorkspaceID != uuid.Nil {
+			cacheScope = event.WorkspaceID.String()
+		}
+		cacheKey := string(provider) + ":" + cacheScope + ":" + event.RepoNamespace
 		now := time.Now()
 		var found bool
 		if val, ok := s.repoMetaCache.Load(cacheKey); ok {
@@ -145,42 +190,39 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 
 		if !found {
 			metaCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			if tr, err := s.repo.GetTrackedRepositoryByNamespace(metaCtx, provider, event.RepoNamespace); err == nil && tr != nil {
-				if event.WorkspaceID == uuid.Nil {
-					event.WorkspaceID = tr.WorkspaceID
+			if event.WorkspaceID != uuid.Nil {
+				if tr, err := s.repo.GetTrackedRepositoryByWorkspaceAndNamespace(metaCtx, event.WorkspaceID, provider, event.RepoNamespace); err == nil && tr != nil {
+					repoID = tr.ID
+					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+						workspaceID: event.WorkspaceID,
+						repoID:      repoID,
+						expiresAt:   now.Add(60 * time.Second),
+					})
 				}
+			} else if tr, err := s.repo.GetTrackedRepositoryByNamespace(metaCtx, provider, event.RepoNamespace); err == nil && tr != nil {
+				event.WorkspaceID = tr.WorkspaceID
 				repoID = tr.ID
 				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
 					workspaceID: event.WorkspaceID,
 					repoID:      repoID,
 					expiresAt:   now.Add(60 * time.Second),
 				})
-			} else if event.WorkspaceID == uuid.Nil {
-				if wsID, err := s.repo.GetWorkspaceIDByRepoNamespace(metaCtx, string(provider), event.RepoNamespace); err == nil && wsID != uuid.Nil {
-					event.WorkspaceID = wsID
-					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
-						workspaceID: wsID,
-						repoID:      uuid.Nil,
-						expiresAt:   now.Add(60 * time.Second),
-					})
-				} else {
-					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
-						workspaceID: uuid.Nil,
-						repoID:      uuid.Nil,
-						expiresAt:   now.Add(15 * time.Second),
-					})
-				}
+			} else if wsID, err := s.repo.GetWorkspaceIDByRepoNamespace(metaCtx, string(provider), event.RepoNamespace); err == nil && wsID != uuid.Nil {
+				event.WorkspaceID = wsID
+				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+					workspaceID: wsID,
+					repoID:      uuid.Nil,
+					expiresAt:   now.Add(60 * time.Second),
+				})
+			} else {
+				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+					workspaceID: uuid.Nil,
+					repoID:      uuid.Nil,
+					expiresAt:   now.Add(15 * time.Second),
+				})
 			}
 			cancel()
 		}
-	}
-
-	if s.repo != nil && event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
-		instCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		if conn, err := s.repo.GetIntegrationConnectionByInstallationID(instCtx, event.InstallationID); err == nil && conn != nil {
-			event.WorkspaceID = conn.WorkspaceID
-		}
-		cancel()
 	}
 
 	isReviewTrigger := event.Action == ingestion.ActionOpened ||
@@ -191,7 +233,7 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		trackCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if tracked, err := s.repo.TrackRepository(trackCtx, event.WorkspaceID, provider, event.RepoNamespace, event.RepoNamespace, "main"); err == nil && tracked != nil {
 			repoID = tracked.ID
-			s.repoMetaCache.Store(string(provider)+":"+event.RepoNamespace, repoMetaCacheEntry{
+			s.repoMetaCache.Store(string(provider)+":"+event.WorkspaceID.String()+":"+event.RepoNamespace, repoMetaCacheEntry{
 				workspaceID: event.WorkspaceID,
 				repoID:      repoID,
 				expiresAt:   time.Now().Add(60 * time.Second),

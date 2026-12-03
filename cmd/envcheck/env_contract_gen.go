@@ -397,6 +397,7 @@ var envContractNames = []envContract{
 	{Name: "SLACK_SIGNING_SECRET", Required: false},
 	{Name: "SLACK_WEBHOOK_SECRET", Required: false},
 	{Name: "SLACK_WEBHOOK_URL", Required: false},
+	{Name: "SMTP_FROM", Required: false},
 	{Name: "SMTP_HOST", Required: false},
 	{Name: "SMTP_PASSWORD", Required: false},
 	{Name: "SMTP_USERNAME", Required: false},
@@ -445,4 +446,5 @@ var envContractNames = []envContract{
 	{Name: "ZOHO_CRM_CLIENT_SECRET", Required: false},
 	{Name: "ZOHO_CRM_LEAD_SOURCE", Required: false},
 	{Name: "ZOHO_CRM_REFRESH_TOKEN", Required: false},
+	{Name: "ZOHO_SUPPORT_EMAIL", Required: false},
 }

@@ -258,6 +258,47 @@ func TestLicenseControllerExtended(t *testing.T) {
 		assert.Equal(t, false, res["success"])
 		assert.Contains(t, res["message"], "not configured")
 	})
+
+	t.Run("trial extension delivers support email alert when mailer is configured", func(t *testing.T) {
+		t.Setenv("API_DISCORD_TRIAL_REQUEST_WEBHOOK_URL", "")
+		t.Setenv("SCANDRIX_DISCORD_TRIAL_REQUEST_WEBHOOK_URL", "")
+		t.Setenv("ZOHO_SUPPORT_EMAIL", "ops@scandrix.dev")
+
+		spyMailer := &spyTrialRawMailer{}
+		mailCtrl := controllers.NewLicenseController(nil).WithMailer(spyMailer, "https://app.scandrix.dev")
+		mailRouter := mailCtrl.Routes()
+
+		body := bytes.NewBufferString(`{"teamId":"team-beta","contactEmail":"founder@acme.dev","teamSize":12,"message":"Need extra PR reviews"}`)
+		req := httptest.NewRequest(http.MethodPost, "/trial-extension-request", body).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		mailRouter.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var res map[string]any
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&res))
+		assert.Equal(t, true, res["success"])
+		assert.Equal(t, "ops@scandrix.dev", spyMailer.recipient)
+		assert.Contains(t, spyMailer.subject, "team-beta")
+		assert.Contains(t, spyMailer.plain, "founder@acme.dev")
+		assert.Contains(t, spyMailer.plain, "Need extra PR reviews")
+	})
+}
+
+type spyTrialRawMailer struct {
+	recipient string
+	subject   string
+	html      string
+	plain     string
+	category  string
+}
+
+func (m *spyTrialRawMailer) SendRawHTML(_ context.Context, recipientEmail, subject, htmlBody, plainBody, category string) error {
+	m.recipient = recipientEmail
+	m.subject = subject
+	m.html = htmlBody
+	m.plain = plainBody
+	m.category = category
+	return nil
 }
 
 // inviteUserRepo serves a single account so the invite endpoint has a real
