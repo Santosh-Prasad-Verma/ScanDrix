@@ -841,3 +841,59 @@ func TestOrgParams_BYOKProviders_ReturnsRegistryCatalog(t *testing.T) {
 		t.Errorf("expected openai_compatible alias on openai provider, got %v", openaiAliases)
 	}
 }
+
+func TestOrgParams_LLMConfigStatus_ReportsMistralManagedChainAndFallbacks(t *testing.T) {
+	t.Setenv("TRIAL_PRIMARY_MODEL", "")
+	t.Setenv("API_LLM_PROVIDER", "")
+	t.Setenv("AI_PROVIDER_DEFAULT", "")
+	t.Setenv("SCANDRIX_DEFAULT_PROVIDER", "")
+	t.Setenv("MISTRAL_API_KEY", "mistral-test-key")
+	t.Setenv("API_MISTRAL_API_KEY", "")
+	t.Setenv("GROQ_API_KEY", "groq-test-key")
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+	t.Setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+	t.Setenv("API_LLM_PROVIDER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+
+	wsID := uuid.New()
+	ctrl := controllers.NewOrganizationParametersController(newMockOrgParamRepo(wsID))
+	routes := ctrl.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/llm-config/status", nil)
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /llm-config/status, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var parsed struct {
+		StatusCode int `json:"statusCode"`
+		Data       struct {
+			Source string `json:"source"`
+			Env    struct {
+				Configured     bool     `json:"configured"`
+				Model          string   `json:"model"`
+				ProviderID     string   `json:"providerId"`
+				ProviderSource string   `json:"providerSource"`
+				BaseURL        string   `json:"baseUrl"`
+				FallbackModels []string `json:"fallbackModels"`
+			} `json:"env"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /llm-config/status failed: %v", err)
+	}
+	if parsed.Data.Source != "env" || !parsed.Data.Env.Configured {
+		t.Fatalf("expected env source and configured=true, got %+v", parsed.Data)
+	}
+	if parsed.Data.Env.ProviderID != "mistral" || parsed.Data.Env.ProviderSource != "managed_chain" {
+		t.Fatalf("expected mistral/managed_chain, got %+v", parsed.Data.Env)
+	}
+	if parsed.Data.Env.BaseURL != "https://api.mistral.ai/v1" {
+		t.Fatalf("expected mistral endpoint, got %q", parsed.Data.Env.BaseURL)
+	}
+	if len(parsed.Data.Env.FallbackModels) == 0 {
+		t.Fatalf("expected non-empty fallbackModels, got %+v", parsed.Data.Env)
+	}
+}

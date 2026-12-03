@@ -56,6 +56,7 @@ type EnvStatusSummary struct {
 	VertexLocation      string   `json:"vertexLocation,omitempty"`
 	ReasoningEffort     string   `json:"reasoningEffort,omitempty"`
 	TemperatureOverride *float64 `json:"temperatureOverride,omitempty"`
+	FallbackModels      []string `json:"fallbackModels,omitempty"`
 }
 
 // LLMConfigStatus is the per-org projected LLM configuration status.
@@ -120,8 +121,14 @@ func getModelCapabilities(providerID, model string) *LLMModelCapabilities {
 // DescribeLLMConfigStatus inspects a stored BYOKConfig blob and returns the effective
 // per-organization LLM status with secrets masked.
 func DescribeLLMConfigStatus(config *byok.BYOKConfig) LLMConfigStatus {
+	return DescribeLLMConfigStatusForWorkspace(config, false)
+}
+
+// DescribeLLMConfigStatusForWorkspace inspects a stored BYOKConfig blob alongside
+// workspace trial state so env-managed routing reflects active primary & fallback selection.
+func DescribeLLMConfigStatusForWorkspace(config *byok.BYOKConfig, isTrial bool) LLMConfigStatus {
 	envConf := byok.LoadEnvLLMConfig()
-	envSummary := resolveEnvStatusSummary(envConf)
+	envSummary := resolveEnvStatusSummary(envConf, isTrial)
 	envReachable := envSummary.Configured
 
 	byokSlot := byok.ResolveDefaultSlot(config)
@@ -266,7 +273,91 @@ func refineProviderByBaseURL(providerID, baseURL string) string {
 	return providerID
 }
 
-func resolveEnvStatusSummary(envConf byok.EnvLLMConfig) EnvStatusSummary {
+func canonicalManagedProviderID(slot *byok.NormalizedModel) string {
+	if slot == nil {
+		return ""
+	}
+	lowerURL := strings.ToLower(strings.TrimSpace(slot.BaseURL))
+	switch {
+	case strings.Contains(lowerURL, "api.mistral.ai"):
+		return "mistral"
+	case strings.Contains(lowerURL, "api.groq.com"):
+		return "groq"
+	case strings.Contains(lowerURL, "api.deepseek.com"):
+		return "deepseek"
+	case strings.Contains(lowerURL, "cohere.ai") || strings.Contains(lowerURL, "cohere.com"):
+		return "cohere"
+	default:
+		prov := refineProviderByBaseURL(string(slot.Provider), slot.BaseURL)
+		if prov != "" {
+			return prov
+		}
+		return string(slot.Provider)
+	}
+}
+
+func formatManagedFallbackEntry(slot *byok.NormalizedModel) string {
+	if slot == nil || strings.TrimSpace(slot.Model) == "" {
+		return ""
+	}
+	switch canonicalManagedProviderID(slot) {
+	case "mistral":
+		return slot.Model + " (Mistral)"
+	case string(byok.ProviderGoogleGemini):
+		return slot.Model + " (Gemini)"
+	case "groq":
+		return slot.Model + " (Groq)"
+	case string(byok.ProviderOpenRouter):
+		return slot.Model + " (OpenRouter)"
+	case string(byok.ProviderOpenAI):
+		return slot.Model + " (OpenAI)"
+	case "deepseek":
+		return slot.Model + " (DeepSeek)"
+	case "cohere":
+		return slot.Model + " (Cohere)"
+	case string(byok.ProviderAnthropic):
+		return slot.Model + " (Anthropic)"
+	default:
+		return slot.Model
+	}
+}
+
+func collectManagedFallbackLabels(candidates []*byok.NormalizedModel, primaryModel, primaryProv, primaryBaseURL string) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	primaryKey := strings.ToLower(strings.TrimSpace(primaryProv) + "|" + strings.TrimRight(strings.TrimSpace(primaryBaseURL), "/") + "|" + strings.TrimSpace(primaryModel))
+	for _, slot := range candidates {
+		if slot == nil || strings.TrimSpace(slot.Model) == "" {
+			continue
+		}
+		prov := canonicalManagedProviderID(slot)
+		slotKey := strings.ToLower(strings.TrimSpace(prov) + "|" + strings.TrimRight(strings.TrimSpace(slot.BaseURL), "/") + "|" + strings.TrimSpace(slot.Model))
+		if slotKey == primaryKey {
+			continue
+		}
+		label := formatManagedFallbackEntry(slot)
+		if label == "" {
+			continue
+		}
+		if _, exists := seen[label]; exists {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveEnvStatusSummary(envConf byok.EnvLLMConfig, isTrial bool) EnvStatusSummary {
 	envReachable := envConf.HasManagedCredentials()
 	if !envReachable {
 		return EnvStatusSummary{
@@ -275,10 +366,46 @@ func resolveEnvStatusSummary(envConf byok.EnvLLMConfig) EnvStatusSummary {
 		}
 	}
 
+	keys := byok.LoadEnvProviderKeys(byok.EnvProviderKeys{
+		MistralKey:    envConf.MistralKey,
+		GeminiKey:     envConf.GeminiKey,
+		GroqKey:       envConf.GroqKey,
+		OpenRouterKey: envConf.OpenRouterKey,
+		OpenAIKey:     envConf.OpenAIKey,
+		OpenAIURL:     envConf.OpenAIBaseURL,
+		CohereKey:     envConf.CohereKey,
+		AnthropicKey:  envConf.AnthropicKey,
+		DefaultModel:  envConf.DefaultModel,
+	})
+
 	declaredProvider := normalizeEnvProviderID(envConf.DefaultProvider)
 	providerID := declaredProvider
 	providerSource := "inferred"
 	baseURL := strings.TrimSpace(envConf.OpenAIBaseURL)
+
+	// Managed runtime executes Mistral first when API_LLM_PROVIDER is unset and MISTRAL_API_KEY
+	// is configured (or selects the top managed trial fallback when DefaultModel is unset).
+	preferMistralFirst := declaredProvider == "" && keys.MistralKey != ""
+	if preferMistralFirst || (declaredProvider == "" && isTrial && strings.TrimSpace(envConf.DefaultModel) == "") {
+		chain := byok.BuildManagedCandidateChain(keys, "", preferMistralFirst)
+		if len(chain) > 0 {
+			primary := chain[0]
+			primaryProv := canonicalManagedProviderID(primary)
+			vertexLocation := ""
+			if primaryProv == string(byok.ProviderGoogleVertex) {
+				vertexLocation = envConf.VertexLocation
+			}
+			return EnvStatusSummary{
+				Configured:     true,
+				Model:          primary.Model,
+				ProviderID:     primaryProv,
+				ProviderSource: "managed_chain",
+				BaseURL:        strings.TrimSpace(primary.BaseURL),
+				VertexLocation: vertexLocation,
+				FallbackModels: collectManagedFallbackLabels(chain[1:], primary.Model, primaryProv, primary.BaseURL),
+			}
+		}
+	}
 
 	if declaredProvider != "" {
 		providerSource = "declared"
@@ -302,6 +429,9 @@ func resolveEnvStatusSummary(envConf byok.EnvLLMConfig) EnvStatusSummary {
 		vertexLocation = envConf.VertexLocation
 	}
 
+	chain := byok.BuildManagedCandidateChain(keys, envConf.DefaultModel, isTrial && keys.MistralKey != "")
+	fallbacks := collectManagedFallbackLabels(chain, envConf.DefaultModel, providerID, baseURL)
+
 	return EnvStatusSummary{
 		Configured:     true,
 		Model:          envConf.DefaultModel,
@@ -309,5 +439,6 @@ func resolveEnvStatusSummary(envConf byok.EnvLLMConfig) EnvStatusSummary {
 		ProviderSource: providerSource,
 		BaseURL:        baseURL,
 		VertexLocation: vertexLocation,
+		FallbackModels: fallbacks,
 	}
 }

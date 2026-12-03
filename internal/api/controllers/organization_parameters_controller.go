@@ -707,7 +707,7 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 			return
 		}
 		if c.cache != nil && wsID != uuid.Nil {
-			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status", "scandrix:v1:ws:"+wsID.String()+":llm_config_status:v2")
 			_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":org_param:"+key)
 		}
 
@@ -840,7 +840,7 @@ func (c *OrganizationParametersController) handleDeleteBYOK(w http.ResponseWrite
 			valBytes, _ := json.Marshal(cfg)
 			_ = c.repo.SetOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig, valBytes, param.Description)
 			if c.cache != nil && wsID != uuid.Nil {
-				_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+				_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status", "scandrix:v1:ws:"+wsID.String()+":llm_config_status:v2")
 			}
 
 			if auditLogger, ok := c.repo.(interface {
@@ -869,7 +869,7 @@ func (c *OrganizationParametersController) handleDeleteBYOK(w http.ResponseWrite
 	// Last model or full teardown: delete entire BYOK config
 	_ = c.repo.DeleteOrganizationParameter(r.Context(), wsID, models.OrgParamKeyBYOKConfig)
 	if c.cache != nil && wsID != uuid.Nil {
-		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status", "scandrix:v1:ws:"+wsID.String()+":llm_config_status:v2")
 	}
 	if auditLogger, ok := c.repo.(interface {
 		InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
@@ -1492,7 +1492,7 @@ func (c *OrganizationParametersController) handleClearModelOverrides(w http.Resp
 		_ = c.repo.DeleteOrganizationParameter(r.Context(), wsID, models.OrgParamKeyModelOverrides)
 	}
 	if c.cache != nil && wsID != uuid.Nil {
-		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status")
+		_ = c.cache.Delete(r.Context(), "scandrix:v1:ws:"+wsID.String()+":llm_config_status", "scandrix:v1:ws:"+wsID.String()+":llm_config_status:v2")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1505,7 +1505,7 @@ func (c *OrganizationParametersController) handleClearModelOverrides(w http.Resp
 func (c *OrganizationParametersController) loadLLMConfigStatus(ctx context.Context, wsID uuid.UUID) llm.LLMConfigStatus {
 	cKey := ""
 	if wsID != uuid.Nil {
-		cKey = "scandrix:v1:ws:" + wsID.String() + ":llm_config_status"
+		cKey = "scandrix:v1:ws:" + wsID.String() + ":llm_config_status:v2"
 		if cached, ok := cache.GetJSON[llm.LLMConfigStatus](ctx, c.cache, cKey); ok {
 			if cached.Models == nil {
 				cached.Models = []llm.LLMModelStatus{}
@@ -1515,6 +1515,7 @@ func (c *OrganizationParametersController) loadLLMConfigStatus(ctx context.Conte
 	}
 
 	var cfg byok.BYOKConfig
+	isTrial := false
 	if c.repo != nil && wsID != uuid.Nil {
 		param, _ := c.repo.GetOrganizationParameter(ctx, wsID, models.OrgParamKeyBYOKConfig)
 		if param != nil && len(param.ConfigValue) > 0 {
@@ -1522,9 +1523,26 @@ func (c *OrganizationParametersController) loadLLMConfigStatus(ctx context.Conte
 				cfg = *migrated
 			}
 		}
+		if trialStore, ok := c.repo.(interface {
+			HasActiveWorkspaceTrial(ctx context.Context, wsID uuid.UUID) (bool, error)
+		}); ok {
+			if active, tErr := trialStore.HasActiveWorkspaceTrial(ctx, wsID); tErr == nil && active {
+				isTrial = true
+			}
+		}
+		if !isTrial {
+			if planStore, ok := c.repo.(interface {
+				GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID) (*models.WorkspacePlanDetails, error)
+			}); ok {
+				if pd, pErr := planStore.GetWorkspacePlanDetails(ctx, wsID); pErr == nil && pd != nil &&
+					strings.Contains(strings.ToUpper(pd.SubscriptionStatus), "TRIAL") {
+					isTrial = true
+				}
+			}
+		}
 	}
 
-	status := llm.DescribeLLMConfigStatus(&cfg)
+	status := llm.DescribeLLMConfigStatusForWorkspace(&cfg, isTrial)
 	if cKey != "" {
 		cache.SetJSON(ctx, c.cache, cKey, status, 60*time.Second)
 	}

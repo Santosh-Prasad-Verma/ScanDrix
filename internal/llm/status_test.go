@@ -167,4 +167,62 @@ func TestDescribeLLMConfigStatus_EnvInferenceAndVertexLocation(t *testing.T) {
 			t.Fatalf("expected \"models\":[] in JSON, got %s", string(raw))
 		}
 	})
+
+	t.Run("prefers mistral-first managed chain over inferred openrouter default when MISTRAL_API_KEY is set", func(t *testing.T) {
+		clearEnv()
+		t.Setenv("TRIAL_PRIMARY_MODEL", "")
+		t.Setenv("DEEPSEEK_API_KEY", "")
+		t.Setenv("API_DEEPSEEK_API_KEY", "")
+		t.Setenv("MISTRAL_API_KEY", "mistral-test-key")
+		t.Setenv("GEMINI_API_KEY", "gemini-test-key")
+		t.Setenv("GROQ_API_KEY", "groq-test-key")
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+		t.Setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+		t.Setenv("API_LLM_PROVIDER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+
+		for _, status := range []llm.LLMConfigStatus{
+			llm.DescribeLLMConfigStatus(nil),
+			llm.DescribeLLMConfigStatusForWorkspace(nil, true),
+		} {
+			if !status.Env.Configured {
+				t.Fatalf("expected env to be configured")
+			}
+			if status.Env.Model != byok.DefaultMistralTrialModel {
+				t.Errorf("expected primary model %q, got %q", byok.DefaultMistralTrialModel, status.Env.Model)
+			}
+			if status.Env.ProviderID != "mistral" {
+				t.Errorf("expected ProviderID mistral, got %q", status.Env.ProviderID)
+			}
+			if status.Env.ProviderSource != "managed_chain" {
+				t.Errorf("expected ProviderSource managed_chain, got %q", status.Env.ProviderSource)
+			}
+			if status.Env.BaseURL != "https://api.mistral.ai/v1" {
+				t.Errorf("expected BaseURL https://api.mistral.ai/v1, got %q", status.Env.BaseURL)
+			}
+			if len(status.Env.FallbackModels) == 0 {
+				t.Fatalf("expected non-empty FallbackModels, got %+v", status.Env.FallbackModels)
+			}
+		}
+	})
+
+	t.Run("respects explicit API_LLM_PROVIDER override while reporting managed fallbackModels", func(t *testing.T) {
+		clearEnv()
+		t.Setenv("TRIAL_PRIMARY_MODEL", "")
+		t.Setenv("MISTRAL_API_KEY", "mistral-test-key")
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+		t.Setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+		t.Setenv("API_LLM_PROVIDER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+		t.Setenv("API_LLM_PROVIDER", "open_router")
+
+		status := llm.DescribeLLMConfigStatus(nil)
+		if status.Env.ProviderID != "open_router" {
+			t.Errorf("expected explicit ProviderID open_router, got %q", status.Env.ProviderID)
+		}
+		if status.Env.ProviderSource != "declared" {
+			t.Errorf("expected ProviderSource declared, got %q", status.Env.ProviderSource)
+		}
+		if len(status.Env.FallbackModels) == 0 {
+			t.Errorf("expected fallback models populated alongside declared provider, got nil/empty")
+		}
+	})
 }

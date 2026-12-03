@@ -969,7 +969,7 @@ func (r *Repository) SetOrganizationParameter(ctx context.Context, wsID uuid.UUI
 		return nil
 	})
 	if err == nil {
-		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status", "org_cockpit_cfg", "org_cockpit_cfg:missing", "cockpit_visibility")
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status", "llm_config_status:v2", "org_cockpit_cfg", "org_cockpit_cfg:missing", "cockpit_visibility")
 	}
 	return err
 }
@@ -1013,7 +1013,7 @@ func (r *Repository) DeleteOrganizationParameter(ctx context.Context, wsID uuid.
 		return nil
 	})
 	if err == nil {
-		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status", "org_cockpit_cfg", "org_cockpit_cfg:missing", "cockpit_visibility")
+		r.InvalidateWorkspaceCache(ctx, wsID, "checklist", "org_param:"+key, "licensed_users", "llm_config_status", "llm_config_status:v2", "org_cockpit_cfg", "org_cockpit_cfg:missing", "cockpit_visibility")
 	}
 	return err
 }
