@@ -229,9 +229,13 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 		http.Error(w, `{"error":"failed saving GitHub App installation"}`, http.StatusInternalServerError)
 		return
 	}
+	syncedCount := c.syncInstallationRepositories(r.Context(), wsID, installToken)
+	if repoCount <= 0 && syncedCount > 0 {
+		repoCount = syncedCount
+	}
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
-		_ = c.cache.Delete(r.Context(), prefix+"integrations_view", prefix+"checklist")
+		_ = c.cache.Delete(r.Context(), prefix+"integrations_view", prefix+"checklist", prefix+"tracked_repos", prefix+"repo_count")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -342,6 +346,65 @@ func (c *GitHubController) fetchInstallationRepoCount(ctx context.Context, insta
 		return 0
 	}
 	return payload.TotalCount
+}
+
+func (c *GitHubController) syncInstallationRepositories(ctx context.Context, wsID uuid.UUID, installToken string) int {
+	type repoTracker interface {
+		TrackRepository(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error)
+	}
+	tracker, ok := c.repo.(repoTracker)
+	if !ok || tracker == nil || strings.TrimSpace(installToken) == "" {
+		return 0
+	}
+	base := strings.TrimRight(c.githubAPIBase, "/")
+	synced := 0
+	for page := 1; page <= 5; page++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/installation/repositories?per_page=100&page=%d", base, page), nil)
+		if err != nil {
+			break
+		}
+		req.Header.Set("Authorization", "Bearer "+installToken)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", "ScanDrix-Platform")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			break
+		}
+		var payload struct {
+			Repositories []struct {
+				ID            int64  `json:"id"`
+				FullName      string `json:"full_name"`
+				DefaultBranch string `json:"default_branch"`
+			} `json:"repositories"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decErr != nil {
+			break
+		}
+		for _, r := range payload.Repositories {
+			if strings.TrimSpace(r.FullName) == "" {
+				continue
+			}
+			extID := strconv.FormatInt(r.ID, 10)
+			if extID == "0" {
+				extID = r.FullName
+			}
+			branch := strings.TrimSpace(r.DefaultBranch)
+			if branch == "" {
+				branch = "main"
+			}
+			if _, tErr := tracker.TrackRepository(ctx, wsID, models.ProviderGitHub, extID, r.FullName, branch); tErr == nil {
+				synced++
+			}
+		}
+		if len(payload.Repositories) < 100 {
+			break
+		}
+	}
+	return synced
 }
 
 // handleGetIntegrationStatus confirms a GitHub app installation handshake for the web client.

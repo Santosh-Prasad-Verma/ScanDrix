@@ -356,6 +356,39 @@ func (r *Repository) HasNewerReviewForPR(ctx context.Context, tenantID, reviewID
 	return hasNewer, nil
 }
 
+// HasCompletedReviewForCommit reports whether a completed automated review already exists for the
+// given repository, pull request, and head commit SHA (excluding excludeReviewID).
+func (r *Repository) HasCompletedReviewForCommit(
+	ctx context.Context,
+	tenantID, repoID uuid.UUID,
+	pullNumber int,
+	headSHA string,
+	excludeReviewID uuid.UUID,
+) (bool, error) {
+	if r == nil || r.client == nil || tenantID == uuid.Nil || repoID == uuid.Nil || pullNumber <= 0 || headSHA == "" {
+		return false, nil
+	}
+	query := `
+		SELECT EXISTS (
+			SELECT 1 FROM pull_request_reviews
+			WHERE workspace_id = $1
+			  AND repository_id = $2
+			  AND pull_number = $3
+			  AND head_sha = $4
+			  AND id <> $5
+			  AND state IN ('COMPLETED', 'APPROVED', 'CHANGES_REQUESTED')
+		)
+	`
+	var exists bool
+	err := r.client.ExecWithTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, tenantID, repoID, pullNumber, headSHA, excludeReviewID).Scan(&exists)
+	})
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 // BatchInsertFindings persists actionable review findings discovered by the analysis pipeline.
 func (r *Repository) BatchInsertFindings(ctx context.Context, tenantID uuid.UUID, findings []models.CodeFinding) error {
 	if len(findings) == 0 {

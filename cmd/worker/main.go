@@ -418,6 +418,21 @@ func main() {
 				}
 				task.RepositoryID = tr.ID
 				slog.Info("Resolved repository ID from namespace", "repo", task.RepoNamespace, "repository_id", tr.ID)
+			} else if task.RepositoryID == uuid.Nil && task.WorkspaceID != uuid.Nil && task.InstallationID > 0 {
+				if conn, connErr := repo.GetIntegrationConnectionByInstallationID(traceCtx, task.InstallationID); connErr == nil && conn != nil && conn.WorkspaceID == task.WorkspaceID {
+					branch := strings.TrimSpace(task.BaseBranch)
+					if branch == "" {
+						branch = "main"
+					}
+					if syncedRepo, syncErr := repo.TrackRepository(traceCtx, task.WorkspaceID, provider, task.RepoNamespace, task.RepoNamespace, branch); syncErr == nil && syncedRepo != nil {
+						task.RepositoryID = syncedRepo.ID
+						slog.Info("Auto-registered repository from verified GitHub App installation", "repo", task.RepoNamespace, "installation_id", task.InstallationID, "repository_id", syncedRepo.ID)
+					} else {
+						slog.Warn("Could not auto-register repository from installation; review will not persist", "repo", task.RepoNamespace, "error", syncErr)
+					}
+				} else {
+					slog.Warn("Could not resolve repository ID; review will not persist", "repo", task.RepoNamespace, "error", err)
+				}
 			} else if task.RepositoryID == uuid.Nil {
 				slog.Warn("Could not resolve repository ID; review will not persist",
 					"repo", task.RepoNamespace, "error", err)
@@ -445,6 +460,7 @@ func main() {
 		var planTier string = "COMMUNITY"
 		var trialUsageKey string
 		var trialCreditConsumed bool
+		var isTrialReview bool
 		if repo != nil && task.WorkspaceID != uuid.Nil {
 			planDetails, usageKey, consumed, trialErr := enforceAndConsumeWorkerTrialCredit(traceCtx, repo, task)
 			if trialErr != nil {
@@ -457,8 +473,12 @@ func main() {
 			}
 			trialUsageKey = usageKey
 			trialCreditConsumed = consumed
+			isTrialReview = consumed
 			if planDetails != nil {
 				planTier = planDetails.PlanTier
+				if strings.Contains(strings.ToUpper(planDetails.SubscriptionStatus), "TRIAL") {
+					isTrialReview = true
+				}
 				if budgetLimiter != nil {
 					budgetLimiter.SetBudget(llm.WorkspaceTokenBudget{
 						WorkspaceID:       task.WorkspaceID,
@@ -567,7 +587,28 @@ func main() {
 			}
 		}
 
+		if activeAdapter != nil && task.RepoNamespace != "" && task.PullRequestNumber > 0 && (task.HeadSHA == "" || task.BaseSHA == "" || task.Title == "") {
+			if prMeta, metaErr := activeAdapter.FetchPullRequest(traceCtx, task.RepoNamespace, task.PullRequestNumber); metaErr == nil && prMeta != nil {
+				if task.HeadSHA == "" {
+					task.HeadSHA = prMeta.HeadSHA
+				}
+				if task.BaseSHA == "" {
+					task.BaseSHA = prMeta.BaseSHA
+				}
+				if task.Title == "" {
+					task.Title = prMeta.Title
+				}
+				if task.BaseBranch == "" {
+					task.BaseBranch = prMeta.TargetBranch
+				}
+				if task.Sender == "" {
+					task.Sender = prMeta.Author
+				}
+			}
+		}
+
 		reviewTask := buildReviewExecutionTask(task, rawDiff, activeInstallationID, provider, activeAdapter)
+		reviewTask.IsTrial = isTrialReview
 		workerTimeout := 15 * time.Minute
 		switch strings.ToUpper(strings.TrimSpace(planTier)) {
 		case "ENTERPRISE", "CUSTOM", "ENT":
@@ -654,7 +695,7 @@ func main() {
 		workerPool.Start(ctx)
 
 		// Outbox Relay goroutine: polls PostgreSQL outbox_events and publishes to RabbitMQ (or processes in-process when broker is nil)
-		go runOutboxRelay(ctx, repo, broker, sandboxLeaseMgr, ghTokenRotator, notifEngine, billingService, budgetLimiter)
+		go runOutboxRelay(ctx, repo, broker, reviewConsumer, sandboxLeaseMgr, ghTokenRotator, notifEngine, billingService, budgetLimiter)
 		slog.Info("Worker code review consumers and outbox relay activated", "concurrency", consumerCfg.Concurrency)
 	} else {
 		slog.Info("Worker code review consumers disabled (WORKER_ROLE=analytics)")
@@ -751,7 +792,7 @@ func main() {
 // ═══════════════════════════════════════════════════════════════
 // 7. OUTBOX RELAY PUBLISHER (PostgreSQL outbox events to RabbitMQ)
 // ═══════════════════════════════════════════════════════════════
-func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine, billingSvc *razorpay.BillingService, budgetLimiter *llm.TokenBudgetLimiter) {
+func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, reviewConsumer *consumer.ReviewConsumer, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine, billingSvc *razorpay.BillingService, budgetLimiter *llm.TokenBudgetLimiter) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -827,7 +868,30 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 				}
 
 				if broker == nil {
-					if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
+					if strings.HasPrefix(evt.EventType, "scm.pull_request.") || strings.HasPrefix(evt.EventType, "github.pull_request.") {
+						if targetQueue, shouldPublish := resolveOutboxTargetQueue(evt.EventType); !shouldPublish || targetQueue == "" {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+							continue
+						}
+						if reviewConsumer == nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, "review consumer unavailable in worker")
+							continue
+						}
+						var task consumer.ReviewTaskPayload
+						if uErr := json.Unmarshal(evt.Payload, &task); uErr != nil {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, uErr.Error())
+							continue
+						}
+						if evt.WorkspaceID != uuid.Nil && task.WorkspaceID == uuid.Nil {
+							task.WorkspaceID = evt.WorkspaceID
+						}
+						res := reviewConsumer.ProcessTask(ctx, task)
+						if res.Status == consumer.TaskStatusRetry && res.ErrorMsg != "" {
+							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, res.ErrorMsg)
+						} else {
+							_ = repo.MarkOutboxEventPublished(ctx, evt.ID)
+						}
+					} else if strings.HasPrefix(evt.EventType, "scm.lifecycle.") {
 						if lErr := handleLifecycleEvent(ctx, repo, rotator, evt.Payload); lErr != nil {
 							_ = repo.MarkOutboxEventFailed(ctx, evt.ID, lErr.Error())
 						} else {
@@ -1218,6 +1282,11 @@ func handleLifecycleEvent(ctx context.Context, repo *database.Repository, rotato
 			if err := repo.UpsertGitHubAppInstallation(ctx, wsID, evt.RepoNamespace, evt.InstallationID, repoCount); err != nil {
 				return err
 			}
+			for _, repoFullName := range evt.Repositories {
+				if strings.TrimSpace(repoFullName) != "" {
+					_, _ = repo.TrackRepository(ctx, wsID, models.ProviderGitHub, repoFullName, repoFullName, "main")
+				}
+			}
 		}
 		return repo.SetGitHubInstallationActiveStatus(ctx, evt.InstallationID, true)
 
@@ -1246,6 +1315,11 @@ func handleLifecycleEvent(ctx context.Context, repo *database.Repository, rotato
 			}
 		}
 		if wsID != uuid.Nil {
+			for _, repoFullName := range evt.Repositories {
+				if strings.TrimSpace(repoFullName) != "" {
+					_, _ = repo.TrackRepository(ctx, wsID, models.ProviderGitHub, repoFullName, repoFullName, "main")
+				}
+			}
 			if count := fetchInstallationRepoCount(ctx, rotator, evt.InstallationID, -1); count >= 0 {
 				_ = repo.UpdateIntegrationRepoCount(ctx, wsID, count)
 			}

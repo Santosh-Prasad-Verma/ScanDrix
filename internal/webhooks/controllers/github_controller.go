@@ -120,12 +120,18 @@ func (c *GitHubController) HandleWebhook(w http.ResponseWriter, r *http.Request)
 
 	// 4. Enqueue to outbox / database
 	deliveryID := r.Header.Get("X-GitHub-Delivery")
-	_, err = c.enqueueSvc.EnqueueEvent(r.Context(), models.ProviderGitHub, event, body, EnqueueOptions{
+	enqueuedEvent, err := c.enqueueSvc.EnqueueEvent(r.Context(), models.ProviderGitHub, event, body, EnqueueOptions{
 		DeliveryID: deliveryID,
 	})
 	if err != nil {
 		slog.Error("Error enqueuing GitHub webhook", "error", err, "event", event)
 		http.Error(w, "Failed to process webhook", http.StatusInternalServerError)
+		return
+	}
+	if enqueuedEvent != nil && enqueuedEvent.Action == ingestion.ActionIgnored {
+		slog.Info("GitHub webhook ignored after payload inspection", "event", event, "repo", repoNamespace, "delivery_id", deliveryID)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("Webhook ignored (action not supported)"))
 		return
 	}
 

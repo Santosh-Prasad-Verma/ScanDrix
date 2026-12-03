@@ -116,13 +116,13 @@ func (r *Repository) FetchPendingOutboxEvents(ctx context.Context, limit int) ([
 	return r.fetchPendingOutboxEventsWhere(ctx, limit, "")
 }
 
-// FetchPendingInProcessOutboxEvents claims pending sandbox invalidation, SCM lifecycle,
+// FetchPendingInProcessOutboxEvents claims pending review, sandbox invalidation, SCM lifecycle,
 // and notification outbox events so workers can process them in-process when RabbitMQ is offline.
 func (r *Repository) FetchPendingInProcessOutboxEvents(ctx context.Context, limit int) ([]models.OutboxRecord, error) {
 	return r.fetchPendingOutboxEventsWhere(
 		ctx,
 		limit,
-		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'billing.%' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
+		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.pull_request.%' OR event_type LIKE 'github.pull_request.%' OR event_type LIKE 'billing.%' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
 	)
 }
 

@@ -115,6 +115,45 @@ func TestGitHubController(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
+
+	// 5. ready_for_review draft promotion triggers review
+	readyBody := []byte(`{"action":"ready_for_review","number":16,"pull_request":{"number":16,"title":"Ready PR"},"repository":{"full_name":"acme/repo"}}`)
+	readyMac := hmac.New(sha256.New, []byte(secret))
+	readyMac.Write(readyBody)
+	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(readyBody))
+	req.Header.Set("X-GitHub-Event", "pull_request")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(readyMac.Sum(nil)))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
+		t.Fatalf("expected 200 Webhook received for ready_for_review, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 6. @scandrix review comment on PR triggers review
+	triggerCommentBody := []byte(`{"action":"created","issue":{"number":16,"title":"Ready PR","pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/16"}},"comment":{"id":9001,"body":"@scandrix review","user":{"login":"santosh","type":"User"}},"repository":{"full_name":"acme/repo"}}`)
+	tcMac := hmac.New(sha256.New, []byte(secret))
+	tcMac.Write(triggerCommentBody)
+	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(triggerCommentBody))
+	req.Header.Set("X-GitHub-Event", "issue_comment")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(tcMac.Sum(nil)))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
+		t.Fatalf("expected 200 Webhook received for @scandrix review, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 7. Bot sticky comment must be ignored (prevents self-trigger loop)
+	botCommentBody := []byte(`{"action":"created","issue":{"number":16,"pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/16"}},"comment":{"id":9002,"body":"<!-- scandrix-review -->\n@scandrix review","user":{"login":"scandrix-ai[bot]","type":"Bot"}},"repository":{"full_name":"acme/repo"}}`)
+	botMac := hmac.New(sha256.New, []byte(secret))
+	botMac.Write(botCommentBody)
+	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(botCommentBody))
+	req.Header.Set("X-GitHub-Event", "issue_comment")
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(botMac.Sum(nil)))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (action not supported)" {
+		t.Fatalf("expected ignored action for bot sticky comment, got %d: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestGitLabController(t *testing.T) {

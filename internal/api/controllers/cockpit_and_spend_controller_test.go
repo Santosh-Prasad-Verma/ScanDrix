@@ -376,3 +376,55 @@ func TestSystemControllerStatusReflectsRealDependency(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, w2.Code)
 	assert.Contains(t, w2.Body.String(), `"status":"unhealthy"`)
 }
+
+type mockPRMessagesRepo struct {
+	saved *models.PullRequestMessageSettings
+}
+
+func (m *mockPRMessagesRepo) GetPullRequestMessages(ctx context.Context, wsID uuid.UUID, repoID *uuid.UUID, directoryID string) (*models.PullRequestMessageSettings, error) {
+	if m.saved != nil {
+		return m.saved, nil
+	}
+	return &models.PullRequestMessageSettings{
+		WorkspaceID:  wsID,
+		RepositoryID: repoID,
+		ConfigLevel:  "global",
+		StartReviewMessage: models.MessageContentWithStatus{
+			Content: "ScanDrix is analyzing your pull request changes...",
+			Status:  models.PRMessageStatusActive,
+		},
+		HideComments:         false,
+		SuggestionCopyPrompt: true,
+	}, nil
+}
+
+func (m *mockPRMessagesRepo) SavePullRequestMessages(ctx context.Context, wsID uuid.UUID, settings *models.PullRequestMessageSettings) error {
+	id := uuid.New()
+	settings.UUID = &id
+	m.saved = settings
+	return nil
+}
+
+func TestPullRequestMessagesControllerFormattedShape(t *testing.T) {
+	ctrl := controllers.NewPullRequestMessagesController(&mockPRMessagesRepo{})
+	r := chi.NewRouter()
+	r.Mount("/pull-request-messages", ctrl.Routes())
+
+	req := httptest.NewRequest(http.MethodGet, "/pull-request-messages/find-by-repository-or-directory?repositoryId=global", nil)
+	req = req.WithContext(context.WithValue(req.Context(), auth.WorkspaceContextKey, uuid.New()))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var body map[string]any
+	assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "global", body["repositoryId"])
+	startMsg, ok := body["startReviewMessage"].(map[string]any)
+	assert.True(t, ok, "expected camelCase startReviewMessage object")
+	statusObj, ok := startMsg["status"].(map[string]any)
+	assert.True(t, ok, "expected formatted status {level, value} object")
+	assert.NotEmpty(t, statusObj["value"])
+	assert.Contains(t, body, "endReviewMessage")
+	assert.Contains(t, body, "errorReviewMessage")
+	assert.Contains(t, body, "globalSettings")
+}

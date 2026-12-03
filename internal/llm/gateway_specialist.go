@@ -88,26 +88,29 @@ func (g *Gateway) ResolveReviewSlot(req ReviewRequest) (*byok.NormalizedModel, e
 }
 
 // RunSpecialistPrompt executes a specialist text/JSON prompt against the resolved BYOK or managed
-// model slot while honoring workspace sovereignty policies.
+// model slot while honoring workspace sovereignty policies and cascading automatically across
+// configured fallback providers on quota, rate-limit (429), or transient provider failures.
 func (g *Gateway) RunSpecialistPrompt(ctx context.Context, req ReviewRequest, systemPrompt, userPrompt string) (string, tokens.TokenUsage, string, error) {
-	slot, err := g.ResolveReviewSlot(req)
+	candidates, err := g.ResolveReviewSlotCandidates(req)
 	if err != nil {
 		return "", tokens.TokenUsage{}, "", err
 	}
 
-	res, err := RunTextReviewCall(ctx, TextReviewCallParams{
-		BaseReviewCallParams: BaseReviewCallParams{
-			Slot:                 slot,
-			System:               systemPrompt,
-			User:                 userPrompt,
-			RunName:              "scandrix-specialist-review",
-			OrganizationID:       req.WorkspaceID.String(),
-			Sovereignty:          req.Sovereignty,
-			DefaultModelOverride: req.Model,
-		},
+	res, usedSlot, callErr := executeWithCandidateFallback(ctx, candidates, req.Sovereignty, "RunSpecialistPrompt", func(attemptCtx context.Context, slot *byok.NormalizedModel) (*ReviewCallResult, error) {
+		return RunTextReviewCall(attemptCtx, TextReviewCallParams{
+			BaseReviewCallParams: BaseReviewCallParams{
+				Slot:                 slot,
+				System:               systemPrompt,
+				User:                 userPrompt,
+				RunName:              "scandrix-specialist-review",
+				OrganizationID:       req.WorkspaceID.String(),
+				Sovereignty:          req.Sovereignty,
+				DefaultModelOverride: slot.Model,
+			},
+		})
 	})
-	if err != nil {
-		return "", tokens.TokenUsage{}, "", fmt.Errorf("specialist llm invocation failed: %w", err)
+	if callErr != nil {
+		return "", tokens.TokenUsage{}, "", fmt.Errorf("specialist llm invocation failed: %w", callErr)
 	}
 	if res == nil {
 		return "", tokens.TokenUsage{}, "", fmt.Errorf("specialist llm returned empty result")
@@ -117,8 +120,8 @@ func (g *Gateway) RunSpecialistPrompt(ctx context.Context, req ReviewRequest, sy
 	if modelName == "" {
 		modelName = res.Identity.Model
 	}
-	if modelName == "" && slot != nil {
-		modelName = slot.Model
+	if modelName == "" && usedSlot != nil {
+		modelName = usedSlot.Model
 	}
 	return res.Text, res.Usage, modelName, nil
 }

@@ -373,5 +373,74 @@ func TestWebhookIngestion_DismissalComment(t *testing.T) {
 	}
 }
 
+func TestWebhookIngestion_ReviewTriggerAndReadyForReview(t *testing.T) {
+	parser := ingestion.NewWebhookParser()
+
+	triggerPayload := []byte(`{
+		"action": "created",
+		"issue": {
+			"number": 16,
+			"title": "Fix PR review",
+			"pull_request": {"url": "https://api.github.com/repos/acme/web/pulls/16"}
+		},
+		"comment": {
+			"id": 777,
+			"body": "Please run @scandrix full review now",
+			"user": {"login": "tarun", "type": "User"}
+		},
+		"installation": {"id": 3188596239},
+		"repository": {"full_name": "acme/web"}
+	}`)
+	ev, err := parser.Parse("github", "issue_comment", triggerPayload)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ev.Action != ingestion.ActionCommentCreated || !ev.Manual || ev.PullRequestNumber != 16 || ev.InstallationID != 3188596239 {
+		t.Fatalf("unexpected parsed comment trigger event: %+v", ev)
+	}
+
+	botPayload := []byte(`{
+		"action": "created",
+		"issue": {
+			"number": 16,
+			"pull_request": {"url": "https://api.github.com/repos/acme/web/pulls/16"}
+		},
+		"comment": {
+			"id": 778,
+			"body": "<!-- scandrix-review -->\n_Trigger a re-scan anytime by commenting @scandrix review._",
+			"user": {"login": "scandrix-code-review[bot]", "type": "Bot"}
+		},
+		"repository": {"full_name": "acme/web"}
+	}`)
+	botEv, err := parser.Parse("github", "issue_comment", botPayload)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if botEv.Action != ingestion.ActionIgnored {
+		t.Fatalf("expected bot sticky comment to be ignored, got %s", botEv.Action)
+	}
+
+	readyPayload := []byte(`{
+		"action": "ready_for_review",
+		"number": 16,
+		"pull_request": {
+			"number": 16,
+			"title": "Ready PR",
+			"head": {"sha": "deadbeef1234"},
+			"base": {"sha": "main0001"},
+			"user": {"login": "santosh"}
+		},
+		"installation": {"id": 3188596239},
+		"repository": {"full_name": "acme/web"}
+	}`)
+	readyEv, err := parser.Parse("github", "pull_request", readyPayload)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if readyEv.Action != ingestion.ActionSynchronize || readyEv.HeadSHA != "deadbeef1234" {
+		t.Fatalf("expected ActionSynchronize for ready_for_review, got %+v", readyEv)
+	}
+}
+
 
 

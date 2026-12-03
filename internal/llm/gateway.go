@@ -42,6 +42,7 @@ type ReviewRequest struct {
 	CustomRules        string
 	Model              string // User-selected model name (takes priority over defaults)
 	BaseURL            string // Custom endpoint URL for OpenAI-compatible providers
+	IsTrial            bool   // Trial/community managed review prefers Mistral-first fallback chain
 	BYOKConfig         *byok.BYOKConfig
 	BYOKOpenRouterKey  string
 	BYOKAnthropicKey   string
@@ -387,7 +388,7 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 		}
 	}
 
-	slot, err := g.ResolveReviewSlot(req)
+	candidates, err := g.ResolveReviewSlotCandidates(req)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +400,6 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 	}
 
 	startTime := time.Now()
-	var reviewResp ReviewResponse
 	nonceBytes := make([]byte, 6)
 	_, _ = rand.Read(nonceBytes)
 	fenceNonce := hex.EncodeToString(nonceBytes)
@@ -415,52 +415,63 @@ func (g *Gateway) AnalyzeDiff(ctx context.Context, req ReviewRequest) (*ReviewRe
 		fenceNonce, safeTitle, safeRepo, fenceNonce, fenceNonce, safeDiff, fenceNonce,
 	)
 
-	callRes, err := RunStructuredReviewCall(ctx, StructuredReviewCallParams{
-		BaseReviewCallParams: BaseReviewCallParams{
-			Slot:           slot,
-			System:         directivesPrompt,
-			User:           userPrompt,
-			RunName:        "scandrix-diff-analysis",
-			OrganizationID: req.WorkspaceID.String(),
-			Sovereignty:    pol,
-		},
-		Target: &reviewResp,
-	})
-	modelName := ""
-	if callRes != nil {
-		modelName = callRes.SlotUsed.Model
-		if modelName == "" {
-			modelName = callRes.Identity.Model
-		}
+	type analyzeAttemptResult struct {
+		resp      ReviewResponse
+		modelName string
+		usage     tokens.TokenUsage
 	}
-	if modelName == "" && slot != nil {
-		modelName = slot.Model
+
+	attemptOut, usedSlot, callErr := executeWithCandidateFallback(ctx, candidates, pol, "AnalyzeDiff", func(attemptCtx context.Context, slot *byok.NormalizedModel) (analyzeAttemptResult, error) {
+		var out analyzeAttemptResult
+		callRes, runErr := RunStructuredReviewCall(attemptCtx, StructuredReviewCallParams{
+			BaseReviewCallParams: BaseReviewCallParams{
+				Slot:           slot,
+				System:         directivesPrompt,
+				User:           userPrompt,
+				RunName:        "scandrix-diff-analysis",
+				OrganizationID: req.WorkspaceID.String(),
+				Sovereignty:    pol,
+			},
+			Target: &out.resp,
+		})
+		if callRes != nil {
+			out.usage = callRes.Usage
+			out.modelName = callRes.SlotUsed.Model
+			if out.modelName == "" {
+				out.modelName = callRes.Identity.Model
+			}
+		}
+		if out.modelName == "" && slot != nil {
+			out.modelName = slot.Model
+		}
+		if runErr != nil {
+			// If strict unmarshal failed, attempt fallback recovery on raw response text
+			if callRes != nil && callRes.Text != "" {
+				if parsed, parseErr := parseStructuredJSON(callRes.Text); parseErr == nil && parsed != nil {
+					out.resp = *parsed
+					return out, nil
+				}
+			}
+			return out, runErr
+		}
+		return out, nil
+	})
+	if callErr != nil {
+		return nil, fmt.Errorf("ai review synthesis failed: %w", callErr)
+	}
+
+	reviewResp := attemptOut.resp
+	modelName := attemptOut.modelName
+	if modelName == "" && usedSlot != nil {
+		modelName = usedSlot.Model
 	}
 	if modelName == "" {
 		modelName = req.Model
 	}
-
-	if err != nil {
-		// If strict unmarshal failed, attempt fallback recovery on raw response text
-		if callRes != nil && callRes.Text != "" {
-			if parsed, parseErr := parseStructuredJSON(callRes.Text); parseErr == nil && parsed != nil {
-				parsed.Usage = callRes.Usage
-				parsed.Model = modelName
-				if g.spanIngester != nil {
-					g.spanIngester(ctx, req.WorkspaceID.String(), 0, modelName, int64(callRes.Usage.InputTokens), int64(callRes.Usage.OutputTokens), req.BYOKConfig != nil, time.Since(startTime))
-				}
-				return parsed, nil
-			}
-		}
-		return nil, fmt.Errorf("ai review synthesis failed: %w", err)
-	}
-
-	if callRes != nil {
-		reviewResp.Usage = callRes.Usage
-		reviewResp.Model = modelName
-		if g.spanIngester != nil {
-			g.spanIngester(ctx, req.WorkspaceID.String(), 0, modelName, int64(callRes.Usage.InputTokens), int64(callRes.Usage.OutputTokens), req.BYOKConfig != nil, time.Since(startTime))
-		}
+	reviewResp.Usage = attemptOut.usage
+	reviewResp.Model = modelName
+	if g.spanIngester != nil {
+		g.spanIngester(ctx, req.WorkspaceID.String(), 0, modelName, int64(attemptOut.usage.InputTokens), int64(attemptOut.usage.OutputTokens), req.BYOKConfig != nil, time.Since(startTime))
 	}
 
 	return &reviewResp, nil

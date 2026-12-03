@@ -223,8 +223,9 @@ type ExecutionTask struct {
 	CheckRunID     int64
 	InstallationID int64
 	Manual         bool
-	Provider      models.SCMProvider
-	SCMAdapter    platform.SCMAdapter
+	IsTrial        bool
+	Provider       models.SCMProvider
+	SCMAdapter     platform.SCMAdapter
 }
 
 // 4. REVIEW LIFECYCLE & DIFF INGESTION (Stage tracking & patch parsing)
@@ -331,9 +332,94 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 		}
 	}
 
-	// Post sticky initial progress comment & check run (ScanDrix UX: immediate PR feedback)
+	// Duplicate SHA guard & sticky initial progress comment + check run
 	var initialCommentID int64
+	checkRunCompleted := settings.DryRunEnabled
+	var lastErrMsg string
 	activeGitHubPub, stickyPub := o.resolveGitHubPublisher(ctx, task)
+	if !task.Manual && task.HeadSHA != "" {
+		alreadyReviewed := false
+		if o.repo != nil && task.WorkspaceID != uuid.Nil && task.RepositoryID != uuid.Nil && task.PullNumber > 0 {
+			if hasDone, err := o.repo.HasCompletedReviewForCommit(ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, task.HeadSHA, task.ReviewID); err == nil && hasDone {
+				alreadyReviewed = true
+			}
+		}
+		if !alreadyReviewed && activeGitHubPub != nil && (task.Provider == "" || task.Provider == models.ProviderGitHub) && task.RepoNamespace != "" && task.PullNumber > 0 {
+			parts := strings.Split(task.RepoNamespace, "/")
+			if len(parts) == 2 {
+				if lister, ok := activeGitHubPub.(PRReviewLister); ok {
+					if reviews, rErr := lister.ListPullRequestReviews(ctx, parts[0], parts[1], task.PullNumber); rErr == nil {
+						shaMarker := ReviewSHAMarker(task.HeadSHA)
+						for _, rev := range reviews {
+							if (shaMarker != "" && strings.Contains(rev.Body, shaMarker)) ||
+								(strings.EqualFold(strings.TrimSpace(rev.CommitID), strings.TrimSpace(task.HeadSHA)) && strings.Contains(rev.Body, "ScanDrix")) {
+								alreadyReviewed = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if alreadyReviewed {
+			slog.Info("Skipping duplicate automated review for already-reviewed commit SHA",
+				"review_id", task.ReviewID,
+				"repo", task.RepoNamespace,
+				"pr", task.PullNumber,
+				"head_sha", task.HeadSHA,
+			)
+			if o.repo != nil && task.WorkspaceID != uuid.Nil && task.ReviewID != uuid.Nil {
+				_ = o.repo.UpdateReviewState(ctx, task.WorkspaceID, task.ReviewID, models.ReviewStateSkipped, 0)
+			}
+			if task.CheckRunID > 0 && activeGitHubPub != nil && task.RepoNamespace != "" {
+				parts := strings.Split(task.RepoNamespace, "/")
+				if len(parts) == 2 {
+					now := time.Now().UTC()
+					_ = activeGitHubPub.UpdateCheckRun(ctx, parts[0], parts[1], task.CheckRunID, github.UpdateCheckRunRequest{
+						Status:      "completed",
+						Conclusion:  "neutral",
+						CompletedAt: &now,
+						Output: &github.CheckRunOutput{
+							Title:   "ScanDrix Review: Already Completed for Commit",
+							Summary: "ScanDrix already reviewed this commit SHA. Comment `@scandrix review` on the PR to run a fresh manual review.",
+						},
+					})
+					checkRunCompleted = true
+				}
+			}
+			return nil
+		}
+	}
+
+	defer func() {
+		if checkRunCompleted || task.CheckRunID <= 0 || activeGitHubPub == nil || task.RepoNamespace == "" {
+			return
+		}
+		if task.Provider != "" && task.Provider != models.ProviderGitHub {
+			return
+		}
+		parts := strings.Split(task.RepoNamespace, "/")
+		if len(parts) != 2 {
+			return
+		}
+		doneCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		now := time.Now().UTC()
+		msg := "ScanDrix code review did not finish cleanly; comment `@scandrix review` to trigger a re-scan."
+		if lastErrMsg != "" {
+			msg = SanitizeMarkdownComment(lastErrMsg)
+		}
+		_ = activeGitHubPub.UpdateCheckRun(doneCtx, parts[0], parts[1], task.CheckRunID, github.UpdateCheckRunRequest{
+			Status:      "completed",
+			Conclusion:  "failure",
+			CompletedAt: &now,
+			Output: &github.CheckRunOutput{
+				Title:   "ScanDrix Review: Incomplete",
+				Summary: msg,
+			},
+		})
+	}()
+
 	if !settings.DryRunEnabled && (task.Provider == "" || task.Provider == models.ProviderGitHub) && task.RepoNamespace != "" && task.PullNumber > 0 {
 		parts := strings.Split(task.RepoNamespace, "/")
 		if len(parts) == 2 {
@@ -365,6 +451,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	}
 	patches, err := diff.ParseUnifiedDiff(strings.NewReader(task.RawDiff))
 	if err != nil {
+		lastErrMsg = "Diff parsing failed: " + err.Error()
 		slog.Error("Failed to parse unified diff", "error", err)
 		if o.repo != nil {
 			_ = o.repo.UpdateReviewState(ctx, task.WorkspaceID, task.ReviewID, models.ReviewStateFailed, 0)
@@ -569,6 +656,16 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			}
 		}
 
+		isTrialWorkspace := task.IsTrial
+		if !isTrialWorkspace && o.repo != nil && task.WorkspaceID != uuid.Nil {
+			if onTrial, tErr := o.repo.HasActiveWorkspaceTrial(ctx, task.WorkspaceID); tErr == nil && onTrial {
+				isTrialWorkspace = true
+			} else if pd, pErr := o.repo.GetWorkspacePlanDetails(ctx, task.WorkspaceID); pErr == nil && pd != nil &&
+				strings.Contains(strings.ToUpper(pd.SubscriptionStatus), "TRIAL") {
+				isTrialWorkspace = true
+			}
+		}
+
 		llmReq := llm.ReviewRequest{
 			WorkspaceID:   task.WorkspaceID,
 			RepoNamespace: task.RepoNamespace,
@@ -576,6 +673,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			DiffContent:   diffForLLM,
 			CustomRules:   task.CustomRules,
 			Model:         settings.ModelOverride,
+			IsTrial:       isTrialWorkspace,
 			Sovereignty:   sovereigntyPolicy,
 		}
 
@@ -833,6 +931,22 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 				"pr", task.PullNumber,
 			)
 			_ = o.repo.UpdateReviewState(ctx, task.WorkspaceID, task.ReviewID, models.ReviewStateCompleted, len(allFindings))
+			if task.CheckRunID > 0 && activeGitHubPub != nil && task.RepoNamespace != "" {
+				parts := strings.Split(task.RepoNamespace, "/")
+				if len(parts) == 2 {
+					now := time.Now().UTC()
+					_ = activeGitHubPub.UpdateCheckRun(ctx, parts[0], parts[1], task.CheckRunID, github.UpdateCheckRunRequest{
+						Status:      "completed",
+						Conclusion:  "neutral",
+						CompletedAt: &now,
+						Output: &github.CheckRunOutput{
+							Title:   "ScanDrix Review: Superseded by Newer Commit",
+							Summary: "A newer commit was pushed while this review was running; results are published under the latest commit.",
+						},
+					})
+					checkRunCompleted = true
+				}
+			}
 			return nil
 		}
 	}
@@ -881,14 +995,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			owner, repoName := parts[0], parts[1]
 
 			if stickyPub != nil {
-				if initialCommentID > 0 {
-					if uErr := stickyPub.UpdateIssueComment(ctx, owner, repoName, initialCommentID, summaryMarkdown); uErr != nil {
-						slog.Warn("Failed updating sticky PR summary comment, falling back to new comment", "comment_id", initialCommentID, "error", uErr)
-						_, _ = stickyPub.CreateIssueComment(ctx, owner, repoName, task.PullNumber, summaryMarkdown)
-					}
-				} else {
-					_, _ = stickyPub.CreateIssueComment(ctx, owner, repoName, task.PullNumber, summaryMarkdown)
-				}
+				initialCommentID = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
 			}
 
 			inlineComments := filterInlineCommentsToDiff(patches, allFindings)
@@ -915,19 +1022,30 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			event := "APPROVE"
 			if hasCriticalOrHigh || aiSynthesisFailed {
 				event = "REQUEST_CHANGES"
-			} else if len(inlineComments) > 0 {
+			} else if len(inlineComments) > 0 || len(allFindings) > 0 {
 				event = "COMMENT"
 			}
 
-			shouldSubmitReview := stickyPub == nil || len(inlineComments) > 0 || event == "REQUEST_CHANGES" || event == "APPROVE"
+			shouldSubmitReview := stickyPub == nil || len(inlineComments) > 0 || event == "REQUEST_CHANGES" || event == "APPROVE" || len(allFindings) > 0
 			if shouldSubmitReview {
-				reviewBody := fmt.Sprintf("## 🚀 ScanDrix Automated Code Assurance Report\n\n%s\n\n- **Total Findings:** %d\n- **Review ID:** `%s`", summaryText, len(allFindings), task.ReviewID.String())
-				if stickyPub != nil {
-					reviewBody = fmt.Sprintf("ScanDrix completed review `%s` with **%d** inline finding(s). See the summary comment above for the full walkthrough.", task.ReviewID.String(), len(inlineComments))
-					if len(inlineComments) == 0 {
-						reviewBody = fmt.Sprintf("ScanDrix review verdict: **%s**. See the summary comment above for details.", event)
-					}
+				reviewSummaryForEmail := strings.TrimSpace(aiSummary)
+				if reviewSummaryForEmail == "" {
+					reviewSummaryForEmail = summaryText
 				}
+				reviewErrForEmail := ""
+				if aiSynthesisFailed {
+					reviewErrForEmail = summaryText
+				}
+				reviewBody := SanitizeMarkdownComment(FormatPullRequestReviewBody(
+					task,
+					patches,
+					reviewSummaryForEmail,
+					aiPositives,
+					allFindings,
+					len(inlineComments),
+					event,
+					reviewErrForEmail,
+				))
 				submission := github.PullReviewSubmission{
 					CommitID: task.HeadSHA,
 					Body:     reviewBody,
@@ -963,6 +1081,8 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 				}
 				if err := activeGitHubPub.UpdateCheckRun(ctx, owner, repoName, task.CheckRunID, updateReq); err != nil {
 					slog.Warn("Failed updating SCM check run", "error", err)
+				} else {
+					checkRunCompleted = true
 				}
 			}
 		} else if adapter != nil {
@@ -1173,9 +1293,5 @@ func (o *Orchestrator) resolveSandboxAuthToken(ctx context.Context, task Executi
 }
 
 func formatCommentBody(f models.CodeFinding) string {
-	body := fmt.Sprintf("### 🛡️ [%s] %s\n\n%s\n\n**Remediation:**\n%s", f.Severity, f.Title, f.Description, f.Remediation)
-	if f.SuggestedDiff != "" {
-		body += fmt.Sprintf("\n\n```suggestion\n%s\n```", strings.TrimSpace(f.SuggestedDiff))
-	}
-	return SanitizeMarkdownComment(body)
+	return SanitizeMarkdownComment(FormatRichInlineComment(f, true))
 }

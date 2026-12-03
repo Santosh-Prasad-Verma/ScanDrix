@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue/consumer"
+	"github.com/scandrix/backend/internal/webhooks/ingestion"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -33,13 +34,15 @@ func NewIngestionHandler(repo *database.Repository, githubSecret, gitlabSecret s
 	}
 }
 
-// GitHubWebhookPayload models relevant fields from GitHub pull_request events.
+// GitHubWebhookPayload models relevant fields from GitHub pull_request and issue_comment events.
 type GitHubWebhookPayload struct {
 	Action      string `json:"action"`
 	Number      int    `json:"number"`
 	PullRequest struct {
-		Title string `json:"title"`
-		Head  struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Draft  bool   `json:"draft"`
+		Head   struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
 		Base struct {
@@ -49,9 +52,28 @@ type GitHubWebhookPayload struct {
 			Login string `json:"login"`
 		} `json:"user"`
 	} `json:"pull_request"`
+	Issue struct {
+		Number      int    `json:"number"`
+		Title       string `json:"title"`
+		PullRequest *struct {
+			URL string `json:"url"`
+		} `json:"pull_request"`
+	} `json:"issue"`
+	Comment struct {
+		ID   int64  `json:"id"`
+		Body string `json:"body"`
+		User struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+	} `json:"comment"`
 	Repository struct {
-		FullName string `json:"full_name"`
+		FullName      string `json:"full_name"`
+		DefaultBranch string `json:"default_branch"`
 	} `json:"repository"`
+	Installation *struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
 }
 
 // HandleGitHub processes incoming GitHub webhook payloads with fail-closed HMAC-SHA256 signature verification.
@@ -74,7 +96,7 @@ func (h *IngestionHandler) HandleGitHub(w http.ResponseWriter, r *http.Request) 
 	}
 
 	eventType := r.Header.Get("X-GitHub-Event")
-	if eventType != "pull_request" {
+	if eventType != "pull_request" && eventType != "issue_comment" {
 		// Acknowledge non-PR events (ping, push, check_run) without queuing review
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ignored_event"}`))
@@ -87,21 +109,77 @@ func (h *IngestionHandler) HandleGitHub(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Only trigger reviews on actionable lifecycle events
-	if payload.Action != "opened" && payload.Action != "synchronize" && payload.Action != "reopened" {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ignored_action"}`))
-		return
+	pullNumber := payload.Number
+	title := payload.PullRequest.Title
+	headSHA := payload.PullRequest.Head.SHA
+	baseSHA := payload.PullRequest.Base.SHA
+	sender := payload.PullRequest.User.Login
+	outboxAction := payload.Action
+	manualTrigger := false
+
+	switch eventType {
+	case "pull_request":
+		if payload.Action != "opened" && payload.Action != "synchronize" && payload.Action != "reopened" && payload.Action != "ready_for_review" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ignored_action"}`))
+			return
+		}
+		if pullNumber == 0 {
+			pullNumber = payload.PullRequest.Number
+		}
+	case "issue_comment":
+		if payload.Action != "created" || payload.Issue.PullRequest == nil || payload.Issue.Number <= 0 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ignored_action"}`))
+			return
+		}
+		if strings.EqualFold(payload.Comment.User.Type, "Bot") || !ingestion.IsReviewTriggerComment(payload.Comment.Body, payload.Comment.User.Login) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ignored_action"}`))
+			return
+		}
+		pullNumber = payload.Issue.Number
+		title = payload.Issue.Title
+		sender = payload.Comment.User.Login
+		outboxAction = "comment_trigger"
+		manualTrigger = true
 	}
 
-	// Resolve workspace from tracked_repositories instead of hardcoded fallback
+	var installationID int64
+	if payload.Installation != nil {
+		installationID = payload.Installation.ID
+	}
+
+	// Resolve workspace from tracked_repositories, falling back to installation_id auto-tracking.
 	var workspaceID uuid.UUID
+	var repositoryID uuid.UUID
 	if h.repo != nil {
-		var err error
-		workspaceID, err = h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), "github", payload.Repository.FullName)
-		if err != nil {
+		if tr, err := h.repo.GetTrackedRepositoryByNamespace(r.Context(), models.ProviderGitHub, payload.Repository.FullName); err == nil && tr != nil {
+			workspaceID = tr.WorkspaceID
+			repositoryID = tr.ID
+		} else {
+			workspaceID, err = h.repo.GetWorkspaceIDByRepoNamespace(r.Context(), "github", payload.Repository.FullName)
+			if err != nil {
+				workspaceID = uuid.Nil
+			}
+		}
+		if workspaceID == uuid.Nil && installationID > 0 {
+			if conn, err := h.repo.GetIntegrationConnectionByInstallationID(r.Context(), installationID); err == nil && conn != nil && conn.WorkspaceID != uuid.Nil {
+				workspaceID = conn.WorkspaceID
+			}
+		}
+		if workspaceID == uuid.Nil {
 			http.Error(w, `{"error":"repository not tracked: no workspace mapping found"}`, http.StatusNotFound)
 			return
+		}
+		if repositoryID == uuid.Nil && payload.Repository.FullName != "" {
+			defaultBranch := payload.Repository.DefaultBranch
+			if defaultBranch == "" {
+				defaultBranch = "main"
+			}
+			if tracked, err := h.repo.TrackRepository(r.Context(), workspaceID, models.ProviderGitHub, payload.Repository.FullName, payload.Repository.FullName, defaultBranch); err == nil && tracked != nil {
+				repositoryID = tracked.ID
+			}
 		}
 	} else {
 		http.Error(w, `{"error":"internal: repository store unavailable"}`, http.StatusInternalServerError)
@@ -116,10 +194,14 @@ func (h *IngestionHandler) HandleGitHub(w http.ResponseWriter, r *http.Request) 
 		WorkspaceID:       workspaceID,
 		Provider:          models.ProviderGitHub,
 		RepoNamespace:     payload.Repository.FullName,
-		PullRequestNumber: payload.Number,
-		HeadSHA:           payload.PullRequest.Head.SHA,
-		BaseSHA:           payload.PullRequest.Base.SHA,
-		Sender:            payload.PullRequest.User.Login,
+		RepositoryID:      repositoryID,
+		PullRequestNumber: pullNumber,
+		InstallationID:    installationID,
+		HeadSHA:           headSHA,
+		BaseSHA:           baseSHA,
+		Sender:            sender,
+		Title:             title,
+		Manual:            manualTrigger,
 		AttemptCount:      0,
 		EnqueuedAt:        time.Now().UTC(),
 	}
@@ -133,7 +215,7 @@ func (h *IngestionHandler) HandleGitHub(w http.ResponseWriter, r *http.Request) 
 	outboxEvent := &models.OutboxRecord{
 		ID:          eventID,
 		WorkspaceID: workspaceID,
-		EventType:   "github.pull_request." + payload.Action,
+		EventType:   "github.pull_request." + outboxAction,
 		Payload:     taskBytes,
 	}
 

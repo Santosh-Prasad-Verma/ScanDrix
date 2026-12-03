@@ -75,6 +75,19 @@ func TestHandleGitHubWebhook(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for ping, got: %d", w.Code)
 	}
+
+	// 3. Valid signature with bot issue_comment must be ignored without DB call
+	botPayload := []byte(`{"action":"created","issue":{"number":16,"pull_request":{"url":"https://api.github.com/repos/acme/web/pulls/16"}},"comment":{"id":10,"body":"<!-- scandrix-review -->\n@scandrix review","user":{"login":"scandrix[bot]","type":"Bot"}},"repository":{"full_name":"acme/web"}}`)
+	botMac := hmac.New(sha256.New, []byte(secret))
+	botMac.Write(botPayload)
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(botPayload))
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(botMac.Sum(nil)))
+	req.Header.Set("X-GitHub-Event", "issue_comment")
+	w = httptest.NewRecorder()
+	handler.HandleGitHub(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("ignored_action")) {
+		t.Fatalf("expected 200 ignored_action for bot comment, got %d: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestHandleGitLabWebhook(t *testing.T) {

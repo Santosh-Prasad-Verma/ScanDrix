@@ -42,10 +42,15 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		var commentData struct {
 			Action string `json:"action"`
 			Issue  *struct {
-				Number int `json:"number"`
+				Number      int    `json:"number"`
+				Title       string `json:"title"`
+				PullRequest *struct {
+					URL string `json:"url"`
+				} `json:"pull_request"`
 			} `json:"issue"`
 			PullRequest *struct {
-				Number int `json:"number"`
+				Number int    `json:"number"`
+				Title  string `json:"title"`
 			} `json:"pull_request"`
 			Installation *struct {
 				ID int64 `json:"id"`
@@ -57,6 +62,7 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 				DiffHunk string `json:"diff_hunk"`
 				User     struct {
 					Login string `json:"login"`
+					Type  string `json:"type"`
 				} `json:"user"`
 			} `json:"comment"`
 			Repository struct {
@@ -69,21 +75,13 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 		}
 
 		prNum := 0
+		prTitle := ""
 		if commentData.PullRequest != nil {
 			prNum = commentData.PullRequest.Number
+			prTitle = commentData.PullRequest.Title
 		} else if commentData.Issue != nil {
 			prNum = commentData.Issue.Number
-		}
-
-		action := ActionCommentCreated
-		dismissReason := ""
-		lowerBody := strings.ToLower(commentData.Comment.Body)
-		if strings.Contains(lowerBody, "@scandrix dismiss") || strings.Contains(lowerBody, "@scandrix false-positive") || strings.Contains(lowerBody, "@scandrix ignore") {
-			action = ActionFeedbackDismissed
-			dismissReason = "FALSE_POSITIVE"
-			if strings.Contains(lowerBody, "wont-fix") || strings.Contains(lowerBody, "won't fix") {
-				dismissReason = "WONT_FIX"
-			}
+			prTitle = commentData.Issue.Title
 		}
 
 		var instID int64
@@ -91,19 +89,55 @@ func (p *WebhookParser) parseGitHub(eventType string, body []byte) (*NormalizedW
 			instID = commentData.Installation.ID
 		}
 
+		lowerBody := strings.ToLower(commentData.Comment.Body)
+		if strings.Contains(lowerBody, "@scandrix dismiss") || strings.Contains(lowerBody, "@scandrix false-positive") || strings.Contains(lowerBody, "@scandrix ignore") {
+			dismissReason := "FALSE_POSITIVE"
+			if strings.Contains(lowerBody, "wont-fix") || strings.Contains(lowerBody, "won't fix") {
+				dismissReason = "WONT_FIX"
+			}
+			return &NormalizedWebhookEvent{
+				ID:                uuid.New(),
+				Provider:          models.ProviderGitHub,
+				Action:            ActionFeedbackDismissed,
+				DismissalReason:   dismissReason,
+				RepoNamespace:     commentData.Repository.FullName,
+				PullRequestNumber: prNum,
+				Title:             prTitle,
+				InstallationID:    instID,
+				CommentID:         commentData.Comment.ID,
+				CommentBody:       commentData.Comment.Body,
+				CommentFilePath:   commentData.Comment.Path,
+				DiffHunk:          commentData.Comment.DiffHunk,
+				Sender:            commentData.Comment.User.Login,
+				RawPayload:        body,
+				ReceivedAt:        time.Now().UTC(),
+			}, nil
+		}
+
+		if commentData.Action != "" && commentData.Action != "created" {
+			return &NormalizedWebhookEvent{Action: ActionIgnored}, nil
+		}
+		if eventType == "issue_comment" && (commentData.Issue == nil || commentData.Issue.PullRequest == nil || prNum <= 0) {
+			return &NormalizedWebhookEvent{Action: ActionIgnored}, nil
+		}
+		if strings.EqualFold(commentData.Comment.User.Type, "Bot") || !IsReviewTriggerComment(commentData.Comment.Body, commentData.Comment.User.Login) {
+			return &NormalizedWebhookEvent{Action: ActionIgnored}, nil
+		}
+
 		return &NormalizedWebhookEvent{
 			ID:                uuid.New(),
 			Provider:          models.ProviderGitHub,
-			Action:            action,
-			DismissalReason:   dismissReason,
+			Action:            ActionCommentCreated,
 			RepoNamespace:     commentData.Repository.FullName,
 			PullRequestNumber: prNum,
+			Title:             prTitle,
 			InstallationID:    instID,
 			CommentID:         commentData.Comment.ID,
 			CommentBody:       commentData.Comment.Body,
 			CommentFilePath:   commentData.Comment.Path,
 			DiffHunk:          commentData.Comment.DiffHunk,
 			Sender:            commentData.Comment.User.Login,
+			Manual:            true,
 			RawPayload:        body,
 			ReceivedAt:        time.Now().UTC(),
 		}, nil
@@ -425,7 +459,7 @@ func mapGitHubAction(action string) WebhookAction {
 	switch action {
 	case "opened":
 		return ActionOpened
-	case "synchronize":
+	case "synchronize", "ready_for_review":
 		return ActionSynchronize
 	case "reopened":
 		return ActionReopened

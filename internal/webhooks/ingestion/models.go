@@ -44,6 +44,7 @@ type NormalizedWebhookEvent struct {
 	DiffHunk          string             `json:"diff_hunk,omitempty"`
 	DismissalReason   string             `json:"dismissal_reason,omitempty"`
 	InstallationID    int64              `json:"installation_id,omitempty"`
+	Manual            bool               `json:"manual,omitempty"`
 	Repositories      []string           `json:"repositories,omitempty"`
 	RawPayload        []byte             `json:"raw_payload"`
 	ReceivedAt        time.Time          `json:"received_at"`

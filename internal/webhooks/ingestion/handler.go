@@ -169,6 +169,16 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				event.WorkspaceID = conn.WorkspaceID
 			}
 		}
+		isReviewTrigger := event.Action == ActionOpened || event.Action == ActionSynchronize || event.Action == ActionReopened || event.Action == ActionCommentCreated
+		if repoID == uuid.Nil && event.WorkspaceID != uuid.Nil && targetRepo != "" && isReviewTrigger {
+			if tracked, err := h.repo.TrackRepository(r.Context(), event.WorkspaceID, models.SCMProvider(provider), targetRepo, targetRepo, "main"); err == nil && tracked != nil {
+				repoID = tracked.ID
+			}
+		}
+	}
+
+	if event.Action == ActionCommentCreated {
+		event.Manual = true
 	}
 
 	// Ensure TaskID and EventID match event.ID for queue consumer contract alignment
@@ -182,25 +192,34 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(string(event.Action), "INSTALLATION_") || strings.HasPrefix(string(event.Action), "REPOS_") {
 			eventTypePrefix = "scm.lifecycle."
 		}
+		actionSuffix := strings.ToLower(string(event.Action))
+		if event.Action == ActionCommentCreated {
+			actionSuffix = "comment_trigger"
+		}
 		outboxEvent := &models.OutboxRecord{
 			ID:          event.ID,
 			WorkspaceID: event.WorkspaceID,
-			EventType:   eventTypePrefix + strings.ToLower(string(event.Action)),
+			EventType:   eventTypePrefix + actionSuffix,
 			Payload:     eventBytes,
 			Status:      models.OutboxPending,
 			CreatedAt:   time.Now().UTC(),
 		}
 
+		isReviewTrigger := event.Action == ActionOpened || event.Action == ActionSynchronize || event.Action == ActionReopened || event.Action == ActionCommentCreated
 		var initialReview *models.PullRequestReview
 		// Only create initialReview if repository is tracked in tracked_repositories to satisfy foreign key constraint:
 		// pull_request_reviews.repository_id REFERENCES tracked_repositories(id) ON DELETE CASCADE
-		if event.PullRequestNumber > 0 && repoID != uuid.Nil {
+		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && isReviewTrigger {
+			prTitle := strings.TrimSpace(event.Title)
+			if prTitle == "" {
+				prTitle = fmt.Sprintf("PR #%d: %s", event.PullRequestNumber, event.RepoNamespace)
+			}
 			initialReview = &models.PullRequestReview{
 				ID:             event.ID,
 				WorkspaceID:    event.WorkspaceID,
 				RepositoryID:   repoID,
 				PullNumber:     event.PullRequestNumber,
-				Title:          fmt.Sprintf("PR #%d: %s", event.PullRequestNumber, event.RepoNamespace),
+				Title:          prTitle,
 				HeadSHA:        event.HeadSHA,
 				BaseSHA:        event.BaseSHA,
 				AuthorUsername: event.Sender,

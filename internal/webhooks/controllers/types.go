@@ -101,6 +101,12 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse %s webhook: %w", provider, err)
 	}
+	if event.Action == ingestion.ActionIgnored {
+		return event, nil
+	}
+	if event.Action == ingestion.ActionCommentCreated {
+		event.Manual = true
+	}
 
 	var opt EnqueueOptions
 	if len(opts) > 0 {
@@ -177,6 +183,23 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		cancel()
 	}
 
+	isReviewTrigger := event.Action == ingestion.ActionOpened ||
+		event.Action == ingestion.ActionSynchronize ||
+		event.Action == ingestion.ActionReopened ||
+		event.Action == ingestion.ActionCommentCreated
+	if s.repo != nil && repoID == uuid.Nil && event.WorkspaceID != uuid.Nil && event.RepoNamespace != "" && isReviewTrigger {
+		trackCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if tracked, err := s.repo.TrackRepository(trackCtx, event.WorkspaceID, provider, event.RepoNamespace, event.RepoNamespace, "main"); err == nil && tracked != nil {
+			repoID = tracked.ID
+			s.repoMetaCache.Store(string(provider)+":"+event.RepoNamespace, repoMetaCacheEntry{
+				workspaceID: event.WorkspaceID,
+				repoID:      repoID,
+				expiresAt:   time.Now().Add(60 * time.Second),
+			})
+		}
+		cancel()
+	}
+
 	// Write to Transactional Outbox
 	eventBytes, _ := json.Marshal(event)
 	if s.repo != nil {
@@ -184,10 +207,14 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		if strings.HasPrefix(string(event.Action), "INSTALLATION_") || strings.HasPrefix(string(event.Action), "REPOS_") {
 			eventTypePrefix = "scm.lifecycle."
 		}
+		actionSuffix := strings.ToLower(string(event.Action))
+		if event.Action == ingestion.ActionCommentCreated {
+			actionSuffix = "comment_trigger"
+		}
 		outboxEvent := &models.OutboxRecord{
 			ID:          event.ID,
 			WorkspaceID: event.WorkspaceID,
-			EventType:   eventTypePrefix + strings.ToLower(string(event.Action)),
+			EventType:   eventTypePrefix + actionSuffix,
 			Payload:     eventBytes,
 			Status:      models.OutboxPending,
 			CreatedAt:   time.Now().UTC(),
@@ -198,13 +225,17 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		// to satisfy foreign key constraints:
 		// pull_request_reviews.workspace_id REFERENCES workspaces(id) ON DELETE CASCADE
 		// pull_request_reviews.repository_id REFERENCES tracked_repositories(id) ON DELETE CASCADE
-		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && (event.Action == ingestion.ActionOpened || event.Action == ingestion.ActionSynchronize || event.Action == ingestion.ActionReopened) {
+		if event.PullRequestNumber > 0 && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && isReviewTrigger {
+			prTitle := strings.TrimSpace(event.Title)
+			if prTitle == "" {
+				prTitle = fmt.Sprintf("PR #%d: %s", event.PullRequestNumber, event.RepoNamespace)
+			}
 			initialReview = &models.PullRequestReview{
 				ID:             event.ID,
 				WorkspaceID:    event.WorkspaceID,
 				RepositoryID:   repoID,
 				PullNumber:     event.PullRequestNumber,
-				Title:          fmt.Sprintf("PR #%d: %s", event.PullRequestNumber, event.RepoNamespace),
+				Title:          prTitle,
 				HeadSHA:        event.HeadSHA,
 				BaseSHA:        event.BaseSHA,
 				AuthorUsername: event.Sender,

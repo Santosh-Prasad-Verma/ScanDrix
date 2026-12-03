@@ -29,6 +29,17 @@ type StickyCommentPublisher interface {
 	UpdateIssueComment(ctx context.Context, owner, repo string, commentID int64, body string) error
 }
 
+// StickyCommentFinder allows discovering an existing ScanDrix sticky PR comment so
+// retries and re-runs edit in place instead of spamming duplicate top-level comments.
+type StickyCommentFinder interface {
+	FindStickyIssueCommentID(ctx context.Context, owner, repo string, pullNumber int, marker string) (int64, error)
+}
+
+// PRReviewLister fetches previously submitted PR reviews for SHA-level idempotency.
+type PRReviewLister interface {
+	ListPullRequestReviews(ctx context.Context, owner, repo string, pullNumber int) ([]github.PullReviewSummary, error)
+}
+
 // CheckRunCreator supports creating initial GitHub Check Runs when a manual review starts.
 type CheckRunCreator interface {
 	CreateCheckRun(ctx context.Context, owner, repo string, req github.CreateCheckRunRequest) (*github.CheckRunResponse, error)
@@ -80,16 +91,35 @@ ScanDrix has picked up pull request **#%d**%s and is running automated analysis:
 _This comment will update automatically once the review finishes._`, stickyProgressMarker, task.PullNumber, shaNote)
 }
 
-func (o *Orchestrator) postInitialStickyComment(ctx context.Context, sticky StickyCommentPublisher, owner, repoName string, prNumber int, task ExecutionTask) int64 {
+func (o *Orchestrator) upsertStickyComment(ctx context.Context, sticky StickyCommentPublisher, owner, repoName string, prNumber int, existingID int64, body string) int64 {
 	if sticky == nil || owner == "" || repoName == "" || prNumber <= 0 {
 		return 0
 	}
-	id, err := sticky.CreateIssueComment(ctx, owner, repoName, prNumber, formatInitialProgressComment(task))
+	if existingID > 0 {
+		if err := sticky.UpdateIssueComment(ctx, owner, repoName, existingID, body); err == nil {
+			return existingID
+		} else {
+			slog.Warn("Failed updating existing sticky PR comment, attempting lookup/recreate", "comment_id", existingID, "error", err)
+		}
+	}
+	if finder, ok := sticky.(StickyCommentFinder); ok {
+		if foundID, err := finder.FindStickyIssueCommentID(ctx, owner, repoName, prNumber, stickyProgressMarker); err == nil && foundID > 0 {
+			if uErr := sticky.UpdateIssueComment(ctx, owner, repoName, foundID, body); uErr == nil {
+				return foundID
+			}
+			slog.Warn("Failed updating discovered sticky PR comment", "comment_id", foundID, "error", err)
+		}
+	}
+	id, err := sticky.CreateIssueComment(ctx, owner, repoName, prNumber, body)
 	if err != nil {
-		slog.Warn("Failed posting initial sticky PR progress comment", "owner", owner, "repo", repoName, "pr", prNumber, "error", err)
+		slog.Warn("Failed posting sticky PR comment", "owner", owner, "repo", repoName, "pr", prNumber, "error", err)
 		return 0
 	}
 	return id
+}
+
+func (o *Orchestrator) postInitialStickyComment(ctx context.Context, sticky StickyCommentPublisher, owner, repoName string, prNumber int, task ExecutionTask) int64 {
+	return o.upsertStickyComment(ctx, sticky, owner, repoName, prNumber, 0, formatInitialProgressComment(task))
 }
 
 func (o *Orchestrator) failEmptyDiffReview(ctx context.Context, task ExecutionTask, errMsg string) error {
@@ -103,10 +133,22 @@ func (o *Orchestrator) failEmptyDiffReview(ctx context.Context, task ExecutionTa
 	if task.RepoNamespace != "" && task.PullNumber > 0 {
 		parts := strings.Split(task.RepoNamespace, "/")
 		if len(parts) == 2 {
-			_, stickyPub := o.resolveGitHubPublisher(ctx, task)
+			activePub, stickyPub := o.resolveGitHubPublisher(ctx, task)
 			failBody := fmt.Sprintf("%s\n## ⚠️ ScanDrix Review Failed\n\nCould not analyze pull request **#%d**: %s", stickyProgressMarker, task.PullNumber, SanitizeMarkdownComment(errMsg))
 			if stickyPub != nil {
-				_, _ = stickyPub.CreateIssueComment(ctx, parts[0], parts[1], task.PullNumber, failBody)
+				o.upsertStickyComment(ctx, stickyPub, parts[0], parts[1], task.PullNumber, 0, failBody)
+			}
+			if task.CheckRunID > 0 && activePub != nil {
+				now := time.Now().UTC()
+				_ = activePub.UpdateCheckRun(ctx, parts[0], parts[1], task.CheckRunID, github.UpdateCheckRunRequest{
+					Status:      "completed",
+					Conclusion:  "failure",
+					CompletedAt: &now,
+					Output: &github.CheckRunOutput{
+						Title:   "ScanDrix Review: Failed",
+						Summary: SanitizeMarkdownComment(errMsg),
+					},
+				})
 			}
 		}
 	}
@@ -365,8 +407,18 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 		return nil, fmt.Errorf("all specialist review agents failed: %s", out.Failures[0].Error)
 	}
 
+	executiveSummary := fmt.Sprintf("Specialist review completed across %d file(s)", len(changedFiles))
+	if len(out.DeliberationMetadata.PersonasConsulted) > 0 {
+		executiveSummary += fmt.Sprintf(" with personas `%s`", strings.Join(out.DeliberationMetadata.PersonasConsulted, "`, `"))
+	}
+	if len(out.Findings) == 0 {
+		executiveSummary += "; no blocking security, correctness, or architectural issues remained after skeptical verification."
+	} else {
+		executiveSummary += fmt.Sprintf("; %d verified finding(s) surfaced (%d initial candidates filtered by skeptical arbiter).", len(out.Findings), out.DeliberationMetadata.FindingsRemovedByArbiter)
+	}
+
 	resp := &llm.ReviewResponse{
-		Summary:       out.Summary,
+		Summary:       executiveSummary,
 		ReviewVerdict: string(out.Verdict),
 		Findings:      make([]llm.CandidateFindingJSON, 0, len(out.Findings)),
 		Usage:         tokens.TokenUsage{OutputTokens: out.TotalTokensConsumed},

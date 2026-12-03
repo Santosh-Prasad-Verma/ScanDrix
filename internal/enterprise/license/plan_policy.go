@@ -117,6 +117,8 @@ var communityAllowedModels = map[string]bool{
 	"gemini-2.5-flash-lite":                  true,
 	"gemini-3.1-flash-lite":                  true,
 	"gemini-2.5-flash":                       true,
+	"mistral-large-latest":                   true,
+	"codestral-latest":                       true,
 	"minimax/minimax-m3:free":                true,
 	"glm-5.3-flash":                          true,
 	"zai/glm-5.3-flash":                      true,
@@ -202,18 +204,20 @@ func GetAllocatedModelsList(tier LicenseTier) []string {
 			"claude-opus-5", "claude-fable-5", "claude-sonnet-5",
 			"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 			"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-pro",
-			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-3",
+			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-latest", "codestral-latest", "mistral-large-3",
 			"gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
 		}
 	case TierTeam:
 		return []string{
 			"claude-sonnet-5", "gpt-5.6-terra", "gpt-5.6-luna",
 			"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-pro",
-			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-3",
+			"qwen3.8-max", "kimi-k3", "deepseek-chat", "grok-3", "mistral-large-latest", "codestral-latest", "mistral-large-3",
 			"gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
 		}
 	default:
 		return []string{
+			"mistral-large-latest",
+			"codestral-latest",
 			"gemini-2.5-flash-lite",
 			"gemini-3.1-flash-lite",
 			"gemini-2.5-flash",
