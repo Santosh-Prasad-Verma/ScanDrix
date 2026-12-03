@@ -995,7 +995,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			owner, repoName := parts[0], parts[1]
 
 			if stickyPub != nil {
-				initialCommentID = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
+				_ = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
 			}
 
 			inlineComments := filterInlineCommentsToDiff(patches, allFindings)
