@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/database"
-	"github.com/scandrix/backend/tests/testenv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,16 +26,14 @@ var (
 )
 
 func initSharedTestDB() {
-	testenv.Load()
-	dsn := os.Getenv("SCANDRIX_ANALYTICS_TEST_DATABASE_URL")
+	// Require an explicit opt-in test DSN (matching auth_billing_concurrency_proof_test.go)
+	// so local `go test` runs never create temporary schemas/roles inside production .env DBs.
+	dsn := strings.TrimSpace(os.Getenv("SCANDRIX_ANALYTICS_TEST_DATABASE_URL"))
 	if dsn == "" {
-		dsn = testenv.DirectURL()
+		dsn = strings.TrimSpace(os.Getenv("SCANDRIX_TEST_DATABASE_URL"))
 	}
 	if dsn == "" {
-		dsn = testenv.DatabaseURL()
-	}
-	if dsn == "" {
-		sharedInitErr = fmt.Errorf("no test database configured")
+		sharedInitErr = fmt.Errorf("no explicit test database configured (set SCANDRIX_ANALYTICS_TEST_DATABASE_URL or SCANDRIX_TEST_DATABASE_URL)")
 		return
 	}
 
@@ -85,7 +82,7 @@ func initSharedTestDB() {
 		"070_dashboard_completeness", "071_storage_buckets_and_trial_emails",
 		"072_scandrix_tier_seat_pricing", "073_remediation_hardening",
 		"075_email_dlq_and_trial_stages", "077_billing_checkout_cancelled_email",
-		"078_auth_billing_concurrency_hardening",
+		"078_auth_billing_concurrency_hardening", "082_supabase_advisor_cleanup",
 	} {
 		body, err := os.ReadFile("../../../migrations/" + migration + ".sql")
 		if err != nil {

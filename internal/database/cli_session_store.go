@@ -53,8 +53,8 @@ func (s *PostgresCLISessionStore) ensureTable(ctx context.Context) {
 			"createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
 			"updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
-		CREATE INDEX IF NOT EXISTS idx_cli_auth_sessions_device ON cli_auth_sessions(device_code);
-		CREATE INDEX IF NOT EXISTS idx_cli_auth_sessions_user ON cli_auth_sessions(user_code);
+		CREATE INDEX IF NOT EXISTS idx_cli_auth_sessions_device_code ON cli_auth_sessions(device_code);
+		CREATE INDEX IF NOT EXISTS idx_cli_auth_sessions_user_code ON cli_auth_sessions(user_code);
 	`
 	if _, err := s.repo.client.Pool.Exec(ctx, createTableSQL); err != nil {
 		return
