@@ -166,22 +166,24 @@ BEGIN
             USING ((SELECT pg_catalog.current_setting('app.is_system_worker', true)) = 'true');
     END IF;
 
-    -- billing_transactions: billing_system_lookup (SELECT for system_worker) is a strict subset of tenant_isolation_billing_tx (FOR ALL)
+    -- billing_transactions: drop billing_system_lookup ONLY when tenant_isolation_billing_tx already permits app.is_system_worker (via 076)
     IF EXISTS (
         SELECT 1 FROM pg_policies
         WHERE schemaname = current_schema()
           AND tablename = 'billing_transactions'
           AND policyname = 'tenant_isolation_billing_tx'
+          AND qual ILIKE '%app.is_system_worker%'
     ) THEN
         DROP POLICY IF EXISTS billing_system_lookup ON billing_transactions;
     END IF;
 
-    -- organization_billing_seats: billing_system_maintenance is a strict subset of tenant_isolation_billing_seats
+    -- organization_billing_seats: drop billing_system_maintenance ONLY when tenant_isolation_billing_seats already permits app.is_system_worker (via 076)
     IF EXISTS (
         SELECT 1 FROM pg_policies
         WHERE schemaname = current_schema()
           AND tablename = 'organization_billing_seats'
           AND policyname = 'tenant_isolation_billing_seats'
+          AND qual ILIKE '%app.is_system_worker%'
     ) THEN
         DROP POLICY IF EXISTS billing_system_maintenance ON organization_billing_seats;
     END IF;
