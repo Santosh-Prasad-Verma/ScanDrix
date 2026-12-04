@@ -43,7 +43,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-worker ./cmd/worker
 
 # Stage 2: Minimal Production Image
-FROM alpine:3.21 AS runner
+FROM alpine:3.24 AS runner
 
 RUN apk add --no-cache ca-certificates tzdata git wget && \
     addgroup -g 10001 -S scandrix && \
