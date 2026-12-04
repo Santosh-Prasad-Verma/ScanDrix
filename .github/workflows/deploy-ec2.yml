@@ -10,6 +10,7 @@ on:
       # pattern matched neither.
       - 'ScanDrix-website/**'
       - 'scandrix-dashboard/**'
+      - 'docs/**'
       - '**.md'
   workflow_dispatch:
 

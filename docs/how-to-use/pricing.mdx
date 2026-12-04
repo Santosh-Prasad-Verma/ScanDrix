@@ -1,0 +1,57 @@
+---
+title: Billing & Plans
+description: Understand ScanDrix open-source Community, Teams, and Enterprise tiers, live plan limits, and BYOK billing.
+---
+
+ScanDrix is single-licensed open-source software under **GNU AGPL-3.0** and offers transparent per-developer pricing on ScanDrix Cloud alongside self-hosted deployments. The live [Pricing page](https://scandrix.dev/pricing) is the authority for current amounts and configured limits.
+
+## Plan breakdown
+
+<CardGroup cols={2}>
+  <Card title="Community (Free)" icon="sparkles">
+    **$0 / ₹0** — Self-hosted (AGPL-3.0) or ScanDrix Cloud
+    - Unlimited PR reviews using your own API key (BYOK)
+    - Unlimited workspace members & repositories
+    - Up to 10 active custom Drixy rules
+    - Up to 3 connected plugins
+    - Drixy Issues tracker & Security Memory
+  </Card>
+
+  <Card title="Teams" icon="users">
+    **$10 / dev / month** (**₹850**) or **$8 / dev / month equivalent billed annually** (**$96 / ₹8,160 per dev / year**, 20% off)
+    - **14-day free trial**: 5 complimentary reviews with ScanDrix models (unlock up to 35 via onboarding milestones) or unlimited with BYOK
+    - Billed only for active AI review authors (workspace members configuring rules stay free)
+    - Unlimited custom Drixy rules & Global Rule Sources
+    - Unlimited plugins & Linked repositories
+    - Custom Agents, Heavy Mode, Ultra Review, Business Logic validation & Cockpit / DORA metrics
+  </Card>
+
+  <Card title="Enterprise" icon="shield-check">
+    **Custom quote** — Cloud or Self-Hosted VPC / air-gapped
+    - Everything in Teams
+    - Self-hosted Docker Compose / Helm & air-gapped VPC support (internal vLLM / Ollama endpoints)
+    - SAML 2.0 SSO & SCIM 2.0 automated provisioning
+    - Granular RBAC guards, Audit Logs & Data Warehouse sync (Snowflake / BigQuery)
+    - Dedicated onboarding & 99.9% uptime SLA
+  </Card>
+</CardGroup>
+
+## Limits and entitlements
+
+Numeric limits are served from the live `plan_configurations` configuration used by the pricing cards, dashboard, and checkout (`0` means unlimited; absent fields are omitted rather than guessed).
+
+- **Community** includes unlimited PR reviews via BYOK, up to 10 active custom rules, and up to 3 connected plugins.
+- **Teams** unlocks unlimited rules, plugins, Cockpit/DORA analytics, and multi-critic Custom Agents / Heavy Mode / Ultra Review, with optional prepaid ScanDrix Credits at zero token markup.
+- **Enterprise** supports offline-verified Ed25519 self-hosted tokens, SAML 2.0 / SCIM 2.0, audit exports, and air-gapped deployments.
+
+## Upgrading and payments
+
+Teams upgrades are processed via Razorpay in the ScanDrix dashboard under **Settings → Subscription**:
+
+1. Choose **Teams** (monthly or annual billing — annual saves 20%).
+2. Select developer seat count or purchase prepaid ScanDrix Credits (zero LLM token markup).
+3. Complete checkout via card or UPI; entitlements scale up immediately upon verified payment.
+
+<Note>
+For Enterprise contracts, invoicing, purchase orders, or wire transfers, contact **billing@scandrix.dev**.
+</Note>

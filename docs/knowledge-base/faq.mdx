@@ -1,0 +1,55 @@
+---
+title: FAQ
+description: Frequently asked questions about ScanDrix AI code review, deterministic AST security, pricing tiers, and BYOK configurations.
+---
+
+## Product
+
+<AccordionGroup>
+  <Accordion title="What is ScanDrix and how does it work?">
+    ScanDrix is an autonomous AI code review and AST security scanning platform. It integrates with your Git provider to review pull requests automatically — detecting vulnerabilities, suggesting fixes, and enforcing your custom Drixy rules as inline PR comments.
+  </Accordion>
+  <Accordion title="How is it different from linters like SonarQube?">
+    Traditional linters analyze files in isolation with regex/pattern rules, which produces high false-positive rates and no understanding of intent. ScanDrix combines deep Abstract Syntax Tree analysis with multi-model AI reasoning over whole-codebase context, taint flows, and architectural boundaries.
+  </Accordion>
+  <Accordion title="Which Git providers are supported?">
+    GitHub, GitLab, Bitbucket, Azure Repos, and Forgejo out of the box — plus a CLI and team API keys for local workflows, pre-commit hooks, and custom CI runners.
+  </Accordion>
+  <Accordion title="How fast are reviews?">
+    Most pull requests are reviewed in under 60 seconds. Webhook events are processed asynchronously by a queue-based worker architecture, so reviews never slow down your CI pipeline.
+  </Accordion>
+  <Accordion title="Can ScanDrix suggest inline code fixes?">
+    Yes. Findings ship with precise inline diff suggestions in the PR review, applyable with one click.
+  </Accordion>
+  <Accordion title="What are Drixy rules?">
+    Customizable review and security policies — defined globally, per repository, or from a community library. Dry Run previews test modifications against real historical PRs before enforcement.
+  </Accordion>
+</AccordionGroup>
+
+## Security & deployment
+
+<AccordionGroup>
+  <Accordion title="Do you train on our private source code?">
+    No. Customer code is never used to train models. Diffs are processed in ephemeral, isolated environments with zero data retention. Enterprise plans support BYOK and self-hosted on-premise installations.
+  </Accordion>
+  <Accordion title="Can we deploy in our own VPC?">
+    Yes — AWS, GCP, or Azure VPC, or fully air-gapped on-prem with internal LLM endpoints (vLLM, Ollama) and enterprise SSO. See [Self-Hosted Deployment](/how-to-deploy/self-hosted).
+  </Accordion>
+  <Accordion title="Are you SOC 2 compliant?">
+    ScanDrix maintains SOC 2 aligned controls with architecture documentation available under NDA, plus audit logs covering rule changes, suppressions, and key rotations. Request documentation via security@scandrix.dev.
+  </Accordion>
+  <Accordion title="Is ScanDrix open source?">
+    Yes. ScanDrix is single-licensed open-source software under the GNU Affero General Public License v3.0 (AGPL-3.0). You can self-host the core stack or use ScanDrix Cloud.
+  </Accordion>
+</AccordionGroup>
+
+## Plans & trial
+
+<AccordionGroup>
+  <Accordion title="Is there a free trial?">
+    Every new organization gets a 14-day Teams trial (including 5 complimentary PR reviews with ScanDrix models — unlockable up to 35 via onboarding milestones — plus unlimited PR reviews using your own BYOK provider key), no credit card required.
+  </Accordion>
+  <Accordion title="How does pricing work?">
+    Community is free forever with BYOK (up to 10 active custom rules and 3 plugins). Teams scales per active developer seat ($10/dev/mo or $8/dev/mo annual; ₹850/₹680 in INR) with zero token markup and unlimited rules/plugins. Enterprise adds SAML SSO, SCIM, audit warehouse sync, self-hosted VPC/air-gapped support, and a custom SLA. See [Pricing](https://scandrix.dev/pricing) for live tier details.
+  </Accordion>
+</AccordionGroup>

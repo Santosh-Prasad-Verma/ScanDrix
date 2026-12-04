@@ -1,0 +1,54 @@
+---
+title: GitLab CI/CD
+description: Connect a GitLab project with a access token, webhook, and pipeline-based review job.
+---
+
+ScanDrix works with GitLab.com and self-managed GitLab two ways: **webhook reviews** (ScanDrix comments on MRs automatically) and **CI job reviews** (your pipeline runs the CLI). Most teams start with webhooks and add the CI job as a merge gate.
+
+## Option A — Webhook reviews (recommended)
+
+1. Create a project access token with `api` scope: **Settings → Access tokens**.
+2. In ScanDrix: **Settings → Integrations → GitLab** and paste the token.
+3. Register the webhook — see [Webhook Setup](/how-to-deploy/webhooks) for the URL and secret. Subscribe to **Merge request events** and **Push events**.
+
+Drixy now reviews merge requests automatically.
+
+## Option B — Pipeline review job
+
+Add a `review` stage to `.gitlab-ci.yml` so every MR runs the CLI as a merge gate:
+
+```yaml
+stages:
+  - review
+
+scandrix_code_review:
+  stage: review
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl git bash
+    - curl -fsSL https://scandrix.dev/install | bash
+  script:
+    - scandrix review --branch "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --fail-on critical
+  only:
+    - merge_requests
+  variables:
+    SCANDRIX_API_KEY: $SCANDRIX_API_KEY
+```
+
+- Store `SCANDRIX_API_KEY` (or `SCANDRIX_TEAM_KEY`) under **Settings → CI/CD → Variables** with *Masked* enabled.
+- `--branch` compares against the MR target branch, so only the MR's changes are reviewed.
+- Exit code is non-zero when blocking-severity findings exist → the job fails → merge request cannot merge while required checks fail.
+
+<Note>
+Webhook and CI reviews de-duplicate: if both are enabled, the CI job reuses the webhook review's findings for the same commit SHA instead of posting twice.
+</Note>
+
+## Protected branches
+
+On protected branches, ensure the CI job has permission to run (it only needs to read code and write the job status — the ScanDrix API key is separate from GitLab's job token).
+
+## Troubleshooting
+
+- **401 from the integration** — token expired or missing `api` scope; regenerate.
+- **Reviews on the wrong branch** — check the `only: [merge_requests]` rule matches your MR pipeline settings.
+- **Self-managed GitLab behind SSO** — use the self-hosted ScanDrix deployment or allowlist ScanDrix egress IPs (shown in **Settings → Integrations**).

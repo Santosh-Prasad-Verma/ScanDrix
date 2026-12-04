@@ -1,0 +1,59 @@
+---
+title: Why Reviews Pause or Don't Trigger
+description: Diagnostic steps for unblocking pull requests when automated reviews do not appear.
+---
+
+If a pull request was opened or synchronized but ScanDrix has not posted a review comment within 90 seconds, consult this diagnostic checklist.
+
+## Common causes and solutions
+
+<AccordionGroup>
+  <Accordion title="1. Pull request is in Draft / WIP status">
+    By default, ScanDrix **ignores Draft pull requests** to avoid reviewing unfinished code before developers are ready for feedback.
+
+    **Fix**: Convert the draft PR to **Ready for Review** in GitHub / GitLab, or enable draft reviews in `.scandrix.yaml`:
+    ```yaml
+    review:
+      review_draft_prs: true
+    ```
+  </Accordion>
+
+  <Accordion title="2. Repository monthly review quota reached">
+    If your workspace is on the Free tier and has exceeded its monthly quota (50 reviews/month), automated reviews are temporarily paused until the next billing cycle.
+
+    **Fix**: Check **Settings → Billing** in the ScanDrix dashboard to review monthly consumption, or upgrade to the Team tier for unlimited reviews.
+  </Accordion>
+
+  <Accordion title="3. Webhook delivery failure or signature mismatch">
+    If your Git provider failed to deliver the webhook or the HMAC secret was modified, ScanDrix rejects the request with HTTP 401.
+
+    **Fix**:
+    1. In GitHub, go to **Repository Settings → Webhooks**.
+    2. Click the ScanDrix webhook and view **Recent Deliveries**.
+    3. Look for non-200 responses. If HTTP 401 appears, re-sync your Webhook Secret under ScanDrix **Settings → Integrations**.
+  </Accordion>
+
+  <Accordion title="4. Large diff limit exceeded (>2,000 changed lines)">
+    To ensure sub-minute response times and prevent rate limit exhaustion on massive automated generated file dumps, PRs with more than 2,000 modified lines require explicit manual triggering.
+
+    **Fix**: Trigger the review manually by commenting `@scandrix review` on the pull request, or add generated folders to your `ignore` list.
+  </Accordion>
+
+  <Accordion title="5. Missing base branch tracking depth">
+    If your CI or Git provider sent a shallow clone or truncated webhook payload where the base merge commit cannot be resolved, AST diff expansion cannot complete.
+
+    **Fix**: Ensure your pull request target branch is up to date with the default branch (`git merge origin/main`).
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Triggering an immediate re-review
+
+You can force ScanDrix to re-review any pull request at any time:
+
+1. Post a comment on the PR containing:
+   ```
+   @scandrix review
+   ```
+2. Or trigger a re-run from the ScanDrix dashboard under **Pull Requests → [Your PR] → Re-run Review**.

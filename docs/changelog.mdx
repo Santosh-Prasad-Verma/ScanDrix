@@ -1,0 +1,40 @@
+---
+title: Changelog
+description: Latest ScanDrix updates — new integrations, rules, and platform improvements.
+---
+
+## 2026-09
+
+### Added
+
+- **Dry Run previews** for rule changes — evaluate against historical PRs with a false-positive estimate before enforcing.
+- **Directory-level rules** in `scandrix.yml` — scope rule activation and ignores per package path (see [Monorepos](/cookbook/monorepos)).
+- **Forgejo integration** — webhook-based reviews with signature validation, completing support across GitHub, GitLab, Bitbucket, Azure Repos, and Forgejo.
+- **CLI `rules dry-run`** — same preview from the terminal with `--since` window support.
+
+### Improved
+
+- Review latency p95 down to **under 60 seconds** on repositories up to 500k LOC.
+- Incremental reviews now widen analysis scope automatically when a shared module or config file changes.
+- Suppression command accepts `--reason` and writes to the audit log.
+
+## 2026-08
+
+### Added
+
+- **Rule feedback records** — helpful/not-applicable signals on suggestions feed rule tuning reports.
+- **Team API keys** (`scandrix_` prefix) for CLI, pre-commit hooks, and custom CI runners.
+- **Effective Config view** — see the resolved configuration for a repository and which file each value came from.
+
+### Fixed
+
+- Duplicate comments when webhook and CI review paths processed the same commit SHA — findings now dedupe by stable ID.
+- Webhook retries after provider-side timeouts no longer double-process (idempotency key hardening).
+
+## 2026-07
+
+### Added
+
+- **BYOK (Bring Your Own Key)** — connect your own LLM provider keys; available on every plan.
+- **Self-hosted deployment bundle** — Docker Compose and Helm chart for VPC installs with internal model endpoints.
+- **Audit log export** for SOC 2 review periods.

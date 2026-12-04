@@ -1,0 +1,195 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "ScanDrix",
+  "colors": {
+    "primary": "#EF8557",
+    "light": "#F5A07A",
+    "dark": "#226192"
+  },
+  "favicon": "/favicon.ico",
+  "logo": {
+    "light": "/logo/logo.png",
+    "dark": "/logo/logo.png",
+    "href": "https://scandrix.dev"
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "icon": "book-open",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "index",
+              "how-to-use/overview",
+              "how-to-use/quickstart"
+            ]
+          },
+          {
+            "group": "Billing & BYOK",
+            "pages": [
+              "how-to-use/pricing",
+              "how-to-use/byok"
+            ]
+          },
+          {
+            "group": "AI Code Review",
+            "pages": [
+              "how-to-use/code-review/flow",
+              "how-to-use/code-review/drixy-rules",
+              "how-to-use/code-review/scandrix-yaml",
+              "how-to-use/code-review/configuration",
+              "how-to-use/code-review/dry-run",
+              "how-to-use/code-review/business-logic"
+            ]
+          },
+          {
+            "group": "CLI",
+            "pages": [
+              "how-to-use/cli",
+              "how-to-use/cli/commands",
+              "how-to-use/cli/ci-cd"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "how-to-use/integrations/github",
+              "how-to-use/integrations/gitlab",
+              "how-to-use/integrations/bitbucket-azure",
+              "how-to-use/integrations/jira-linear"
+            ]
+          },
+          {
+            "group": "Security & Governance",
+            "pages": [
+              "how-to-use/security/data-handling",
+              "how-to-use/security/sso-rbac"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Self-Hosting",
+        "icon": "server",
+        "groups": [
+          {
+            "group": "Concepts",
+            "pages": [
+              "how-to-deploy/architecture"
+            ]
+          },
+          {
+            "group": "Deployment Targets",
+            "pages": [
+              "how-to-deploy/self-hosted",
+              "how-to-deploy/kubernetes",
+              "how-to-deploy/reverse-proxy",
+              "how-to-deploy/database-migrations"
+            ]
+          },
+          {
+            "group": "Git Providers",
+            "pages": [
+              "how-to-deploy/webhooks"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Knowledge Base",
+        "icon": "circle-question",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "knowledge-base/introduction"
+            ]
+          },
+          {
+            "group": "Guides & FAQ",
+            "pages": [
+              "knowledge-base/reducing-noise",
+              "knowledge-base/why-reviews-pause",
+              "knowledge-base/troubleshooting",
+              "knowledge-base/faq"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Cookbook",
+        "icon": "utensils",
+        "groups": [
+          {
+            "group": "Architectural Recipes",
+            "pages": [
+              "cookbook/monorepos",
+              "cookbook/security-first-pipeline",
+              "cookbook/team-onboarding",
+              "cookbook/local-llm-setup"
+            ]
+          },
+          {
+            "group": "Provider Cookbooks",
+            "pages": [
+              "cookbook/groq",
+              "cookbook/fireworks",
+              "cookbook/together",
+              "cookbook/novita"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "icon": "terminal",
+        "openapi": "openapi.json"
+      },
+      {
+        "tab": "Changelog",
+        "icon": "clock-rotate-left",
+        "pages": [
+          "changelog"
+        ]
+      }
+    ]
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "Support",
+        "href": "mailto:support@scandrix.dev"
+      },
+      {
+        "label": "GitHub",
+        "href": "https://github.com/Santosh-Prasad-Verma/ScanDrix"
+      }
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Dashboard",
+      "href": "https://app.scandrix.dev"
+    }
+  },
+  "contextual": {
+    "options": [
+      "copy",
+      "view",
+      "chatgpt",
+      "claude",
+      "perplexity",
+      "mcp",
+      "cursor",
+      "vscode"
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/Santosh-Prasad-Verma/ScanDrix",
+      "website": "https://scandrix.dev"
+    }
+  }
+}

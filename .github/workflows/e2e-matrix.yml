@@ -3,6 +3,9 @@ name: "ScanDrix E2E: Full Integration Matrix"
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
     paths:

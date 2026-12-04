@@ -1,0 +1,57 @@
+---
+title: ScanDrix Architecture
+description: How webhook ingestion, queueing, workers, and the review engine fit together.
+---
+
+ScanDrix is a queue-driven system designed so that review latency never blocks your Git provider, and failures are retried without duplicating comments.
+
+## Components
+
+<CardGroup cols={2}>
+  <Card title="Ingest API" href="/how-to-deploy/webhooks" icon="webhook">
+    Validates provider signatures, normalizes events, writes outbox records.
+  </Card>
+  <Card title="Queue" href="/how-to-deploy/architecture" icon="layers">
+    RabbitMQ with delayed-message exchange, quorum queues, and dead-letter routing.
+  </Card>
+  <Card title="Workers" href="/how-to-deploy/architecture" icon="cpu">
+    Pull jobs, expand context, run AST + AI analysis, post results.
+  </Card>
+  <Card title="Dashboard" href="/how-to-use/quickstart" icon="layout-dashboard">
+    Rule management, Dry Runs, integration config, audit logs.
+  </Card>
+</CardGroup>
+
+## Event lifecycle
+
+```
+Git provider ──webhook──▶ Ingest API ──outbox──▶ Relay ──▶ RabbitMQ
+                                                          │
+                              Dashboard ◀──DB── Workers ◀─┘
+                                   │
+                       PR comment / check ◀── posting
+```
+
+1. **Ingest is fire-and-fast.** The webhook is signature-validated, normalized into an internal event, and acknowledged in milliseconds. Work happens elsewhere.
+2. **Outbox → relay.** The event is written transactionally with an idempotency key, then published to RabbitMQ by the relay — so a crash between DB write and publish loses nothing.
+3. **Workers consume with at-least-once semantics.** An inbox/claim mechanism makes processing idempotent: a redelivered event finds its claim and no-ops.
+4. **Retries & DLQ.** Transient failures (provider API 5xx, rate limits) retry with exponential backoff, max 5 attempts, then park in a dead-letter queue with a dashboard re-run button.
+5. **Delayed messages.** Re-review requests and "wait for push" logic use the delayed-message exchange instead of polling.
+
+## Isolation boundaries
+
+- **Per-tenant rate limiting** — a noisy organization cannot starve others; workers pull per-team fair-share queues.
+- **Ephemeral analysis sandboxes** — diff context is loaded into per-review environments that are destroyed when the review finishes.
+- **Provider credentials** are stored encrypted and decrypted only in the worker that needs them.
+
+## Why async matters to you
+
+Your provider's webhook delivery is acknowledged immediately, so:
+
+- Reviews never make your CI/merge UI "wait on HTTP" for analysis.
+- A provider-side timeout or retry delivers the same event safely (idempotency key).
+- ScanDrix outages degrade to a queued review that posts when service returns — your pipeline never hangs.
+
+## Scaling
+
+Stateless API and workers scale horizontally on queue depth. Quorum queues survive broker loss; PostgreSQL holds configuration, state, and pgvector embeddings, Redis manages distributed locks and rate limits, and S3-compatible object storage holds review artifacts. See [Self-Hosted Deployment](/how-to-deploy/self-hosted) for running the stack yourself.

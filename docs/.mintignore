@@ -1,0 +1,25 @@
+# Internal engineering, security, planning, and runbook docs stay in git
+# and must NEVER be published to Mintlify.
+# Leading "/" restricts ignores to the docs/ root so how-to-use/cli/ and
+# how-to-use/security/ remain published.
+/architecture/
+/cli/
+/decisions/
+/enterprise/
+/evaluation/
+/operations/
+/plans/
+/reference/
+/security/
+
+# Explicit internal Markdown & Postman artifacts
+/AUTHENTICATION_WORKFLOWS.md
+/LEAST_PRIVILEGE_ROLLOUT.md
+/QUALITY_SCORECARD_AND_ROADMAP.md
+/openapi.postman_collection.json
+/README.md
+*.md
+
+# Draft content
+drafts/
+*.draft.mdx

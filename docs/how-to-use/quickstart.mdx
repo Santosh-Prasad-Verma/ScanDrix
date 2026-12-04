@@ -1,0 +1,56 @@
+---
+title: Quickstart
+description: Connect a repository, install the GitHub App, and land your first automated review.
+---
+
+Get ScanDrix reviewing pull requests in your organization in under 10 minutes.
+
+<Steps>
+  <Step title="Create your workspace">
+    Sign up at [app.scandrix.dev/sign-up](https://app.scandrix.dev/sign-up) — every new organization starts with a 14-day Teams trial (5 complimentary reviews, unlockable up to 35 via onboarding milestones, or unlimited PR reviews on BYOK), no credit card required.
+
+    From the dashboard, create a workspace and invite your team.
+  </Step>
+  <Step title="Connect your Git provider">
+    Open **Settings → Integrations** and install the ScanDrix app for your provider:
+
+    - **GitHub** — install the ScanDrix GitHub App on your organization (see [GitHub App Setup](/how-to-use/integrations/github))
+    - **GitLab** — add a project access token and webhook (see [GitLab CI/CD](/how-to-use/integrations/gitlab))
+    - **Bitbucket / Azure Repos / Forgejo** — follow the per-provider guides under Integrations
+  </Step>
+  <Step title="Pick repositories">
+    Select which repositories ScanDrix may review. Only repositories you explicitly grant are accessible — access is scoped to the minimum permissions the integration needs.
+  </Step>
+  <Step title="Open a pull request">
+    Push a branch and open a PR. Drixy posts a review with inline comments, usually in under 60 seconds.
+
+    <Note>
+    The first review on a repository also runs a baseline pass so rule inheritance and path filters are calibrated to your codebase layout.
+    </Note>
+  </Step>
+  <Step title="Tune your rules (optional)">
+    Add a `scandrix.yml` to the repository root to set active rules and ignored paths, or manage Drixy rules centrally from the dashboard. Use **Dry Run** to preview rule changes against real historical PRs before enforcing them.
+  </Step>
+</Steps>
+
+## Install the CLI (optional)
+
+Run the same engine locally or in any CI runner:
+
+```bash
+curl -fsSL https://scandrix.dev/install | bash
+scandrix review --staged
+```
+
+Team API keys (`scandrix_...` prefix) authenticate CLI and CI runs — see [CLI & Team Keys](/how-to-use/cli).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Review Flow" href="/how-to-use/code-review/flow" icon="git-pull-request">
+    Understand exactly what happens during a review.
+  </Card>
+  <Card title="scandrix.yml Reference" href="/how-to-use/code-review/configuration" icon="file-code">
+    Configure rules, path filters, and severities per repository.
+  </Card>
+</CardGroup>

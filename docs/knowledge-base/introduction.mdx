@@ -1,0 +1,43 @@
+---
+title: Knowledge Base
+description: Answers to common questions about AI code review, Drixy rules, and ScanDrix setup.
+---
+
+Curated answers to the questions teams ask most during evaluation and rollout.
+
+<CardGroup cols={2}>
+  <Card title="Troubleshooting" href="/knowledge-base/troubleshooting" icon="wrench">
+    Reviews not triggering, webhook failures, CLI errors — symptom-first fixes.
+  </Card>
+  <Card title="FAQ" href="/knowledge-base/faq" icon="circle-help">
+    Product, pricing, and security questions in one place.
+  </Card>
+</CardGroup>
+
+## Popular topics
+
+### Reviews & rules
+
+- Why does Drixy flag something our linter doesn't? — Drixy matches AST structure and code intent, not text patterns; see [Drixy Rules](/how-to-use/code-review/drixy-rules).
+- Can we test rule changes safely? — Yes, **Dry Run** previews against historical PRs without touching live reviews.
+- Which severities block merges? — Configurable per repository under **Settings → Merge Policies**.
+
+### Setup
+
+- Minimal GitHub permissions — see [GitHub App Setup](/how-to-use/integrations/github).
+- Running reviews in CI — [CLI & Team Keys](/how-to-use/cli).
+- Manual webhook registration — [Webhook Setup](/how-to-deploy/webhooks).
+
+### Security
+
+- Do you train on our code? — No. See [Data Handling](/how-to-use/security/data-handling).
+- Can we self-host? — Yes, VPC and air-gapped installs: [Self-Hosted Deployment](/how-to-deploy/self-hosted).
+- Bring your own model keys — BYOK on every plan; internal endpoints (vLLM/Ollama) when self-hosted.
+
+## Still stuck?
+
+Reach the engineers who build ScanDrix directly:
+
+- **Product & support:** [hello@scandrix.dev](mailto:hello@scandrix.dev)
+- **Security & compliance:** [security@scandrix.dev](mailto:security@scandrix.dev)
+- **Live walkthrough:** [book a 30-minute demo](https://scandrix.dev/book)
