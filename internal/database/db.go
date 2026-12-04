@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/scandrix/backend/internal/core/observability"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 func resolveDefaultMaxConns(dsn, host string, port uint16) int32 {
@@ -187,6 +188,14 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
 	}
+	txStart := time.Now()
+	defer func() {
+		m := telemetry.GetMetrics()
+		m.ObserveDBQuery("tenant_tx", time.Since(txStart), retErr)
+		if stat := c.Pool.Stat(); stat != nil {
+			m.UpdateDBPoolStats(stat.AcquiredConns(), stat.MaxConns())
+		}
+	}()
 	if parent := observability.SpanFromContext(ctx); parent != nil {
 		var span observability.Span
 		ctx, span = observability.GetGlobalTracer().Start(
@@ -242,6 +251,14 @@ func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) (re
 	if c == nil || c.Pool == nil {
 		return fmt.Errorf("database pool unavailable")
 	}
+	txStart := time.Now()
+	defer func() {
+		m := telemetry.GetMetrics()
+		m.ObserveDBQuery("system_tx", time.Since(txStart), retErr)
+		if stat := c.Pool.Stat(); stat != nil {
+			m.UpdateDBPoolStats(stat.AcquiredConns(), stat.MaxConns())
+		}
+	}()
 	if parent := observability.SpanFromContext(ctx); parent != nil {
 		var span observability.Span
 		ctx, span = observability.GetGlobalTracer().Start(

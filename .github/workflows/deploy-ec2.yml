@@ -22,8 +22,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    name: "Pre-Deploy Contract, Auth & Env Gate"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Verify Env Contract, OpenAPI Parity, Auth & Canary Tests
+        run: |
+          go run ./cmd/envcheck
+          go test -race ./internal/auth/... ./internal/api -run 'Test.*'
+          go test -race ./internal/api/controllers -run TestDashboardContracts
+          go test -race ./cmd/canary/...
+          go build ./cmd/api ./cmd/server ./cmd/webhooks ./cmd/worker ./cmd/canary ./cmd/migrate
+
   deploy:
     name: "Deploy to AWS EC2"
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: "Checkout Code"
@@ -152,11 +174,12 @@ jobs:
             sleep 5
             docker compose -f docker-compose.prod.yml ps
 
-            echo "Verifying API health status..."
-            if wget -qO- --timeout=10 http://localhost:8080/healthz > /dev/null 2>&1; then
-              echo "✅ API is online and healthy on port 8080!"
+            echo "Verifying API health and EdDSA JWKS endpoints..."
+            if wget -qO- --timeout=10 http://localhost:8080/healthz > /dev/null 2>&1 && wget -qO- --timeout=10 http://localhost:8080/.well-known/jwks.json | grep -q '"EdDSA"'; then
+              echo "✅ API healthz and EdDSA JWKS verified on port 8080!"
             else
-              echo "ℹ️ Containers started. Check logs: 'docker compose -f docker-compose.prod.yml logs scandrix-api'."
+              echo "⚠️ API healthz/JWKS verification failed. Check logs: 'docker compose -f docker-compose.prod.yml logs scandrix-api'."
+              exit 1
             fi
 
             echo "🎉 Deployment finished successfully!"

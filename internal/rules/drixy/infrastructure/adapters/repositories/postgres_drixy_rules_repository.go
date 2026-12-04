@@ -96,7 +96,6 @@ func (r *PostgresDrixyRulesRepository) ensureSchema(ctx context.Context) {
 				CONSTRAINT uq_drixy_rules_org UNIQUE (organization_id)
 			);
 			CREATE INDEX IF NOT EXISTS idx_drixy_rules_org_id ON drixy_rules(organization_id);
-			CREATE INDEX IF NOT EXISTS idx_drixy_rules_jsonb_gin ON drixy_rules USING gin (rules);
 		`
 		_ = r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, query)

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/enterprise/license"
 )
 
@@ -58,26 +59,33 @@ func (c *CapabilitiesController) Routes() chi.Router {
 // than an error, so a client can still render a coherent locked state. A client
 // that cannot reach a feature for any other reason gets a 403 from that route.
 func (c *CapabilitiesController) loadCapabilities(ctx context.Context, wsID uuid.UUID) *license.Capabilities {
+	experimental := config.LoadExperimentalFlags().AsMap()
+	withExperimental := func(src *license.Capabilities) *license.Capabilities {
+		cloned := *src
+		cloned.Experimental = experimental
+		return &cloned
+	}
+
 	if c == nil || c.resolver == nil {
-		return license.NewCommunityCapabilities()
+		return withExperimental(license.NewCommunityCapabilities())
 	}
 
 	cKey := ""
 	if wsID != uuid.Nil {
 		cKey = "scandrix:v1:ws:" + wsID.String() + ":capabilities"
 		if cached, ok := cache.GetJSON[license.Capabilities](ctx, c.cache, cKey); ok {
-			return &cached
+			return withExperimental(&cached)
 		}
 	}
 
 	caps := c.resolver.BuildCapabilities(ctx, wsID)
 	if caps == nil {
-		return license.NewCommunityCapabilities()
+		return withExperimental(license.NewCommunityCapabilities())
 	}
 	if cKey != "" {
 		cache.SetJSON(ctx, c.cache, cKey, caps, 30*time.Second)
 	}
-	return caps
+	return withExperimental(caps)
 }
 
 func (c *CapabilitiesController) handleGetCapabilities(w http.ResponseWriter, r *http.Request) {

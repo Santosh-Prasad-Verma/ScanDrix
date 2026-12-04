@@ -49,7 +49,6 @@ func (s *PostgresTelemetryStateStore) EnsureTable(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
-		CREATE INDEX IF NOT EXISTS idx_global_params_config_key ON global_parameters (config_key);
 	`
 	_, err := s.pool.Exec(ctx, query)
 	return err

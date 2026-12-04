@@ -1,7 +1,7 @@
 .PHONY: all build test test-race bench clean docker-up docker-down fmt lint run-api run-worker run-webhooks env-check test-bruno
 
 BIN_DIR := ./bin
-APPS := api server webhooks worker cli mcp-manager ast-cli analytics-cli try migrate envcheck
+APPS := api server webhooks worker cli mcp-manager ast-cli analytics-cli try migrate envcheck canary
 
 env-check:
 	@go run ./cmd/envcheck
@@ -10,7 +10,7 @@ all: build test
 
 build:
 	@mkdir -p $(BIN_DIR)
-	@echo "Building all 10 ScanDrix binaries..."
+	@echo "Building all 12 ScanDrix binaries..."
 	go build -o $(BIN_DIR)/scandrix-api ./cmd/api
 	go build -o $(BIN_DIR)/scandrix-server ./cmd/server
 	go build -o $(BIN_DIR)/scandrix-webhooks ./cmd/webhooks
@@ -22,7 +22,8 @@ build:
 	go build -o $(BIN_DIR)/scandrix-try ./cmd/try
 	go build -o $(BIN_DIR)/scandrix-migrate ./cmd/migrate
 	go build -o $(BIN_DIR)/scandrix-keygen ./cmd/scandrix-keygen
-	@echo "All 10 binaries compiled successfully into $(BIN_DIR)/"
+	go build -o $(BIN_DIR)/scandrix-canary ./cmd/canary
+	@echo "All 12 binaries compiled successfully into $(BIN_DIR)/"
 
 install: build
 	@mkdir -p $(HOME)/.local/bin

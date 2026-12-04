@@ -105,7 +105,17 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 5. DOMAIN SERVICE REGISTRATIONS (Auth, Storage, LLM Gateway, Rules & SCIM)
 	// ═══════════════════════════════════════════════════════════════
-	authenticator := auth.NewAuthenticator(cfg.JWTSecret)
+	authenticator, authErr := auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
+		JWTSecret:          cfg.JWTSecret,
+		PrivateKeyPEMOrRaw: cfg.JWTPrivateKey,
+		KeyID:              cfg.JWTKeyID,
+		PublicKeysRaw:      cfg.JWTPublicKeys,
+		AllowLegacyHS256:   cfg.JWTAllowLegacyHS256,
+	})
+	if authErr != nil {
+		slog.Error("Invalid JWT signing configuration; refusing to start", "error", authErr)
+		os.Exit(1)
+	}
 	authenticator.SetCLIVerifier(repo.VerifyCLIToken)
 	cliTokenService := clitokens.NewTokenService(repo)
 	streamHub := review.NewStreamHub()

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,9 +14,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -88,9 +91,23 @@ const (
 // 2. AUTHENTICATOR INITIALIZATION & CONFIGURATION (JWT lifetime & verifiers)
 // ═══════════════════════════════════════════════════════════════
 
+// AuthenticatorConfig configures Ed25519 (EdDSA) signing, rotated verification
+// public keys, and optional HS256 rollout compatibility.
+type AuthenticatorConfig struct {
+	JWTSecret          string
+	PrivateKeyPEMOrRaw string
+	KeyID              string
+	PublicKeysRaw      string
+	AllowLegacyHS256   bool
+}
+
 // Authenticator verifies API tokens, CLI keys, and JWT sessions.
 type Authenticator struct {
 	jwtSecret         []byte
+	signingKey        ed25519.PrivateKey
+	signingKID        string
+	publicKeys        map[string]ed25519.PublicKey
+	allowLegacyHS256  bool
 	cliVerifier       CLITokenVerifier
 	revocationChecker RevocationChecker
 	identityValidator IdentityValidator
@@ -105,23 +122,160 @@ type RevocationChecker func(ctx context.Context, userID uuid.UUID, issuedAt int6
 // preventing stale privilege or deactivation bypass (AUDIT-ACCEPTANCE F02).
 type IdentityValidator func(ctx context.Context, userID, workspaceID uuid.UUID) (*models.AccountProfile, error)
 
-// NewAuthenticator initializes the auth service with default 15-minute access token TTL.
-// If an empty secret is provided, it generates a cryptographically secure 32-byte ephemeral key
-// rather than permitting insecure empty HMAC signing keys (Master Rule 1.1, 1.6 & 5.1).
-func NewAuthenticator(jwtSecret string) *Authenticator {
-	secretBytes := []byte(jwtSecret)
-	if len(secretBytes) == 0 {
+// NewAuthenticatorWithConfig initializes an Authenticator with Ed25519 (EdDSA)
+// asymmetric signing and optional rotated verification keys / HS256 rollout compatibility.
+func NewAuthenticatorWithConfig(cfg AuthenticatorConfig) (*Authenticator, error) {
+	var signingKey ed25519.PrivateKey
+	secretBytes := []byte(cfg.JWTSecret)
+
+	if strings.TrimSpace(cfg.PrivateKeyPEMOrRaw) != "" {
+		parsed, err := ParseEd25519PrivateKey(cfg.PrivateKeyPEMOrRaw)
+		if err != nil {
+			return nil, fmt.Errorf("auth: invalid JWT_PRIVATE_KEY: %w", err)
+		}
+		signingKey = parsed
+	} else if len(secretBytes) > 0 {
+		signingKey = DeriveEd25519KeyFromSecret(secretBytes, "scandrix:jwt:ed25519:v1")
+	} else {
 		ephemeral := make([]byte, 32)
 		if _, err := rand.Read(ephemeral); err != nil {
-			panic(fmt.Sprintf("auth: failed to generate secure ephemeral secret: %v", err))
+			return nil, fmt.Errorf("auth: failed to generate secure ephemeral secret: %w", err)
+		}
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("auth: failed to generate ephemeral Ed25519 keypair: %w", err)
 		}
 		secretBytes = ephemeral
-		slog.Warn("Authenticator initialized with empty secret: generated secure ephemeral key (tokens will be invalidated upon restart). Configure JWT_SECRET in environment.")
+		signingKey = priv
+		slog.Warn("Authenticator initialized without JWT_PRIVATE_KEY or JWT_SECRET: generated ephemeral Ed25519 keypair (sessions invalidate on restart).")
 	}
+
+	signingPub, ok := signingKey.Public().(ed25519.PublicKey)
+	if !ok || len(signingPub) != ed25519.PublicKeySize {
+		return nil, errors.New("auth: invalid derived Ed25519 public key")
+	}
+
+	signingKID := strings.TrimSpace(cfg.KeyID)
+	if signingKID == "" {
+		signingKID = ComputeEd25519KID(signingPub)
+	}
+
+	pubKeys := make(map[string]ed25519.PublicKey)
+	if strings.TrimSpace(cfg.PublicKeysRaw) != "" {
+		parsedPubs, err := ParseEd25519PublicKeys(cfg.PublicKeysRaw)
+		if err != nil {
+			return nil, fmt.Errorf("auth: invalid JWT_PUBLIC_KEYS: %w", err)
+		}
+		for kid, pub := range parsedPubs {
+			if kid == signingKID && !signingPub.Equal(pub) {
+				return nil, fmt.Errorf("auth: JWT_PUBLIC_KEYS collides with active signing kid %q", signingKID)
+			}
+			pubKeys[kid] = pub
+		}
+	}
+	pubKeys[signingKID] = signingPub
+
 	return &Authenticator{
-		jwtSecret:      secretBytes,
-		accessTokenTTL: DefaultAccessTokenTTL,
+		jwtSecret:        secretBytes,
+		signingKey:       signingKey,
+		signingKID:       signingKID,
+		publicKeys:       pubKeys,
+		allowLegacyHS256: cfg.AllowLegacyHS256,
+		accessTokenTTL:   DefaultAccessTokenTTL,
+	}, nil
+}
+
+// NewAuthenticator initializes the auth service with default 15-minute access token TTL
+// and Ed25519 (EdDSA) signing derived from jwtSecret (or an ephemeral Ed25519 keypair if empty).
+func NewAuthenticator(jwtSecret string) *Authenticator {
+	a, err := NewAuthenticatorWithConfig(AuthenticatorConfig{
+		JWTSecret: jwtSecret,
+	})
+	if err != nil {
+		panic(err)
 	}
+	return a
+}
+
+// SetAllowLegacyHS256 toggles acceptance of legacy HS256 tokens during migration.
+func (a *Authenticator) SetAllowLegacyHS256(allow bool) {
+	if a != nil {
+		a.allowLegacyHS256 = allow
+	}
+}
+
+// PublicJWKS returns the active and rotated Ed25519 public verification keys as a JWK Set.
+func (a *Authenticator) PublicJWKS() JWKSet {
+	if a == nil || len(a.publicKeys) == 0 {
+		return JWKSet{Keys: []JWK{}}
+	}
+	kids := make([]string, 0, len(a.publicKeys))
+	for kid := range a.publicKeys {
+		if kid == a.signingKID {
+			continue
+		}
+		kids = append(kids, kid)
+	}
+	sort.Strings(kids)
+
+	keys := make([]JWK, 0, len(a.publicKeys))
+	if pub, ok := a.publicKeys[a.signingKID]; ok {
+		keys = append(keys, PublicKeyToJWK(a.signingKID, pub))
+	}
+	for _, kid := range kids {
+		keys = append(keys, PublicKeyToJWK(kid, a.publicKeys[kid]))
+	}
+	return JWKSet{Keys: keys}
+}
+
+// SigningKeyID returns the active Ed25519 key identifier embedded in issued JWT headers.
+func (a *Authenticator) SigningKeyID() string {
+	if a == nil {
+		return ""
+	}
+	return a.signingKID
+}
+
+// Keyfunc returns a golang-jwt/jwt Keyfunc enforcing EdDSA public-key lookup
+// (plus optional legacy HS256 fallback when enabled) for sibling Go services.
+func (a *Authenticator) Keyfunc() jwt.Keyfunc {
+	return func(t *jwt.Token) (any, error) {
+		if a == nil {
+			return nil, ErrInvalidToken
+		}
+		switch t.Method.Alg() {
+		case "EdDSA":
+			kid, _ := t.Header["kid"].(string)
+			pub, ok := a.resolvePublicKey(kid)
+			if !ok {
+				return nil, fmt.Errorf("%w: unknown key id", ErrInvalidToken)
+			}
+			return pub, nil
+		case "HS256":
+			if a.allowLegacyHS256 && len(a.jwtSecret) > 0 {
+				return a.jwtSecret, nil
+			}
+			return nil, fmt.Errorf("%w: legacy HS256 disabled", ErrInvalidToken)
+		default:
+			return nil, fmt.Errorf("%w: unsupported signing algorithm %q", ErrInvalidToken, t.Method.Alg())
+		}
+	}
+}
+
+func (a *Authenticator) resolvePublicKey(kid string) (ed25519.PublicKey, bool) {
+	if a == nil || len(a.publicKeys) == 0 {
+		return nil, false
+	}
+	k := strings.TrimSpace(kid)
+	if k != "" {
+		pub, ok := a.publicKeys[k]
+		return pub, ok
+	}
+	if a.signingKID != "" && len(a.publicKeys) == 1 {
+		pub, ok := a.publicKeys[a.signingKID]
+		return pub, ok
+	}
+	return nil, false
 }
 
 // SetAccessTokenTTL configures the access token lifetime.
@@ -156,12 +310,34 @@ func DerivePurposeSecret(baseSecret, purpose string) string {
 }
 
 // EmailChangeSecret returns a domain-separated signing secret derived from the
-// authenticator's JWT secret without exposing raw key material.
+// authenticator's signing material without exposing raw key material.
 func (a *Authenticator) EmailChangeSecret() string {
-	if a == nil || len(a.jwtSecret) == 0 {
+	if a == nil {
 		return ""
 	}
-	return DerivePurposeSecret(string(a.jwtSecret), "scandrix:email-change:v1")
+	if len(a.jwtSecret) > 0 {
+		return DerivePurposeSecret(string(a.jwtSecret), "scandrix:email-change:v1")
+	}
+	if len(a.signingKey) >= ed25519.SeedSize {
+		return DerivePurposeSecret(hex.EncodeToString(a.signingKey.Seed()), "scandrix:email-change:v1")
+	}
+	return ""
+}
+
+// PurposeSecret returns a domain-separated HMAC secret for internal secondary tokens
+// (password reset, OAuth state binding, email verification) derived cleanly whether
+// JWT_SECRET or JWT_PRIVATE_KEY was configured.
+func (a *Authenticator) PurposeSecret(purpose string) string {
+	if a == nil {
+		return ""
+	}
+	if len(a.jwtSecret) > 0 {
+		return DerivePurposeSecret(string(a.jwtSecret), purpose)
+	}
+	if len(a.signingKey) >= ed25519.SeedSize {
+		return DerivePurposeSecret(hex.EncodeToString(a.signingKey.Seed()), purpose)
+	}
+	return ""
 }
 
 // SetCLIVerifier injects CLI token lifecycle management.
@@ -205,7 +381,8 @@ func WorkspaceFromContext(ctx context.Context) (uuid.UUID, error) {
 // 4. CRYPTOGRAPHIC TOKEN VERIFICATION (HS256 validation & replay checks)
 // ═══════════════════════════════════════════════════════════════
 
-// VerifyToken decodes and validates an HMAC-SHA256 JWT, verifying cryptographic signature, header algorithm pinning, and expiration.
+// VerifyToken decodes and validates an Ed25519 (EdDSA) JWT (or legacy HS256 when enabled),
+// verifying cryptographic signature, header algorithm pinning, kid lookup, and expiration.
 func (a *Authenticator) VerifyToken(tokenString string) (*TokenClaims, error) {
 	parts := strings.Split(tokenString, ".")
 	if len(parts) != 3 {
@@ -224,23 +401,38 @@ func (a *Authenticator) VerifyToken(tokenString string) (*TokenClaims, error) {
 	var header struct {
 		Alg string `json:"alg"`
 		Typ string `json:"typ"`
+		Kid string `json:"kid,omitempty"`
 	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
 		return nil, ErrInvalidToken
 	}
-	if header.Alg != "HS256" {
+
+	signingInput := []byte(headerB64 + "." + payloadB64)
+	switch header.Alg {
+	case "EdDSA":
+		pub, ok := a.resolvePublicKey(header.Kid)
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+		sig, decErr := base64.RawURLEncoding.DecodeString(providedSigB64)
+		if decErr != nil || len(sig) != ed25519.SignatureSize {
+			return nil, ErrInvalidToken
+		}
+		if !ed25519.Verify(pub, signingInput, sig) {
+			return nil, ErrInvalidToken
+		}
+	case "HS256":
+		if !a.allowLegacyHS256 || len(a.jwtSecret) == 0 {
+			return nil, fmt.Errorf("%w: unsupported signing algorithm '%s'", ErrInvalidToken, header.Alg)
+		}
+		mac := hmac.New(sha256.New, a.jwtSecret)
+		mac.Write(signingInput)
+		expectedSigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(providedSigB64), []byte(expectedSigB64)) != 1 {
+			return nil, ErrInvalidToken
+		}
+	default:
 		return nil, fmt.Errorf("%w: unsupported signing algorithm '%s'", ErrInvalidToken, header.Alg)
-	}
-
-	// 2. Recompute HMAC-SHA256 signature using server secret
-	mac := hmac.New(sha256.New, a.jwtSecret)
-	mac.Write([]byte(headerB64 + "." + payloadB64))
-	expectedSig := mac.Sum(nil)
-	expectedSigB64 := base64.RawURLEncoding.EncodeToString(expectedSig)
-
-	// 3. Constant-time signature comparison to eliminate side-channel timing attacks (Master Rule 5.1)
-	if subtle.ConstantTimeCompare([]byte(providedSigB64), []byte(expectedSigB64)) != 1 {
-		return nil, ErrInvalidToken
 	}
 
 	// 4. Decode claims payload
@@ -249,10 +441,17 @@ func (a *Authenticator) VerifyToken(tokenString string) (*TokenClaims, error) {
 		return nil, ErrInvalidToken
 	}
 
-	var claims TokenClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+	var decodedPayload struct {
+		TokenClaims
+		TokenType string `json:"token_type,omitempty"`
+	}
+	if err := json.Unmarshal(payloadBytes, &decodedPayload); err != nil {
 		return nil, ErrInvalidToken
 	}
+	if strings.TrimSpace(decodedPayload.TokenType) != "" {
+		return nil, ErrInvalidToken
+	}
+	claims := decodedPayload.TokenClaims
 
 	// 5. Enforce claims validation (Master Rule 5.1 & Token Security Audits)
 	now := time.Now().Unix()
@@ -464,9 +663,25 @@ func (a *Authenticator) GenerateToken(userID, wsID uuid.UUID, role models.UserRo
 	return a.GenerateTokenWithEmail(userID, wsID, role, "")
 }
 
-// GenerateTokenWithEmail issues a signed access token embedding the user's verified email.
+// GenerateTokenWithEmail issues an Ed25519 (EdDSA) signed access token embedding the user's verified email.
 func (a *Authenticator) GenerateTokenWithEmail(userID, wsID uuid.UUID, role models.UserRole, email string) (string, error) {
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	if a == nil || len(a.signingKey) != ed25519.PrivateKeySize {
+		return "", errors.New("auth: signing key not initialized")
+	}
+	headerObj := struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+		Kid string `json:"kid,omitempty"`
+	}{
+		Alg: "EdDSA",
+		Typ: "JWT",
+		Kid: a.signingKID,
+	}
+	headerBytes, err := json.Marshal(headerObj)
+	if err != nil {
+		return "", fmt.Errorf("failed marshaling jwt header: %w", err)
+	}
+	header := base64.RawURLEncoding.EncodeToString(headerBytes)
 	ttl := a.AccessTokenTTL()
 	now := time.Now().UTC()
 
@@ -485,11 +700,10 @@ func (a *Authenticator) GenerateTokenWithEmail(userID, wsID uuid.UUID, role mode
 	}
 	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
 
-	mac := hmac.New(sha256.New, a.jwtSecret)
-	mac.Write([]byte(header + "." + payload))
-	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	sig := ed25519.Sign(a.signingKey, []byte(header+"."+payload))
+	sigB64 := base64.RawURLEncoding.EncodeToString(sig)
 
-	return header + "." + payload + "." + sig, nil
+	return header + "." + payload + "." + sigB64, nil
 }
 
 // GenerateTokenPair issues a short-lived access token along with a cryptographically secure random refresh token.

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -179,20 +180,36 @@ type mfaChallengeClaims struct {
 	TokenType string `json:"token_type"`
 }
 
-func deriveMFAChallengeKey(secret []byte) []byte {
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte("scandrix-mfa-challenge-v1"))
-	return mac.Sum(nil)
+func (a *Authenticator) deriveMFAChallengeEd25519Key() ed25519.PrivateKey {
+	base := a.jwtSecret
+	if len(base) == 0 && len(a.signingKey) >= ed25519.SeedSize {
+		base = a.signingKey.Seed()
+	}
+	return DeriveEd25519KeyFromSecret(base, "scandrix-mfa-challenge-ed25519-v2")
 }
 
-// GenerateMFAChallengeToken mints a short-lived (5m) single-purpose JWT proving step-1 password verification
+// GenerateMFAChallengeToken mints a short-lived (5m) single-purpose EdDSA JWT proving step-1 password verification
 // so the client can complete step-2 TOTP/backup verification without retaining the password.
 func (a *Authenticator) GenerateMFAChallengeToken(userID, wsID uuid.UUID, role models.UserRole, email string) (string, error) {
 	if userID == uuid.Nil {
 		return "", errors.New("userID is required")
 	}
+	priv := a.deriveMFAChallengeEd25519Key()
+	pub := priv.Public().(ed25519.PublicKey)
+	hdrBytes, err := json.Marshal(struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+		Kid string `json:"kid"`
+	}{
+		Alg: "EdDSA",
+		Typ: "JWT",
+		Kid: ComputeEd25519KID(pub),
+	})
+	if err != nil {
+		return "", err
+	}
 	now := time.Now().UTC()
-	headerB64 := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	headerB64 := base64.RawURLEncoding.EncodeToString(hdrBytes)
 	claims := mfaChallengeClaims{
 		TokenClaims: TokenClaims{
 			UserID:      userID,
@@ -213,13 +230,12 @@ func (a *Authenticator) GenerateMFAChallengeToken(userID, wsID uuid.UUID, role m
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
 	unsigned := headerB64 + "." + payloadB64
 
-	mac := hmac.New(sha256.New, deriveMFAChallengeKey(a.jwtSecret))
-	mac.Write([]byte(unsigned))
-	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	sig := ed25519.Sign(priv, []byte(unsigned))
+	sigB64 := base64.RawURLEncoding.EncodeToString(sig)
 	return unsigned + "." + sigB64, nil
 }
 
-// VerifyMFAChallengeToken validates an MFA challenge JWT using domain-separated HMAC signing.
+// VerifyMFAChallengeToken validates an MFA challenge JWT using domain-separated EdDSA verification.
 func (a *Authenticator) VerifyMFAChallengeToken(tokenString string) (*TokenClaims, error) {
 	parts := strings.Split(strings.TrimSpace(tokenString), ".")
 	if len(parts) != 3 {
@@ -232,15 +248,18 @@ func (a *Authenticator) VerifyMFAChallengeToken(tokenString string) (*TokenClaim
 	var hdr struct {
 		Alg string `json:"alg"`
 	}
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil || hdr.Alg != "HS256" {
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil || hdr.Alg != "EdDSA" {
 		return nil, ErrInvalidMFAChallenge
 	}
 
+	priv := a.deriveMFAChallengeEd25519Key()
+	pub := priv.Public().(ed25519.PublicKey)
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, ErrInvalidMFAChallenge
+	}
 	unsigned := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, deriveMFAChallengeKey(a.jwtSecret))
-	mac.Write([]byte(unsigned))
-	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	if subtle.ConstantTimeCompare([]byte(parts[2]), []byte(expectedSig)) != 1 {
+	if !ed25519.Verify(pub, []byte(unsigned), sig) {
 		return nil, ErrInvalidMFAChallenge
 	}
 

@@ -115,6 +115,14 @@ func NewClientWithOptions(ctx context.Context, redisURL string, opts RedisOption
 	return &Client{rdb: rdb}, nil
 }
 
+// NewClientFromRedis wraps an existing go-redis client (e.g. test miniredis client).
+func NewClientFromRedis(rdb *redis.Client) *Client {
+	if rdb == nil {
+		return nil
+	}
+	return &Client{rdb: rdb}
+}
+
 // Close terminates Redis connections.
 func (c *Client) Close() error {
 	if c.rdb != nil {

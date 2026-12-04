@@ -7,6 +7,7 @@
 package adapter
 
 import (
+	"crypto/ed25519"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/scandrix/backend/internal/auth"
 )
 
 var base64URLRegex = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
@@ -47,6 +49,7 @@ type JWTValidator struct {
 func NewJWTValidator(options JWTOptions) *JWTValidator {
 	if len(options.Algorithms) == 0 {
 		options.Algorithms = []string{
+			"EdDSA",
 			"RS256", "RS384", "RS512",
 			"HS256", "HS384", "HS512",
 		}
@@ -82,8 +85,21 @@ func (v *JWTValidator) ValidateToken(tokenString string) (*JWTClaims, error) {
 	}
 
 	key := v.options.SecretOrPublicKey
+	var authenticatorFallback *auth.Authenticator
 	if key == nil {
-		if envSecret := os.Getenv("JWT_SECRET"); envSecret != "" {
+		pubRaw := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS"))
+		privRaw := strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY"))
+		envSecret := os.Getenv("JWT_SECRET")
+		if pubRaw != "" || privRaw != "" {
+			if authSvc, aErr := auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
+				JWTSecret:          envSecret,
+				PrivateKeyPEMOrRaw: privRaw,
+				PublicKeysRaw:      pubRaw,
+				AllowLegacyHS256:   envSecret != "",
+			}); aErr == nil {
+				authenticatorFallback = authSvc
+			}
+		} else if envSecret != "" {
 			key = []byte(envSecret)
 		}
 	}
@@ -91,19 +107,24 @@ func (v *JWTValidator) ValidateToken(tokenString string) (*JWTClaims, error) {
 	var claims JWTClaims
 	claimsMap := make(jwt.MapClaims)
 
-	if key != nil {
+	if key != nil || authenticatorFallback != nil {
 		parser := jwt.NewParser(
 			jwt.WithValidMethods(v.options.Algorithms),
 			jwt.WithLeeway(v.options.ClockTolerance),
 		)
 
 		token, err := parser.Parse(tokenString, func(t *jwt.Token) (any, error) {
+			if authenticatorFallback != nil {
+				return authenticatorFallback.Keyfunc()(t)
+			}
 			switch k := key.(type) {
 			case []byte:
 				return k, nil
 			case string:
 				return []byte(k), nil
 			case *rsa.PublicKey:
+				return k, nil
+			case ed25519.PublicKey:
 				return k, nil
 			default:
 				return nil, fmt.Errorf("unsupported key type: %T", key)

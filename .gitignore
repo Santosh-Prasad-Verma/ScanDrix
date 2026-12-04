@@ -16,6 +16,8 @@ build/
 # one. `go build` without -o writes the binary next to the package, so these
 # names have to stay listed as they are added under cmd/.
 /envcheck
+/canary
+/scandrix-canary
 /scandrix-keygen
 /scandrix
 /scandrix-api
@@ -182,3 +184,5 @@ zap_report.md
 
 # Test Companion onboarding (local, per-machine)
 .test-companion/
+
+Feature.md

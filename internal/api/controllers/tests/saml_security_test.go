@@ -18,11 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/beevik/etree"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	dsig "github.com/russellhaering/goxmldsig"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/assert"
@@ -204,6 +207,10 @@ func TestSAMLACSMultiTenantVerificationReplayAndIsolation(t *testing.T) {
 
 	authSvc := auth.NewAuthenticator("saml-test-jwt-secret-key-at-least-32-bytes")
 	ctrl := controllers.NewAuthController(authSvc, repo)
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	ctrl.SetCacheClient(cache.NewClientFromRedis(rdb))
 	ctrl.SetAppBaseURL(appBase)
 	router := ctrl.Routes()
 

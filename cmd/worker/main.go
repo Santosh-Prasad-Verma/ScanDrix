@@ -374,7 +374,12 @@ func main() {
 		}
 	}
 
-	executor := func(execCtx context.Context, task consumer.ReviewTaskPayload) ([]models.CodeFinding, error) {
+	executor := func(execCtx context.Context, task consumer.ReviewTaskPayload) (retFindings []models.CodeFinding, retErr error) {
+		execStart := time.Now()
+		workerMetrics := telemetry.GetMetrics()
+		workerMetrics.ActiveWorkerCount.Inc()
+		defer workerMetrics.ActiveWorkerCount.Dec()
+
 		otlpCtx, otlpSpan := observability.GetGlobalTracer().Start(
 			execCtx,
 			"worker.review_execution",
@@ -401,6 +406,28 @@ func main() {
 		rawDiff := task.RawDiff
 		var activeAdapter platform.SCMAdapter
 		provider := task.Provider
+		defer func() {
+			outcome := "completed"
+			if retErr != nil {
+				outcome = "failed"
+			}
+			providerLabel := string(provider)
+			if providerLabel == "" {
+				providerLabel = "unknown"
+			}
+			telemetry.GetObservabilityService().RecordReviewOutcome(providerLabel, outcome, time.Since(execStart))
+			for _, f := range retFindings {
+				sev := string(f.Severity)
+				if sev == "" {
+					sev = "unknown"
+				}
+				cat := f.Category
+				if cat == "" {
+					cat = "unknown"
+				}
+				workerMetrics.FindingsDiscovered.WithLabelValues(sev, cat).Inc()
+			}
+		}()
 
 		// 1. Resolve workspace ID from installation_id or repo namespace
 		if repo != nil && task.WorkspaceID == uuid.Nil && task.InstallationID > 0 && provider == models.ProviderGitHub {
@@ -842,9 +869,22 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 			} else {
 				events, err = repo.FetchPendingOutboxEvents(ctx, 50)
 			}
-			if err != nil || len(events) == 0 {
+			if err != nil {
 				continue
 			}
+			if len(events) == 0 {
+				telemetry.GetMetrics().RecordOutboxRelayStats(0, 0, 0, 0)
+				continue
+			}
+
+			oldestCreatedAt := events[0].CreatedAt
+			for _, evt := range events[1:] {
+				if evt.CreatedAt.Before(oldestCreatedAt) {
+					oldestCreatedAt = evt.CreatedAt
+				}
+			}
+			batchPublished := 0
+			batchFailed := 0
 
 			for _, evt := range events {
 				// Sandbox invalidation is consumed in-process via transactional outbox relay
@@ -964,8 +1004,12 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 							slog.Error("Outbox event published but not marked",
 								"event_id", evt.ID, "event_type", evt.EventType,
 								"queue", targetQueue, "error", markErr)
+							batchFailed++
+						} else {
+							batchPublished++
 						}
 					} else {
+						batchFailed++
 						if markErr := repo.MarkOutboxEventFailed(ctx, evt.ID, err.Error()); markErr != nil {
 							// Publish and persist both failed: the row stays PROCESSING and is
 							// only reclaimed after the 5 minute window. Never silent.
@@ -976,6 +1020,7 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 					}
 				}
 			}
+			telemetry.GetMetrics().RecordOutboxRelayStats(len(events), time.Since(oldestCreatedAt), batchPublished, batchFailed)
 		}
 	}
 }

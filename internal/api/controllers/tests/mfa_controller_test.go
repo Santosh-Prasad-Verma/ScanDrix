@@ -111,6 +111,7 @@ func TestAuthController_TOTP_MFA_FullLifecycleAndAntiBypass(t *testing.T) {
 	repo.usersByEmail[u.Email] = u
 
 	ctrl := controllers.NewAuthController(authSvc, repo)
+	attachTestCacheForSuite(ctrl)
 	ctrl.SetJWTSecret(secret)
 	ctrl.SetDeviceFlowManager(cliauth.NewDeviceFlowManager(cliauth.NewInMemorySessionStore(), "https://app.scandrix.dev"))
 

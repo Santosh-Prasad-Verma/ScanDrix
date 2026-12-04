@@ -90,6 +90,10 @@ func (c *WebhookHealthController) handleGetWebhookHealth(w http.ResponseWriter, 
 	})
 }
 
+type oldestPendingOutboxProvider interface {
+	GetOldestPendingOutboxAt(ctx context.Context, wsID uuid.UUID) (*time.Time, error)
+}
+
 func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
@@ -99,6 +103,7 @@ func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *h
 
 	var pending, retrying, dlq int64
 	var lastEventAt *time.Time
+	var oldestPendingAt *time.Time
 	if c.repo != nil {
 		var err error
 		_, pending, retrying, dlq, lastEventAt, err = c.repo.GetOutboxMetrics(r.Context(), wsID)
@@ -106,10 +111,17 @@ func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *h
 			http.Error(w, `{"error":"failed querying outbox lag"}`, http.StatusInternalServerError)
 			return
 		}
+		if provider, ok := c.repo.(oldestPendingOutboxProvider); ok {
+			if ts, qErr := provider.GetOldestPendingOutboxAt(r.Context(), wsID); qErr == nil && ts != nil {
+				oldestPendingAt = ts
+			}
+		}
 	}
 
 	oldest := time.Now().UTC()
-	if lastEventAt != nil {
+	if oldestPendingAt != nil {
+		oldest = *oldestPendingAt
+	} else if lastEventAt != nil {
 		oldest = *lastEventAt
 	}
 

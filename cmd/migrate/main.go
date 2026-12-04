@@ -63,11 +63,22 @@ func main() {
 	}
 	fmt.Println("Connected successfully!")
 
-	// 1. Enable required extensions
+	// 1. Enable required extensions in the dedicated `extensions` schema so
+	// `public` stays clean (Supabase 0014_extension_in_public compliance) and
+	// search_path includes `extensions` for all sessions.
 	extensionsSQL := `
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-CREATE EXTENSION IF NOT EXISTS "vector";
+CREATE SCHEMA IF NOT EXISTS extensions;
+GRANT USAGE ON SCHEMA extensions TO PUBLIC;
+DO $$
+BEGIN
+	EXECUTE format('ALTER DATABASE %I SET search_path TO "$user", public, extensions', current_database());
+EXCEPTION WHEN insufficient_privilege THEN
+	NULL;
+END $$;
+SET search_path TO "$user", public, extensions;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS "vector" WITH SCHEMA extensions;
 `
 	fmt.Println("Enabling required PostgreSQL extensions (uuid-ossp, pgcrypto, vector)...")
 	if _, err := pool.Exec(ctx, extensionsSQL); err != nil {

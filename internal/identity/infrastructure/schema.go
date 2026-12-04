@@ -94,7 +94,6 @@ CREATE TABLE IF NOT EXISTS cli_auth_sessions (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_cli_session_id ON cli_auth_sessions(session_id);
 CREATE INDEX IF NOT EXISTS idx_cli_device_code ON cli_auth_sessions(device_code);
 CREATE INDEX IF NOT EXISTS idx_cli_user_code ON cli_auth_sessions(user_code);
 `

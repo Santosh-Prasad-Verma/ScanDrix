@@ -1,8 +1,8 @@
 # Multi-stage production build for ScanDrix
-FROM golang:1.25.3-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.25.3-alpine AS builder
 
 ENV GOTOOLCHAIN=auto
-RUN apk add --no-cache git ca-certificates tzdata build-base
+RUN apk add --no-cache git ca-certificates tzdata
 
 WORKDIR /build
 
@@ -11,8 +11,10 @@ RUN go mod download
 
 COPY . .
 
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG TARGET_CMD=server
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /build/bin/scandrix-service ./cmd/${TARGET_CMD}
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /build/bin/scandrix-service ./cmd/${TARGET_CMD}
 
 # Minimal runtime image
 FROM alpine:3.21 AS runner

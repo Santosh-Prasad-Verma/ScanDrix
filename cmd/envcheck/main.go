@@ -52,6 +52,11 @@ func main() {
 			configured++
 			continue
 		}
+		// Asymmetric Ed25519 deployments can use JWT_PRIVATE_KEY without a shared JWT_SECRET.
+		if c.Name == "JWT_SECRET" && (strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY")) != "" || strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY_PATH")) != "") {
+			configured++
+			continue
+		}
 
 		if c.Required {
 			missingRequired = append(missingRequired, c.Name)

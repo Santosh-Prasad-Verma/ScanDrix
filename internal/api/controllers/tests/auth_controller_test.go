@@ -13,20 +13,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/cliauth"
 	"github.com/scandrix/backend/internal/auth/clitokens"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/pkg/models"
 )
 
+func attachTestRedis(t *testing.T, ctrl *controllers.AuthController) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	ctrl.SetCacheClient(cache.NewClientFromRedis(rdb))
+}
+
 func TestAuthRateLimiterThrottling(t *testing.T) {
 	authService := auth.NewAuthenticator("test-secret-key-1234567890123456")
 	ctrl := controllers.NewAuthController(authService, nil)
+	attachTestRedis(t, ctrl)
 
 	// Configure a tight rate limiter for testing: Capacity = 3, Refill = 0.01/sec
 	testLimiter := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
@@ -80,6 +92,7 @@ func TestAuthRateLimiterThrottling(t *testing.T) {
 func TestAuthFailClosedWhenRepoNil(t *testing.T) {
 	authService := auth.NewAuthenticator("test-jwt-secret-key-123456789012")
 	ctrl := controllers.NewAuthController(authService, nil)
+	attachTestRedis(t, ctrl)
 	router := ctrl.Routes()
 
 	// 1. /login must fail with 503 Service Unavailable when repo is nil
@@ -996,6 +1009,7 @@ func TestEmailConfirmationFailsClosedWhenSecretEmpty(t *testing.T) {
 func TestHeaderSpoofingRateLimitIsolation(t *testing.T) {
 	authService := auth.NewAuthenticator("test-secret-1234567890123456")
 	ctrl := controllers.NewAuthController(authService, nil)
+	attachTestRedis(t, ctrl)
 
 	testLimiter := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
 		Capacity:          2,
@@ -1169,6 +1183,7 @@ func TestDualAxisAccountLockout(t *testing.T) {
 	ctx := context.Background()
 	authService := auth.NewAuthenticator("test-secret-key-1234567890123456")
 	ctrl := controllers.NewAuthController(authService, nil)
+	attachTestRedis(t, ctrl)
 	router := ctrl.Routes()
 
 	targetEmail := "victim.user@enterprise.com"
@@ -1237,6 +1252,7 @@ func TestDualAxisAccountLockout(t *testing.T) {
 func TestDualAxisAccountTargetedLimiter(t *testing.T) {
 	authService := auth.NewAuthenticator("test-secret-key-1234567890123456")
 	ctrl := controllers.NewAuthController(authService, nil)
+	attachTestRedis(t, ctrl)
 
 	// Configure account limiter with capacity 2 (burst 2)
 	accountLimiter := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{

@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
 )
 
@@ -83,10 +86,20 @@ func (r *credentialRepo) UpdateUserPassword(_ context.Context, email, _ string) 
 }
 func (r *credentialRepo) TouchAccountActivity(context.Context, uuid.UUID, string) error { return nil }
 
+func attachTestRedis(t *testing.T, ctrl *AuthController) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	ctrl.SetCacheClient(cache.NewClientFromRedis(rdb))
+}
+
 func newCredentialController(t *testing.T, repo *credentialRepo) *AuthController {
 	t.Helper()
 	a := auth.NewAuthenticator("test-jwt-secret-key-123456789012")
-	return NewAuthController(a, repo)
+	ctrl := NewAuthController(a, repo)
+	attachTestRedis(t, ctrl)
+	return ctrl
 }
 
 func TestAuthenticateCredentialsHappyPath(t *testing.T) {
@@ -159,6 +172,7 @@ func TestAuthenticateCredentialsLocksOutAfterThreshold(t *testing.T) {
 func TestAuthenticateCredentialsUnavailableWithoutRepo(t *testing.T) {
 	a := auth.NewAuthenticator("test-jwt-secret-key-123456789012")
 	ctrl := NewAuthController(a, nil)
+	attachTestRedis(t, ctrl)
 
 	res := ctrl.AuthenticateCredentials(context.Background(), "x@example.test", "y", "127.0.0.1")
 	if res.Status != CredentialAuthUnavailable {

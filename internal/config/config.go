@@ -68,6 +68,11 @@ type Config struct {
 
 	// Security & Auth Secrets
 	JWTSecret                string
+	JWTPrivateKey            string
+	JWTPublicKeys            string
+	JWTKeyID                 string
+	JWTAllowLegacyHS256      bool
+	Experimental             ExperimentalFlags
 	KMSMasterKey             string
 	SCIMBearerToken          string
 	HelpdeskJWTPrivateKeyPEM string
@@ -356,6 +361,11 @@ func Load() (*Config, error) {
 		ForgejoWebhookSecret:       os.Getenv("FORGEJO_WEBHOOK_SECRET"),
 		ForgejoBaseURL:             getEnvOrDefault("FORGEJO_BASE_URL", "https://codeberg.org"),
 		JWTSecret:                  os.Getenv("JWT_SECRET"),
+		JWTPrivateKey:              LoadPEMFromEnvOrFile("JWT_PRIVATE_KEY", "JWT_PRIVATE_KEY_PATH"),
+		JWTPublicKeys:              strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS")),
+		JWTKeyID:                   strings.TrimSpace(os.Getenv("JWT_KEY_ID")),
+		JWTAllowLegacyHS256:        getEnvBoolOrDefault("JWT_ALLOW_LEGACY_HS256", false),
+		Experimental:               LoadExperimentalFlags(),
 		KMSMasterKey:               os.Getenv("KMS_MASTER_KEY"),
 		SCIMBearerToken:            os.Getenv("SCIM_BEARER_TOKEN"),
 		HelpdeskJWTPrivateKeyPEM:   os.Getenv("HELPDESK_JWT_PRIVATE_KEY_PEM"),
@@ -468,8 +478,8 @@ func Load() (*Config, error) {
 		if strings.TrimSpace(os.Getenv("REDIS_URL")) == "" {
 			cfg.RedisURL = ""
 		}
-		if strings.TrimSpace(cfg.JWTSecret) == "" {
-			validationErrors = append(validationErrors, "JWT_SECRET is required in production and staging (Master Rule 1.1 & 1.6)")
+		if strings.TrimSpace(cfg.JWTSecret) == "" && strings.TrimSpace(cfg.JWTPrivateKey) == "" {
+			validationErrors = append(validationErrors, "JWT_PRIVATE_KEY (or JWT_SECRET) is required in production and staging (Master Rule 1.1 & 1.6)")
 		}
 		if strings.TrimSpace(cfg.RabbitMQURL) == "" {
 			validationErrors = append(validationErrors, "RABBITMQ_URL is required in production and staging (Master Rule 1.6)")

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/clireview/domain"
 )
 
@@ -65,10 +66,11 @@ func (ds *DeviceStore) ValidateOrRegisterDevice(deviceID, existingToken, organiz
 
 // KeyValidator verifies CLI caller credentials (team API key or user JWT).
 type KeyValidator struct {
-	jwtSecret   []byte
-	teamKeys    map[string]TeamKeyRecord
-	deviceStore *DeviceStore
-	mu          sync.RWMutex
+	jwtSecret     []byte
+	authenticator *auth.Authenticator
+	teamKeys      map[string]TeamKeyRecord
+	deviceStore   *DeviceStore
+	mu            sync.RWMutex
 }
 
 // NewKeyValidator creates a configured KeyValidator.
@@ -81,6 +83,13 @@ func NewKeyValidator(jwtSecret string, deviceStore *DeviceStore) *KeyValidator {
 		teamKeys:    make(map[string]TeamKeyRecord),
 		deviceStore: deviceStore,
 	}
+}
+
+// WithAuthenticator binds an Authenticator supporting asymmetric EdDSA (Ed25519) JWKS
+// verification alongside configured rotation keys.
+func (kv *KeyValidator) WithAuthenticator(a *auth.Authenticator) *KeyValidator {
+	kv.authenticator = a
+	return kv
 }
 
 // RegisterTeamKey associates a team key with an organization and team.
@@ -178,12 +187,20 @@ func (kv *KeyValidator) validateAuth(input domain.ValidateCliKeyInput) domain.Va
 
 	// Route 2: JWT Bearer token
 	if bearerToken != "" {
-		token, err := jwt.Parse(bearerToken, func(t *jwt.Token) (any, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, errors.New("unexpected signing method")
+		keyfunc := func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodEd25519); ok && len(kv.jwtSecret) > 0 {
+				priv := auth.DeriveEd25519KeyFromSecret(kv.jwtSecret, "scandrix:jwt:ed25519:v1")
+				return priv.Public(), nil
 			}
-			return kv.jwtSecret, nil
-		})
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); ok && len(kv.jwtSecret) > 0 {
+				return kv.jwtSecret, nil
+			}
+			return nil, errors.New("unexpected signing method")
+		}
+		if kv.authenticator != nil {
+			keyfunc = kv.authenticator.Keyfunc()
+		}
+		token, err := jwt.Parse(bearerToken, keyfunc)
 
 		if err != nil || !token.Valid {
 			return buildInvalid("Invalid or expired JWT token")

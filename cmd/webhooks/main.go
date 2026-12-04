@@ -129,10 +129,12 @@ func main() {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(scandrixMiddleware.Tracing(nil))
+	r.Use(telemetry.MeasureHTTP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
-	// Health Endpoints (ScanDrix & Cloud Probes)
+	// Prometheus metrics & Health Endpoints (ScanDrix & Cloud Probes)
+	r.Handle("/metrics", telemetry.Handler())
 	r.Route("/health", func(hr chi.Router) {
 		healthCtrl.RegisterRoutes(hr)
 	})

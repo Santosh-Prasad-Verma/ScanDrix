@@ -283,6 +283,23 @@ func (r *Repository) GetOutboxMetrics(ctx context.Context, wsID uuid.UUID) (tota
 	return totalDelivered, pending, retrying, dlq, lastEventAt, err
 }
 
+// GetOldestPendingOutboxAt returns the creation timestamp of the oldest PENDING outbox event.
+func (r *Repository) GetOldestPendingOutboxAt(ctx context.Context, wsID uuid.UUID) (*time.Time, error) {
+	if r == nil || r.client == nil {
+		return nil, nil
+	}
+	var oldest *time.Time
+	query := `
+		SELECT MIN(created_at)
+		FROM outbox_events
+		WHERE workspace_id = $1 AND status = 'PENDING';
+	`
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, query, wsID).Scan(&oldest)
+	})
+	return oldest, err
+}
+
 // ListOutboxEvents returns recent outbox records for a workspace.
 func (r *Repository) ListOutboxEvents(ctx context.Context, wsID uuid.UUID, limit int, status string) ([]models.OutboxRecord, error) {
 	if r == nil || r.client == nil {

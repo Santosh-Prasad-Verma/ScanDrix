@@ -3,6 +3,8 @@ package relay
 import (
 	"context"
 	"time"
+
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 // MessagePublisher publishes messages to the physical message broker (RabbitMQ/Kafka).
@@ -36,17 +38,25 @@ func (d *RelayDispatcher) ProcessBatch(ctx context.Context) (int, error) {
 	}
 
 	publishedCount := 0
+	failedCount := 0
 
 	for _, msg := range claimed {
 		err := d.publisher.Publish(ctx, msg.Topic, msg.Payload)
 		if err != nil {
 			// Record failure (increments retry count or sets DEAD_LETTER)
 			_ = d.store.RecordFailure(ctx, msg.ID, err.Error())
+			failedCount++
 		} else {
 			// Mark message as PUBLISHED
 			_ = d.store.MarkPublished(ctx, msg.ID)
 			publishedCount++
 		}
+	}
+
+	if lagStats, lagErr := d.store.GetLag(ctx); lagErr == nil && lagStats != nil {
+		telemetry.GetMetrics().RecordOutboxRelayStats(lagStats.PendingCount, lagStats.OldestPending, publishedCount, failedCount)
+	} else {
+		telemetry.GetMetrics().RecordOutboxRelayStats(0, 0, publishedCount, failedCount)
 	}
 
 	return publishedCount, nil

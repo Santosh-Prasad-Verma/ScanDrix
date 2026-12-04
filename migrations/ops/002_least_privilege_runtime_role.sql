@@ -53,9 +53,12 @@ BEGIN
 END
 $$;
 
--- USAGE to read types (incl. the pgvector `vector` type); CREATE because two
--- packages lazily ensure their own tables at boot
+-- USAGE to read types (incl. the pgvector `vector` type in `extensions`); CREATE
+-- because two packages lazily ensure their own tables at boot
 -- (internal/database/cli_session_store.go, internal/identity/infrastructure/schema.go).
+CREATE SCHEMA IF NOT EXISTS extensions;
+GRANT USAGE ON SCHEMA extensions TO scandrix_runtime;
+ALTER ROLE scandrix_runtime SET search_path = "$user", public, extensions;
 GRANT USAGE, CREATE ON SCHEMA public TO scandrix_runtime;
 GRANT USAGE ON SCHEMA "mcp-manager" TO scandrix_runtime;
 

@@ -81,30 +81,16 @@ func (c *AuthController) consumeSAMLAssertionID(ctx context.Context, wsID uuid.U
 	}
 
 	replayKey := fmt.Sprintf("sso:saml:replay:%s:%s", wsID.String(), strings.TrimSpace(assertionID))
-	if c.cacheClient != nil && c.cacheClient.Raw() != nil {
-		ok, err := c.cacheClient.Raw().SetNX(ctx, replayKey, "1", ttl).Result()
-		if err != nil {
-			slog.Error("Failed checking distributed SAML replay cache", "workspace_id", wsID, "error", err)
-			return false
-		}
-		return ok
-	}
-
-	c.samlReplayLock.Lock()
-	defer c.samlReplayLock.Unlock()
-	if c.samlReplayCache == nil {
-		c.samlReplayCache = make(map[string]time.Time)
-	}
-	for k, exp := range c.samlReplayCache {
-		if now.After(exp) {
-			delete(c.samlReplayCache, k)
-		}
-	}
-	if exp, seen := c.samlReplayCache[replayKey]; seen && now.Before(exp) {
+	if c.cacheClient == nil || c.cacheClient.RawClient() == nil {
+		slog.Error("shared SAML replay cache not configured; failing closed", "workspace_id", wsID)
 		return false
 	}
-	c.samlReplayCache[replayKey] = now.Add(ttl)
-	return true
+	ok, err := c.cacheClient.RawClient().SetNX(ctx, replayKey, "1", ttl).Result()
+	if err != nil {
+		slog.Error("Failed checking distributed SAML replay cache", "workspace_id", wsID, "error", err)
+		return false
+	}
+	return ok
 }
 
 func emailDomainMatchesSSODomains(email string, allowedDomains []string) bool {

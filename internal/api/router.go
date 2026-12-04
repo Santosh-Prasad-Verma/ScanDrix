@@ -654,15 +654,21 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		authCtrl.SetDeviceFlowManager(cfg.DeviceFlow)
 	}
 	if cfg.OAuthService != nil {
-		if cfg.CacheClient != nil || cfg.JWTSecret != "" {
+		var bindSource string
+		if cfg.JWTSecret != "" {
+			bindSource = cfg.JWTSecret
+		} else if cfg.AuthService != nil {
+			bindSource = cfg.AuthService.PurposeSecret("scandrix-oauth-state-bind")
+		}
+		if cfg.CacheClient != nil || bindSource != "" {
 			var stateStore *oauth.StateStore
 			if cfg.CacheClient != nil {
 				stateStore = oauth.NewRedisStateStore(cfg.CacheClient.RawClient(), 10*time.Minute)
 			} else {
 				stateStore = oauth.NewStateStore(10 * time.Minute)
 			}
-			if cfg.JWTSecret != "" {
-				bindKey := sha256.Sum256([]byte("scandrix-oauth-state-bind:" + cfg.JWTSecret))
+			if bindSource != "" {
+				bindKey := sha256.Sum256([]byte("scandrix-oauth-state-bind:" + bindSource))
 				stateStore.WithBindSecret(bindKey[:])
 			}
 			authCtrl.SetOAuthStateStore(stateStore)
@@ -677,6 +683,10 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	}
 	if cfg.JWTSecret != "" {
 		authCtrl.SetJWTSecret(cfg.JWTSecret)
+	} else if cfg.AuthService != nil {
+		if derived := cfg.AuthService.PurposeSecret("scandrix-password-reset"); derived != "" {
+			authCtrl.SetJWTSecret(derived)
+		}
 	}
 	if cfg.CLITokenService != nil {
 		authCtrl.SetCLITokenService(cfg.CLITokenService)
@@ -963,7 +973,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	}
 	cliEngine.SetCompletionRecorder(cliDashboard.RecordReview)
 	cliSessionStore := clireview.NewPostgresSessionStore(dbClient)
-	keyValidator := clireview.NewKeyValidator(cfg.JWTSecret, nil)
+	keyValidator := clireview.NewKeyValidator(cfg.JWTSecret, nil).WithAuthenticator(cfg.AuthService)
 	cliReviewCtrl := controllers.NewCliReviewController(cliEngine, keyValidator, nil, nil, cliSessionStore).
 		WithDashboardStore(cliDashboard)
 	cliReviewsCtrl := controllers.NewCliReviewsController(cliDashboard)
@@ -1016,6 +1026,11 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 	// ═══════════════════════════════════════════════════════════════
 
 	mountAPIRoutes := func(target chi.Router) {
+		// Public Ed25519 JSON Web Key Set for edge/dashboard and external verifiers
+		target.Get("/.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+			cfg.AuthService.HandleJWKS(w, r)
+		})
+
 		// Root and API-level CLI device authorization web page
 		target.Get("/cli/authorize", authCtrl.HandleCLIAuthorizePage)
 

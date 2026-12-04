@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/mcp/manager/models"
 )
 
@@ -37,14 +38,25 @@ func ContextWithOrgID(ctx context.Context, orgID string) context.Context {
 	return context.WithValue(ctx, OrgIDContextKey, orgID)
 }
 
-// AuthGuard validates JWT Bearer tokens and injects verified organizationId.
+// AuthGuard validates JWT Bearer tokens (EdDSA or HS256) and injects verified organizationId.
 func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 	trimmedSecret := strings.TrimSpace(jwtSecret)
 	issuer := strings.TrimSpace(os.Getenv("MCP_JWT_ISSUER"))
+	pubKeys := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS"))
+	privKey := strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY"))
+	var authSvc *auth.Authenticator
+	if trimmedSecret != "" || pubKeys != "" || privKey != "" {
+		authSvc, _ = auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
+			JWTSecret:          trimmedSecret,
+			PrivateKeyPEMOrRaw: privKey,
+			PublicKeysRaw:      pubKeys,
+			AllowLegacyHS256:   trimmedSecret != "",
+		})
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if trimmedSecret == "" {
+			if trimmedSecret == "" && authSvc == nil {
 				writeError(w, http.StatusUnauthorized, "Authentication secret not configured")
 				return
 			}
@@ -63,7 +75,7 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 
 			tokenStr := parts[1]
 			opts := []jwt.ParserOption{
-				jwt.WithValidMethods([]string{"HS256"}),
+				jwt.WithValidMethods([]string{"EdDSA", "HS256"}),
 				jwt.WithExpirationRequired(),
 			}
 			if issuer != "" {
@@ -71,6 +83,9 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 			}
 
 			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
+				if authSvc != nil {
+					return authSvc.Keyfunc()(token)
+				}
 				return []byte(trimmedSecret), nil
 			}, opts...)
 

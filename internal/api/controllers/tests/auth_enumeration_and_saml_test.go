@@ -12,11 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
@@ -126,9 +129,29 @@ func (r *enumTestAuthRepo) RotateRefreshTokenSession(_ context.Context, oldToken
 	return nil, errors.New("invalid refresh token")
 }
 
+var (
+	sharedMiniRedis   *miniredis.Miniredis
+	sharedMiniRedisMu sync.Mutex
+)
+
+func attachTestCacheForSuite(ctrl *controllers.AuthController) {
+	sharedMiniRedisMu.Lock()
+	defer sharedMiniRedisMu.Unlock()
+	if sharedMiniRedis == nil {
+		mr, err := miniredis.Run()
+		if err != nil {
+			panic(err)
+		}
+		sharedMiniRedis = mr
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: sharedMiniRedis.Addr()})
+	ctrl.SetCacheClient(cache.NewClientFromRedis(rdb))
+}
+
 func newUnlimitedCtrl(secret string, repo controllers.AuthRepository) *controllers.AuthController {
 	authSvc := auth.NewAuthenticator(secret)
 	ctrl := controllers.NewAuthController(authSvc, repo)
+	attachTestCacheForSuite(ctrl)
 	ctrl.SetJWTSecret(secret)
 	noLimit := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{Capacity: 1000, RefillRatePerSec: 1000, ExpirationTimeout: time.Minute})
 	ctrl.SetRateLimiter(noLimit)

@@ -19,7 +19,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/auth"
-	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/telemetry"
 )
@@ -107,12 +106,6 @@ func getAuthCookie(r *http.Request, name string) string {
 		return c.Value
 	}
 	return ""
-}
-
-type failedLoginEntry struct {
-	attempts    int
-	expiresAt   time.Time
-	lockedUntil time.Time
 }
 
 // AuthMiddleware returns the authentication middleware that validates the
@@ -420,57 +413,38 @@ func (c *AuthController) allowAccountAction(ctx context.Context, scope, rawKey s
 }
 
 // IsAccountLocked checks whether an account is temporarily locked due to exceeding failed attempts.
+// Lockout state is stored strictly in Redis across all replicas and fails closed when unavailable.
 func (c *AuthController) IsAccountLocked(ctx context.Context, email string) (bool, time.Duration) {
 	if email == "" {
 		return false, 0
 	}
 	key := hashEmailKey(email)
 
-	// No shared store at all, but this environment requires one: the per-process
-	// fallback below would be N separate counters for N replicas, so the lockout
-	// would be trivially bypassed by retrying across instances (F-28/F-29/F-32).
-	if limiter.DistributedRequired() && (c.cacheClient == nil || c.cacheClient.RawClient() == nil) {
-		slog.Error("no shared lockout store configured; treating account as locked " +
-			"because a per-process counter would not be shared between replicas")
+	if c == nil || c.cacheClient == nil || c.cacheClient.RawClient() == nil {
+		slog.Error("shared lockout store not configured; failing closed")
 		return true, AccountLockoutDuration
 	}
 
-	// Distributed Redis lockout check
-	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
-		val, err := c.cacheClient.RawClient().Get(ctx, "auth:lockout:"+key).Result()
-		if err == nil {
-			if val != "" {
-				ttl, _ := c.cacheClient.RawClient().TTL(ctx, "auth:lockout:"+key).Result()
-				if ttl <= 0 {
-					ttl = AccountLockoutDuration
-				}
-				return true, ttl
+	val, err := c.cacheClient.RawClient().Get(ctx, "auth:lockout:"+key).Result()
+	if err == nil {
+		if val != "" {
+			ttl, _ := c.cacheClient.RawClient().TTL(ctx, "auth:lockout:"+key).Result()
+			if ttl <= 0 {
+				ttl = AccountLockoutDuration
 			}
-		} else if limiter.DistributedRequired() && !errors.Is(err, redis.Nil) {
-			// The store is configured but unreachable. Treating that as "not
-			// locked" removes the control for as long as the outage lasts, and
-			// with N replicas an attacker simply retries until they land on a
-			// replica whose store call fails (F-28/F-29/F-32). Deny instead:
-			// an account that cannot be checked is not an account that should be
-			// guessed at.
-			slog.Error("account lockout store unreachable; treating account as locked",
-				"error", err)
-			return true, AccountLockoutDuration
+			return true, ttl
 		}
+		return false, 0
+	}
+	if errors.Is(err, redis.Nil) {
+		return false, 0
 	}
 
-	// In-memory fallback check
-	c.failedLock.Lock()
-	defer c.failedLock.Unlock()
-	if entry, exists := c.failedLogins[key]; exists {
-		if time.Now().Before(entry.lockedUntil) {
-			return true, time.Until(entry.lockedUntil)
-		}
-	}
-	return false, 0
+	slog.Error("account lockout store unreachable; failing closed", "error", err)
+	return true, AccountLockoutDuration
 }
 
-// RecordFailedLogin records a failed authentication attempt for an account.
+// RecordFailedLogin records a failed authentication attempt in Redis and fails closed if unavailable.
 // Returns true along with lockout duration if the maximum failure threshold is reached.
 func (c *AuthController) RecordFailedLogin(ctx context.Context, email string) (bool, time.Duration) {
 	if email == "" {
@@ -478,60 +452,25 @@ func (c *AuthController) RecordFailedLogin(ctx context.Context, email string) (b
 	}
 	key := hashEmailKey(email)
 
-	// No shared store in an environment that requires one. Recording locally
-	// would put the attempt count in one replica's memory while the others keep
-	// their own, so the lockout would never trip consistently (F-28/F-29/F-32).
-	// Lock the account: an attempt we cannot count is not an attempt we can
-	// afford to forget.
-	if limiter.DistributedRequired() && (c.cacheClient == nil || c.cacheClient.RawClient() == nil) {
-		slog.Error("no shared failed-attempt store configured; locking account " +
-			"because a per-process counter is not shared between replicas")
+	if c == nil || c.cacheClient == nil || c.cacheClient.RawClient() == nil {
+		slog.Error("shared failed-attempt store not configured; locking account fail-closed")
 		return true, AccountLockoutDuration
 	}
 
-	// Distributed Redis tracking
-	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
-		pipe := c.cacheClient.RawClient().TxPipeline()
-		incrCmd := pipe.Incr(ctx, "auth:failed:"+key)
-		pipe.Expire(ctx, "auth:failed:"+key, AccountLockoutDuration)
-		_, err := pipe.Exec(ctx)
-		if err == nil {
-			count := incrCmd.Val()
-			if count >= MaxFailedLoginAttempts {
-				c.cacheClient.RawClient().Set(ctx, "auth:lockout:"+key, "1", AccountLockoutDuration)
-				return true, AccountLockoutDuration
-			}
-			return false, 0
-		}
-		if limiter.DistributedRequired() {
-			// The failure count was not recorded anywhere shared, so falling
-			// through to a local counter would let the real attempt count drift
-			// per replica. Lock the account rather than lose the count.
-			slog.Error("failed-attempt store unreachable; locking account rather than losing the count",
-				"error", err)
-			_ = c.cacheClient.RawClient().Set(ctx, "auth:lockout:"+key, "1", AccountLockoutDuration).Err()
-			return true, AccountLockoutDuration
-		}
+	pipe := c.cacheClient.RawClient().TxPipeline()
+	incrCmd := pipe.Incr(ctx, "auth:failed:"+key)
+	pipe.Expire(ctx, "auth:failed:"+key, AccountLockoutDuration)
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.Error("failed-attempt store unreachable; locking account fail-closed", "error", err)
+		_ = c.cacheClient.RawClient().Set(ctx, "auth:lockout:"+key, "1", AccountLockoutDuration).Err()
+		return true, AccountLockoutDuration
 	}
 
-	// In-memory fallback tracking
-	c.failedLock.Lock()
-	defer c.failedLock.Unlock()
-	now := time.Now()
-	entry, exists := c.failedLogins[key]
-	if !exists || now.After(entry.expiresAt) {
-		entry = &failedLoginEntry{
-			attempts:  1,
-			expiresAt: now.Add(AccountLockoutDuration),
+	count := incrCmd.Val()
+	if count >= MaxFailedLoginAttempts {
+		if err := c.cacheClient.RawClient().Set(ctx, "auth:lockout:"+key, "1", AccountLockoutDuration).Err(); err != nil {
+			slog.Error("failed writing account lockout key; failing closed", "error", err)
 		}
-		c.failedLogins[key] = entry
-		return false, 0
-	}
-
-	entry.attempts++
-	entry.expiresAt = now.Add(AccountLockoutDuration)
-	if entry.attempts >= MaxFailedLoginAttempts {
-		entry.lockedUntil = now.Add(AccountLockoutDuration)
 		return true, AccountLockoutDuration
 	}
 	return false, 0
@@ -539,18 +478,11 @@ func (c *AuthController) RecordFailedLogin(ctx context.Context, email string) (b
 
 // ClearFailedLogins resets the failed attempts and lifts any lockout on an account after successful login.
 func (c *AuthController) ClearFailedLogins(ctx context.Context, email string) {
-	if email == "" {
+	if email == "" || c == nil || c.cacheClient == nil || c.cacheClient.RawClient() == nil {
 		return
 	}
 	key := hashEmailKey(email)
-
-	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
-		c.cacheClient.RawClient().Del(ctx, "auth:failed:"+key, "auth:lockout:"+key)
-	}
-
-	c.failedLock.Lock()
-	delete(c.failedLogins, key)
-	c.failedLock.Unlock()
+	_ = c.cacheClient.RawClient().Del(ctx, "auth:failed:"+key, "auth:lockout:"+key).Err()
 }
 
 // verifyTurnstileToken verifies a Cloudflare Turnstile bot challenge response with the Cloudflare API.

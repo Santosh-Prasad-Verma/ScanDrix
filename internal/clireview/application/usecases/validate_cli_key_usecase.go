@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/clireview/domain"
 )
 
@@ -80,6 +81,7 @@ type ValidateCliKeyUseCase struct {
 	teamService       ITeamService
 	authService       IAuthService
 	cliDeviceService  ICliDeviceService
+	authenticator     *auth.Authenticator
 	jwtSecret         string
 }
 
@@ -98,6 +100,12 @@ func NewValidateCliKeyUseCase(
 		cliDeviceService:  cliDeviceService,
 		jwtSecret:         jwtSecret,
 	}
+}
+
+// WithAuthenticator injects an EdDSA Authenticator for asymmetric token validation.
+func (uc *ValidateCliKeyUseCase) WithAuthenticator(a *auth.Authenticator) *ValidateCliKeyUseCase {
+	uc.authenticator = a
+	return uc
 }
 
 // Execute validates credentials and attaches device tracking telemetry.
@@ -243,16 +251,25 @@ func (uc *ValidateCliKeyUseCase) validateAuth(ctx context.Context, input domain.
 
 	// Route 2: JWT Bearer token
 	if bearerToken != "" {
-		if uc.jwtSecret == "" {
+		if uc.authenticator == nil && uc.jwtSecret == "" {
 			return buildInvalid("JWT authentication unconfigured")
 		}
 
-		parsedToken, err := jwt.Parse(bearerToken, func(token *jwt.Token) (interface{}, error) {
-			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, errors.New("unexpected signing method")
+		keyfunc := func(token *jwt.Token) (interface{}, error) {
+			if _, ok := token.Method.(*jwt.SigningMethodEd25519); ok && uc.jwtSecret != "" {
+				priv := auth.DeriveEd25519KeyFromSecret([]byte(uc.jwtSecret), "scandrix:jwt:ed25519:v1")
+				return priv.Public(), nil
 			}
-			return []byte(uc.jwtSecret), nil
-		})
+			if _, ok := token.Method.(*jwt.SigningMethodHMAC); ok && uc.jwtSecret != "" {
+				return []byte(uc.jwtSecret), nil
+			}
+			return nil, errors.New("unexpected signing method")
+		}
+		if uc.authenticator != nil {
+			keyfunc = uc.authenticator.Keyfunc()
+		}
+
+		parsedToken, err := jwt.Parse(bearerToken, keyfunc)
 
 		if err != nil || !parsedToken.Valid {
 			return buildInvalid("Invalid or expired JWT token")

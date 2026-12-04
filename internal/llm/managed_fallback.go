@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/scandrix/backend/internal/llm/byok"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 // ShouldCascadeCandidate reports whether a failure on the current provider/model
@@ -217,6 +218,8 @@ func executeWithCandidateFallback[T any](
 		}
 		res, err := fn(ctx, slot)
 		if err == nil {
+			usedFallback := i > 0 || slot.UsedFallback
+			telemetry.GetMetrics().RecordLLMAttempt(string(slot.Provider), slot.Model, usedFallback, "ok")
 			if i > 0 {
 				slog.Info("LLM request succeeded via automatic provider fallback",
 					"operation", operation,
@@ -228,6 +231,7 @@ func executeWithCandidateFallback[T any](
 			return res, slot, nil
 		}
 		lastErr = err
+		telemetry.GetMetrics().RecordLLMAttempt(string(slot.Provider), slot.Model, i > 0 || slot.UsedFallback, "error")
 		classified := ClassifyLLMError(err, 0)
 		hasNext := i+1 < len(eligible)
 		if hasNext && ShouldCascadeCandidate(classified) {

@@ -10,9 +10,9 @@ permissions:
   packages: write
 
 jobs:
-  build-and-push:
-    name: "Build & Push Multi-Arch Docker Images"
-    runs-on: ubuntu-latest
+  build-arch:
+    name: "Build (${{ matrix.service.name }} / ${{ matrix.target.arch }})"
+    runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -27,12 +27,82 @@ jobs:
             dockerfile: "docker/mcp-manager.Dockerfile"
           - name: "server"
             dockerfile: "docker/server.Dockerfile"
+        target:
+          - arch: "amd64"
+            platform: "linux/amd64"
+            runner: "ubuntu-latest"
+          - arch: "arm64"
+            platform: "linux/arm64"
+            runner: "ubuntu-24.04-arm"
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - name: Lowercase Image Repository
+        id: repo
+        env:
+          RAW_REPO: ${{ github.repository }}
+          SERVICE_NAME: ${{ matrix.service.name }}
+        run: |
+          repo_lc=$(printf '%s' "$RAW_REPO" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/${repo_lc}/${SERVICE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push Native Platform Digest
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: ${{ matrix.target.platform }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.service.name }}-${{ matrix.target.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}-${{ matrix.target.arch }}
+          sbom: true
+          provenance: true
+
+      - name: Export Image Digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload Digest Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-${{ matrix.service.name }}-${{ matrix.target.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    name: "Merge Multi-Arch Manifest (${{ matrix.service }})"
+    needs: build-arch
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [ "api", "worker", "webhooks", "mcp-manager", "server" ]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download Platform Digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digests-${{ matrix.service }}-*
+          path: /tmp/digests
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -48,29 +118,34 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository }}/${{ matrix.service.name }}
+          images: ghcr.io/${{ github.repository }}/${{ matrix.service }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,format=short
             type=semver,pattern={{version}}
 
-      - name: Build and Push Multi-Arch Image
-        id: build
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
-        with:
-          context: .
-          file: ${{ matrix.service.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          # BuildKit attestations. `sbom` emits an SBOM and `provenance` emits
-          # a SLSA-style build provenance, both attached to the pushed image as
-          # referrers rather than as extra tags. Consumers can then verify what
-          # is inside an image and how it was built without trusting this
-          # repository's release notes. Both require the buildx driver set up
-          # above, which this workflow already installs.
-          sbom: true
-          provenance: true
+      - name: Create Multi-Arch Manifest List
+        env:
+          RAW_REPO: ${{ github.repository }}
+          SERVICE_NAME: ${{ matrix.service }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          repo_lc=$(printf '%s' "$RAW_REPO" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${repo_lc}/${SERVICE_NAME}"
+
+          refs=()
+          for file in /tmp/digests/*; do
+            digest="sha256:$(basename "$file")"
+            refs+=("${image}@${digest}")
+          done
+
+          tag_args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tag_args+=(--tag "$tag")
+            fi
+          done <<< "$TAGS"
+
+          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
+          docker buildx imagetools inspect "$(printf '%s\n' "$TAGS" | head -n1)"

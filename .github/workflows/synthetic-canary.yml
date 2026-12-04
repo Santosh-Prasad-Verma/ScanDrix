@@ -1,0 +1,59 @@
+name: "ScanDrix Synthetic Canary"
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      api_url:
+        description: "Override API URL to probe"
+        required: false
+        type: string
+      dashboard_url:
+        description: "Override Dashboard URL to probe"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-canary
+  cancel-in-progress: true
+
+jobs:
+  canary:
+    name: "Synthetic Health, JWKS & Signed Webhook Canary"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Run Synthetic Canary CLI Self-Test
+        run: go test -race ./cmd/canary/...
+
+      - name: Probe Live Production Endpoints
+        env:
+          INPUT_API_URL: ${{ github.event.inputs.api_url }}
+          INPUT_DASH_URL: ${{ github.event.inputs.dashboard_url }}
+          VAR_API_URL: ${{ vars.CANARY_API_URL }}
+          VAR_DASH_URL: ${{ vars.CANARY_DASHBOARD_URL }}
+          CANARY_WEBHOOK_SECRET: ${{ secrets.CANARY_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          TARGET_API="${INPUT_API_URL:-${VAR_API_URL:-}}"
+          TARGET_DASH="${INPUT_DASH_URL:-${VAR_DASH_URL:-}}"
+          if [ -z "$TARGET_API" ]; then
+            echo "::notice::CANARY_API_URL is not configured; live production probe skipped (unit test verified)."
+            exit 0
+          fi
+          export CANARY_API_URL="$TARGET_API"
+          export CANARY_DASHBOARD_URL="$TARGET_DASH"
+          go run ./cmd/canary --timeout 20s

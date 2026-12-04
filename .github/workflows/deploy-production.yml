@@ -57,6 +57,19 @@ jobs:
           grep -Fqx '**/*.pem' .dockerignore
           grep -Fqx '**/*.key' .dockerignore
 
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Verify Env Contract, OpenAPI Parity & Canary CLI
+        run: |
+          go run ./cmd/envcheck
+          go test -race ./internal/api -run TestOpenAPISpecValidRefsNoEmptyKeysAndRouterParity
+          go test -race ./cmd/canary/...
+          go build ./cmd/canary ./cmd/api ./cmd/worker ./cmd/webhooks
+
   migrate:
     name: "Run Pre-Deploy Production DB Migrations"
     needs: verify

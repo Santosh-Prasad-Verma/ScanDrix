@@ -17,6 +17,7 @@ import (
 	"github.com/scandrix/backend/internal/llm/contextwin"
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 	"github.com/scandrix/backend/internal/llm/structured"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 // Engine is the unified production AI orchestration engine for ScanDrix.
@@ -318,8 +319,10 @@ func (e *Engine) RunWithFailover(
 ) (*kernel.ExecutionResult, error) {
 	res, err := fn(slot)
 	if err == nil {
+		telemetry.GetMetrics().RecordLLMAttempt(string(slot.Provider), slot.Model, slot.UsedFallback, "ok")
 		return res, nil
 	}
+	telemetry.GetMetrics().RecordLLMAttempt(string(slot.Provider), slot.Model, slot.UsedFallback, "error")
 
 	if fallbackSlot == nil {
 		return nil, AttachAttemptedSlot(err, slot.Model, string(slot.Provider))
@@ -329,9 +332,11 @@ func (e *Engine) RunWithFailover(
 	fallbackCopy.UsedFallback = true
 	res, fallbackErr := fn(fallbackCopy)
 	if fallbackErr != nil {
+		telemetry.GetMetrics().RecordLLMAttempt(string(fallbackCopy.Provider), fallbackCopy.Model, true, "error")
 		stampedFallbackErr := AttachAttemptedSlot(fallbackErr, fallbackCopy.Model, string(fallbackCopy.Provider))
 		return nil, fmt.Errorf("primary model failed (%v); fallback model also failed: %w", err, stampedFallbackErr)
 	}
+	telemetry.GetMetrics().RecordLLMAttempt(string(fallbackCopy.Provider), fallbackCopy.Model, true, "ok")
 
 	return res, nil
 }

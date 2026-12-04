@@ -52,7 +52,6 @@ func (r *PostgresRuleLikeRepository) ensureSchema(ctx context.Context) {
 				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 				CONSTRAINT uq_drixy_rule_user_like UNIQUE (rule_id, user_id)
 			);
-			CREATE INDEX IF NOT EXISTS idx_drixy_rule_likes_rule ON drixy_rule_likes(rule_id);
 		`
 		_ = r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, query)

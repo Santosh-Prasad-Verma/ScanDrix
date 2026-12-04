@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,7 +34,16 @@ func StartDevServer(port int) error {
 		jwtSecret = os.Getenv("API_JWT_SECRET")
 	}
 
-	authService := auth.NewAuthenticator(jwtSecret)
+	authService, authErr := auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
+		JWTSecret:          jwtSecret,
+		PrivateKeyPEMOrRaw: os.Getenv("JWT_PRIVATE_KEY"),
+		KeyID:              os.Getenv("JWT_KEY_ID"),
+		PublicKeysRaw:      os.Getenv("JWT_PUBLIC_KEYS"),
+		AllowLegacyHS256:   strings.EqualFold(strings.TrimSpace(os.Getenv("JWT_ALLOW_LEGACY_HS256")), "true"),
+	})
+	if authErr != nil {
+		return fmt.Errorf("invalid JWT configuration: %w", authErr)
+	}
 	streamHub := review.NewStreamHub()
 	evaluator, _ := rules.NewEvaluator(rules.DefaultCatalog())
 	inMemStore := cliauth.NewInMemorySessionStore()

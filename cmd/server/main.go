@@ -28,6 +28,7 @@ import (
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
+	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/cron"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
@@ -40,16 +41,18 @@ import (
 	"github.com/scandrix/backend/internal/sandbox"
 	"github.com/scandrix/backend/internal/sandbox/lease"
 	"github.com/scandrix/backend/internal/storage"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 1. LOGGING & INITIALIZATION (Monolithic server bootstrap)
 	// ═══════════════════════════════════════════════════════════════
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger, shutdownLogs := telemetry.NewConfiguredJSONLogger("scandrix-server", &slog.HandlerOptions{Level: slog.LevelInfo})
 	slog.SetDefault(logger)
 
 	slog.Info("Starting Scandrix Unified Enterprise Server (Monolithic mode)")
+	batchSpanProc := observability.InitGlobalTracerFromEnv("scandrix-server")
 
 	// ═══════════════════════════════════════════════════════════════
 	// 2. CONFIGURATION & RUNTIME CONTEXT (Environment loading & context)
@@ -62,6 +65,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	telemetry.StartHeartbeatLoop(ctx, "server", os.Getenv("API_BETTERSTACK_HEARTBEAT_ERROR_RATE_URL"), 60*time.Second)
+	shutdownMetrics := telemetry.StartGrafanaMetricsPusher(ctx, "scandrix-server", 60*time.Second)
 
 	// ═══════════════════════════════════════════════════════════════
 	// 3. PERSISTENCE & REPOSITORY (Database connection & repository)
@@ -92,7 +97,17 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 5. ENTERPRISE DOMAIN SERVICES (Auth, Review, LLM, Rules & SCIM)
 	// ═══════════════════════════════════════════════════════════════
-	authenticator := auth.NewAuthenticator(cfg.JWTSecret)
+	authenticator, authErr := auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
+		JWTSecret:          cfg.JWTSecret,
+		PrivateKeyPEMOrRaw: cfg.JWTPrivateKey,
+		KeyID:              cfg.JWTKeyID,
+		PublicKeysRaw:      cfg.JWTPublicKeys,
+		AllowLegacyHS256:   cfg.JWTAllowLegacyHS256,
+	})
+	if authErr != nil {
+		slog.Error("Invalid JWT signing configuration; refusing to start", "error", authErr)
+		os.Exit(1)
+	}
 	authenticator.SetCLIVerifier(repo.VerifyCLIToken)
 	cliTokenService := clitokens.NewTokenService(repo)
 	streamHub := review.NewStreamHub()
@@ -363,6 +378,11 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 	_ = server.Shutdown(shutdownCtx)
+	if batchSpanProc != nil {
+		_ = batchSpanProc.Shutdown(shutdownCtx)
+	}
+	shutdownMetrics(shutdownCtx)
+	shutdownLogs(shutdownCtx)
 }
 
 // entKeyID reports the signing key ID of the active license for the startup

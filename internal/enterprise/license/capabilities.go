@@ -60,6 +60,10 @@ type Capabilities struct {
 	// is the same one the gate enforces and there is no translation table.
 	Features map[string]bool `json:"features"`
 
+	// Experimental exposes centralized runtime toggles for opt-in R&D modules
+	// under internal/scandrix/* and multi-agent specialist review.
+	Experimental map[string]bool `json:"experimental,omitempty"`
+
 	Quota QuotaCapabilities `json:"quota"`
 
 	// Models lists the managed model IDs the plan may call without BYOK.

@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/auth"
-	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -25,63 +24,35 @@ type atomicBackupCodeVerifier interface {
 }
 
 func (c *AuthController) isMFAChallengeConsumed(ctx context.Context, jti string) (bool, error) {
-	if strings.TrimSpace(jti) == "" {
-		return false, nil
+	trimmedJTI := strings.TrimSpace(jti)
+	if trimmedJTI == "" {
+		return true, errors.New("MFA challenge missing JTI")
 	}
-	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
-		exists, err := c.cacheClient.RawClient().Exists(ctx, "auth:mfa_jti:"+jti).Result()
-		if err == nil {
-			return exists > 0, nil
-		}
-		if limiter.DistributedRequired() {
-			return true, err
-		}
+	if c == nil || c.cacheClient == nil || c.cacheClient.RawClient() == nil {
+		slog.Error("shared MFA replay store not configured; failing closed")
+		return true, errors.New("shared MFA replay store unavailable")
 	}
-	c.mfaChallengeLock.Lock()
-	defer c.mfaChallengeLock.Unlock()
-	if exp, ok := c.mfaChallengeUsed[jti]; ok && time.Now().UTC().Unix() <= exp {
-		return true, nil
+	exists, err := c.cacheClient.RawClient().Exists(ctx, "auth:mfa_jti:"+trimmedJTI).Result()
+	if err != nil {
+		return true, err
 	}
-	return false, nil
+	return exists > 0, nil
 }
 
 func (c *AuthController) consumeMFAChallengeJTI(ctx context.Context, jti string, expiresAt int64) (bool, error) {
-	if strings.TrimSpace(jti) == "" {
-		return true, nil
+	trimmedJTI := strings.TrimSpace(jti)
+	if trimmedJTI == "" {
+		return false, errors.New("MFA challenge missing JTI")
 	}
-	now := time.Now().UTC()
+	if c == nil || c.cacheClient == nil || c.cacheClient.RawClient() == nil {
+		slog.Error("shared MFA replay store not configured; failing closed")
+		return false, errors.New("shared MFA replay store unavailable")
+	}
 	ttl := time.Until(time.Unix(expiresAt, 0))
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	if c.cacheClient != nil && c.cacheClient.RawClient() != nil {
-		set, err := c.cacheClient.RawClient().SetNX(ctx, "auth:mfa_jti:"+jti, "1", ttl).Result()
-		if err == nil {
-			return set, nil
-		}
-		if limiter.DistributedRequired() {
-			return false, err
-		}
-	}
-	c.mfaChallengeLock.Lock()
-	defer c.mfaChallengeLock.Unlock()
-	if c.mfaChallengeUsed == nil {
-		c.mfaChallengeUsed = make(map[string]int64)
-	}
-	nowUnix := now.Unix()
-	for k, exp := range c.mfaChallengeUsed {
-		if nowUnix > exp {
-			delete(c.mfaChallengeUsed, k)
-		}
-	}
-	if exp, exists := c.mfaChallengeUsed[jti]; exists && nowUnix <= exp {
-		return false, nil
-	}
-	if expiresAt <= nowUnix {
-		expiresAt = nowUnix + int64(ttl.Seconds())
-	}
-	c.mfaChallengeUsed[jti] = expiresAt
-	return true, nil
+	return c.cacheClient.RawClient().SetNX(ctx, "auth:mfa_jti:"+trimmedJTI, "1", ttl).Result()
 }
 
 type mfaRepository interface {
