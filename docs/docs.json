@@ -188,7 +188,9 @@
   },
   "footer": {
     "socials": {
+      "x": "https://x.com/Scandrixai",
       "github": "https://github.com/Santosh-Prasad-Verma/ScanDrix",
+      "linkedin": "https://www.linkedin.com/in/santosh-prasad-verma-6a59b4240/",
       "website": "https://scandrix.dev"
     }
   }
