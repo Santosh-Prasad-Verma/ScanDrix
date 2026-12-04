@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -94,16 +95,65 @@ func (e *OTLPExporter) Export(ctx context.Context, spans []*SpanData) error {
 		return nil
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"resourceSpans": []map[string]any{
+	var resourceAttrs []map[string]any
+	if len(spans[0].Resource) > 0 {
+		resourceAttrs = encodeOTLPAttributes(spans[0].Resource)
+	}
+
+	otlpSpans := make([]map[string]any, 0, len(spans))
+	for _, s := range spans {
+		if s == nil {
+			continue
+		}
+		item := map[string]any{
+			"traceId":           s.Context.TraceID,
+			"spanId":            s.Context.SpanID,
+			"name":              s.Name,
+			"kind":              otlpSpanKind(s.Kind),
+			"startTimeUnixNano": strconv.FormatInt(s.StartTime.UnixNano(), 10),
+			"endTimeUnixNano":   strconv.FormatInt(s.EndTime.UnixNano(), 10),
+			"status":            otlpSpanStatus(s.Status),
+		}
+		if s.ParentSpanID != "" {
+			item["parentSpanId"] = s.ParentSpanID
+		}
+		if len(s.Attributes) > 0 {
+			item["attributes"] = encodeOTLPAttributeMap(s.Attributes)
+		}
+		if len(s.Events) > 0 {
+			events := make([]map[string]any, 0, len(s.Events))
+			for _, ev := range s.Events {
+				evObj := map[string]any{
+					"timeUnixNano": strconv.FormatInt(ev.Timestamp.UnixNano(), 10),
+					"name":         ev.Name,
+				}
+				if len(ev.Attributes) > 0 {
+					evObj["attributes"] = encodeOTLPAttributeMap(ev.Attributes)
+				}
+				events = append(events, evObj)
+			}
+			item["events"] = events
+		}
+		otlpSpans = append(otlpSpans, item)
+	}
+
+	resourceSpan := map[string]any{
+		"scopeSpans": []map[string]any{
 			{
-				"scopeSpans": []map[string]any{
-					{
-						"spans": spans,
-					},
+				"scope": map[string]any{
+					"name":    "scandrix-go",
+					"version": "1.0.0",
 				},
+				"spans": otlpSpans,
 			},
 		},
+	}
+	if len(resourceAttrs) > 0 {
+		resourceSpan["resource"] = map[string]any{"attributes": resourceAttrs}
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"resourceSpans": []map[string]any{resourceSpan},
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal otlp spans: %w", err)
@@ -130,6 +180,75 @@ func (e *OTLPExporter) Export(ctx context.Context, spans []*SpanData) error {
 	}
 
 	return nil
+}
+
+func otlpSpanKind(kind SpanKind) int {
+	switch kind {
+	case SpanKindServer:
+		return 2
+	case SpanKindClient:
+		return 3
+	case SpanKindProducer:
+		return 4
+	case SpanKindConsumer:
+		return 5
+	default:
+		return 1
+	}
+}
+
+func otlpSpanStatus(status SpanStatus) map[string]any {
+	code := 0
+	switch status.Code {
+	case StatusOK:
+		code = 1
+	case StatusError:
+		code = 2
+	}
+	out := map[string]any{"code": code}
+	if status.Description != "" {
+		out["message"] = status.Description
+	}
+	return out
+}
+
+func encodeOTLPAttributes(attrs map[string]string) []map[string]any {
+	out := make([]map[string]any, 0, len(attrs))
+	for k, v := range attrs {
+		out = append(out, map[string]any{
+			"key":   k,
+			"value": map[string]any{"stringValue": v},
+		})
+	}
+	return out
+}
+
+func encodeOTLPAttributeMap(attrs map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(attrs))
+	for k, v := range attrs {
+		out = append(out, map[string]any{
+			"key":   k,
+			"value": encodeOTLPValue(v),
+		})
+	}
+	return out
+}
+
+func encodeOTLPValue(v any) map[string]any {
+	switch val := v.(type) {
+	case bool:
+		return map[string]any{"boolValue": val}
+	case int:
+		return map[string]any{"intValue": strconv.Itoa(val)}
+	case int64:
+		return map[string]any{"intValue": strconv.FormatInt(val, 10)}
+	case float64:
+		return map[string]any{"doubleValue": val}
+	case string:
+		return map[string]any{"stringValue": val}
+	default:
+		return map[string]any{"stringValue": fmt.Sprint(val)}
+	}
 }
 
 func (e *OTLPExporter) ForceFlush(ctx context.Context) error {

@@ -1,9 +1,3 @@
-// ═══════════════════════════════════════════════════════════════
-// ScanDrix AI - Enterprise Code Review Platform
-// Copyright (c) 2026 ScanDrix AI.
-// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
-// ═══════════════════════════════════════════════════════════════
-
 package llm
 
 import (
@@ -15,12 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/invocation"
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 	"github.com/scandrix/backend/internal/llm/structured"
 	"github.com/scandrix/backend/internal/llm/systemcache"
 	"github.com/scandrix/backend/internal/llm/tokens"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 const (
@@ -57,11 +53,11 @@ type TextReviewCallParams struct {
 
 // ReviewCallResult represents the outcome of a structured or text review call.
 type ReviewCallResult struct {
-	Text      string
-	Usage     tokens.TokenUsage
-	Raw       any
-	Identity  invocation.ModelIdentity
-	SlotUsed  byok.NormalizedModel
+	Text     string
+	Usage    tokens.TokenUsage
+	Raw      any
+	Identity invocation.ModelIdentity
+	SlotUsed byok.NormalizedModel
 }
 
 // RunStructuredReviewCall executes a structured LLM call with schema enforcement,
@@ -139,9 +135,9 @@ func RunStructuredReviewCall(ctx context.Context, params StructuredReviewCallPar
 
 	// Execution request
 	execReq := kernel.ExecutionRequest{
-		Messages:        messages,
-		Temperature:     inv.CallOptions.Temperature,
-		MaxTokens:       inv.CallOptions.MaxOutputTokens,
+		Messages:    messages,
+		Temperature: inv.CallOptions.Temperature,
+		MaxTokens:   inv.CallOptions.MaxOutputTokens,
 		SystemCacheHint: systemcache.SystemCacheControl(systemcache.SystemCacheControlInput{
 			Provider: providerID,
 			Model:    slot.Model,
@@ -176,7 +172,7 @@ func RunStructuredReviewCall(ctx context.Context, params StructuredReviewCallPar
 			}
 		}
 
-		res, err := module.Execute(callCtx, slot, execReq)
+		res, err := executeAndInstrumentLLM(callCtx, module, slot, execReq, params.RunName, params.OrganizationID)
 		if err != nil {
 			lastErr = err
 			// Check if upstream provider rejected response_format json_schema
@@ -291,7 +287,7 @@ func RunTextReviewCall(ctx context.Context, params TextReviewCallParams) (*Revie
 		execReq.MaxTokens = params.MaxOutputTokens
 	}
 
-	res, err := module.Execute(callCtx, slot, execReq)
+	res, err := executeAndInstrumentLLM(callCtx, module, slot, execReq, params.RunName, params.OrganizationID)
 	if err != nil {
 		return nil, err
 	}
@@ -320,4 +316,65 @@ func truncateSnippet(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+func executeAndInstrumentLLM(
+	ctx context.Context,
+	module kernel.ProviderModule,
+	slot byok.NormalizedModel,
+	execReq kernel.ExecutionRequest,
+	runName, orgID string,
+) (*kernel.ExecutionResult, error) {
+	providerID := string(slot.Provider)
+	spanAttrs := map[string]any{
+		observability.GenAISystem:        providerID,
+		observability.GenAIOperationName: observability.OperationChat,
+		observability.GenAIRequestModel:  slot.Model,
+	}
+	if strings.TrimSpace(runName) != "" {
+		spanAttrs[observability.GenAIRunName] = runName
+	}
+	if strings.TrimSpace(orgID) != "" {
+		spanAttrs[observability.OrganizationID] = orgID
+	}
+
+	spanCtx, span := observability.GetGlobalTracer().Start(
+		ctx,
+		"gen_ai.chat "+slot.Model,
+		observability.WithSpanKind(observability.SpanKindClient),
+		observability.WithAttributes(spanAttrs),
+	)
+	startedAt := time.Now()
+
+	res, err := module.Execute(spanCtx, slot, execReq)
+	latency := time.Since(startedAt)
+
+	obs := telemetry.GetObservabilityService()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(observability.StatusError, err.Error())
+		span.End()
+		obs.RecordLLMUsage(providerID, slot.Model, 0, 0, latency)
+		return res, err
+	}
+
+	var inToks, outToks, totalToks, reasonToks int
+	if res != nil {
+		inToks = res.Usage.InputTokens
+		outToks = res.Usage.OutputTokens
+		totalToks = res.Usage.TotalTokens
+		reasonToks = res.Usage.ReasoningTokens
+	}
+	span.SetAttributes(map[string]any{
+		observability.GenAIResponseModel:        slot.Model,
+		observability.GenAIUsageInputTokens:     inToks,
+		observability.GenAIUsageOutputTokens:    outToks,
+		observability.GenAIUsageTotalTokens:     totalToks,
+		observability.GenAIUsageReasoningTokens: reasonToks,
+	})
+	span.SetStatus(observability.StatusOK, "")
+	span.End()
+
+	obs.RecordLLMUsage(providerID, slot.Model, inToks, outToks, latency)
+	return res, nil
 }

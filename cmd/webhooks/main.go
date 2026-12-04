@@ -12,12 +12,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
+	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/relay"
+	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
 )
@@ -26,10 +29,11 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 1. LOGGING & INITIALIZATION (Webhook ingestion gateway bootstrap)
 	// ═══════════════════════════════════════════════════════════════
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger, shutdownLogs := telemetry.NewConfiguredJSONLogger("scandrix-webhooks", &slog.HandlerOptions{Level: slog.LevelInfo})
 	slog.SetDefault(logger)
 
 	slog.Info("Starting Scandrix Webhook Ingestion Service")
+	batchSpanProc := observability.InitGlobalTracerFromEnv("scandrix-webhooks")
 
 	// ═══════════════════════════════════════════════════════════════
 	// 2. CONFIGURATION & DATABASE POOL (PostgreSQL connection setup)
@@ -46,6 +50,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	telemetry.StartHeartbeatLoop(ctx, "webhooks", os.Getenv("API_BETTERSTACK_HEARTBEAT_WEBHOOK_URL"), 60*time.Second)
+	shutdownMetrics := telemetry.StartGrafanaMetricsPusher(ctx, "scandrix-webhooks", 60*time.Second)
 
 	// Initialize database pool
 	dbClient, err := database.NewClient(ctx, cfg.DatabaseURL)
@@ -122,6 +128,7 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
+	r.Use(scandrixMiddleware.Tracing(nil))
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
@@ -227,4 +234,9 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 	_ = server.Shutdown(shutdownCtx)
+	if batchSpanProc != nil {
+		_ = batchSpanProc.Shutdown(shutdownCtx)
+	}
+	shutdownMetrics(shutdownCtx)
+	shutdownLogs(shutdownCtx)
 }

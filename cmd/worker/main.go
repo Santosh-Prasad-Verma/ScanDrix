@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/redis/go-redis/v9"
 	apiservices "github.com/scandrix/backend/internal/api/services"
+	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
+	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/cron"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
@@ -35,7 +37,6 @@ import (
 	_ "github.com/scandrix/backend/internal/platform/forgejo"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	platformgitlab "github.com/scandrix/backend/internal/platform/gitlab"
-	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/consumer"
 	"github.com/scandrix/backend/internal/queue/relay"
@@ -49,6 +50,7 @@ import (
 	scmgithub "github.com/scandrix/backend/internal/scm/github"
 	scmgitlab "github.com/scandrix/backend/internal/scm/gitlab"
 	"github.com/scandrix/backend/internal/storage"
+	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/internal/telemetry/beacon"
 	"github.com/scandrix/backend/internal/telemetry/enterprise"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
@@ -60,10 +62,11 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 1. LOGGING & INITIALIZATION (Worker process bootstrap)
 	// ═══════════════════════════════════════════════════════════════
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger, shutdownLogs := telemetry.NewConfiguredJSONLogger("scandrix-worker", &slog.HandlerOptions{Level: slog.LevelInfo})
 	slog.SetDefault(logger)
 
 	slog.Info("Starting Scandrix Enterprise Asynchronous Review Worker")
+	batchSpanProc := observability.InitGlobalTracerFromEnv("scandrix-worker")
 
 	// ═══════════════════════════════════════════════════════════════
 	// 2. CONFIGURATION & DATABASE PERSISTENCE (PostgreSQL repository setup)
@@ -372,7 +375,21 @@ func main() {
 	}
 
 	executor := func(execCtx context.Context, task consumer.ReviewTaskPayload) ([]models.CodeFinding, error) {
-		traceCtx, span := tracer.StartSpan(execCtx, "worker.review_execution", map[string]any{
+		otlpCtx, otlpSpan := observability.GetGlobalTracer().Start(
+			execCtx,
+			"worker.review_execution",
+			observability.WithSpanKind(observability.SpanKindConsumer),
+			observability.WithAttributes(map[string]any{
+				"task_id":      task.TaskID.String(),
+				"workspace_id": task.WorkspaceID.String(),
+				"repo":         task.RepoNamespace,
+				"pr":           task.PullRequestNumber,
+				"head_sha":     task.HeadSHA,
+			}),
+		)
+		defer otlpSpan.End()
+
+		traceCtx, span := tracer.StartSpan(otlpCtx, "worker.review_execution", map[string]any{
 			"task_id":      task.TaskID.String(),
 			"workspace_id": task.WorkspaceID.String(),
 			"repo":         task.RepoNamespace,
@@ -757,6 +774,9 @@ func main() {
 		cronScheduler.Register(beacon.NewBeaconCronJob(beaconService, logger))
 	}
 	cronScheduler.Start(ctx)
+	telemetry.StartHeartbeatLoop(ctx, "review-worker", os.Getenv("API_BETTERSTACK_HEARTBEAT_REVIEW_MONITOR_URL"), 60*time.Second)
+	telemetry.StartHeartbeatLoop(ctx, "outbox-relay", os.Getenv("API_BETTERSTACK_HEARTBEAT_OUTBOX_URL"), 60*time.Second)
+	shutdownMetrics := telemetry.StartGrafanaMetricsPusher(ctx, "scandrix-worker", 60*time.Second)
 
 	// RabbitMQ Consumer workers
 	var notifConsumer *notifconsumer.NotificationConsumer
@@ -786,6 +806,13 @@ func main() {
 	}
 	drainMgr := worker.NewDrainManager(cfg.WorkerDrainTimeoutMs)
 	drainMgr.Drain(cancel, cronScheduler, workerPool)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if batchSpanProc != nil {
+		_ = batchSpanProc.Shutdown(shutdownCtx)
+	}
+	shutdownMetrics(shutdownCtx)
+	shutdownLogs(shutdownCtx)
 	slog.Info("Worker daemon terminated gracefully")
 }
 

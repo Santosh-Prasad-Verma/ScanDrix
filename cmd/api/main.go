@@ -34,48 +34,20 @@ import (
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/internal/storage"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 1. LOGGING & INITIALIZATION (slog JSON handler & startup log)
 	// ═══════════════════════════════════════════════════════════════
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger, shutdownLogs := telemetry.NewConfiguredJSONLogger("scandrix-api", &slog.HandlerOptions{Level: slog.LevelInfo})
 	slog.SetDefault(logger)
 
 	slog.Info("Starting ScanDrix Primary REST & Streaming API")
 
 	// Wire OpenTelemetry tracer (with optional OTLP HTTP exporter when configured).
-	var batchSpanProc *observability.BatchSpanProcessor
-	otlpEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
-	if otlpEndpoint == "" {
-		otlpEndpoint = strings.TrimSpace(os.Getenv("OTLP_ENDPOINT"))
-	}
-	if otlpEndpoint != "" {
-		headers := make(map[string]string)
-		for _, pair := range strings.Split(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"), ",") {
-			if k, v, ok := strings.Cut(pair, "="); ok && strings.TrimSpace(k) != "" {
-				headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
-			}
-		}
-		exporter := observability.NewOTLPExporter(observability.OTLPConfig{
-			Endpoint: otlpEndpoint,
-			Headers:  headers,
-			Timeout:  5 * time.Second,
-		})
-		batchSpanProc = observability.NewBatchSpanProcessor(exporter)
-		slog.Info("OpenTelemetry OTLP exporter enabled", "endpoint", otlpEndpoint)
-	}
-	tracer := observability.NewTracer("scandrix-api", func(tc *observability.TracerConfig) {
-		if tc.Resource == nil {
-			tc.Resource = map[string]string{}
-		}
-		tc.Resource["service.name"] = "scandrix-api"
-		if batchSpanProc != nil {
-			tc.Processors = []observability.SpanProcessor{batchSpanProc}
-		}
-	})
-	observability.SetGlobalTracer(tracer)
+	batchSpanProc := observability.InitGlobalTracerFromEnv("scandrix-api")
 
 	// ═══════════════════════════════════════════════════════════════
 	// 2. RUNTIME CONFIGURATION (.env loading and validation)
@@ -101,6 +73,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	telemetry.StartHeartbeatLoop(ctx, "api-error-rate", os.Getenv("API_BETTERSTACK_HEARTBEAT_ERROR_RATE_URL"), 60*time.Second)
+	shutdownMetrics := telemetry.StartGrafanaMetricsPusher(ctx, "scandrix-api", 60*time.Second)
 
 	// ═══════════════════════════════════════════════════════════════
 	// 3. PERSISTENCE & REPOSITORY (Database connection & repository)
@@ -437,4 +411,6 @@ func main() {
 	if batchSpanProc != nil {
 		_ = batchSpanProc.Shutdown(shutdownCtx)
 	}
+	shutdownMetrics(shutdownCtx)
+	shutdownLogs(shutdownCtx)
 }

@@ -85,6 +85,33 @@ jobs:
             -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts" \
             ./ "${EC2_USER}@${EC2_HOST}:/home/ubuntu/ScanDrix/"
 
+      - name: "Sync Production .env from Doppler"
+        if: steps.check_host.outputs.reachable == 'true'
+        env:
+          DOPPLER_SERVICE_TOKEN: ${{ secrets.DOPPLER_SERVICE_TOKEN }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOPPLER_SERVICE_TOKEN:-}" ]; then
+            echo "ℹ️ DOPPLER_SERVICE_TOKEN not configured; keeping existing EC2 .env."
+            exit 0
+          fi
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 25 \
+            -u "${DOPPLER_SERVICE_TOKEN}:" \
+            "https://api.doppler.com/v3/configs/config/secrets/download?format=env" \
+            -o .env.doppler
+          if [ ! -s .env.doppler ] || ! grep -q '^DATABASE_URL=' .env.doppler; then
+            echo "::error::Downloaded Doppler .env failed sanity check; refusing to overwrite EC2 .env"
+            rm -f .env.doppler
+            exit 1
+          fi
+          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${EC2_USER}@${EC2_HOST}" \
+            "umask 077 && cat > /home/ubuntu/ScanDrix/.env.tmp && chmod 600 /home/ubuntu/ScanDrix/.env.tmp && mv /home/ubuntu/ScanDrix/.env.tmp /home/ubuntu/ScanDrix/.env" < .env.doppler
+          rm -f .env.doppler
+          echo "✅ Synced production .env from Doppler scandrix-backend/prd to EC2."
+
       - name: "Rebuild & Restart Backend Containers"
         if: steps.check_host.outputs.reachable == 'true'
         env:
