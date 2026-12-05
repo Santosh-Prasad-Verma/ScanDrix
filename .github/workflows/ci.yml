@@ -184,7 +184,7 @@ jobs:
           awk -v pct="$total_pct" 'BEGIN { if (pct + 0 < 40.0) { printf "Coverage %.2f%% is below minimum 40.0%% gate\n", pct; exit 1 } }'
 
       - name: Upload Coverage Reports to Codecov
-        uses: codecov/codecov-action@04b047e8bb82a0c002c8312c1c880fbc6a999d45 # v5.5.5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage.out
@@ -195,7 +195,7 @@ jobs:
 
       - name: Upload Test Results to Codecov (Test Analytics)
         if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@04b047e8bb82a0c002c8312c1c880fbc6a999d45 # v5.5.5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./junit.xml
