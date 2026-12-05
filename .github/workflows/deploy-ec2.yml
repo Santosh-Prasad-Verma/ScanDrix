@@ -37,7 +37,7 @@ jobs:
 
       - name: Verify Env Contract, OpenAPI Parity, Auth & Canary Tests
         run: |
-          go run ./cmd/envcheck
+          go test -race ./cmd/envcheck/...
           go test -race ./internal/auth/... ./internal/api -run 'Test.*'
           go test -race ./internal/api/controllers -run TestDashboardContracts
           go test -race ./cmd/canary/...

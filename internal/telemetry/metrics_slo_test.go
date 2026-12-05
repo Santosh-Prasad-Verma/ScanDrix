@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,5 +56,27 @@ func TestMetrics_SLORecorders(t *testing.T) {
 	m.UpdateDBPoolStats(3, 12)
 	if got := testutil.ToFloat64(m.DBPoolAcquiredConns); got != 3 {
 		t.Fatalf("expected DBPoolAcquiredConns=3, got %v", got)
+	}
+}
+
+func TestGetMetrics_ConcurrentInitRaceFree(t *testing.T) {
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]*telemetry.Metrics, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = telemetry.GetMetrics()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 1; i < workers; i++ {
+		if results[i] == nil || results[i] != results[0] {
+			t.Fatalf("expected identical singleton metrics pointer across goroutines")
+		}
 	}
 }

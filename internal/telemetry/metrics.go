@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -30,148 +31,146 @@ type Metrics struct {
 	DBPoolMaxConns             prometheus.Gauge
 }
 
-var globalMetrics *Metrics
+var (
+	globalMetrics *Metrics
+	metricsOnce   sync.Once
+)
 
-// InitMetrics initializes and registers production Prometheus metrics collectors.
+// InitMetrics initializes and registers production Prometheus metrics collectors once.
 func InitMetrics() *Metrics {
-	if globalMetrics != nil {
-		return globalMetrics
-	}
+	metricsOnce.Do(func() {
+		m := &Metrics{
+			HTTPRequestsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_http_requests_total",
+					Help: "Total number of HTTP requests received",
+				},
+				[]string{"method", "path", "status"},
+			),
+			HTTPResponsesTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_http_responses_total",
+					Help: "Total HTTP responses grouped by method, route pattern, and status class",
+				},
+				[]string{"method", "route", "status_class"},
+			),
+			HTTPRequestDuration: prometheus.NewHistogramVec(
+				prometheus.HistogramOpts{
+					Name:    "scandrix_http_request_duration_seconds",
+					Help:    "Latency histogram of HTTP requests",
+					Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+				},
+				[]string{"method", "path"},
+			),
+			ReviewsProcessedTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_reviews_processed_total",
+					Help: "Total count of pull request reviews processed by the engine",
+				},
+				[]string{"status", "provider"},
+			),
+			ReviewDurationSeconds: prometheus.NewHistogramVec(
+				prometheus.HistogramOpts{
+					Name:    "scandrix_review_duration_seconds",
+					Help:    "Execution time of complete review lifecycle in seconds",
+					Buckets: []float64{1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0},
+				},
+				[]string{"provider"},
+			),
+			ActiveWorkerCount: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_active_workers",
+					Help: "Current number of worker goroutines executing reviews",
+				},
+			),
+			FindingsDiscovered: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_findings_discovered_total",
+					Help: "Count of security, bug, and quality findings flagged",
+				},
+				[]string{"severity", "category"},
+			),
+			AuthAttemptsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_auth_attempts_total",
+					Help: "Total count of authentication attempts by status and failure reason",
+				},
+				[]string{"status", "reason"},
+			),
+			OutboxRelayLagSeconds: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_outbox_relay_lag_seconds",
+					Help: "Age in seconds of the oldest pending transactional outbox event",
+				},
+			),
+			OutboxPendingEvents: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_outbox_pending_events",
+					Help: "Number of pending outbox events awaiting publication",
+				},
+			),
+			OutboxEventsProcessedTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_outbox_events_processed_total",
+					Help: "Total transactional outbox events processed by outcome",
+				},
+				[]string{"outcome"},
+			),
+			LLMAttemptsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_llm_attempts_total",
+					Help: "Total LLM provider calls partitioned by provider, model, fallback usage, and outcome",
+				},
+				[]string{"provider", "model", "used_fallback", "status"},
+			),
+			DBQueryDurationSeconds: prometheus.NewHistogramVec(
+				prometheus.HistogramOpts{
+					Name:    "scandrix_db_query_duration_seconds",
+					Help:    "Execution duration of database transactions partitioned by scope and outcome",
+					Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0},
+				},
+				[]string{"scope", "status"},
+			),
+			DBPoolAcquiredConns: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_db_pool_acquired_conns",
+					Help: "Number of currently acquired PostgreSQL pool connections",
+				},
+			),
+			DBPoolMaxConns: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_db_pool_max_conns",
+					Help: "Configured maximum PostgreSQL pool connections",
+				},
+			),
+		}
 
-	m := &Metrics{
-		HTTPRequestsTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_http_requests_total",
-				Help: "Total number of HTTP requests received",
-			},
-			[]string{"method", "path", "status"},
-		),
-		HTTPResponsesTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_http_responses_total",
-				Help: "Total HTTP responses grouped by method, route pattern, and status class",
-			},
-			[]string{"method", "route", "status_class"},
-		),
-		HTTPRequestDuration: prometheus.NewHistogramVec(
-			prometheus.HistogramOpts{
-				Name:    "scandrix_http_request_duration_seconds",
-				Help:    "Latency histogram of HTTP requests",
-				Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
-			},
-			[]string{"method", "path"},
-		),
-		ReviewsProcessedTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_reviews_processed_total",
-				Help: "Total count of pull request reviews processed by the engine",
-			},
-			[]string{"status", "provider"},
-		),
-		ReviewDurationSeconds: prometheus.NewHistogramVec(
-			prometheus.HistogramOpts{
-				Name:    "scandrix_review_duration_seconds",
-				Help:    "Execution time of complete review lifecycle in seconds",
-				Buckets: []float64{1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0},
-			},
-			[]string{"provider"},
-		),
-		ActiveWorkerCount: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "scandrix_active_workers",
-				Help: "Current number of worker goroutines executing reviews",
-			},
-		),
-		FindingsDiscovered: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_findings_discovered_total",
-				Help: "Count of security, bug, and quality findings flagged",
-			},
-			[]string{"severity", "category"},
-		),
-		AuthAttemptsTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_auth_attempts_total",
-				Help: "Total count of authentication attempts by status and failure reason",
-			},
-			[]string{"status", "reason"},
-		),
-		OutboxRelayLagSeconds: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "scandrix_outbox_relay_lag_seconds",
-				Help: "Age in seconds of the oldest pending transactional outbox event",
-			},
-		),
-		OutboxPendingEvents: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "scandrix_outbox_pending_events",
-				Help: "Number of pending outbox events awaiting publication",
-			},
-		),
-		OutboxEventsProcessedTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_outbox_events_processed_total",
-				Help: "Total transactional outbox events processed by outcome",
-			},
-			[]string{"outcome"},
-		),
-		LLMAttemptsTotal: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "scandrix_llm_attempts_total",
-				Help: "Total LLM provider calls partitioned by provider, model, fallback usage, and outcome",
-			},
-			[]string{"provider", "model", "used_fallback", "status"},
-		),
-		DBQueryDurationSeconds: prometheus.NewHistogramVec(
-			prometheus.HistogramOpts{
-				Name:    "scandrix_db_query_duration_seconds",
-				Help:    "Execution duration of database transactions partitioned by scope and outcome",
-				Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0},
-			},
-			[]string{"scope", "status"},
-		),
-		DBPoolAcquiredConns: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "scandrix_db_pool_acquired_conns",
-				Help: "Number of currently acquired PostgreSQL pool connections",
-			},
-		),
-		DBPoolMaxConns: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "scandrix_db_pool_max_conns",
-				Help: "Configured maximum PostgreSQL pool connections",
-			},
-		),
-	}
+		prometheus.MustRegister(
+			m.HTTPRequestsTotal,
+			m.HTTPResponsesTotal,
+			m.HTTPRequestDuration,
+			m.ReviewsProcessedTotal,
+			m.ReviewDurationSeconds,
+			m.ActiveWorkerCount,
+			m.FindingsDiscovered,
+			m.AuthAttemptsTotal,
+			m.OutboxRelayLagSeconds,
+			m.OutboxPendingEvents,
+			m.OutboxEventsProcessedTotal,
+			m.LLMAttemptsTotal,
+			m.DBQueryDurationSeconds,
+			m.DBPoolAcquiredConns,
+			m.DBPoolMaxConns,
+		)
 
-	prometheus.MustRegister(
-		m.HTTPRequestsTotal,
-		m.HTTPResponsesTotal,
-		m.HTTPRequestDuration,
-		m.ReviewsProcessedTotal,
-		m.ReviewDurationSeconds,
-		m.ActiveWorkerCount,
-		m.FindingsDiscovered,
-		m.AuthAttemptsTotal,
-		m.OutboxRelayLagSeconds,
-		m.OutboxPendingEvents,
-		m.OutboxEventsProcessedTotal,
-		m.LLMAttemptsTotal,
-		m.DBQueryDurationSeconds,
-		m.DBPoolAcquiredConns,
-		m.DBPoolMaxConns,
-	)
-
-	globalMetrics = m
-	return m
+		globalMetrics = m
+	})
+	return globalMetrics
 }
 
 // GetMetrics returns the global singleton metrics instance.
 func GetMetrics() *Metrics {
-	if globalMetrics == nil {
-		return InitMetrics()
-	}
-	return globalMetrics
+	return InitMetrics()
 }
 
 // Handler returns the HTTP handler for Prometheus scraping (/metrics).

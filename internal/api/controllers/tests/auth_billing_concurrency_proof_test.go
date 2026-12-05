@@ -21,12 +21,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	teammembers "github.com/scandrix/backend/internal/organization/domain/teammembers"
@@ -296,7 +299,12 @@ func (m *capturingAuthMailer) firstConfirmToken() string {
 	return parsed.Query().Get("token")
 }
 
-func newProofAuthController(repo *database.Repository, mail *capturingAuthMailer) (*controllers.AuthController, *auth.Authenticator) {
+func newProofAuthController(t *testing.T, repo *database.Repository, mail *capturingAuthMailer) (*controllers.AuthController, *auth.Authenticator) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
 	authSvc := auth.NewAuthenticator(proofJWTSecret)
 	authSvc.SetRevocationChecker(func(ctx context.Context, u uuid.UUID, issuedAt int64) bool {
 		revoked, err := repo.IsAccessTokenRevoked(ctx, u, issuedAt)
@@ -306,6 +314,7 @@ func newProofAuthController(repo *database.Repository, mail *capturingAuthMailer
 		return revoked
 	})
 	ctrl := controllers.NewAuthController(authSvc, repo)
+	ctrl.SetCacheClient(cache.NewClientFromRedis(rdb))
 	ctrl.SetJWTSecret(proofJWTSecret)
 	ctrl.SetAppBaseURL("https://app.scandrix.dev")
 	ctrl.SetRequireEmailVerification(true)
@@ -338,7 +347,7 @@ func seedProofWorkspaceAndOwner(t *testing.T, repo *database.Repository, status 
 func TestConcurrencyProof_SignupRaceAndAntiEnumeration(t *testing.T) {
 	repo, _, admin, schema := authProofRepository(t)
 	mail := newCapturingAuthMailer()
-	ctrl, _ := newProofAuthController(repo, mail)
+	ctrl, _ := newProofAuthController(t, repo, mail)
 	router := ctrl.Routes()
 
 	nonce := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
@@ -404,7 +413,7 @@ func TestConcurrencyProof_ConfirmEmailRaceAndInactiveUser(t *testing.T) {
 
 	t.Run("20 parallel POST /confirm-email yield strictly 1 200 and 19 401", func(t *testing.T) {
 		mail := newCapturingAuthMailer()
-		ctrl, _ := newProofAuthController(repo, mail)
+		ctrl, _ := newProofAuthController(t, repo, mail)
 		router := ctrl.Routes()
 
 		nonce := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
@@ -466,7 +475,7 @@ func TestConcurrencyProof_ConfirmEmailRaceAndInactiveUser(t *testing.T) {
 
 	t.Run("deactivated inactive user stays inactive on /confirm-email", func(t *testing.T) {
 		mail := newCapturingAuthMailer()
-		ctrl, _ := newProofAuthController(repo, mail)
+		ctrl, _ := newProofAuthController(t, repo, mail)
 		router := ctrl.Routes()
 		ctx := context.Background()
 
@@ -492,7 +501,7 @@ func TestConcurrencyProof_ConfirmEmailRaceAndInactiveUser(t *testing.T) {
 func TestConcurrencyProof_PasswordResetRaceAndRevocation(t *testing.T) {
 	repo, _, _, _ := authProofRepository(t)
 	mail := newCapturingAuthMailer()
-	ctrl, authSvc := newProofAuthController(repo, mail)
+	ctrl, authSvc := newProofAuthController(t, repo, mail)
 	router := ctrl.Routes()
 	ctx := context.Background()
 
@@ -572,7 +581,7 @@ func TestConcurrencyProof_MFAChallengeAndBackupCodeRace(t *testing.T) {
 
 	t.Run("20 parallel POST /mfa/challenge with same backup code yield 1 200 and 19 401", func(t *testing.T) {
 		mail := newCapturingAuthMailer()
-		ctrl, authSvc := newProofAuthController(repo, mail)
+		ctrl, authSvc := newProofAuthController(t, repo, mail)
 		router := ctrl.Routes()
 
 		wsID, user := seedProofWorkspaceAndOwner(t, repo, "active")
@@ -630,7 +639,7 @@ func TestConcurrencyProof_MFAChallengeAndBackupCodeRace(t *testing.T) {
 
 	t.Run("20 parallel POST /mfa/challenge replaying same challenge JTI yield 1 200 and 19 401", func(t *testing.T) {
 		mail := newCapturingAuthMailer()
-		ctrl, authSvc := newProofAuthController(repo, mail)
+		ctrl, authSvc := newProofAuthController(t, repo, mail)
 		router := ctrl.Routes()
 
 		wsID, user := seedProofWorkspaceAndOwner(t, repo, "active")

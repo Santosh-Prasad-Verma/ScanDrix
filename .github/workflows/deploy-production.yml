@@ -65,7 +65,7 @@ jobs:
 
       - name: Verify Env Contract, OpenAPI Parity & Canary CLI
         run: |
-          go run ./cmd/envcheck
+          go test -race ./cmd/envcheck/...
           go test -race ./internal/api -run TestOpenAPISpecValidRefsNoEmptyKeysAndRouterParity
           go test -race ./cmd/canary/...
           go build ./cmd/canary ./cmd/api ./cmd/worker ./cmd/webhooks
