@@ -2,6 +2,7 @@ package review
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/scandrix/backend/internal/review/behavior"
@@ -38,7 +39,159 @@ func severityBadgeLabel(sev models.FindingSeverity) string {
 	}
 }
 
-// FormatRichInlineComment renders a concise, actionable inline PR comment.
+// extractCommittableSuggestion returns replacement code and optional tightened 1-based line
+// bounds for a GitHub/GitLab committable ```suggestion``` block. Supports raw replacement snippets
+// and single-hunk unified diffs; returns ok=false for multi-hunk diffs or unanchored additions.
+func extractCommittableSuggestion(f models.CodeFinding) (replacement string, startLine int, endLine int, ok bool) {
+	sdiff := strings.TrimSpace(f.SuggestedDiff)
+	if sdiff == "" {
+		return "", 0, 0, false
+	}
+
+	isUnified := strings.HasPrefix(sdiff, "@@") ||
+		strings.Contains(sdiff, "\n@@") ||
+		strings.HasPrefix(sdiff, "--- ") ||
+		strings.HasPrefix(sdiff, "+++ ") ||
+		strings.HasPrefix(sdiff, "-") ||
+		strings.HasPrefix(sdiff, "+") ||
+		strings.Contains(sdiff, "\n-") ||
+		strings.Contains(sdiff, "\n+")
+	if !isUnified {
+		return sdiff, f.StartLine, f.EndLine, true
+	}
+
+	return parseSingleHunkUnifiedSuggestion(sdiff, f.StartLine, f.EndLine)
+}
+
+func parseSingleHunkUnifiedSuggestion(raw string, fallbackStart, fallbackEnd int) (string, int, int, bool) {
+	type diffEntry struct {
+		kind     byte
+		text     string
+		headLine int
+	}
+
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	hunkCount := 0
+	curLine := 0
+	inBody := false
+	entries := make([]diffEntry, 0, len(rawLines))
+
+	for _, line := range rawLines {
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, `\ No newline`) {
+			continue
+		}
+		if strings.HasPrefix(line, "@@") {
+			hunkCount++
+			if hunkCount > 1 {
+				return "", 0, 0, false
+			}
+			inBody = true
+			if parsed := parseHunkOldStart(line); parsed > 0 {
+				curLine = parsed
+			}
+			continue
+		}
+		if !inBody && (strings.HasPrefix(line, "-") || strings.HasPrefix(line, "+") || strings.HasPrefix(line, " ")) {
+			inBody = true
+			if curLine == 0 && fallbackStart > 0 {
+				curLine = fallbackStart
+			}
+		}
+		if !inBody {
+			continue
+		}
+		if line == "" {
+			entries = append(entries, diffEntry{kind: ' ', text: "", headLine: curLine})
+			if curLine > 0 {
+				curLine++
+			}
+			continue
+		}
+		prefix := line[0]
+		if prefix != ' ' && prefix != '-' && prefix != '+' {
+			return "", 0, 0, false
+		}
+		entries = append(entries, diffEntry{kind: prefix, text: line[1:], headLine: curLine})
+		if prefix != '+' && curLine > 0 {
+			curLine++
+		}
+	}
+
+	firstChange, lastChange := -1, -1
+	hasMinus := false
+	for i, e := range entries {
+		if e.kind == '-' || e.kind == '+' {
+			if firstChange < 0 {
+				firstChange = i
+			}
+			lastChange = i
+			if e.kind == '-' {
+				hasMinus = true
+			}
+		}
+	}
+	if firstChange < 0 {
+		return "", 0, 0, false
+	}
+
+	// For pure insertions, anchor onto the immediately preceding context line so
+	// GitHub's ```suggestion``` block replaces that line with context + new lines.
+	if !hasMinus {
+		if firstChange > 0 && entries[firstChange-1].kind == ' ' {
+			firstChange--
+		} else {
+			return "", 0, 0, false
+		}
+	}
+
+	origStart, origEnd := 0, 0
+	replacement := make([]string, 0, lastChange-firstChange+1)
+	for _, e := range entries[firstChange : lastChange+1] {
+		if e.kind != '+' && e.headLine > 0 {
+			if origStart == 0 {
+				origStart = e.headLine
+			}
+			origEnd = e.headLine
+		}
+		if e.kind != '-' {
+			replacement = append(replacement, e.text)
+		}
+	}
+	if len(replacement) == 0 {
+		return "", 0, 0, false
+	}
+	if origStart == 0 {
+		origStart = fallbackStart
+		origEnd = fallbackEnd
+		if origEnd < origStart {
+			origEnd = origStart
+		}
+	}
+	return strings.Join(replacement, "\n"), origStart, origEnd, true
+}
+
+func parseHunkOldStart(header string) int {
+	idx := strings.Index(header, "-")
+	if idx < 0 {
+		return 0
+	}
+	rest := header[idx+1:]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(rest[:end])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// FormatRichInlineComment renders a clean, structured, actionable inline PR comment
+// with native one-click committable ```suggestion``` blocks when applicable.
 func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) string {
 	var sb strings.Builder
 
@@ -48,32 +201,30 @@ func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) stri
 	}
 	category := strings.TrimSpace(f.Category)
 	if category == "" {
-		sb.WriteString(fmt.Sprintf("**%s**\n\n", severityBadgeLabel(f.Severity)))
+		sb.WriteString(fmt.Sprintf("**%s** — **%s**\n\n", severityBadgeLabel(f.Severity), title))
 	} else {
-		sb.WriteString(fmt.Sprintf("**%s · %s**\n\n", severityBadgeLabel(f.Severity), category))
+		sb.WriteString(fmt.Sprintf("**%s · `%s`** — **%s**\n\n", severityBadgeLabel(f.Severity), category, title))
 	}
-	sb.WriteString(fmt.Sprintf("**%s**\n\n", title))
 
 	if desc := strings.TrimSpace(f.Description); desc != "" {
 		sb.WriteString(desc + "\n\n")
 	}
 
-	if rem := strings.TrimSpace(f.Remediation); rem != "" {
-		sb.WriteString(fmt.Sprintf("**Suggested fix:** %s\n\n", rem))
+	suggestionCode, _, _, canSuggest := extractCommittableSuggestion(f)
+	if rem := strings.TrimSpace(f.Remediation); rem != "" && !canSuggest {
+		sb.WriteString(fmt.Sprintf("**Fix:** %s\n\n", rem))
+	} else if rem != "" && canSuggest {
+		sb.WriteString(fmt.Sprintf("**Why / Fix:** %s\n\n", rem))
 	}
 
-	if sdiff := strings.TrimSpace(f.SuggestedDiff); sdiff != "" {
-		// If suggested diff is raw replacement lines (no unified diff +/- prefixes), emit GitHub committable suggestion block
-		if !strings.Contains(sdiff, "\n+") && !strings.Contains(sdiff, "\n-") && !strings.HasPrefix(sdiff, "+") && !strings.HasPrefix(sdiff, "-") {
-			sb.WriteString("```suggestion\n")
-			sb.WriteString(sdiff)
-			sb.WriteString("\n```\n\n")
-			sb.WriteString("<details>\n<summary>Warning</summary>\n\nThis is an experimental feature that generates committable changes. Review the diff before applying. Results may be incorrect.\n\n</details>\n\n")
-		} else {
-			sb.WriteString("<details>\n<summary>Suggested fix</summary>\n\n````diff\n")
-			sb.WriteString(sdiff)
-			sb.WriteString("\n````\n\n</details>\n\n")
-		}
+	if canSuggest {
+		sb.WriteString("```suggestion\n")
+		sb.WriteString(suggestionCode)
+		sb.WriteString("\n```\n\n")
+	} else if sdiff := strings.TrimSpace(f.SuggestedDiff); sdiff != "" {
+		sb.WriteString("<details>\n<summary>Suggested diff</summary>\n\n````diff\n")
+		sb.WriteString(sdiff)
+		sb.WriteString("\n````\n\n</details>\n\n")
 	}
 
 	if includeAgentPrompt {
@@ -98,7 +249,7 @@ func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) stri
 		sb.WriteString("````\n\n</details>\n\n")
 	}
 
-	sb.WriteString("<sub>Reply with `@drixy` to discuss this finding.</sub>")
+	sb.WriteString("<sub>Reply with `@drixy` to discuss · React 👍/👎 to tune future reviews</sub>")
 
 	return strings.TrimSpace(sb.String())
 }
@@ -187,7 +338,7 @@ func FormatPullRequestReviewBodyWithDecision(
 	case strings.EqualFold(strings.TrimSpace(reviewEvent), "APPROVE"):
 		sb.WriteString("# Drixy Review Complete — Approved 🎉\nNo issues were found that match your current review configurations.\n\n")
 	case len(findings) > 0:
-		sb.WriteString(fmt.Sprintf("## Code Review Completed! 🔥 (%d finding(s))\n\n", len(findings)))
+		sb.WriteString(fmt.Sprintf("## Code Review Completed — %d Finding(s)\n\n", len(findings)))
 	default:
 		sb.WriteString("# Drixy Review Complete (Comment-Only)\nNo blocking issues were found across the analyzed changes (submitted as `COMMENT` per repository approval policy).\n\n")
 	}
@@ -197,29 +348,49 @@ func FormatPullRequestReviewBodyWithDecision(
 	}
 
 	if len(findings) > 0 {
-		maxListed := len(findings)
-		if maxListed > 5 {
-			maxListed = 5
+		var critCnt, highCnt, medCnt, lowCnt int
+		for _, f := range findings {
+			switch f.Severity {
+			case models.SeverityCritical:
+				critCnt++
+			case models.SeverityHigh:
+				highCnt++
+			case models.SeverityMedium:
+				medCnt++
+			default:
+				lowCnt++
+			}
 		}
+		sb.WriteString(fmt.Sprintf("**Summary:** 🔴 %d Critical · 🟠 %d Major · 🟡 %d Moderate · 🔵 %d Minor\n\n", critCnt, highCnt, medCnt, lowCnt))
+
+		maxListed := len(findings)
+		if maxListed > 10 {
+			maxListed = 10
+		}
+		sb.WriteString("| Severity | Finding | Location | Recommended Fix |\n")
+		sb.WriteString("| :--- | :--- | :--- | :--- |\n")
 		for _, f := range findings[:maxListed] {
-			lineRef := fmt.Sprintf("`%s`", f.FilePath)
+			lineRef := fmt.Sprintf("`%s`", sanitizeTableCell(f.FilePath))
 			if f.StartLine > 0 {
 				if f.EndLine > f.StartLine {
-					lineRef = fmt.Sprintf("`%s:%d-%d`", f.FilePath, f.StartLine, f.EndLine)
+					lineRef = fmt.Sprintf("`%s:%d-%d`", sanitizeTableCell(f.FilePath), f.StartLine, f.EndLine)
 				} else {
-					lineRef = fmt.Sprintf("`%s:%d`", f.FilePath, f.StartLine)
+					lineRef = fmt.Sprintf("`%s:%d`", sanitizeTableCell(f.FilePath), f.StartLine)
 				}
 			}
-			sb.WriteString(fmt.Sprintf("- **%s — %s** (%s)\n", severityBadgeLabel(f.Severity), f.Title, lineRef))
-			if desc := strings.TrimSpace(f.Description); desc != "" {
-				sb.WriteString(fmt.Sprintf("  - **Impact:** %s\n", strings.ReplaceAll(desc, "\n", " ")))
+			rem := strings.TrimSpace(f.Remediation)
+			if rem == "" {
+				rem = strings.TrimSpace(f.Description)
 			}
-			if rem := strings.TrimSpace(f.Remediation); rem != "" {
-				sb.WriteString(fmt.Sprintf("  - **Fix:** %s\n", strings.ReplaceAll(rem, "\n", " ")))
-			}
+			sb.WriteString(fmt.Sprintf("| %s | **%s** | %s | %s |\n",
+				severityBadgeLabel(f.Severity),
+				sanitizeTableCell(f.Title),
+				lineRef,
+				sanitizeTableCell(rem),
+			))
 		}
 		if len(findings) > maxListed {
-			sb.WriteString(fmt.Sprintf("\n*(Showing %d of %d findings. See inline comments for the remaining details.)*\n", maxListed, len(findings)))
+			sb.WriteString(fmt.Sprintf("\n*(Showing top %d of %d findings. See inline review comments for the rest.)*\n", maxListed, len(findings)))
 		}
 		sb.WriteString("\n")
 		if isRequestChanges {
@@ -324,4 +495,12 @@ func classifyWalkthroughGroup(path string) string {
 	default:
 		return "Core"
 	}
+}
+
+func sanitizeTableCell(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return s
 }

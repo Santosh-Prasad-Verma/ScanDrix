@@ -23,17 +23,57 @@ func TestFormatRichInlineCommentIncludesSuggestionAndAgentPrompt(t *testing.T) {
 	}, true)
 
 	for _, want := range []string{
-		"🟠 Major · bug",
+		"🟠 Major · `bug`",
 		"**Date.now() for ID generation can cause collisions**",
 		"```suggestion",
-		"<summary>Warning</summary>",
+		"id: crypto.randomUUID(),",
 		"<summary>Prompt for LLM</summary>",
 		"File server.js, line 76:",
-		"Reply with `@drixy` to discuss this finding.",
+		"Reply with `@drixy` to discuss",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected inline comment to contain %q, got:\n%s", want, body)
 		}
+	}
+}
+
+func TestFormatRichInlineCommentConvertsUnifiedDiffToCommittableSuggestion(t *testing.T) {
+	f := models.CodeFinding{
+		FilePath:    "src/fix-commit-controls.tsx",
+		StartLine:   78,
+		EndLine:     78,
+		Severity:    models.SeverityMedium,
+		Category:    "bug",
+		Title:       "Hidden Proof-of-Bug fields are submitted when verifyInSandbox is unchecked",
+		Description: "includeRepro only checks mode !== dry_run.",
+		Remediation: "Gate includeRepro on verifyInSandbox.",
+		SuggestedDiff: `@@ -75,7 +75,7 @@
+             const trimmedReproCmd = reproCommand.trim();
+             const trimmedReproPath = reproTestPath.trim();
+             const trimmedReproCode = reproTestCode.trim();
+-            const includeRepro = mode !== "dry_run";
++            const includeRepro = mode !== "dry_run" && verifyInSandbox;
+ 
+             const res = await applyFixCommit({`,
+	}
+
+	code, start, end, ok := extractCommittableSuggestion(f)
+	if !ok {
+		t.Fatal("expected single-hunk unified diff to convert to a committable suggestion")
+	}
+	if start != 78 || end != 78 {
+		t.Fatalf("expected suggestion lines 78-78, got %d-%d", start, end)
+	}
+	if code != `            const includeRepro = mode !== "dry_run" && verifyInSandbox;` {
+		t.Fatalf("unexpected extracted replacement code: %q", code)
+	}
+
+	body := formatCommentBody(f)
+	if !strings.Contains(body, "```suggestion\n            const includeRepro = mode !== \"dry_run\" && verifyInSandbox;\n```") {
+		t.Fatalf("expected native GitHub ```suggestion block in inline comment, got:\n%s", body)
+	}
+	if strings.Contains(body, "experimental feature") || strings.Contains(body, "Prompt for LLM") {
+		t.Fatalf("unexpected noisy boilerplate in published inline comment:\n%s", body)
 	}
 }
 

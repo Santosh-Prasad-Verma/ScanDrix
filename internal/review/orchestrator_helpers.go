@@ -172,12 +172,25 @@ func filterInlineCommentsToDiff(patches []*diff.FilePatch, findings []models.Cod
 		if !ok || snappedEnd <= 0 {
 			continue
 		}
-		comments = append(comments, github.ReviewCommentPayload{
+		startLine := resolved.StartLine
+		endLine := snappedEnd
+		if _, sStart, sEnd, sOK := extractCommittableSuggestion(resolved); sOK && sStart > 0 && sEnd >= sStart {
+			if adjStart, adjEnd, inHunk := snapRangeToIntervals(sStart, sEnd, intervalsByFile[resolved.FilePath]); inHunk {
+				startLine = adjStart
+				endLine = adjEnd
+			}
+		}
+		comment := github.ReviewCommentPayload{
 			Path: resolved.FilePath,
-			Line: snappedEnd,
+			Line: endLine,
 			Side: "RIGHT",
 			Body: formatCommentBody(resolved),
-		})
+		}
+		if startLine > 0 && startLine < endLine {
+			comment.StartLine = startLine
+			comment.StartSide = "RIGHT"
+		}
+		comments = append(comments, comment)
 	}
 	return comments
 }
@@ -523,14 +536,11 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 			len(out.Failures), len(out.Incomplete))
 	}
 
-	executiveSummary := fmt.Sprintf("Specialist review completed across %d file(s)", len(changedFiles))
-	if len(out.DeliberationMetadata.PersonasConsulted) > 0 {
-		executiveSummary += fmt.Sprintf(" with personas `%s`", strings.Join(out.DeliberationMetadata.PersonasConsulted, "`, `"))
-	}
+	executiveSummary := fmt.Sprintf("Reviewed %d changed file(s)", len(changedFiles))
 	if len(out.Findings) == 0 {
-		executiveSummary += "; no blocking security, correctness, or architectural issues remained after skeptical verification."
+		executiveSummary += " — no blocking security, logic, or reliability issues found."
 	} else {
-		executiveSummary += fmt.Sprintf("; %d verified finding(s) surfaced (%d initial candidates filtered by skeptical arbiter).", len(out.Findings), out.DeliberationMetadata.FindingsRemovedByArbiter)
+		executiveSummary += fmt.Sprintf(" and surfaced %d verified finding(s).", len(out.Findings))
 	}
 
 	resp := &llm.ReviewResponse{

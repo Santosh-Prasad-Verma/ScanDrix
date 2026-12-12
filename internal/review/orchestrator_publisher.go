@@ -329,10 +329,14 @@ func publishPlatformAdapterReview(
 ) {
 	inlineSpecs := make([]platform.InlineCommentSpec, 0, len(allFindings))
 	for _, f := range allFindings {
+		startLine, endLine := f.StartLine, f.EndLine
+		if _, sStart, sEnd, sOK := extractCommittableSuggestion(f); sOK && sStart > 0 && sEnd >= sStart {
+			startLine, endLine = sStart, sEnd
+		}
 		inlineSpecs = append(inlineSpecs, platform.InlineCommentSpec{
 			FilePath:  f.FilePath,
-			Line:      f.EndLine,
-			StartLine: f.StartLine,
+			Line:      endLine,
+			StartLine: startLine,
 			Body:      formatCommentBody(f),
 		})
 	}
