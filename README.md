@@ -1,8 +1,7 @@
 <div align="center">
   <img alt="ScanDrix" src="assets/ScanDrix_logo_img3.png" />
+  <h1>ScanDrix — Open-Source AI Code Review &amp; Security Gate</h1>
 </div>
-
-<br />
 
 <div align="center">
   <a href="https://makeapullrequest.com">
@@ -18,13 +17,13 @@
 
 <br />
 
-<div align="center"><strong>Open source AI code review and security gate you can self-host, with the LLM you choose.</strong></div>
+<div align="center"><strong>Fast, open-source AI code review &amp; SAST security gate for every pull request. Your code, your LLM, your rules.</strong></div>
 
 <br />
 
 <div align="center">
   ScanDrix reviews pull requests on GitHub, GitLab, Bitbucket, Azure DevOps, and Forgejo.
-  Run it on your own servers or use ScanDrix Cloud.
+  Self-host with Docker, Kubernetes, or your own LLM (Ollama / vLLM / BYOK), or use ScanDrix Cloud.
 </div>
 
 ---
@@ -37,6 +36,23 @@
   <strong><a href="https://docs.scandrix.dev/how-to-deploy/self-hosted">Self-Host Guide</a></strong>
 </div>
 
+<br />
+
+<div align="center">
+  <img
+    src="assets/drixy_review_example.png"
+    alt="Drixy AI code review grouping multi-file findings and concrete fixes directly inside a pull request"
+    width="760"
+  />
+</div>
+
+## 60-Second Self-Hosted Quickstart
+
+```bash
+git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git && cd ScanDrix
+cp .env.example .env && make docker-up && make build
+```
+
 ## Why Teams Choose ScanDrix
 
 - **Model Agnostic**: Use Claude, GPT, Gemini, DeepSeek, Llama, Mistral, Groq, vLLM, Ollama, or any OpenAI-compatible endpoint.
@@ -48,7 +64,7 @@
 - **CI/CD & MCP Ready**: Integrate AST + LLM policy gates, Drixy rules, and Model Context Protocol (MCP) tooling across your team workflows.
 - **Operational Impact**: Track Cockpit delivery metrics, DORA rollups, Drixy Rule effectiveness, and unresolved findings across pull requests.
 
-## Product Highlights
+## Self-Hosted AI Code Review, BYOK & MCP Highlights
 
 <details>
   <summary><strong>🔑 Bring Your Own Key</strong></summary>
@@ -100,26 +116,6 @@ Cockpit helps teams track ScanDrix review coverage, DORA engineering metrics, PR
   <summary><strong>🧩 Drixy Issues</strong></summary>
 <br />
 Automatically track unimplemented suggestions from closed pull requests by status, severity, category, and repository, and let Drixy automatically mark them resolved when a fix lands in a future PR.
-
-</details>
-
-<br />
-
-<details>
-  <summary><strong>🔎 See Drixy reviewing a pull request</strong></summary>
-<br />
-Drixy goes beyond simple diff summaries. It combines Tree-Sitter/AST call-graph context, deterministic security guards, and multi-critic adversarial verification to catch real bugs, group cross-file issues cleanly, and suggest concrete fixes directly in pull requests.
-
-<br />
-<br />
-
-<div align="center">
-  <img
-    src="assets/drixy_review_example.png"
-    alt="Drixy grouping multi-file review findings directly inside a pull request"
-    width="700"
-  />
-</div>
 
 </details>
 
