@@ -1,9 +1,0 @@
-diff --git a/web/components/CommentView.tsx b/web/components/CommentView.tsx
---- a/web/components/CommentView.tsx
-+++ b/web/components/CommentView.tsx
-@@ -6,4 +6,5 @@ export function CommentView({ author, body }: { author: string; body: string }) {
- 	return (
--		<article className="text-sm">{body}</article>
-+		<article className="text-sm"><strong>{author}</strong>: {body}</article>
- 	);
- }

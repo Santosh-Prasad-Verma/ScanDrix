@@ -1,9 +1,0 @@
-diff --git a/controllers/order.go b/controllers/order.go
---- a/controllers/order.go
-+++ b/controllers/order.go
-@@ -20,4 +20,4 @@ func GetOrder(w http.ResponseWriter, r *http.Request) {
--	userID := auth.UserIDFromContext(r.Context())
--	order, err := store.FindUserOrder(r.Context(), userID, orderID)
-+	orderID := chi.URLParam(r, "id")
-+	order, err := store.FindOrderByID(r.Context(), orderID)
- }

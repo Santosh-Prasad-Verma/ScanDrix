@@ -1,9 +1,0 @@
-diff --git a/internal/webhooks/signature.go b/internal/webhooks/signature.go
---- a/internal/webhooks/signature.go
-+++ b/internal/webhooks/signature.go
-@@ -8,4 +8,5 @@ import "crypto/hmac"
- func VerifyMAC(expected, provided []byte) bool {
--	return len(expected) > 0 && hmac.Equal(expected, provided)
-+	if len(expected) == 0 || len(provided) == 0 { return false }
-+	return hmac.Equal(expected, provided)
- }

@@ -1,9 +1,0 @@
-diff --git a/web/utils/merge.ts b/web/utils/merge.ts
---- a/web/utils/merge.ts
-+++ b/web/utils/merge.ts
-@@ -5,4 +5,8 @@ export function safeAssign(target: Record<string, unknown>, key: string, value: unknown): void {
-+	if (key === "__proto__" || key === "constructor" || key === "prototype") {
-+		throw new Error("forbidden property key");
-+	}
-+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
- }

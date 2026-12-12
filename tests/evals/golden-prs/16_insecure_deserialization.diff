@@ -1,6 +1,0 @@
-diff --git a/src/parser/session.py b/src/parser/session.py
---- a/src/parser/session.py
-+++ b/src/parser/session.py
-@@ -5,3 +5,3 @@ def load_session(cookie_str):
--    return json.loads(cookie_str)
-+    return pickle.loads(base64.b64decode(cookie_str))

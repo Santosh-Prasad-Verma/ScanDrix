@@ -1,7 +1,0 @@
-diff --git a/internal/api/routes.go b/internal/api/routes.go
---- a/internal/api/routes.go
-+++ b/internal/api/routes.go
-@@ -25,3 +25,2 @@ func RegisterRoutes(r chi.Router) {
--	r.With(authMiddleware.RequireAdmin).Post("/admin/purge", handlePurge)
-+	r.Post("/admin/purge", handlePurge) // Missing authorization gate
- }

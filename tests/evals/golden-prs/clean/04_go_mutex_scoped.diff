@@ -1,9 +1,0 @@
-diff --git a/internal/cache/counter.go b/internal/cache/counter.go
---- a/internal/cache/counter.go
-+++ b/internal/cache/counter.go
-@@ -10,4 +10,6 @@ func (c *SafeCounter) Inc() int {
- 	c.mu.Lock()
- 	defer c.mu.Unlock()
-+	c.total++
-+	return c.total
- }

@@ -1,8 +1,0 @@
-diff --git a/pkg/util/shell.go b/pkg/util/shell.go
---- a/pkg/util/shell.go
-+++ b/pkg/util/shell.go
-@@ -8,3 +8,3 @@ func PingHost(host string) ([]byte, error) {
--	return exec.Command("ping", "-c", "1", host).Output()
-+	cmd := fmt.Sprintf("ping -c 1 %s", host)
-+	return exec.Command("sh", "-c", cmd).Output()
- }

@@ -1,9 +1,0 @@
-diff --git a/api/uploads.py b/api/uploads.py
---- a/api/uploads.py
-+++ b/api/uploads.py
-@@ -12,5 +12,7 @@ def resolve_upload(base_dir: str, filename: str) -> str:
-+    root = os.path.realpath(base_dir)
-+    candidate = os.path.realpath(os.path.join(root, filename))
-+    if os.path.commonpath([root, candidate]) != root:
-+        raise ValueError("unsafe path")
-+    return candidate

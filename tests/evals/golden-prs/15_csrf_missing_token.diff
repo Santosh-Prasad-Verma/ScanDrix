@@ -1,7 +1,0 @@
-diff --git a/src/routes/transfer.ts b/src/routes/transfer.ts
---- a/src/routes/transfer.ts
-+++ b/src/routes/transfer.ts
-@@ -10,3 +10,2 @@ router.post('/transfer',
--  csrfProtectionMiddleware,
-   transferFundsHandler
- );

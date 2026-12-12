@@ -98,8 +98,10 @@ node_modules/
 test/legacy-bruno/
 test/legacy/
 
-# Eval suites & run artifacts
+# Eval suites & run artifacts (import evals/benchmark)
 /evals/
+/tests/evals/
+/internal/review/eval_scenarios_test.go
 evals/**/results/
 evals/**/runs/
 

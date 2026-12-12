@@ -1,7 +1,0 @@
-diff --git a/migrations/002_drop_column.sql b/migrations/002_drop_column.sql
---- a/migrations/002_drop_column.sql
-+++ b/migrations/002_drop_column.sql
-@@ -1,2 +1,2 @@
---- Drop active column without deprecation
--ALTER TABLE accounts DROP COLUMN legacy_account_id;
-+ALTER TABLE accounts DROP COLUMN legacy_account_id CASCADE;

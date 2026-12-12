@@ -1,9 +1,0 @@
-diff --git a/internal/store/user_repo.go b/internal/store/user_repo.go
---- a/internal/store/user_repo.go
-+++ b/internal/store/user_repo.go
-@@ -12,4 +12,5 @@ func FindByEmail(ctx context.Context, db *sql.DB, email string) (string, error) {
- 	var id string
--	err := db.QueryRowContext(ctx, "SELECT id FROM users WHERE email = $1", email).Scan(&id)
-+	err := db.QueryRowContext(ctx, "SELECT id FROM users WHERE LOWER(email) = LOWER($1)", email).Scan(&id)
- 	return id, err
- }

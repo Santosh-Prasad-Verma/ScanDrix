@@ -4,7 +4,7 @@ stages:
   - build
 
 variables:
-  GO_IMAGE: "golang:1.25.3"
+  GO_IMAGE: "golang:1.26"
   GOMODCACHE: "$CI_PROJECT_DIR/.gomodcache"
   GOCACHE: "$CI_PROJECT_DIR/.gocache"
   POSTGRES_DB: "scandrix_test_db"

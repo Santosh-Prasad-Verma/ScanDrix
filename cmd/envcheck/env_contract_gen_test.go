@@ -108,7 +108,7 @@ func scanEnvNames(t *testing.T) map[string]bool {
 		}
 		if info.IsDir() {
 			switch info.Name() {
-			case ".git", "node_modules", "vendor", "dist", "build", ".agents", ".claude", "scandrix-cli", "kodus-ai", "scandrix-dashboard", "ScanDrix-website", "open-code-review", "strix":
+			case ".git", "node_modules", "vendor", "dist", "build", ".agents", ".claude", "scandrix-cli", "scandrix-dashboard", "ScanDrix-website", "evals":
 				return filepath.SkipDir
 			}
 			return nil
