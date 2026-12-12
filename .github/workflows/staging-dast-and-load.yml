@@ -297,7 +297,7 @@ jobs:
           test -f dast-reports/testssl-api.json
 
       - name: Run OWASP ZAP Baseline Scan (API)
-        uses: zaproxy/action-baseline@9bc383d5ae83eabf38a8c94da709e2d614d701eb # master
+        uses: zaproxy/action-baseline@fcd1e3857c12d98fd73c6b2ccd7973786bcfe656 # master
         with:
           target: ${{ needs.resolve-target.outputs.api_url }}
           cmd_options: "-j"
