@@ -1,0 +1,87 @@
+name: "ScanDrix E2E: Full Integration Matrix"
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'internal/database/**'
+      - 'internal/queue/**'
+      - 'internal/review/**'
+      - 'test/integration/**'
+
+# Least privilege. These workflows check out the repo and run linters,
+# tests and image scans; none of them needs write access. Without this the
+# workflow inherits the repository default, which is often write-all.
+# AUDIT_REMEDIATION.md F-70.
+permissions:
+  contents: read
+
+jobs:
+  integration-matrix:
+    name: "E2E Postgres & RabbitMQ Integration"
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # Matches the pgvector major used by every deployed compose file
+        # (docker-compose.yml and friends all use pg16). Testing migrations on a
+        # different major than they ship on means CI cannot catch a pg16
+        # incompatibility (AUDIT_REMEDIATION.md F-57).
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: scandrix_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: scandrix_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      rabbitmq:
+        image: rabbitmq:3.13-management
+        env:
+          RABBITMQ_DEFAULT_USER: guest
+          RABBITMQ_DEFAULT_PASS: guest
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Apply Database Migrations (001 to 008)
+        env:
+          DATABASE_URL: "postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable"
+        run: |
+          go run ./cmd/migrate migrations
+
+      - name: Run End-to-End Test Suite
+        env:
+          DATABASE_URL: "postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable"
+          RABBITMQ_URL: "amqp://guest:guest@localhost:5672/"
+        run: |
+          go test -v -race -timeout 300s ./test/integration/...
+
+      - name: Run Multi-SCM Parity Matrix & Ingestion Replay Suite
+        run: |
+          go test -v -race -timeout 180s ./internal/webhooks/controllers/... ./internal/webhooks/ingestion/... ./internal/review/gates/... ./internal/platform/domain/commands/...
+
+  # Dashboard Playwright E2E belongs in the separate ScanDrix-Dashboard repository.

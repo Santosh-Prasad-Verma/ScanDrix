@@ -1,0 +1,31 @@
+meta {
+  name: 09 - Register Rejects Missing Password (Negative)
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/register
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "email": "missing.password@scandrix.internal"
+  }
+}
+
+tests {
+  test("Missing password returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body lists the required registration fields", function() {
+    expect(res.getBody().error).to.equal("email, password, and workspace name are required");
+  });
+}

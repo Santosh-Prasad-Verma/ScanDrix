@@ -1,0 +1,40 @@
+---
+title: "How to self-host an AI code review tool"
+description: "Deploy ScanDrix on your own infrastructure with full control over data, models, and configuration."
+---
+
+ScanDrix is open-source (AGPL-3.0) and can be self-hosted on your own infrastructure. This gives you complete control over PostgreSQL data storage, LLM providers (cloud BYOK or local Ollama/vLLM), encryption keys (CMEK), and network isolation (`AIR_GAPPED=true`).
+
+## Deployment Options
+
+### Docker Compose (Recommended)
+
+Deploy ScanDrix using `docker-compose.yml` or `docker-compose.prod.yml`:
+
+1. Clone [`Santosh-Prasad-Verma/ScanDrix`](https://github.com/Santosh-Prasad-Verma/ScanDrix) and copy `.env.example` to `.env`.
+2. Generate strong secrets (`JWT_SECRET`, `SCANDRIX_ENCRYPTION_KEY`, `KMS_MASTER_KEY`, database & Redis/RabbitMQ passwords) and validate with `go run ./cmd/envcheck`.
+3. Run `docker compose up -d` to launch `postgres` (PostgreSQL 16 + `pgvector`), `redis` 7.2, `rabbitmq` 3.13, `scandrix-migrate`, `scandrix-api` (`:8080`), `scandrix-webhooks` (`:8081`), and `scandrix-worker` (`:8082`).
+4. Build and start `scandrix-dashboard` (`:3001`) and verify deployment health with `go run ./cmd/canary`.
+
+Step-by-step setup instructions live in [Single-Host VM (Docker Compose)](/en/how_to_deploy/deploy_scandrix/generic_vm) and [Kubernetes, OpenShift & AWS ECS](/en/how_to_deploy/deploy_scandrix/kubernetes).
+
+### Local Development
+
+For testing or contributing, use [Local Quickstart](/en/how_to_deploy/local_quickstart/orchestrator).
+
+## Connecting Your Git Provider
+
+| Provider | Connection |
+| :--- | :--- |
+| GitHub | GitHub App or Personal Access Token. See [GitHub App](/en/how_to_deploy/platforms/github/github_app) |
+| GitLab | OAuth App or Personal/Group Access Token. See [GitLab OAuth](/en/how_to_deploy/platforms/gitlab/gitlab_oauth) |
+| Bitbucket | App Password / API Token on Cloud; Data Center support. See [Bitbucket Webhooks](/en/how_to_deploy/platforms/bitbucket/bitbucket_webhook) |
+| Azure Repos | PAT + signed `?token=` / `Authorization` webhooks. See [Azure DevOps Webhooks](/en/how_to_deploy/platforms/azure_devops/azdevops_webhook) |
+| Forgejo | Access token & webhooks. See [Forgejo Webhooks](/en/how_to_deploy/platforms/forgejo/forgejo_webhook) |
+
+## What You Control
+
+- **Data:** Pull requests, findings, AST graphs, and audit logs live strictly in your **PostgreSQL 16 + `pgvector`** database (105 RLS-enforced tables under `scandrix_runtime`), Redis, RabbitMQ, and S3-compatible object storage (no MongoDB required).
+- **LLM Provider:** Route through 12 BYOK modes or self-hosted **Ollama / vLLM / LM Studio** via `OPENAI_BASE_URL`.
+- **Network:** Your Git provider connects to `scandrix-webhooks` (**port `8081`** behind HTTPS TLS). Enable `AIR_GAPPED=true` for zero public AI/telemetry egress.
+- **Telemetry:** Anonymous daily self-hosted heartbeats include aggregated deployment and version counters only — opt out at any time via `SCANDRIX_TELEMETRY_DISABLED=true`. See [Anonymous Telemetry](/en/how_to_deploy/deploy_scandrix/telemetry).

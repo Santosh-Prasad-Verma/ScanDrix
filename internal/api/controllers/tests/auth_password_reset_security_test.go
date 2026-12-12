@@ -1,0 +1,127 @@
+package controllers_test
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/api/controllers"
+	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/mailer"
+	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/notifications/templates"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type stubResetAuthRepo struct {
+	controllers.AuthRepository
+	user *database.UserRecord
+}
+
+func (s *stubResetAuthRepo) GetUserByEmail(_ context.Context, email string) (*database.UserRecord, error) {
+	if s.user != nil && strings.EqualFold(s.user.Email, email) {
+		return s.user, nil
+	}
+	return nil, context.DeadlineExceeded
+}
+
+type recordingDetailsMailer struct {
+	mailer.NoopSender
+	detailsCalls []templates.PasswordResetDetails
+}
+
+func (m *recordingDetailsMailer) SendPasswordResetWithDetailsEmail(_ context.Context, recipientEmail string, details templates.PasswordResetDetails) error {
+	m.LastRecipient = recipientEmail
+	m.LastResetURL = details.ResetURL
+	m.LastSubject = "Reset your ScanDrix Password"
+	m.detailsCalls = append(m.detailsCalls, details)
+	return nil
+}
+
+func TestForgotPasswordRedactsTokenLogs(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+	})
+
+	jwtSecret := "jwt-reset-log-redaction-secret-32b!!"
+	authService := auth.NewAuthenticator(jwtSecret)
+	repo := &stubResetAuthRepo{
+		user: &database.UserRecord{
+			UUID:     uuid.New(),
+			Email:    "victim@scandrix.internal",
+			Password: "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+			Status:   "active",
+		},
+	}
+	mailSpy := &recordingDetailsMailer{}
+
+	ctrl := controllers.NewAuthController(authService, repo)
+	ctrl.SetJWTSecret(jwtSecret)
+	ctrl.SetMailer(mailSpy)
+	ctrl.SetAppBaseURL("https://app.scandrix.dev")
+
+	req := httptest.NewRequest(http.MethodPost, "/forgot-password", bytes.NewBufferString(`{"email":"victim@scandrix.internal"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0")
+	req.RemoteAddr = "203.0.113.77:41234"
+	w := httptest.NewRecorder()
+
+	ctrl.Routes().ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotEmpty(t, mailSpy.LastResetURL, "mailer must have received reset URL")
+
+	logs := logBuf.String()
+	assert.NotContains(t, logs, "reset_url", "logs must never contain reset_url field")
+	assert.NotContains(t, logs, "/reset-password?token=", "logs must never contain password reset URL path with token")
+	assert.NotContains(t, logs, mailSpy.LastResetURL, "logs must never contain secret reset URL/token")
+	if idx := strings.Index(mailSpy.LastResetURL, "token="); idx != -1 {
+		secretToken := mailSpy.LastResetURL[idx+len("token="):]
+		assert.NotEmpty(t, secretToken)
+		assert.NotContains(t, logs, secretToken, "logs must never contain raw password reset token")
+	}
+
+	require.Len(t, mailSpy.detailsCalls, 1, "forgot-password should dispatch detailed reset notice")
+	assert.Equal(t, "203.0.113.77", mailSpy.detailsCalls[0].IPAddress)
+	assert.Contains(t, mailSpy.detailsCalls[0].Device, "Chrome/130.0")
+}
+
+func TestForgotPasswordRejectsHeaderOriginPoisoning(t *testing.T) {
+	jwtSecret := "jwt-reset-origin-guard-secret-32b!"
+	authService := auth.NewAuthenticator(jwtSecret)
+	repo := &stubResetAuthRepo{
+		user: &database.UserRecord{
+			UUID:     uuid.New(),
+			Email:    "victim@scandrix.internal",
+			Password: "$2a$10$abcdefghijklmnopqrstuvwxyz123456",
+			Status:   "active",
+		},
+	}
+	mailSpy := &recordingDetailsMailer{}
+
+	ctrl := controllers.NewAuthController(authService, repo)
+	ctrl.SetJWTSecret(jwtSecret)
+	ctrl.SetMailer(mailSpy)
+	ctrl.SetAppBaseURL("https://app.scandrix.dev")
+
+	req := httptest.NewRequest(http.MethodPost, "/forgot-password", bytes.NewBufferString(`{"email":"victim@scandrix.internal"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://attacker-phish.example")
+	req.Header.Set("Referer", "https://attacker-phish.example/trap")
+	req.Header.Set("X-Frontend-URL", "https://attacker-phish.example")
+	w := httptest.NewRecorder()
+
+	ctrl.Routes().ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.True(t, strings.HasPrefix(mailSpy.LastResetURL, "https://app.scandrix.dev/"),
+		"reset link must use allowlisted frontend origin, got %s", mailSpy.LastResetURL)
+	assert.NotContains(t, mailSpy.LastResetURL, "attacker-phish.example")
+}

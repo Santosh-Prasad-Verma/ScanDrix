@@ -1,0 +1,53 @@
+---
+title: "Kubernetes, OpenShift & AWS ECS"
+description: "Deploy containerized ScanDrix workloads on Kubernetes, OpenShift, or AWS ECS via Terraform."
+icon: "dharmachakra"
+---
+
+ScanDrix builds statically linked pure-Go binaries into a single multi-purpose Alpine container image (`Dockerfile`) alongside the Next.js web container (`scandrix-dashboard`), plus production **Terraform IaC modules** in `infra/terraform/` for AWS ECS deployments.
+
+<Note>
+  ScanDrix ships Docker Compose topologies (`docker-compose.yml`, `docker-compose.prod.yml`, `docker-compose.cluster.yml`) and AWS Terraform (`infra/terraform/`), rather than an external `charts/scandrix` Helm repository. Use the container layout below to author Kubernetes/OpenShift manifests or Kustomize overlays cleanly.
+</Note>
+
+## Container Components & Entrypoints
+
+All backend services run from the image built by the root [`Dockerfile`](https://github.com/Santosh-Prasad-Verma/ScanDrix/blob/main/Dockerfile) (non-root UID `10001`, read-only-friendly stateless design), differentiated by `entrypoint` and `HEALTH_PROBE_PORT`:
+
+| Workload | Kind | Entrypoint / Command | Port | Health Probe |
+| :--- | :--- | :--- | :--- | :--- |
+| `scandrix-migrate` | Kubernetes `Job` (pre-rollout hook) | `["/app/bin/scandrix-migrate", "/app/migrations"]` | — | Exit `0` |
+| `scandrix-api` | `Deployment` (stateless) | `["/app/bin/scandrix-api"]` | `8080` | `GET :8080/healthz` & `/readyz` |
+| `scandrix-webhooks` | `Deployment` (stateless) | `["/app/bin/scandrix-webhooks"]` | `8081` | `GET :8081/healthz` & `/readyz` |
+| `scandrix-worker` | `Deployment` | `["/app/bin/scandrix-worker"]` | `8082` | `GET :8082/healthz` (`HEALTH_PROBE_PORT=8082`) |
+| `scandrix-mcp-manager` | `Deployment` *(optional)* | `["/app/bin/scandrix-mcp-manager"]` | `3101` | `GET :3101/healthz` |
+| `scandrix-dashboard` | `Deployment` | `scandrix-dashboard` (`npm run start`) | `3001` | `GET :3001/` |
+
+<Warning>
+  In the shared backend image, `HEALTH_PROBE_PORT` defaults to `8080`. Always set `HEALTH_PROBE_PORT=8082` (and `PORT=8081` for `scandrix-webhooks`) in container env specs so Kubernetes liveness/readiness probes query the matching listener.
+</Warning>
+
+## Rollout Order & Prerequisites
+
+1. **Backing Stores:** Provision external **PostgreSQL 16 + `pgvector`**, **Redis 7.2**, and **RabbitMQ 3.13** (with quorum queues). Use `DIRECT_URL` / `MIGRATION_DATABASE_URL` only in the `scandrix-migrate` Job, and configure `DATABASE_URL` on runtime Deployments with the least-privilege non-superuser `scandrix_runtime` role.
+2. **Run Migrations First:** Execute `scandrix-migrate` (`migrations/001`–`101`) to completion before rolling `scandrix-api`, `scandrix-webhooks`, or `scandrix-worker`.
+3. **Ingress Routing:**
+   - Route `https://app.yourdomain.com` → `scandrix-dashboard:3001`
+   - Route `https://api.yourdomain.com` → `scandrix-api:8080` (preserve HTTP/1.1 streaming for SSE and `/mcp`)
+   - Route `https://webhooks.yourdomain.com` (or `/github/webhook`, `/gitlab/webhook`, `/bitbucket/webhook`, `/azure-repos/webhook`, `/forgejo/webhook`) → `scandrix-webhooks:8081`
+
+## Worker Scaling & Split Roles
+
+- Scale `scandrix-worker` horizontally across replicas (`WORKER_ROLE=all` by default).
+- Optionally split review throughput from background maintenance/DORA crons by running dedicated `WORKER_ROLE=code-review` deployments alongside a singleton `WORKER_ROLE=analytics` pod (see [Analytics Worker](/en/how_to_deploy/deploy_scandrix/analytics_worker)).
+
+## AWS ECS Reference Topology (`infra/terraform/`)
+
+For teams deploying on AWS, `infra/terraform/` defines VPC networking, ALB routing (`alb.tf`), ECS services (`ecs.tf`), ElastiCache (`elasticache.tf`), Route53 (`route53.tf`), CloudFront (`cloudfront.tf`), IAM (`iam.tf`), CloudWatch (`cloudwatch.tf`), and Secrets Manager (`secrets.tf`), including a `use_localstack` mode for local rehearsal.
+
+## Verify Cluster Deployment
+
+```bash
+kubectl port-forward -n scandrix svc/scandrix-api 8080:8080 &
+go run ./cmd/canary -api-url http://localhost:8080
+```

@@ -1,0 +1,28 @@
+# Internal engineering, security, planning, and runbook docs stay in git
+# and must NEVER be published to Mintlify.
+/architecture/data-model.md
+/architecture/deployment-topology.md
+/architecture/event-catalog.md
+/architecture/frontend-architecture.md
+/architecture/module-inventory.md
+/architecture/repository-map.md
+/cli/
+/decisions/
+/enterprise/
+/evaluation/
+/operations/
+/plans/
+/security/AI_DATA_BOUNDARIES.md
+/security/egress-allowlist.md
+/security/INCIDENT_RESPONSE.md
+/security/threat-model.md
+/security/security.txt
+/AUTHENTICATION_WORKFLOWS.md
+/LEAST_PRIVILEGE_ROLLOUT.md
+/QUALITY_SCORECARD_AND_ROADMAP.md
+/openapi.postman_collection.json
+/README.md
+/index.mdx
+/changelog.mdx
+drafts/
+*.draft.mdx

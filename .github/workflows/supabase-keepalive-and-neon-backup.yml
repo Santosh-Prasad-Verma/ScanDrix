@@ -1,0 +1,83 @@
+name: "Neon Primary Backup & Supabase Keepalive Drill"
+
+on:
+  schedule:
+    # Keep secondary Supabase free tier active (< 7-day idle pause threshold) every 3 days.
+    - cron: "0 4 */3 * *"
+    # Weekly full pg_dump from Neon primary -> pg_restore & integrity drill on Supabase secondary.
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Operation to run"
+        required: true
+        default: "keepalive"
+        type: choice
+        options:
+          - keepalive
+          - backup-restore
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive-and-neon-backup
+  cancel-in-progress: false
+
+jobs:
+  supabase-keepalive:
+    name: "Supabase Keepalive & Quota Check (500 MB)"
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.mode != 'backup-restore'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install PostgreSQL Client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
+      - name: Ping Secondary Supabase Database & Check 500 MB Quota
+        env:
+          SUPABASE_POOLER_URL: ${{ secrets.SUPABASE_POOLER_URL }}
+          SUPABASE_DIRECT_URL: ${{ secrets.SUPABASE_DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_POOLER_URL}${SUPABASE_DIRECT_URL}" ]; then
+            echo "::notice::SUPABASE_POOLER_URL / SUPABASE_DIRECT_URL not configured in GitHub Secrets; keepalive skipped."
+            exit 0
+          fi
+          bash scripts/db-backup-restore-drill.sh --keepalive
+
+  neon-backup-restore-drill:
+    name: "Neon pg_dump -> Supabase Restore & Integrity Drill (500 MB)"
+    if: (github.event_name == 'schedule' && github.event.schedule == '0 5 * * 0') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'keepalive')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install PostgreSQL 18 Client (matches Neon PG 18)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-18
+
+      - name: Run Neon -> Supabase Backup & Restore Verification
+        env:
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          TARGET_DATABASE_URL: ${{ secrets.SUPABASE_DIRECT_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL_UNPOOLED}${MIGRATION_DATABASE_URL}${DIRECT_URL}" ] || [ -z "${TARGET_DATABASE_URL}" ]; then
+            echo "::notice::Neon source DSN or SUPABASE_DIRECT_URL not configured in GitHub Secrets; backup-restore drill skipped."
+            exit 0
+          fi
+          bash scripts/db-backup-restore-drill.sh --no-log

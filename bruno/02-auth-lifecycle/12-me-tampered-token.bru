@@ -1,0 +1,21 @@
+meta {
+  name: 12 - /auth/me With Malformed Token Is Rejected (Negative)
+  type: http
+  seq: 12
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/auth/me
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer not.a.valid.jwt
+}
+
+tests {
+  test("Malformed bearer token returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

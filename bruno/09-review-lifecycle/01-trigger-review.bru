@@ -1,0 +1,53 @@
+meta {
+  name: 01 - Trigger Review Returns 202 With Stream Link
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reviews
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "pull_number": {{reviewPullNumber}},
+    "title": "bruno lifecycle {{reviewNonce}}",
+    "head_sha": "{{reviewHeadSha}}",
+    "base_sha": "{{reviewBaseSha}}",
+    "author": "bruno-lifecycle",
+    "raw_diff": "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # bruno\n+lifecycle check\n"
+  }
+}
+
+script:pre-request {
+  // NOTE: this enqueues a real review for the worker. The diff is one line on purpose.
+  const nonce = Date.now().toString(36) + Math.random().toString(36).substring(2, 6);
+  bru.setVar('reviewNonce', nonce);
+  bru.setVar('reviewPullNumber', Math.floor(Math.random() * 900000) + 100000);
+  bru.setVar('reviewHeadSha', 'a'.repeat(40));
+  bru.setVar('reviewBaseSha', 'b'.repeat(40));
+}
+
+tests {
+  test("Trigger returns 202 Accepted", function() {
+    expect(res.getStatus()).to.equal(202);
+  });
+
+  test("Body has review_id, processing status and stream path", function() {
+    const data = res.getBody();
+    expect(data.review_id).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    expect(data.status).to.be.a('string').and.not.empty;
+    expect(data.stream).to.equal('/api/v1/reviews/' + data.review_id + '/stream');
+  });
+
+  test("Stores lifecycleReviewId for the chain", function() {
+    bru.setVar('lifecycleReviewId', res.getBody().review_id);
+  });
+}

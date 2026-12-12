@@ -1,0 +1,101 @@
+---
+title: "Local Quickstart"
+description: "Run ScanDrix locally from source — Go backend, Worker, Webhooks, PostgreSQL + pgvector, Redis, RabbitMQ, and Next.js Dashboard."
+icon: "laptop"
+---
+
+<Note>
+  This guide is for **local development**. For VM or cluster production deployments, see [Single-Host VM (Docker Compose)](/en/how_to_deploy/deploy_scandrix/generic_vm).
+</Note>
+
+<Note>
+  When running locally with `API_CLOUD_MODE=false` (`SCANDRIX_CLOUD_MODE=false`), disable the daily self-hosted beacon in dev with `SCANDRIX_TELEMETRY_DISABLED=true`, and enable local command sandboxing for non-production testing with `ALLOW_LOCAL_SANDBOX=true`. See [Anonymous Telemetry](/en/how_to_deploy/deploy_scandrix/telemetry) for details.
+</Note>
+
+## Prerequisites
+
+- **Go 1.25+** (`go version`)
+- **Node.js 22+ & npm** (for `scandrix-dashboard`)
+- **Docker** with the Compose plugin (`docker compose`)
+- **OpenSSL** (for local dev secret generation)
+- An **LLM API key** (OpenAI, Anthropic, Gemini, OpenRouter, etc.) or local **Ollama / vLLM**
+
+## Option A: Full Docker Compose Stack
+
+1. Clone the repository and prepare `.env`:
+
+```bash
+git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git
+cd ScanDrix
+cp .env.example .env
+```
+
+2. Generate local development secrets (`openssl rand -base64 32`) for `POSTGRES_PASSWORD`, `SCANDRIX_RUNTIME_PASSWORD`, `REDIS_PASSWORD`, `RABBITMQ_PASSWORD`, `JWT_SECRET`, `SCANDRIX_ENCRYPTION_KEY`, `KMS_MASTER_KEY`, and set an LLM provider key plus:
+
+```env
+APP_ENV=development
+API_CLOUD_MODE=false
+SCANDRIX_CLOUD_MODE=false
+WEB_NODE_ENV=self-hosted
+SCANDRIX_TELEMETRY_DISABLED=true
+ALLOW_LOCAL_SANDBOX=true
+```
+
+3. Validate `.env` contracts and boot backend infrastructure + services:
+
+```bash
+make env-check
+make docker-up
+```
+
+4. Start the Next.js dashboard in a separate terminal:
+
+```bash
+cd scandrix-dashboard
+npm install
+npm run dev
+```
+
+Open **http://localhost:3001** in your browser.
+
+## Option B: Backing Stores in Docker + Native Go Processes
+
+If you iterate frequently on Go code:
+
+1. Start PostgreSQL (`pg16` + `pgvector`), Redis (`7.2`), and RabbitMQ (`3.13`) from `docker-compose.dev.yml`:
+
+```bash
+docker compose -f docker-compose.dev.yml up -d postgres redis rabbitmq
+```
+
+2. Apply migrations (`migrations/001`–`101`):
+
+```bash
+go run ./cmd/migrate ./migrations
+```
+
+3. Run backend binaries (`api`, `webhooks`, `worker`) or the unified `server` monolith (`cmd/server`):
+
+```bash
+go run ./cmd/server
+# OR separately:
+# go run ./cmd/api
+# PORT=8081 go run ./cmd/webhooks
+# WORKER_ROLE=all HEALTH_PROBE_PORT=8082 go run ./cmd/worker
+```
+
+4. Run the Next.js dashboard (`scandrix-dashboard` on `:3001`):
+
+```bash
+cd scandrix-dashboard && npm run dev
+```
+
+## Development Workflow Commands
+
+```bash
+make build       # Compile all 12 ScanDrix Go binaries into ./bin/
+make test        # Run Go unit and integration suite
+make eval        # Run false-positive, anti-hallucination, and benchmark CI gate
+make lint        # Run go vet + golangci-lint
+make env-check   # Verify Go environment variable contract
+```

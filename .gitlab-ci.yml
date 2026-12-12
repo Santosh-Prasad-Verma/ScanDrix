@@ -1,0 +1,100 @@
+stages:
+  - verify
+  - test
+  - build
+
+variables:
+  GO_IMAGE: "golang:1.25.3"
+  GOMODCACHE: "$CI_PROJECT_DIR/.gomodcache"
+  GOCACHE: "$CI_PROJECT_DIR/.gocache"
+  POSTGRES_DB: "scandrix_test_db"
+  POSTGRES_USER: "scandrix_test"
+  POSTGRES_PASSWORD: "test_password"
+  POSTGRES_HOST_AUTH_METHOD: "trust"
+
+default:
+  image: $GO_IMAGE
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-go"
+    paths:
+      - .gomodcache/
+      - .gocache/
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'
+
+verify:
+  stage: verify
+  variables:
+    DATABASE_URL: "postgres://scandrix_test:test_password@postgres:5432/scandrix_test_db?sslmode=disable"
+    REDIS_URL: "redis://redis:6379/0"
+    RABBITMQ_URL: "amqp://guest:guest@localhost:5672/"
+    KMS_MASTER_KEY: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends python3 >/dev/null
+    - go mod verify
+    - go test -count=1 ./cmd/envcheck
+    - go run ./cmd/envcheck
+    - make license-check
+    - go vet ./...
+
+lint:
+  stage: verify
+  script:
+    - go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.5
+    - "$(go env GOPATH)/bin/golangci-lint run --timeout=5m"
+
+test:
+  stage: test
+  services:
+    - name: pgvector/pgvector:pg16
+      alias: postgres
+    - name: redis:7-alpine
+      alias: redis
+  variables:
+    MIGRATION_DATABASE_URL: "postgres://scandrix_test:test_password@postgres:5432/scandrix_test_db?sslmode=disable"
+    SCANDRIX_TEST_DATABASE_URL: "postgres://scandrix_test:test_password@postgres:5432/scandrix_test_db?sslmode=disable"
+    SCANDRIX_ANALYTICS_TEST_DATABASE_URL: "postgres://scandrix_test:test_password@postgres:5432/scandrix_test_db?sslmode=disable"
+    SCANDRIX_E2E_RUNTIME_DSN: "postgres://scandrix_runtime:test_password@postgres:5432/scandrix_test_db?sslmode=disable"
+    REDIS_URL: "redis://redis:6379/0"
+    JWT_SECRET: "ci-ephemeral-test-jwt-secret-key-minimum-32-bytes"
+    GITHUB_WEBHOOK_SECRET: "ci-ephemeral-test-webhook-secret-key-32b"
+    SCANDRIX_CI_SIGNING_KEY: "ci-ephemeral-test-signing-key-minimum-32b"
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends postgresql-client >/dev/null
+    - |
+      until pg_isready -h postgres -U scandrix_test -d scandrix_test_db; do
+        sleep 2
+      done
+    - go run ./cmd/migrate migrations
+    - PGPASSWORD=test_password psql -h postgres -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 -f migrations/ops/002_least_privilege_runtime_role.sql
+    - PGPASSWORD=test_password psql -h postgres -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 -c "ALTER ROLE scandrix_runtime WITH LOGIN PASSWORD 'test_password'"
+    - go test -race -covermode=atomic -coverprofile=coverage.out ./...
+    - |
+      total_pct=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
+      echo "Total Go statement coverage: ${total_pct}%"
+  coverage: '/Total Go statement coverage: (\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    paths:
+      - coverage.out
+    expire_in: 7 days
+
+build:
+  stage: build
+  needs: ["verify", "test"]
+  script:
+    - go build ./...
+    - mkdir -p bin
+    - go build -o bin/scandrix-api ./cmd/api
+    - go build -o bin/scandrix-server ./cmd/server
+    - go build -o bin/scandrix-webhooks ./cmd/webhooks
+    - go build -o bin/scandrix-worker ./cmd/worker
+    - go build -o bin/scandrix-mcp-manager ./cmd/mcp-manager
+    - go build -o bin/scandrix-ast-cli ./cmd/ast-cli
+    - go build -o bin/scandrix-analytics-cli ./cmd/analytics-cli
+    - go build -o bin/scandrix-try ./cmd/try
+    - go build -o bin/scandrix-migrate ./cmd/migrate
+    - ls -lh bin/

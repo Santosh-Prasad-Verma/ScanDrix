@@ -1,0 +1,40 @@
+:8080 {
+    encode zstd gzip
+
+    header {
+        -Server
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    # Health check endpoint for the load balancer itself
+    handle /lb-health {
+        respond "ScanDrix Load Balancer Healthy" 200
+    }
+
+    # High-Availability Reverse Proxy load balancing across Server 1 & Server 2
+    reverse_proxy scandrix-api-1:8080 scandrix-api-2:8080 {
+        lb_policy round_robin
+        lb_try_duration 3s
+        lb_try_interval 250ms
+
+        # Active Health Checking (removes unhealthy nodes automatically)
+        health_uri /healthz
+        health_interval 5s
+        health_timeout 2s
+        health_status 200
+
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 60s
+        }
+
+        # Strip spoofable edge IP headers & forward authenticated proxy metadata
+        header_up -CF-Connecting-IP
+        header_up -True-Client-IP
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+        header_up X-Real-IP {remote_host}
+    }
+}

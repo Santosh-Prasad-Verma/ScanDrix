@@ -1,0 +1,59 @@
+<Tabs>
+    <Tab title="Single Provider / Fixed Model (Self-Hosted)">
+        Ideal for self-hosted deployments using a single AI key or local OpenAI-compatible server (`Ollama`, `vLLM`, `LM Studio`):
+
+        ```env
+        # Default model selector
+        API_LLM_PROVIDER_MODEL="gpt-4o-mini"
+
+        # Option A: OpenAI or local OpenAI-compatible gateway
+        OPENAI_API_KEY="your-api-key"
+        OPENAI_BASE_URL="https://api.openai.com/v1" # or http://host.docker.internal:11434/v1
+
+        # Option B: OpenRouter / Anthropic / Gemini
+        # OPENROUTER_API_KEY="sk-or-..."
+        # ANTHROPIC_API_KEY="sk-ant-..."
+        # GEMINI_API_KEY="AIza..."
+        ```
+
+        <Info>
+            In Go (`internal/llm/byok/env_config.go`), system-managed keys also accept comma-separated pools (`GEMINI_API_KEYS`, `OPENROUTER_API_KEYS`, `MISTRAL_API_KEYS`, `GROQ_API_KEYS`, `COHERE_API_KEYS`) for automatic key fallback.
+        </Info>
+
+        <Card
+            title="Model Configuration Guides"
+            icon="sparkles"
+            href="/en/knowledge_base/can-i-use-my-own-llm-provider"
+        >
+            See detailed setup instructions for Cloud BYOK (`/byok`), AWS Bedrock, Google Vertex AI, OpenRouter, Moonshot, Novita, and local models.
+        </Card>
+    </Tab>
+
+    <Tab title="Task-Routed / Multi-Provider (Production)">
+        Configure specialized models per review stage across providers (`internal/config/config.go` & `internal/llm/byok/env_config.go`):
+
+        ```env
+        OPENAI_API_KEY=
+        ANTHROPIC_API_KEY=
+        GEMINI_API_KEY=
+        OPENROUTER_API_KEY=
+        DEEPSEEK_API_KEY=
+        BEDROCK_BEARER_TOKEN=
+        BEDROCK_REGION="us-east-1"
+        VERTEX_ACCESS_TOKEN=
+        VERTEX_PROJECT_ID=
+        VERTEX_LOCATION="us-central1"
+
+        # Optional per-stage overrides
+        AI_MODEL_TRIAGE=
+        AI_MODEL_LOGIC=
+        AI_MODEL_SECURITY=
+        AI_MODEL_PERF=
+        AI_MODEL_VERIFIER=
+        ```
+
+        <Info>
+            Workspaces can also manage encrypted BYOK credentials, custom model routing across 6 tasks, and RPM/TPM limits directly from **AI providers** (`/byok`) in the dashboard.
+        </Info>
+    </Tab>
+</Tabs>

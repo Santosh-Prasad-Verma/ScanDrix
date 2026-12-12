@@ -1,0 +1,37 @@
+meta {
+  name: 21 - Session Chain 3/5 - Reusing A Spent Refresh Token Is Detected
+  type: http
+  seq: 21
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/refresh
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "refresh_token": "{{chainSpentRefresh}}"
+  }
+}
+
+script:pre-request {
+  if (bru.getVar('chainSkip') === 'true') {
+    bru.runner.skipRequest();
+  }
+}
+
+tests {
+  test("Replaying the already-used refresh token returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+
+  test("Error body flags the reuse and session revocation", function() {
+    expect(res.getBody().error).to.contain("token reuse detected");
+  });
+}

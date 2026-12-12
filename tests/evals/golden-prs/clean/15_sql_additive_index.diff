@@ -1,0 +1,6 @@
+diff --git a/migrations/099_add_safe_index.sql b/migrations/099_add_safe_index.sql
+--- a/migrations/099_add_safe_index.sql
++++ b/migrations/099_add_safe_index.sql
+@@ -1,2 +1,3 @@
++-- Additive concurrent index for fast webhook lookup
+ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_webhook_events_created_at ON webhook_events (created_at DESC);

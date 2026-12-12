@@ -1,0 +1,83 @@
+## System Requirements
+
+<AccordionGroup>
+  <Accordion title="Recommended Hardware">
+    Sized for self-hosted deployments running AST indexing, vector retrieval, and worker pipelines.
+
+    - **CPU**: 2+ cores (4+ recommended for concurrent PR reviews)
+    - **RAM**: 8GB+ (16GB recommended when running local models or multi-worker clusters)
+    - **Storage**: 60GB+ free space (PostgreSQL 16 + `pgvector` AST graphs, RabbitMQ queues, and Redis state)
+  </Accordion>
+  <Accordion title="Required Software">
+    - **Docker** (latest stable) with the Compose plugin (`docker compose`)
+    - **Go 1.25+** and **Node.js 22+** (when building binaries or running `scandrix-dashboard` directly from source)
+    - **Domain name or fixed IP** behind TLS if receiving webhooks from external Git providers
+  </Accordion>
+  <Accordion title="Required Ports">
+    - **`3001`** — ScanDrix Next.js Dashboard (`scandrix-dashboard`)
+    - **`8080`** — Go REST & SSE API (`scandrix-api` / `scandrix-server`)
+    - **`8081`** — Go Webhooks Ingestion Service (`scandrix-webhooks`)
+    - **`8082`** — Worker Health Probe (`HEALTH_PROBE_PORT`, internal only)
+    - **`3101`** — MCP Manager (`API_MCP_MANAGER_PORT` / `MCP_MANAGER_PORT`, optional)
+    - **`5432`** *(host `5433` in default compose)* — PostgreSQL 16 + `pgvector` (internal)
+    - **`6379`** — Redis 7.2 (internal)
+    - **`5672` / `15672`** — RabbitMQ 3.13 AMQP / Management UI (internal, bound to `127.0.0.1` by default)
+  </Accordion>
+  <Accordion title="Services">
+    Core services defined in `docker-compose.yml`:
+
+    - `postgres` — `pgvector/pgvector:pg16` relational + 1536-dim vector store (no MongoDB)
+    - `redis` — `redis:7.2-alpine` distributed locks, rate limiters, SSE channels, replay guard
+    - `rabbitmq` — `rabbitmq:3.13-management-alpine` quorum queues and dead-letter exchanges
+    - `scandrix-migrate` — one-shot schema migration runner (`migrations/001`–`101`)
+    - `scandrix-api` — REST/SSE API (`:8080`) running under least-privilege role `scandrix_runtime`
+    - `scandrix-webhooks` — signed SCM/PM/billing webhook ingestion (`:8081`)
+    - `scandrix-worker` — review pipeline & background cron daemon (`WORKER_ROLE=all|code-review|analytics`)
+    - `scandrix-mcp-manager` *(optional, `docker-compose.cluster.yml`)* — external MCP connector broker (`:3101`)
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+  Code verification sandboxes default to `SANDBOX_PROVIDER=auto` (cascading configured E2B and optional Vercel Sandbox tokens in `internal/sandbox/factory.go`). In non-production local development only, setting `ALLOW_LOCAL_SANDBOX=true` enables host shell fallback; production deployments fail closed unless a remote sandbox credential is configured.
+</Note>
+
+## Domain Name & TLS Setup
+
+Your Git provider must reach the webhook endpoint over HTTPS:
+
+- **Dashboard:** e.g. `https://app.yourdomain.com` (`APP_BASE_URL`)
+- **API:** e.g. `https://api.yourdomain.com` (`API_PUBLIC_URL`, `:8080`)
+- **Webhooks:** route `https://webhooks.yourdomain.com` (or path `/github/webhook`, `/gitlab/webhook`, `/bitbucket/webhook`, `/azure-repos/webhook`, `/forgejo/webhook`) directly to `scandrix-webhooks` on port **`8081`**.
+
+See [Reverse Proxy](/en/how_to_deploy/deploy_scandrix/reverse_proxy) for Nginx rules.
+
+## Initial Configuration
+
+<Steps>
+  <Step title="Clone ScanDrix">
+    ```bash
+    git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git
+    cd ScanDrix
+    ```
+  </Step>
+  <Step title="Create and populate .env">
+    ```bash
+    cp .env.example .env
+    # Generate cryptographically strong secrets:
+    openssl rand -base64 32   # use distinct values for JWT_SECRET, SCANDRIX_ENCRYPTION_KEY, KMS_MASTER_KEY, POSTGRES_PASSWORD, REDIS_PASSWORD, RABBITMQ_PASSWORD
+    ```
+    <Warning>
+      Never rotate `SCANDRIX_ENCRYPTION_KEY` or `KMS_MASTER_KEY` without backing up encrypted BYOK/integration records first. For offline Ed25519 enterprise licenses, use `scandrix-keygen`.
+    </Warning>
+  </Step>
+  <Step title="Validate environment contract">
+    ```bash
+    go run ./cmd/envcheck
+    ```
+  </Step>
+  <Step title="Boot services">
+    ```bash
+    docker compose up -d
+    ```
+  </Step>
+</Steps>

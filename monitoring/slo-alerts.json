@@ -1,0 +1,79 @@
+{
+  "datasourceUid": "grafanacloud-prom",
+  "folderUid": "scandrix-slos",
+  "folderTitle": "ScanDrix SLO Alerts",
+  "rules": [
+    {
+      "uid": "scandrix-slo-http-5xx",
+      "title": "ScanDrix SLO: HTTP 5xx Error Rate > 1%",
+      "ruleGroup": "ScanDrix SLOs",
+      "for": "5m",
+      "expr": "sum(rate(scandrix_http_responses_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(scandrix_http_responses_total[5m])), 0.001)",
+      "threshold": 0.01,
+      "noDataState": "OK",
+      "execErrState": "OK",
+      "labels": {
+        "severity": "critical",
+        "service": "scandrix-api",
+        "slo": "availability"
+      },
+      "annotations": {
+        "summary": "ScanDrix HTTP 5xx error rate exceeded 1% over 5 minutes"
+      }
+    },
+    {
+      "uid": "scandrix-slo-outbox-lag",
+      "title": "ScanDrix SLO: Outbox Relay Lag > 5m (300s)",
+      "ruleGroup": "ScanDrix SLOs",
+      "for": "5m",
+      "expr": "max(scandrix_outbox_relay_lag_seconds)",
+      "threshold": 300,
+      "noDataState": "OK",
+      "execErrState": "OK",
+      "labels": {
+        "severity": "warning",
+        "service": "scandrix-worker",
+        "slo": "freshness"
+      },
+      "annotations": {
+        "summary": "Transactional outbox oldest pending event lag exceeded 300s"
+      }
+    },
+    {
+      "uid": "scandrix-slo-llm-fallback",
+      "title": "ScanDrix SLO: LLM Fallback Rate > 20%",
+      "ruleGroup": "ScanDrix SLOs",
+      "for": "10m",
+      "expr": "sum(rate(scandrix_llm_attempts_total{used_fallback=\"true\"}[15m])) / clamp_min(sum(rate(scandrix_llm_attempts_total[15m])), 0.001)",
+      "threshold": 0.2,
+      "noDataState": "OK",
+      "execErrState": "OK",
+      "labels": {
+        "severity": "warning",
+        "service": "scandrix-worker",
+        "slo": "llm_reliability"
+      },
+      "annotations": {
+        "summary": "LLM provider fallback rate exceeded 20% over 15 minutes"
+      }
+    },
+    {
+      "uid": "scandrix-slo-sql-p95",
+      "title": "ScanDrix SLO: SQL Query P95 Latency > 250ms",
+      "ruleGroup": "ScanDrix SLOs",
+      "for": "5m",
+      "expr": "histogram_quantile(0.95, sum by (le) (rate(scandrix_db_query_duration_seconds_bucket[5m])))",
+      "threshold": 0.25,
+      "noDataState": "OK",
+      "execErrState": "OK",
+      "labels": {
+        "severity": "warning",
+        "service": "scandrix-api",
+        "slo": "latency"
+      },
+      "annotations": {
+        "summary": "PostgreSQL transaction p95 duration exceeded 250ms over 5 minutes"
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+---
+title: "Upgrading"
+description: "Safely upgrade your self-hosted ScanDrix deployment across Docker Compose and PostgreSQL migrations."
+icon: "arrow-up"
+---
+
+<Note>
+  Self-hosted instances (`SCANDRIX_CLOUD_MODE=false`) send one anonymous daily heartbeat to `https://telemetry.scandrix.dev/v1/heartbeat` unless `SCANDRIX_TELEMETRY_DISABLED=true` is set. See [Anonymous Telemetry](/en/how_to_deploy/deploy_scandrix/telemetry).
+</Note>
+
+## Before Upgrading
+
+1. Back up your PostgreSQL database (`postgres_data` volume or `pg_dump`) and safeguard `.env` (preserving `SCANDRIX_ENCRYPTION_KEY`, `KMS_MASTER_KEY`, `INTEGRATION_ENCRYPTION_KEY`, `PROVENANCE_SIGNING_KEY`, and `JWT_SECRET` so encrypted workspace credentials stay readable).
+2. Compare `.env.example` with your `.env` after pulling updates and validate contracts cleanly with `go run ./cmd/envcheck`.
+
+## Docker Compose Upgrade Steps
+
+<Steps>
+  <Step title="Pull latest source & review config changes">
+    ```bash
+    git pull origin main
+    git diff HEAD~1 .env.example
+    go run ./cmd/envcheck
+    ```
+  </Step>
+  <Step title="Rebuild images & run forward migrations cleanly">
+    `scandrix-migrate` runs as a `service_completed_successfully` dependency before `scandrix-api`, `scandrix-webhooks`, and `scandrix-worker` start, applying any pending migrations (`migrations/001`–`101`):
+
+    ```bash
+    docker compose build
+    docker compose up -d
+    ```
+  </Step>
+  <Step title="Verify Dashboard & Canary Health">
+    ```bash
+    cd scandrix-dashboard && npm ci && npm run build
+    cd .. && go run ./cmd/canary -api-url http://localhost:8080 -dashboard-url http://localhost:3001
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  Never regenerate encryption secrets (`SCANDRIX_ENCRYPTION_KEY`, `KMS_MASTER_KEY`, `INTEGRATION_ENCRYPTION_KEY`) on an existing database with connected BYOK keys or SCM installations unless performing a planned key-rotation migration. Also never run `docker compose down -v` unless you intend to delete persistent `postgres_data`, `redis_data`, and `rabbitmq_data` volumes permanently.
+</Warning>
+
+## Zero-Downtime Rolling Order
+
+When running multiple containers or Kubernetes pods:
+
+1. Run **`scandrix-migrate`** (`migrations/001`–`101`) to completion first.
+2. Roll **`scandrix-api`** (`:8080`) and **`scandrix-webhooks`** (`:8081`).
+3. Roll **`scandrix-worker`** (`:8082`) and optional **`scandrix-mcp-manager`** (`:3101`).
+4. Deploy updated **`scandrix-dashboard`** (`:3001`).

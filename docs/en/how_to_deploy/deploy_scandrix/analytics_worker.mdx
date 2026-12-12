@@ -1,0 +1,60 @@
+---
+title: "Worker Roles & Analytics"
+description: "Run dedicated code-review and analytics/maintenance workers in ScanDrix via WORKER_ROLE."
+icon: "chart-line"
+---
+
+The ScanDrix backend worker binary (`scandrix-worker`, [`cmd/worker/main.go`](https://github.com/Santosh-Prasad-Verma/ScanDrix/blob/main/cmd/worker/main.go)) supports isolating asynchronous pull request review consumers from periodic analytics, DORA aggregation, retention purging, and billing crons using **`WORKER_ROLE`**.
+
+## Valid `WORKER_ROLE` Modes
+
+Validated at boot by `internal/worker/role.go`:
+
+| Value | RabbitMQ Review Consumers & Outbox Relay | Maintenance, DORA, Retention & Billing Crons |
+| :--- | :---: | :---: |
+| `all` *(default)* | Enabled | Enabled |
+| `code-review` | Enabled (plus review watchdogs & sandbox reaper) | Disabled |
+| `analytics` | Disabled | Enabled |
+
+<Note>
+  Any unrecognized `WORKER_ROLE` fails worker startup immediately (`WORKER_ROLE must be set to 'code-review', 'analytics', or 'all'`).
+</Note>
+
+## What `WORKER_ROLE=analytics` Runs
+
+When started in `analytics` (or `all`) mode, the worker disables RabbitMQ PR review consumption (`Worker code review consumers disabled (WORKER_ROLE=analytics)`) and schedules maintenance and analytics jobs against PostgreSQL:
+
+- **`DORAAggregatorCron` (every 6h):** Recomputes daily `materialized_dora_daily_rollups` from `analytics_pull_request_events` for the Cockpit dashboards.
+- **`RetentionPurgeCron` (every 1h):** Enforces workspace `zero_retention_enabled` and `data_retention_days` policies by deleting `review_artifacts` and scrubbing `pull_request_reviews.summary`.
+- **`PaymentReconciliationCron` (every 30m) & `BillingLifecycleCron` (every 15m):** Reconciles Razorpay subscriptions and billing states.
+- **`LicenseSeatPruner` (every 24h), `TrialLifecycleCron` (1h), `SSOSessionCleanup` (1h), `SpendLimitAlertCron` (1h), `EmailDeadLetterCron` (5m).**
+- **`SelfHostedBeaconService` (daily):** Sends anonymous aggregated self-hosted heartbeats unless `SCANDRIX_TELEMETRY_DISABLED=true`, `DO_NOT_TRACK=true`, or `API_CLOUD_MODE=true`.
+
+## Example Split-Worker Compose Override
+
+You can run horizontally scaled `code-review` workers alongside a singleton `analytics` worker sharing the same PostgreSQL (`DATABASE_URL` using `scandrix_runtime`), Redis, and `.env`:
+
+```yaml
+services:
+  scandrix-worker:
+    environment:
+      - WORKER_ROLE=code-review
+      - HEALTH_PROBE_PORT=8082
+
+  scandrix-worker-analytics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/app/bin/scandrix-worker"]
+    env_file:
+      - .env
+    environment:
+      - WORKER_ROLE=analytics
+      - HEALTH_PROBE_PORT=8082
+```
+
+Verify the worker health probe with:
+
+```bash
+curl -f http://localhost:8082/healthz
+```

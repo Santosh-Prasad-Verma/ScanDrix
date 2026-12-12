@@ -1,0 +1,46 @@
+meta {
+  name: 09 - Viewer Account Login (RBAC setup)
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/login
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "email": "{{viewerEmail}}",
+    "password": "{{viewerPassword}}"
+  }
+}
+
+script:pre-request {
+  // viewerEmail / viewerPassword are secrets in environments/local.bru (vars:secret).
+  // Fail early with the variable NAME, never its value.
+  if (!bru.getEnvVar('viewerEmail') || !bru.getEnvVar('viewerPassword')) {
+    throw new Error('Set viewerEmail and viewerPassword (secrets) in the local environment for an existing viewer-role account');
+  }
+}
+
+tests {
+  test("Viewer login returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Viewer session has the viewer role", function() {
+    const data = res.getBody();
+    expect(data.accessToken).to.be.a('string').and.not.empty;
+    expect(data.user.role).to.equal('viewer');
+  });
+
+  test("Stores the viewer token separately from the owner's authToken", function() {
+    bru.setVar('viewerToken', res.getBody().accessToken);
+  });
+}

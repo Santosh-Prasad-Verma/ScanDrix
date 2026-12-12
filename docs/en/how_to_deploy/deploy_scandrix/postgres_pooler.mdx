@@ -1,0 +1,63 @@
+---
+title: "PostgreSQL Connection Pooling"
+description: "Run ScanDrix with Neon Pooler, PgBouncer, or Supabase Transaction Pooler using separate pooled runtime DSNs and direct migration DSNs."
+icon: "database"
+---
+
+ScanDrix supports running **pooled runtime traffic** (through Neon Pooler, PgBouncer, or Supabase Transaction Pooler on port `6543`/`6432`) separately from **direct schema migrations** (direct unpooled TCP `:5432`).
+
+## Pooled vs. Direct Connections
+
+| Role | Environment Variable | Connected By | Points at Pooler? |
+| :--- | :--- | :--- | :---: |
+| **Runtime (Least-Privilege `scandrix_runtime`)** | `DATABASE_URL` / `DATABASE_RUNTIME_URL` | `scandrix-api`, `scandrix-webhooks`, `scandrix-worker`, `scandrix-mcp-manager` | Yes |
+| **Migrations (Owner / DDL)** | `DIRECT_URL` / `MIGRATION_DATABASE_URL` / `DATABASE_URL_UNPOOLED` | `scandrix-migrate` one-shot container (`migrations/001`–`101`) | **No** (direct PostgreSQL `:5432`) |
+
+### Why Migrations Need a Direct Connection
+
+- DDL operations in migrations (`CREATE EXTENSION IF NOT EXISTS vector`, `CREATE INDEX CONCURRENTLY`, transactional schema locks) require direct session continuity rather than transaction-level multiplexing.
+- Real-time review status streaming in the UI uses **Redis Pub/Sub + Go SSE channels** (`internal/realtime`), not long-lived PostgreSQL `LISTEN` connections.
+
+## Recommended Configuration
+
+In `.env`:
+
+```env
+# Runtime queries via pooler (least-privilege scandrix_runtime role)
+DATABASE_URL=postgres://scandrix_runtime:PASSWORD@pooler.internal:6432/scandrix?sslmode=require
+
+# Direct unpooled connection used exclusively by scandrix-migrate
+DIRECT_URL=postgres://scandrix_app:PASSWORD@postgres-primary.internal:5432/scandrix?sslmode=require
+MIGRATION_DATABASE_URL=postgres://scandrix_app:PASSWORD@postgres-primary.internal:5432/scandrix?sslmode=require
+
+# Per-service pgx pool bounds (configured in docker-compose.yml)
+API_DATABASE_MAX_CONNS=25
+WEBHOOKS_DATABASE_MAX_CONNS=10
+WORKER_DATABASE_MAX_CONNS=15
+DATABASE_MIN_CONNS=2
+DATABASE_ACQUIRE_TIMEOUT=3s
+```
+
+<Warning>
+  Never pass owner/superuser credentials (`postgres` / `scandrix_app`) to runtime application containers (`scandrix-api`, `scandrix-worker`, `scandrix-webhooks`, `scandrix-mcp-manager`). Keeping runtime pods on `scandrix_runtime` guarantees PostgreSQL `FORCE ROW LEVEL SECURITY` stays strictly enforced across all 105 tenant-scoped tables.
+</Warning>
+
+## PgBouncer Settings Checklist
+
+```ini
+[pgbouncer]
+pool_mode = transaction
+track_extra_parameters = statement_timeout,idle_in_transaction_session_timeout
+max_client_conn = 1000
+default_pool_size = 40
+```
+
+Budget `default_pool_size` across the sum of `API_DATABASE_MAX_CONNS`, `WEBHOOKS_DATABASE_MAX_CONNS`, and `WORKER_DATABASE_MAX_CONNS` across all replicas.
+
+## Verify Database Isolation
+
+After applying migrations and switching runtime traffic to the pooled DSN, verify zero RLS bypasses and active role enforcement:
+
+```bash
+go test -race ./internal/database -run "TestNoNewRLSBypass|TestRLSTableInventoryIsCurrent"
+```

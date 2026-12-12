@@ -1,0 +1,7 @@
+diff --git a/api/db/users.py b/api/db/users.py
+--- a/api/db/users.py
++++ b/api/db/users.py
+@@ -8,4 +8,5 @@ def get_user_by_id(cursor, user_id: int):
+-    cursor.execute("SELECT id, role FROM users WHERE id = %s", (user_id,))
++    cursor.execute("SELECT id, role, is_active FROM users WHERE id = %s", (user_id,))
+     return cursor.fetchone()

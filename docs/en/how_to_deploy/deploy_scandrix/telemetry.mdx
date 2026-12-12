@@ -1,0 +1,76 @@
+---
+title: "Anonymous Telemetry"
+description: "What the self-hosted Go heartbeat sends and how to opt out."
+icon: "satellite-dish"
+---
+
+When running **self-hosted** (`SCANDRIX_CLOUD_MODE=false`), `scandrix-worker` (under `WORKER_ROLE=analytics` or `WORKER_ROLE=all`) sends **one anonymous daily heartbeat** to `https://telemetry.scandrix.dev/v1/heartbeat` (`internal/telemetry/beacon/transport.go`).
+
+- **ScanDrix Cloud** skips the beacon automatically.
+- All errors are swallowed cleanly (`internal/telemetry/beacon/service.go`) so telemetry never blocks worker startup or review execution.
+
+## Exact JSON Schema (`HeartbeatMetrics`)
+
+Defined in `internal/telemetry/beacon/models.go` and compiled by `HeartbeatCollectorService.Collect`:
+
+```json
+{
+  "scandrix": {
+    "version": "1.0.0",
+    "deployment": "docker-compose",
+    "uptime_hours": 124
+  },
+  "runtime": {
+    "go_version": "go1.25.3",
+    "os": "linux",
+    "arch": "amd64",
+    "cpu_count": 8,
+    "db_type": "postgres",
+    "db_version": "PostgreSQL 16.4"
+  },
+  "usage_7d": {
+    "active_users": 12,
+    "organizations": 1,
+    "teams": 2,
+    "repos_connected": 9,
+    "prs_reviewed": 184,
+    "suggestions_generated": 0,
+    "suggestions_applied": 0
+  },
+  "config": {
+    "drixy_rules_enabled": true,
+    "agent_review_repos_pct": 0,
+    "integrations": ["github", "slack"]
+  }
+}
+```
+
+- `deployment` reports `"docker"`, `"docker-compose"`, `"k8s"`, `"bare"`, or `"unknown"`.
+- `integrations` emits only recognized provider slugs (`github`, `gitlab`, `bitbucket`, `azure_repos`, `azure_boards`, `jira`, `slack`, `msteams`, `discord`, `notion`, `forgejo`).
+
+## What Is Never Sent
+
+- Source code, diffs, AST nodes, file paths, or rule contents
+- Emails, names, JWTs, OAuth tokens, BYOK API keys, or webhook secrets
+- Organization slugs, workspace names, repository URLs, or custom hostnames
+
+## Disable Telemetry
+
+Set any of the following in `.env`:
+
+```env
+SCANDRIX_TELEMETRY_DISABLED=true
+# Also honored:
+# DO_NOT_TRACK=true
+# AIR_GAPPED=true
+```
+
+To route heartbeats to an internal collector during testing, override `SCANDRIX_TELEMETRY_ENDPOINT`.
+
+## Operator Observability (Axiom, OpenTelemetry & Grafana Cloud)
+
+Operators running ScanDrix Cloud or self-hosted monitoring can export runtime logs, distributed traces (including OpenTelemetry GenAI LLM telemetry), and Prometheus metrics:
+
+- **Axiom Structured Logs:** Set `AXIOM_INGEST_TOKEN` (or `AXIOM_API_TOKEN`) + `AXIOM_LOGS_DATASET` (optional `AXIOM_ORG_ID`, `AXIOM_ENDPOINT` defaulting to `https://api.axiom.co`). Shipped records include `service.name`, `service.instance.id`, `deployment.environment`, and active `trace_id` / `span_id`.
+- **Axiom GenAI / OTel Traces (`v1/traces`):** Set `AXIOM_INGEST_TOKEN` + `AXIOM_TRACES_DATASET` (or `OTEL_EXPORTER_OTLP_ENDPOINT` + `OTEL_EXPORTER_OTLP_HEADERS`). Every LLM call records `gen_ai.provider.name`, `gen_ai.system`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*` tokens, `gen_ai.usage.cost_usd`, `gen_ai.response.finish_reasons`, and `error.type`. See `monitoring/axiom-dashboards.md`.
+- **Grafana Cloud Metrics & `/metrics`:** Expose authenticated Prometheus `/metrics` (`METRICS_SCRAPE_TOKEN`) or push OTLP metrics via `GRAFANA_OTLP_ENDPOINT`, `GRAFANA_STACK_ID` (or `GRAFANA_PROMETHEUS_USER`), and `GRAFANA_API_TOKEN` (or `GRAFANA_SERVICE_ACCOUNT_TOKEN`). Importable dashboard JSON and SLO alert rules live in `monitoring/grafana-scandrix-dashboard.json` and `monitoring/slo-alerts.json`.

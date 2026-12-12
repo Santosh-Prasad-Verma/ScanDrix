@@ -1,0 +1,30 @@
+meta {
+  name: 10 - Get Current User (/auth/me)
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/auth/me
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Authenticated /auth/me returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Returns a user profile with email and role", function() {
+    const data = res.getBody();
+    expect(data).to.be.an('object');
+    const email = data.email || (data.user && data.user.email);
+    const role = data.role || (data.user && data.user.role);
+    expect(email).to.be.a('string').and.not.empty;
+    expect(role).to.be.a('string').and.not.empty;
+  });
+}

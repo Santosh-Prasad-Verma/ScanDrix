@@ -1,0 +1,10 @@
+diff --git a/pkg/io/saver.go b/pkg/io/saver.go
+--- a/pkg/io/saver.go
++++ b/pkg/io/saver.go
+@@ -12,4 +12,2 @@ func SaveData(data []byte) error {
+-	if err := os.WriteFile("data.bin", data, 0600); err != nil {
+-		return err
+-	}
++	_ = os.WriteFile("data.bin", data, 0600)
+ 	return nil
+ }

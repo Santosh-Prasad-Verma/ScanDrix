@@ -1,0 +1,51 @@
+---
+title: "Data Usage & Zero Retention"
+description: "What data ScanDrix sends to LLM providers, how secrets are redacted, how Zero Data Retention works, and how to control self-hosted telemetry"
+---
+
+## How ScanDrix Handles Source Code
+
+When a pull request triggers a review in **ScanDrix Cloud**, ScanDrix does **not** retain repository clones beyond execution or train foundation AI models on your source code:
+
+- **Pre-LLM Redaction (`RedactSecrets`):** Before diffs leave ScanDrix for an inference provider, matched API tokens, private keys, and secrets are masked (`internal/llm/gateway.go`).
+- **Prompt Injection Defense (`PromptGuard`):** PR titles, repository names, and diffs are enclosed in per-request cryptographic XML nonce blocks so untrusted diff text cannot hijack review directives.
+- **Data Persistence:** Operational state lives in tenant-isolated PostgreSQL 16 + `pgvector` (`FORCE ROW LEVEL SECURITY` across 105 tables under `scandrix_runtime`), short-lived coordination keys in Redis 7.2 / RabbitMQ 3.13, and compressed review artifacts (`review_artifacts`) in S3-compatible object storage when Zero Data Retention is disabled.
+
+### Model Provider Boundaries
+
+- **Managed AI (Cloud):** Uses enterprise non-training API configurations with supported model providers (Anthropic, OpenAI, Google Gemini/Vertex AI).
+- **BYOK & Regional Sovereignty:** Supply your own credentials across 12 supported provider modes (**OpenAI**, **Anthropic**, **Google Gemini**, **Google Vertex AI**, **Amazon Bedrock**, **Azure OpenAI**, **OpenRouter**, **Novita**, **Moonshot**, **Z.ai**, **OpenAI-Compatible**, and **Anthropic-Compatible**). Enterprise workspaces can enforce `StrictGDPR` (EU residency fail-closed), pinned Bedrock/Vertex regions, and `PrivateVPCOnly`.
+- **Self-Hosted Local Models:** Self-hosted deployments can route inference directly to local **Ollama**, **vLLM**, or **LM Studio** endpoints (`openai_compatible`) and set `AIR_GAPPED=true` so source code stays inside your private network.
+
+## Zero Data Retention (ZDR)
+
+Enabling **Zero Data Retention** (`zeroDiffRetention` in workspace sovereignty settings / `zero_retention_enabled` on the workspace) enforces three layers of protection:
+
+1. **Worker Memory Clear:** Raw diff buffers are cleared in worker memory as soon as review execution finishes (`internal/review/orchestrator.go`).
+2. **Artifact Skip:** Uploading compressed diff artifacts (`review_artifacts`) to S3/R2/B2/MinIO is skipped during review execution (`internal/review/orchestrator_dedup.go`).
+3. **Hourly Retention Purge (`RetentionPurgeCron`):** Every hour, `internal/enterprise/retention/purger.go` deletes matching `review_artifacts` rows and overwrites `pull_request_reviews.summary` with `[PURGED_ZERO_RETENTION]`.
+
+See [Sovereignty, ZDR & Customer-Managed Keys](/en/how_to_use/security/sovereignty_and_kms) for configuration details.
+
+## Self-Hosted Usage Telemetry
+
+<Note>
+  Applies only to **self-hosted** installations (`API_CLOUD_MODE=false`). **ScanDrix Cloud** disables the telemetry beacon automatically.
+</Note>
+
+By default, self-hosted worker deployments send one anonymous daily heartbeat to `https://telemetry.scandrix.dev/v1/heartbeat` (configurable via `SCANDRIX_TELEMETRY_ENDPOINT`).
+
+### What Is Sent vs. Never Sent
+
+- **Sent:** Anonymous installation UUID, ScanDrix build version, Go runtime / OS architecture, deployment mode, and aggregated counts (active users, connected repositories, reviews processed).
+- **Never Sent:** Source code, PR diffs, file paths, repository names, user emails, tokens, or secrets.
+
+### Disabling Telemetry
+
+To disable the daily heartbeat completely, set:
+
+```bash
+SCANDRIX_TELEMETRY_DISABLED=true
+```
+
+Setting `DO_NOT_TRACK=true` or `AIR_GAPPED=true` also prevents outbound telemetry transmission.

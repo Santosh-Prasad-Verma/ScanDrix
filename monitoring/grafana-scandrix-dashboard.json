@@ -1,0 +1,181 @@
+{
+  "title": "ScanDrix Platform & LLM Observability",
+  "uid": "scandrix-platform-observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["scandrix", "slo", "llm", "otlp"],
+  "timezone": "utc",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "grafanacloud-prom", "value": "grafanacloud-prom" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP Request Rate by Status Class",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status_class) (rate(scandrix_http_responses_total[5m]))",
+          "legendFormat": "{{status_class}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HTTP 5xx Error Ratio (SLO < 1%)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(scandrix_http_responses_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(scandrix_http_responses_total[5m])), 0.001)",
+          "legendFormat": "5xx_ratio"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "HTTP Request Latency P95 (seconds)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(scandrix_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "LLM Calls by Provider, Model & Status",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, model, status) (rate(scandrix_llm_attempts_total[5m]))",
+          "legendFormat": "{{provider}}/{{model}} ({{status}})"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "LLM Token Consumption Rate (tokens/sec)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, model, type) (rate(scandrix_llm_tokens_total[5m]))",
+          "legendFormat": "{{provider}}/{{model}} {{type}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "LLM Request Latency P95 (seconds)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, provider, model) (rate(scandrix_llm_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{provider}}/{{model}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "PR Reviews Processed & Active Workers",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, status) (rate(scandrix_reviews_processed_total[5m]))",
+          "legendFormat": "reviews {{provider}} {{status}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(scandrix_active_workers)",
+          "legendFormat": "active_workers"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Outbox Relay Lag & Pending Events",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(scandrix_outbox_relay_lag_seconds)",
+          "legendFormat": "lag_seconds"
+        },
+        {
+          "refId": "B",
+          "expr": "max(scandrix_outbox_pending_events)",
+          "legendFormat": "pending_events"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "PostgreSQL Transaction P95 & Pool Connections",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, scope) (rate(scandrix_db_query_duration_seconds_bucket[5m])))",
+          "legendFormat": "db_p95 {{scope}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(scandrix_db_pool_acquired_conns)",
+          "legendFormat": "acquired_conns"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Findings Discovered & Webhook Replay Dedups",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (severity, category) (rate(scandrix_findings_discovered_total[5m]))",
+          "legendFormat": "finding {{severity}} {{category}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider) (rate(scandrix_webhook_replay_duplicates_total[5m]))",
+          "legendFormat": "replay_dedup {{provider}}"
+        }
+      ]
+    }
+  ]
+}

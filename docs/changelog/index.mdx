@@ -1,0 +1,90 @@
+---
+title: "Changelog"
+description: "Verified ScanDrix platform, security, and review engine releases."
+rss: true
+---
+
+<div className="scandrix-changelog-shell">
+    <div className="scandrix-changelog-filter-sidebar">
+        <div className="scandrix-changelog-filter-panel" aria-label="Changelog filters">
+            <p className="scandrix-changelog-filter-heading">Filters</p>
+            <div className="scandrix-changelog-filter-options">
+                <label className="scandrix-changelog-filter-button">
+                    <input className="scandrix-changelog-filter-control" type="checkbox" id="scandrix-filter-security" />
+                    <span>Security</span>
+                </label>
+                <label className="scandrix-changelog-filter-button">
+                    <input className="scandrix-changelog-filter-control" type="checkbox" id="scandrix-filter-ai-engine" />
+                    <span>AI Engine</span>
+                </label>
+                <label className="scandrix-changelog-filter-button">
+                    <input className="scandrix-changelog-filter-control" type="checkbox" id="scandrix-filter-byok" />
+                    <span>BYOK</span>
+                </label>
+                <label className="scandrix-changelog-filter-button">
+                    <input className="scandrix-changelog-filter-control" type="checkbox" id="scandrix-filter-self-hosted" />
+                    <span>Self-hosted</span>
+                </label>
+            </div>
+        </div>
+    </div>
+
+    <div className="scandrix-changelog-release">
+        <div className="scandrix-changelog-meta">
+            <span className="scandrix-changelog-date">December 2026</span>
+        </div>
+
+        <div className="scandrix-changelog-content">
+            <div className="scandrix-changelog-section">
+                <div role="heading" aria-level="2" className="scandrix-changelog-section-label">What's new</div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-ai-engine filter-security">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">Pre-Merge Gates, Release Notes, Verified Fix Commits &amp; Compliance Evidence Packs</div>
+                    <p className="scandrix-changelog-copy">Workspace policies now enforce server-backed pre-merge gates (<code>GET/PUT /gates/policy</code>), track gate evaluations on PR timelines and Cockpit views, and draft changelog release notes from PR history.</p>
+                    <ul className="scandrix-changelog-list">
+                        <li><strong>Verified Fix Commits &amp; Revert:</strong> Preview patches, commit verified fixes to a new branch or PR (<code>POST /fixes/apply</code>), or revert commits cleanly (<code>POST /fixes/{"{fixId}"}/revert</code>) with DSSE in-toto provenance.</li>
+                        <li><strong>Evidence Pack PDF Exports:</strong> Export SOC 2 CC6.1, ISO 27001 A.8, and HIPAA 164.312 aligned compliance evidence packs directly from <code>GET /workspaces/{"{workspaceId}"}/audit-logs/evidence-pack?format=pdf</code>.</li>
+                        <li><strong>Paused PR Paths &amp; Command Learnings:</strong> View and resume <code>/drixy pause</code> paths and curate learned workspace guidance right from Drixy Rules settings.</li>
+                    </ul>
+                </div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-ai-engine">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">False-Positive &amp; Anti-Hallucination Benchmark Gate (`make eval`)</div>
+                    <p className="scandrix-changelog-copy">Added 8 clean zero-false-positive diffs alongside 8 seeded vulnerability cases in <code>sdrx_golden_benchmark.json</code>, paired with anti-hallucination AST symbol checks and <code>make eval</code> CI enforcement.</p>
+                </div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-security filter-byok">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">Multi-Cloud CMEK, Sovereignty Policies &amp; Zero Data Retention Purger</div>
+                    <p className="scandrix-changelog-copy">Enterprise workspaces can bind Customer-Managed Encryption Keys across <code>aws_kms</code>, <code>gcp_kms</code>, <code>azure_kv</code>, and <code>vault_transit</code>, enforce <code>StrictGDPR</code> EU residency and <code>PrivateVPCOnly</code> AI routing, and enable hourly <code>RetentionPurgeCron</code> scrubbing for Zero Data Retention.</p>
+                </div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-self-hosted filter-security">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">105-Table PostgreSQL Force RLS &amp; Webhook Replay Protection</div>
+                    <p className="scandrix-changelog-copy">Completed full convergence onto non-superuser <code>scandrix_runtime</code> across 105 RLS-enforced tables (<code>0</code> bypasses verified in <code>TestNoNewRLSBypass</code>) through migration <code>095_drixy_rules_unique_and_default.sql</code>, durable webhook idempotency keys (<code>090</code>), and live SSE stream isolation (<code>085</code>).</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div className="scandrix-changelog-release">
+        <div className="scandrix-changelog-meta">
+            <span className="scandrix-changelog-date">October – November 2026</span>
+        </div>
+
+        <div className="scandrix-changelog-content">
+            <div className="scandrix-changelog-section">
+                <div role="heading" aria-level="2" className="scandrix-changelog-section-label">Core Platform Milestones</div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-ai-engine">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">Go Review Pipeline &amp; 6 Multi-Agent Specialists</div>
+                    <p className="scandrix-changelog-copy">Unified Go microservices (<code>scandrix-api</code>, <code>scandrix-webhooks</code>, <code>scandrix-worker</code>, <code>scandrix-mcp-manager</code>) running the 6-specialist multi-agent review pipeline, deterministic Drixy rules engine, and AST graph analysis.</p>
+                </div>
+
+                <div className="scandrix-changelog-item scandrix-changelog-filterable filter-security filter-byok">
+                    <div role="heading" aria-level="3" className="scandrix-changelog-title">12 BYOK Provider Modes, Air-Gap Gate &amp; XMLDSig SAML / OIDC SSO</div>
+                    <p className="scandrix-changelog-copy">Enabled regional Bedrock/Vertex/local Ollama BYOK routing, pre-LLM <code>RedactSecrets</code> + cryptographic <code>PromptGuard</code> XML nonces, strict IdP certificate XMLDSig validation, SCIM 2.0 group provisioning, and runtime <code>AIR_GAPPED=true</code> enforcement.</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

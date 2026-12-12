@@ -1,0 +1,269 @@
+---
+title: "Overview"
+description: "Reviewers your team defines, each with its own instructions, files, knowledge and tools. They run next to Drixy on the pull requests their files match."
+tag: "beta"
+---
+
+import { FeatureBadge } from "/snippets/feature-badge.jsx";
+
+<div className="scandrix-feature-badges">
+  <FeatureBadge id="cloud" detail="Available on ScanDrix Cloud, including the trial.">
+    <Badge icon="cloud" stroke>Teams &amp; Enterprise</Badge>
+  </FeatureBadge>
+  <FeatureBadge id="self-hosted" detail="Requires a Teams or Enterprise license on Cloud or self-hosted.">
+    <Badge icon="server" stroke>Self-hosted</Badge>
+  </FeatureBadge>
+  <FeatureBadge id="beta" detail="Custom agents run on eligible plans. Free workspaces keep any agents they already saved.">
+    <Badge icon="flask" color="orange" stroke>Beta</Badge>
+  </FeatureBadge>
+</div>
+
+## Overview
+
+A custom agent is a reviewer your team writes for one concern: architecture boundaries, duplicated code, a security policy, end-to-end test coverage. Each agent has:
+
+- **Instructions**: what to look for, what to ignore, and what proof a finding needs
+- **Files**: the globs it reviews. It runs only when a pull request changes one of them
+- **Skills & docs**: guides from the repository it follows
+- **Tools**: read-only MCP plugins (via `scandrix-mcp-manager`) and workspace rules/guidelines
+- **Comments & model**: its tag, format, severity floor, comment limit, writing style and model
+
+Agents run beside Drixy's own review. Each one reports only its own focus, and its comments carry a tag with its name, so the team knows who is speaking.
+
+Under **Run automatically**, choose **Every matching PR** or **When risk is found**. The latter runs only after [Risk assessment](/en/how_to_use/code_review/configs/risk) confirms a risk on the pull request. Choose **Every matching PR** if the agent should also run when assessment is off or unavailable. Every agent also receives the risk result as context. An explicit `@drixy -v <agent>` ignores this condition while keeping the agent's files, permissions and plan checks. An agent-only run never approves the PR.
+
+Free keeps saved agents, skills and docs. Agents run again after an upgrade.
+
+<CardGroup cols={2}>
+  <Card title="Skills, docs and tools" icon="toolbox" href="/en/how_to_use/code_review/custom_agents_knowledge_and_tools">
+    Link repository guides (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`) and curated MCP plugins.
+  </Card>
+  <Card title="Best practices" icon="list-check" href="/en/how_to_use/code_review/custom_agents_best_practices">
+    Write agents that find real problems and stay quiet otherwise.
+  </Card>
+</CardGroup>
+
+## Where to find them
+
+Open **Code review → What to review**. The **Custom agents** section sits below the review categories, with a **New agent** button and a link to **Skills & docs**.
+
+Owners, and Repo Admins on the repositories assigned to them, can create and edit agents. Other roles see them read-only.
+
+Each row shows the agent's switch, its tag color, the first line of its instructions, chips for its files, skills, docs and tools, and what it did lately (for example `9 PRs · 15 posted · 30 days`). Click a row to open the agent's page. The **⋯** menu has **Edit**, **Try it** and **Delete**.
+
+<Note>
+  Custom agents are configured in the app only. `customAgents` and `knowledge` keys in `scandrix-config.yml` are ignored, and the review says so in its closing comment. See [FAQ](#faq).
+
+  With [Centralized Config](/en/how_to_use/code_review/configs/centralized_config) on, the agent screens show its banner, and a save that opens or updates a pull request on the centralized repository ends with a toast and an **Open pull request** link. The centralized repository's `scandrix-config.yml` files don't define agents, skills or docs either: those keys are ignored there too.
+</Note>
+
+## Levels
+
+Agents follow the scope picker at the top of the **Code review** group, like the rest of your settings.
+
+| Level | What it does |
+| --- | --- |
+| **Global** | Agents for every repository that has no list of its own. |
+| **Repository** | The list starts as the global one. The first change you save there gives the repository its own list, which **replaces** the global one. From then on, changes to the global agents don't reach it, and the screen says: "This repository has its own agents list. Changes to the global agents don't reach it." |
+| **Directory** | **Adds** its agents to the repository's. The repository's agents show as **From repository** (or **From repository, off**) and are read-only there. |
+
+At a directory, an inherited agent opens read-only with **Override at this directory**. Overriding copies the agent into the directory with the same id, so the copy replaces the repository's agent for that directory: change its instructions, or turn it off. Deleting the override brings the repository's agent back.
+
+<Note>
+  A directory's agents run when the review uses that directory's settings. See [Directory-Level Settings](/en/how_to_use/code_review/configs/directory_level) for how a pull request picks its settings.
+</Note>
+
+## Create an agent
+
+<Steps>
+  <Step title="Click New agent">
+    In **What to review → Custom agents**, click **New agent**.
+  </Step>
+  <Step title="Pick a starting point">
+    **Templates** start from written instructions:
+
+    | Template | Focus |
+    | --- | --- |
+    | **Architecture** | Layer boundaries, dependency direction and where new code belongs. |
+    | **E2E coverage** | User-facing changes that ship without an end-to-end test for the flow. |
+    | **Regression & hallucination** | Behavior that silently changed, and calls to APIs that do not exist. |
+    | **Security reviewer** | Injection, auth and tenant checks, secrets and unsafe input handling. |
+    | **Blank** | Start from nothing and write your own instructions. |
+
+    **Import from repository** lists the skills found on the repository's default branch and turns one into a reviewer that loads it on every review. It is not available at the global level, since skills live in each repository.
+  </Step>
+  <Step title="Shape it on its page">
+    The agent is saved right away and its page opens. Set its files, link skills and docs, add tools.
+  </Step>
+  <Step title="Try it, then turn it on">
+    A new agent starts **off**. Run it with [Try it](#try-it) on a real pull request. When its comments look right, turn it on.
+  </Step>
+</Steps>
+
+<Tip>
+  The agent's name is also its command name: "Data Contracts" answers to `@drixy -v data-contracts`. Two agents whose names give the same command name can't be saved at the same level. `@drixy -v business-logic` always runs [Business Logic Validation](/en/how_to_use/code_review/business_logic_validation), so don't give an agent that name.
+</Tip>
+
+## The agent page
+
+The page has a status line (on/off, the files it runs on and what it posted in the last 30 days), four cards, and the **Try it** panel. Changes on the page are kept with **Save**.
+
+When the agent's latest runs failed or stopped before finishing, the status line says so, with the reason and what fixes it: **Change the model** when the model is gone or the account can't use it, **Open AI providers** for a rejected key or an account out of credits. It clears once a run finishes.
+
+### Instructions
+
+| Field | Notes |
+| --- | --- |
+| **Name** | Up to 60 characters. Shown on the agent's tag. Avoid a name that repeats a Drixy category (Bug, Performance, Security, Business Logic); the page suggests a distinct one. |
+| **Instructions** | Up to 8,000 characters. A brief to a reviewer who knows the codebase: what to look for, what to ignore, what proof a finding needs. |
+| **Run automatically** | **Every matching PR** (the default) or **When risk is found**. Manual `@drixy -v` runs ignore it. |
+
+### Files & knowledge
+
+| Field | Notes |
+| --- | --- |
+| **Files** | Globs the agent reviews, e.g. `src/payments/**`. Empty runs on every pull request. |
+| **Except** | Globs it skips, e.g. `**/*.test.ts`, `**/generated/**`. |
+| **Skills & docs** | The guides this agent follows, read from the pull request's target branch, or from another repository at its default branch or a branch or tag you set. See [Skills, docs and tools](/en/how_to_use/code_review/custom_agents_knowledge_and_tools). |
+
+Globs are matched against the path from the repository root, at every level, including at a directory.
+
+**Ignored files.** Your repository's ignored paths (in **General**) still apply, with one exception: a glob that **names** a file reaches it even when the repository ignores it. A glob names a file when one of its path segments is literal and its last segment is more than `*` or `**`:
+
+| Glob | Reaches ignored files? |
+| --- | --- |
+| `package.json`, `apps/web/package.json`, `**/Dockerfile`, `infra/**/*.tf` | Yes |
+| `**`, `**/*`, `**/*.ts`, `*.{ts,tsx}`, `src/**`, `apps/web/*` | No |
+
+Secret files (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*` and other SSH keys) are never shown to an agent, and a glob that names them doesn't change that. Templates such as `.env.example` are not secret files.
+
+A pull request whose changed files are all ignored is still reviewed by an agent that names one of them, and only by it: Drixy's own review has nothing to look at.
+
+### Tools
+
+  When [Custom Agents](/en/how_to_use/code_review/custom_agents) settings are configured in the dashboard, their entries manage workspace instructions. Live automated PR reviews execute the 6 built-in specialists in Heavy mode (`--heavy`) alongside Drixy rules and repo guidelines.
+
+### Comments & model
+
+| Field | Options |
+| --- | --- |
+| **Tag** | The color of the agent's tag on its comments. |
+| **Format** | **Inline comments**, or **One PR comment** with all the agent's findings, most severe first. |
+| **Minimum severity** | **Team minimum** follows **Minimum severity to post** in What to review. **Low (everything)**, **Medium**, **High** or **Critical** set the agent's own floor. |
+| **Max comments per pull request** | Posts the most severe ones. Empty for no limit. |
+| **Suggested fix** | **When confident**: the comment proposes code when the agent is sure of the change. **Never**: it only describes the problem. |
+| **How it writes** | Up to 2,000 characters on tone, length and what every comment must say. Empty uses the team's writing settings. Comments are always in the language set in **General**. |
+| **Model** | **Routing default** follows the **Custom Agents** task in **Code review → Routing**. You can pick one of your BYOK models instead. Without BYOK models, the agent uses ScanDrix's models. |
+
+**Delete agent**, at the bottom of the page, removes the agent. Its findings stay on past pull requests.
+
+## Try it
+
+**Try it** runs the agent as it is on screen, saved or not, on one pull request of the repository. Nothing is posted.
+
+<Steps>
+  <Step title="Paste a pull request link">
+    On the agent's page, paste the link of a pull request from this repository and click **Run agent**. It takes a few minutes on a large change.
+  </Step>
+  <Step title="Read the result">
+    The header counts findings, how many were kept and how many would post. Below it:
+
+    - **Warnings**: what the run lost, such as no checkout (the agent read only the diff), a CLI that could not be installed, or a skill or doc that could not be used
+    - **Skills opened**, with the reference files the agent read
+    - **Tool calls**, each with its input and output, including CLI output
+    - **Findings**: each one **kept**, **dropped** or **unverified**, with the reason, the rule it quotes, and the **Comment** that would post
+  </Step>
+  <Step title="Change and run again">
+    Edit the instructions, globs or tools and run again. If you edit after a run, the page warns that the result is from an earlier version.
+  </Step>
+</Steps>
+
+Try it works at repository and directory level, and needs permission to edit code review settings. If no changed file matches the agent's globs, the run is skipped and says why.
+
+## Run one agent on a pull request
+
+Comment on a pull request with the agent's command name on the first line:
+
+```
+@drixy -v data-contracts
+```
+
+Drixy runs that agent alone, on the whole pull request, even while the agent is off, and posts its comments. Drixy's own reviewers don't run, and the pull request is never approved by this command. If no agent answers to that name, Drixy replies with the names that do.
+
+## How agents run in a review
+
+<Steps>
+  <Step title="Pick the agents">
+    Every enabled agent whose globs match at least one changed file runs. An agent with no matching file doesn't run, and neither does one set to **When risk is found** on a pull request with no confirmed risk.
+  </Step>
+  <Step title="Review">
+    Each agent reviews only its files, beside Drixy's own review, and reports only what its instructions ask for. It reads skills and docs from the target branch (a guide of another repository from the branch set for it) and uses its tools.
+  </Step>
+  <Step title="Check every finding">
+    A convention finding cites the workspace instruction, Drixy rule, or repository guide it applies (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`). Every finding passes through ScanDrix's verifier and deduplication/severity checks so unverified findings are dropped cleanly.
+  </Step>
+  <Step title="Apply the agent's settings">
+    The agent's minimum severity, then its comment limit (the most severe are kept).
+  </Step>
+  <Step title="Merge with the main review">
+    When an agent and Drixy report the same problem, one comment is kept. For a team rule inside the agent's focus, the agent's comment wins. For anything else, Drixy's comment stays.
+  </Step>
+  <Step title="Post">
+    Comments carry the agent's tag. A convention comment cites the rule applied (the guide and its words, or "agent's instructions"). A finding backed by a CLI shows the CLI output lines that name the file, under **Evidence**.
+  </Step>
+</Steps>
+
+Each agent's comments carry its tag, so the pull request shows which agent said what. The agent's page shows what it did in the last 30 days: the pull requests it reviewed and the comments it posted.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Instructions | 8,000 characters |
+| How it writes | 2,000 characters |
+| CLIs per agent | 3 |
+| Skills per agent (and for the main review) | 20 |
+| Docs per agent (and for the main review) | 10 |
+| Doc tokens per agent (and for the main review) | 20,000 |
+| Rule & instruction context | Managed per workspace in Drixy Rules & repository guidelines |
+
+## FAQ
+
+<AccordionGroup>
+  <Accordion title="Why didn't my agent run?">
+    Check, in order:
+
+    - It is **off**. New agents start off. `@drixy -v <name>` runs it anyway.
+    - It is set to **When risk is found** and the pull request has no confirmed risk, or Risk assessment is off.
+    - No changed file matches its **Files** globs, or every match is in **Except**.
+    - Its files are in the repository's ignored paths and its globs don't name them. Name the files explicitly (see [Files & knowledge](#files-&-knowledge)).
+    - Its files were deleted in the pull request.
+    - At a repository with its own list, an agent added at the global level later doesn't reach it.
+    - At a directory, the review used the repository's settings (for example, the pull request touched two configured directories).
+  </Accordion>
+  <Accordion title="Why was a finding dropped?">
+    Run the agent with **Try it** on the same pull request: each dropped finding shows its reason. The usual ones:
+
+    - The quote is not in the guide on the branch it is read from (paraphrased, or the guide changed only in the pull request).
+    - The finding is outside what the agent's instructions ask for.
+    - The verifier found no support for it in the code.
+    - It was below the agent's minimum severity, or over its comment limit.
+    - Drixy's review reported the same problem and kept its comment.
+  </Accordion>
+  <Accordion title="Why is a guide from another repository not applied?">
+    **Try it** shows, under **Warnings**, which file was not read and why. The usual reasons:
+
+    - The repository is no longer connected to ScanDrix (unselected in Git settings, renamed, or its access revoked). Connect it again, then pick it under **Other repository…**.
+    - The integration's repositories could not be listed at that moment. The next review tries again.
+    - The file is not on that repository's default branch, or on the branch or tag you set.
+  </Accordion>
+  <Accordion title="Can I configure agents in scandrix-config.yml?">
+    No. `customAgents` and `knowledge` in `scandrix-config.yml` are not read. The closing comment says: "scandrix-config.yml: customAgents is not read from this file; configure custom agents in the app."
+  </Accordion>
+  <Accordion title="Can a pull request change the rules it is judged by?">
+    Skills, repository guides (`CLAUDE.md` / `AGENTS.md` / `.cursor/rules`), and Drixy Rules are fetched from the repository configuration and target branch rather than untrusted arbitrary refs supplied inside a PR body.
+  </Accordion>
+  <Accordion title="What happens to past comments when I delete an agent?">
+    Its findings stay on past pull requests. The skills and docs stay registered on the Skills & docs page.
+  </Accordion>
+</AccordionGroup>

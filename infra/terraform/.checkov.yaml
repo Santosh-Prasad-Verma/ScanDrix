@@ -1,0 +1,33 @@
+# Documented baseline skips for Checkov IaC gate in infra/terraform.
+# Unlisted checks fail PRs and pre-apply checks strictly.
+framework:
+  - terraform
+compact: true
+quiet: true
+skip-check:
+  # Dynamic external SaaS / internet egress & NAT-less subnet topology
+  - CKV_AWS_130
+  # Cost-tier / Customer-Managed KMS CMK / 1-year retention / Multi-AZ / WAF / Cross-Region Replication waivers
+  - CKV_AWS_26
+  - CKV_AWS_136
+  - CKV_AWS_144
+  - CKV_AWS_145
+  - CKV_AWS_149
+  - CKV_AWS_158
+  - CKV_AWS_338
+  - CKV2_AWS_11
+  - CKV2_AWS_12
+  - CKV2_AWS_28
+  - CKV2_AWS_32
+  - CKV2_AWS_47
+  - CKV2_AWS_50
+  - CKV2_AWS_57
+  # ALB access-log bucket intentionally uses BucketOwnerPreferred for regional ELB delivery account and no self-logging loop
+  - CKV2_AWS_65
+  - CKV2_AWS_62
+  - CKV_AWS_18
+  - CKV_AWS_21
+  # ALB terminates TLS at the listener and forwards over private VPC to internal target groups
+  - CKV_AWS_378
+  # Two availability zones are indexed sequentially across region portability
+  - CKV_AWS_394

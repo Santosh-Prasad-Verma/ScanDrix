@@ -1,0 +1,62 @@
+---
+title: "ScanDrix MCP Server"
+description: "Expose ScanDrix code review, rules, issues, and repository context tools over authenticated Streamable HTTP or local stdio MCP."
+---
+
+ScanDrix provides both an **authenticated Streamable HTTP MCP server** mounted on `scandrix-api` (`/mcp`) and a **local stdio MCP transport** (`scandrix-mcp-manager --stdio`).
+
+To connect external SaaS MCP tools into ScanDrix itself, see [MCP Manager](/en/how_to_deploy/deploy_scandrix/mcp_manager).
+
+## 1. Enabling Streamable HTTP (`/mcp`)
+
+The HTTP MCP transport is disabled by default (`internal/mcp/guards/mcp_enabled.go`). Enable it in `.env` on `scandrix-api` / `scandrix-server`:
+
+```env
+SCANDRIX_MCP_SERVER_ENABLED=true
+```
+
+Restart `scandrix-api` to expose `POST /mcp` (and `POST /mcp/issues`, `POST /mcp/scandrix-issues`). `GET` and `DELETE` requests return `405 Method Not Allowed`.
+
+<Warning>
+  **Authentication is strictly required on all HTTP MCP methods** (`internal/mcp/http_server.go`). Unlike earlier pre-hardening drafts, unauthenticated discovery requests (`initialize`, `tools/list`, `tools/call`) are **not** permitted — every request must present a valid workspace user `Authorization: Bearer <JWT>` token (failing closed with `401` / `503` if missing or unauthenticated).
+</Warning>
+
+Example authenticated tool discovery call:
+
+```bash
+curl -X POST https://api.yourdomain.com/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <YOUR_JWT_TOKEN>' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+## 2. Local stdio Transport
+
+For local IDEs (Claude Code, Cursor, Windsurf), run `scandrix-mcp-manager` in stdio mode:
+
+```bash
+go run ./cmd/mcp-manager --stdio
+```
+
+## 3. Registered Tool Families
+
+Tools implemented in `internal/mcp/server.go`, `internal/mcp/tools/` (`backends.go`, `mem_backends.go`), and `internal/mcp/scopes.go`:
+
+### Review, Rules & Gate Tools
+- `drixy_review_diff` / `scandrix_review_diff` — Analyze unified diffs using ScanDrix review rules
+- `drixy_list_rules` / `scandrix_list_rules` — List active Drixy rules
+- `drixy_generate_artifacts` — Generate rule/compliance artifacts
+- `drixy_gate_status` — Inspect pre-merge release gate evaluation status
+- `scandrix_scan`, `scandrix_review`, `scandrix_apply_fix`, `scandrix_trace_recall`, `scandrix_analyze_snippet`, `scandrix_catalog_search`, `scandrix_validate_syntax`, `scandrix_lookup_osv_vulnerability`
+
+### Code Management Tools
+- `list_repositories` (`SCANDRIX_LIST_REPOSITORIES`), `list_pull_requests` (`SCANDRIX_LIST_PULL_REQUESTS`), `list_commits` (`SCANDRIX_LIST_COMMITS`), `get_pull_request_details` (`SCANDRIX_GET_PULL_REQUEST`), `get_repository_files`, `get_repository_content`, `get_repository_languages`, `get_pull_request_file_content`, `get_diff_for_file`, `get_pull_request_diff`
+
+### Rules, Memories & Issue Tracking Tools
+- **Drixy Rules & Memory:** `get_drixy_rules`, `get_rules_repository`, `create_drixy_rule`, `update_drixy_rule`, `delete_drixy_rule`, `create_drixy_memory`, `find_drixy_memories`
+- **Tracked Issues (`POST /mcp` or `/mcp/issues`):** `list_scm_issues`, `get_scm_issue`, `create_issue`, `list_tracked_issues`, `get_issue_details`, `update_issue_status`, `update_issue_category`, `delete_issue`
+
+## Protocol Limits
+
+- HTTP transport supports `POST` JSON-RPC 2.0 requests only (stateless per request; no `Mcp-Session-Id`).
+- Cross-workspace `organizationId` arguments are rejected at authorization middleware boundaries.

@@ -1,0 +1,33 @@
+meta {
+  name: 05 - List Executions Honors Limit And Page Filters
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/pull-requests/executions?limit=5&page=1
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Filtered listing returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Requested limit and page are echoed and respected", function() {
+    const d = res.getBody();
+    expect(d.limit).to.equal(5);
+    expect(d.page).to.equal(1);
+    expect(d.data.length).to.be.at.most(5);
+  });
+
+  test("total_pages is consistent with total and limit", function() {
+    const d = res.getBody();
+    expect(d.total_pages).to.equal(Math.ceil(d.total / d.limit));
+  });
+}

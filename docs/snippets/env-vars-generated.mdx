@@ -1,0 +1,77 @@
+All environment variables documented below are verified against `cmd/envcheck/env_contract_gen.go`, `internal/config/config.go`, `internal/llm/byok/env_config.go`, `internal/mcp/manager/config/config.go`, and `docker-compose.yml`. Run `make env-check` (`go run ./cmd/envcheck`) to validate contracts locally.
+
+## Runtime & Public URLs
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `APP_ENV` | – | `development` | Environment mode (`development`, `staging`, `production`) |
+| `SCANDRIX_CLOUD_MODE` / `API_CLOUD_MODE` | – | `false` | Set `true` on ScanDrix Cloud API/worker deployments; keep `false` for Self-Hosted Community Edition |
+| `WEB_NODE_ENV` | – | `production` | Dashboard runtime mode (`production` on Cloud dashboard; `self-hosted` for Self-Hosted Community Edition) |
+| `PORT` | – | `8080` | `scandrix-api` / `scandrix-webhooks` HTTP listen port (`8081` for webhooks in Compose) |
+| `HEALTH_PROBE_PORT` / `WORKER_HEALTH_PORT` | – | `8080` (`8082` worker) | Worker liveness/readiness probe port (`/healthz`, `/livez`, `/readyz`) |
+| `APP_BASE_URL` / `SCANDRIX_APP_BASE_URL` | Yes (prod) | `http://localhost:3001` | Public URL of the Next.js dashboard (`scandrix-dashboard`) |
+| `API_PUBLIC_URL` | Yes (prod) | `http://localhost:8080` | Public base URL of `scandrix-api` |
+| `WORKER_ROLE` | – | `all` | Worker mode: `all`, `code-review`, or `analytics` |
+
+## Database, Redis & Queue Topology
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `DATABASE_URL` / `DATABASE_RUNTIME_URL` | Yes | – | PostgreSQL 16 + `pgvector` DSN (least-privilege `scandrix_runtime` role at runtime; supports pooler URLs) |
+| `DIRECT_URL` / `MIGRATION_DATABASE_URL` | Yes (migrations) | – | Direct unpooled PostgreSQL DSN used solely by `scandrix-migrate` (`migrations/001`–`101`) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Compose | `scandrix_app` / – / `scandrix` | Local PostgreSQL container credentials |
+| `DATABASE_MAX_CONNS` / `DATABASE_MIN_CONNS` | – | `25` (`API`) / `2` | pgx pool connection limits (`API_DATABASE_MAX_CONNS`, `WEBHOOKS_DATABASE_MAX_CONNS`, `WORKER_DATABASE_MAX_CONNS`) |
+| `REDIS_URL` / `REDIS_PASSWORD` | Yes | – | Redis 7.2 connection string / password (locks, rate limiters, SSE channels, replay defense) |
+| `RABBITMQ_URL` / `RABBITMQ_FALLBACK_URL` | Yes | – | Primary & fallback AMQP URLs for quorum queues (`scandrix.reviews.v1`, `scandrix.fast.commands.v1`) |
+| `SQS_FIFO_QUEUE_URL` / `CLOUDFLARE_QUEUE_ID` / `QSTASH_TOKEN` | – | – | Optional multi-tier queue failover adapters |
+
+## Cryptography, KMS, Provenance & Auth
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `JWT_SECRET` | Yes | – | Session signing & fallback secret alongside Ed25519 (`EdDSA`) JWKS keys |
+| `KMS_MASTER_KEY` | Yes | – | Envelope encryption master key for AES-256-GCM credentials |
+| `SCANDRIX_ENCRYPTION_KEY` / `SCANDRIX_MASTER_ENCRYPTION_KEY` | Yes (prod) | – | Primary BYOK key encryption secret (highest precedence in `internal/llm/byok/encryption.go`) |
+| `INTEGRATION_ENCRYPTION_KEY` / `DATABASE_ENCRYPTION_KEY` | Yes (prod) | – | Encrypts connected SCM, PM, and database integration secrets |
+| `PROVENANCE_SIGNING_KEY` | Yes (prod) | – | Base64 or hex Ed25519 private seed for signing DSSE in-toto review/fix attestations |
+| `REQUIRE_EMAIL_VERIFICATION` | Cloud/prod | `true` (prod) | Require verified email before token issuance (always `true` when `APP_ENV=production`) |
+| `TURNSTILE_SECRET_KEY` | Cloud | – | Server-side Cloudflare Turnstile secret on `/auth/register` (dashboard sets `NEXT_PUBLIC_CLOUDFLARE_TURNSTILE_SITE_KEY`) |
+| `SCIM_BEARER_TOKEN` | SCIM | – | Dedicated constant-time SCIM 2.0 provisioning bearer token |
+| `SCANDRIX_LICENSE_PUBLIC_KEY`, `SCANDRIX_LICENSE_KEY`, `SCANDRIX_LICENSE_FILE` | Enterprise | – | Offline Ed25519 signed Enterprise tier verification (minted via `scandrix-keygen`) |
+
+## LLM Providers & Routing
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `API_LLM_PROVIDER_MODEL` / `AI_MODEL_DEFAULT` | Recommended | – | Default model name (or `auto`) for self-hosted inference |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | – | – | OpenAI or OpenAI-compatible gateway (`Ollama`, `vLLM`, `LM Studio`) |
+| `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | – | – | Direct provider API keys (plural `*_API_KEYS` comma-lists also supported) |
+| `GEMINI_API_KEY` / `GEMINI_API_KEYS` | – | – | Google Gemini API key(s) |
+| `VERTEX_ACCESS_TOKEN`, `VERTEX_PROJECT_ID`, `VERTEX_LOCATION` | – | `us-central1` | Google Cloud Vertex AI inference |
+| `BEDROCK_BEARER_TOKEN`, `BEDROCK_REGION` | – | `us-east-1` | Amazon Bedrock inference |
+| `OPENROUTER_API_KEY`, `NOVITA_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `AZURE_OPENAI_API_KEY` | – | – | Additional supported cloud providers |
+| `AI_MODEL_TRIAGE`, `AI_MODEL_LOGIC`, `AI_MODEL_SECURITY`, `AI_MODEL_PERF`, `AI_MODEL_VERIFIER` | – | – | Per-specialist model overrides |
+
+## SCM, Webhooks, Storage, Sandbox & MCP
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `GITHUB_WEBHOOK_SECRET`, `GITLAB_WEBHOOK_SECRET`, `BITBUCKET_WEBHOOK_SECRET`, `AZURE_DEVOPS_WEBHOOK_SECRET`, `FORGEJO_WEBHOOK_SECRET` | Per SCM | – | HMAC / token webhook verification secrets (`scandrix-webhooks` `:8081`) |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY` | GitHub App | – | GitHub App authentication (`NEXT_PUBLIC_GITHUB_APP_SLUG` for dashboard install redirect) |
+| `GITHUB_OAUTH_CLIENT_ID` / `SECRET` / `REDIRECT_URI`, `GITLAB_OAUTH_*` | OAuth | – | SCM OAuth sign-in & workspace linking |
+| `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Artifacts | – | zstd-compressed Backblaze B2 / S3 object storage |
+| `SANDBOX_PROVIDER` | – | `auto` | `auto`, `e2b`, `e2b-fallback`, or `vercel` |
+| `ALLOW_LOCAL_SANDBOX` | – | `false` | Local dev host shell fallback outside production when remote tokens are unset |
+| `PROOFOFFIX_SANDBOX_ENABLED` | – | `false` | Enables sandbox patch verification checks |
+| `SCANDRIX_MCP_SERVER_ENABLED`, `SCANDRIX_MCP_MANAGER_URL`, `MCP_MANAGER_PORT`, `MCP_MANAGER_SECRET` | MCP | `false` / `3101` | Controls authenticated `POST /mcp` server & MCP Manager microservice |
+
+## Security Hardening & Telemetry
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `AIR_GAPPED` | – | `false` | Enables `AirGapGate`, blocking outbound public LLM and telemetry egress |
+| `SCANDRIX_TELEMETRY_DISABLED` | – | `false` | Set `true` to disable daily anonymous heartbeat (`https://telemetry.scandrix.dev/v1/heartbeat`) |
+| `SCANDRIX_TELEMETRY_ENDPOINT` | – | `https://telemetry.scandrix.dev/v1/heartbeat` | Custom heartbeat collector URL for testing |
+| `SENTRY_DSN`, `AXIOM_*`, `GRAFANA_*`, `OTEL_EXPORTER_OTLP_*`, `METRICS_SCRAPE_TOKEN`, `GDPR_PSEUDONYM_SECRET`, `RAZORPAY_KEY_ID` | – | – | Observability (Axiom logs/GenAI OTLP traces, Grafana OTLP metrics), `/metrics` auth, GDPR pseudonymization & Razorpay billing |
+| `BIGDATACLOUD_API_KEY`, `BIGDATACLOUD_BLOCK_TOR`, `BIGDATACLOUD_BLOCK_HOSTING` | – | `true` / `false` | Optional BigDataCloud IP intelligence & Tor/ASN signup protection |
+| `ZOHO_DESK_ORG_ID`, `ZOHO_DESK_DEPARTMENT_ID`, `ZOHO_DESK_CLIENT_*`, `ZOHO_DESK_REFRESH_TOKEN` | – | – | Optional Zoho Desk OAuth support ticket integration |

@@ -1,0 +1,310 @@
+---
+title: "Code Review Flow"
+description: "How a Drixy review runs end to end: what starts it, when it skips, what you get back, and what each status means."
+---
+
+<style>{`
+  article[data-page-href="/en/how_to_use/code_review/flow"] [data-layout-item="page-header"] {
+    text-align: center;
+  }
+
+  article[data-page-href="/en/how_to_use/code_review/flow"] [data-layout-item="page-title"] {
+    width: 100%;
+    max-width: 16ch;
+    margin-inline: auto;
+    font-size: clamp(3rem, 8vw, 7.5rem);
+    font-weight: 700;
+    letter-spacing: -0.055em;
+    line-height: 0.92;
+    text-transform: uppercase;
+    text-wrap: balance;
+  }
+
+  article[data-page-href="/en/how_to_use/code_review/flow"] [data-layout-item="page-description"] {
+    max-width: 48rem;
+    margin-inline: auto;
+    font-size: 1.125rem;
+    line-height: 1.7;
+  }
+
+  .review-flow-cta {
+    margin-top: 3rem;
+    padding: clamp(1.75rem, 5vw, 3.5rem);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: radial-gradient(ellipse at 50% 0%, rgba(239, 133, 87, 0.14), transparent 60%), #15141b;
+    text-align: center;
+  }
+
+  .review-flow-cta__eyebrow {
+    margin: 0 0 0.75rem;
+    color: #ef8557;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+  }
+
+  .review-flow-cta__title {
+    margin: 0;
+    font-size: clamp(1.75rem, 4vw, 3rem);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1;
+    text-wrap: balance;
+  }
+
+  .review-flow-cta__description {
+    max-width: 42rem;
+    margin: 1rem auto 0;
+    color: rgba(255, 255, 255, 0.72);
+    line-height: 1.7;
+  }
+
+  .review-flow-cta__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    margin-top: 1.5rem;
+  }
+
+  .review-flow-cta__button {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.25rem;
+    padding: 0.55rem 0.6rem 0.55rem 1rem;
+    border-radius: 999px;
+    background: #ef8557;
+    color: #11100f;
+    font-weight: 650;
+    text-decoration: none;
+    transition: background-color 180ms ease, color 180ms ease, transform 180ms ease;
+  }
+
+  .review-flow-cta__button:hover {
+    background: #f5a07a;
+    color: #11100f;
+    transform: translateY(-1px);
+  }
+
+  .review-flow-cta__label-wrap {
+    position: relative;
+    display: block;
+    height: 1.35em;
+    overflow: hidden;
+  }
+
+  .review-flow-cta__label {
+    display: block;
+    line-height: 1.35;
+    transition: transform 260ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+
+  .review-flow-cta__label--back {
+    position: absolute;
+    top: 100%;
+    left: 0;
+  }
+
+  .review-flow-cta__button:hover .review-flow-cta__label {
+    transform: translateY(-100%);
+  }
+
+  .review-flow-cta__arrow {
+    display: grid;
+    width: 2rem;
+    height: 2rem;
+    place-items: center;
+    border-radius: 50%;
+    background: #11100f;
+    color: #ef8557;
+    transition: transform 260ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+
+  .review-flow-cta__button:hover .review-flow-cta__arrow {
+    transform: translate(2px, -2px);
+  }
+
+  .review-flow-cta__secondary {
+    padding: 0.75rem 1rem;
+    color: rgba(255, 255, 255, 0.8);
+    text-decoration: underline;
+    text-underline-offset: 0.25em;
+  }
+
+  .review-flow-cta__secondary:hover {
+    color: #ef8557;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .review-flow-cta__button,
+    .review-flow-cta__label,
+    .review-flow-cta__arrow {
+      transition: none;
+    }
+  }
+`}</style>
+
+To review a PR in a connected repository now, start a PR comment with `@drixy review`. If a review did not appear, [check the skip reason](#when-drixy-skips).
+
+## What you get
+
+- Inline comments with a concrete suggestion.
+- A PR summary, if enabled.
+- Optionally, an approval or a request for changes. See [Review Policy](/en/how_to_use/code_review/policy).
+- On GitHub (installed as a GitHub App) and Forgejo, a **Drixy Code Review** check on the PR's head commit: complete, completed with warnings, failed or skipped. It reports whether the review ran, not whether the PR has findings.
+- A reaction on the PR showing the review status.
+
+## What starts a review
+
+**Automatically**, when a pull request is opened, when new commits are pushed to it, or when a draft is marked ready for review (every provider except Forgejo). Drixy reviews drafts unless **Review draft pull requests** is off.
+
+### PR comment commands
+
+**On demand**, with a comment on the PR. The command must start the comment:
+
+| Command | What it does |
+| --- | --- |
+| `@drixy start-review` or `@drixy review` | Reviews the commits since the last review (the whole PR on a first review). Resumes a paused PR. |
+| `@drixy review --force` | Reviews the whole PR again, even with no new commits. |
+| `@drixy review --heavy` or `--balanced` | Picks the review mode for this run. See [Routing](/en/how_to_use/code_review/configs/routing). |
+| `@drixy review focus on the auth logic` | Steers the review. See [Steer a Review](/en/how_to_use/code_review/review_directive). |
+| `@drixy -v <agent>` | Runs one [custom agent](/en/how_to_use/code_review/custom_agents) on the whole PR. |
+| `@drixy -v business-logic` | Checks the PR against its task. See [Business Logic Validation](/en/how_to_use/code_review/business_logic_validation). |
+| `@drixy <question>` | Starts a conversation about the PR or a suggestion. |
+
+A review command ignores **Automated code review**, **Review Cadence**, **Ignore title keywords**, **Base Branches** and **Review draft pull requests**. Licenses, ignored authors and ignored files still apply.
+
+If a review is already running on the PR, a command waits and runs when the current review finishes. A push that arrives in the meantime does not start a second review: comment `@drixy review` to review it.
+
+On GitHub, when Drixy reviews as a user account (a personal access token), **Re-request review** on Drixy works like `@drixy start-review` on a PR it already reviewed.
+
+## Status reactions
+
+Drixy shows the status of a review as a reaction in your Git provider and replaces the previous one with the latest (for example 🚀 then 🎉).
+
+<Note>
+  **Native reactions** work on GitHub, GitLab, and Forgejo.
+
+  Azure DevOps and Bitbucket have no reaction API, so Drixy posts the status emoji as a **comment** instead: 👀 (skipped), 😕 (error) and 👎 (no license), but not the 🚀 and 🎉 pair.
+</Note>
+
+### What each emoji means
+
+- 🚀 Processing: Drixy is working on the review.
+- 🎉 Completed: the review finished and the comments are posted.
+- 👀 Skipped: the review did not run. See [When Drixy skips](#when-drixy-skips).
+- 👎 No license: the PR author has no license. GitLab shows a lock (🔒) instead.
+- 😕 Error: the review failed. Run it again with `@drixy start-review`. If it keeps failing, check [Troubleshooting](/en/how_to_use/code_review/troubleshooting) or ask on Discord.
+
+### Where reactions appear
+
+- Automatic review: on the PR description.
+- Review command: on your comment.
+
+### Turn off skip and block feedback
+
+**Code review → General → Review feedback → Show status feedback** controls the 👀 and 👎 reactions and the subscription comments. With it off, Drixy still shows 🚀, 🎉 and 😕. With **Automated code review** off, Drixy does not react to the PRs it skips.
+
+## When Drixy skips
+
+Unless status feedback is off, Drixy shows 👀 on a skipped review. It records the reason either way. The reason appears in the **Drixy Code Review** check (GitHub App and Forgejo). PRs blocked by configuration (license, manual or paused cadence, ignored author) are listed on the **Pull Requests** page under **Drixy skipped**.
+
+| Reason | Why | What to do |
+| --- | --- | --- |
+| Automated Review is disabled | **Automated code review** is off. | Turn it on, or comment `@drixy start-review`. |
+| Title Ignored | The title contains an **Ignore title keywords** entry. | Remove the keyword, or comment `@drixy start-review`. |
+| Draft PR Skipped | **Review draft pull requests** is off. | Mark the PR ready, or turn the setting on. |
+| Branch Mismatch | The target branch is not the default branch or in **Base Branches**. | Add the branch to **Base Branches**. |
+| PR is Closed, PR is Locked | Automatic reviews skip closed and merged PRs, and so does `@drixy review --force`. A plain `@drixy review` reviews a closed or merged PR. Locked PRs are not reviewed. | Reopen or unlock the PR, or comment `@drixy review` on a closed one. |
+| No New Commits | The latest commits were already reviewed. | Comment `@drixy review --force`. |
+| Only Merge Commits | The new commits only merge another branch. | Push a code change, or comment `@drixy review --force`. |
+| Rebase Without Changes | A rebase changed nothing in the code already reviewed. | Comment `@drixy review --force`. |
+| No Files Changed, No changed files in this pull request, All Files Ignored | No changed files are eligible for this review. Deleted files are excluded. Ignored files are eligible only when a custom agent in this run explicitly includes them. A review command on a PR with no commits since the last review can also end here. | Check **Ignored files**, or comment `@drixy review --force` to review the whole PR. |
+| Too Many Files | More than 2,000 files are eligible for the main review and custom agents combined. | Split the PR. |
+| Changes Unreadable, Provider Rate Limited | The Git provider did not return the diff in full, or throttled the request. | Run the review again later. |
+| User is ignored by configuration | The PR author is excluded by **Repositories → PR author filters**. | See [Auto License Assignment](/en/how_to_use/auto_license_assignment#pr-author-filters). |
+| Code reviews are disabled for the centralized config repository, or for the global Drixy Rules source repository | Drixy does not review the repository that holds your shared settings or rules. | Review a different repository. |
+| User Not Licensed | The PR author has no license. | Assign a license or turn on [Auto License Assignment](/en/how_to_use/auto_license_assignment). |
+| No Active Subscription, Plan Limit Exceeded, Trial Reviews Used Up, BYOK Configuration Required, Subscription Check Unavailable | The organization cannot run reviews right now. Drixy also comments on the PR, unless **Show status feedback** is off. | Follow the comment. See [Limits & Pricing](/en/how_to_use/pricing). |
+| PR is paused, Manual mode requires @drixy start-review | **Review Cadence** is Auto-pause or Manual. | Comment `@drixy start-review`. |
+
+<Note>
+  `--force` re-runs a review that was skipped as already reviewed. It does not override a license, plan or file-limit skip, or a closed or merged PR.
+</Note>
+
+## Settings that matter
+
+- [Change when Drixy reviews](/en/how_to_use/code_review/configs/general). Set automatic reviews, cadence, drafts, base branches and ignored paths.
+- [Change what Drixy reports](/en/how_to_use/code_review/configs/what_to_review). Choose review categories and the minimum severity.
+- [Choose review depth and models](/en/how_to_use/code_review/configs/routing). Set Balanced or Heavy and see which models apply.
+- [Control review approvals](/en/how_to_use/code_review/policy). Decide when Drixy requests changes or approves a clean PR.
+- [Troubleshoot reviews](/en/how_to_use/code_review/troubleshooting). Find out why a review did not run or why the output looks different.
+
+<div className="review-flow-cta">
+  <p className="review-flow-cta__eyebrow">Ready to try it?</p>
+  <h2 className="review-flow-cta__title">Put the review flow on your next pull request.</h2>
+  <p className="review-flow-cta__description">
+    Connect a repository, check your review settings, and run the first review with
+    <code> @drixy review</code>.
+  </p>
+  <div className="review-flow-cta__actions">
+    <a className="review-flow-cta__button" href="/en/how_to_use/quickstart">
+      <span className="review-flow-cta__label-wrap">
+        <span className="review-flow-cta__label">Start a review</span>
+        <span className="review-flow-cta__label review-flow-cta__label--back" aria-hidden="true">
+          Start a review
+        </span>
+      </span>
+      <span className="review-flow-cta__arrow" aria-hidden="true">↗</span>
+    </a>
+    <a className="review-flow-cta__secondary" href="/en/how_to_use/code_review/configs/general">
+      Review settings
+    </a>
+  </div>
+</div>
+
+## Review cadence
+
+**Code review → General → Automated code review** turns automatic reviews on or off. **Review Cadence** decides what happens on pushes after the first review:
+
+- **Automatic:** every push is reviewed.
+- **Auto-pause:** Drixy counts the reviews it finished on the PR inside the **Time window (minutes)**. When the count reaches **Pushes to trigger pause** (default 3 in 15 minutes), the next push pauses the PR and Drixy comments "Auto-paused – comment @drixy start-review when you're ready." Pushes are skipped until someone comments `@drixy start-review`.
+- **Manual:** the first review runs when the PR is opened. Later pushes are skipped until someone comments `@drixy start-review`.
+
+## PR Comment Commands (`@drixy` / `@scandrix`)
+
+Verified in `internal/platform/domain/commands/registry.go`:
+
+| Comment Command | Action |
+| :--- | :--- |
+| `@drixy review` / `@drixy start-review` / `/review` | Run (or `--force` re-run) PR review; supports `focus <topic>`, `--fast`, `--heavy` |
+| `@drixy status` | Report current review & gate evaluation status |
+| `@drixy remember <rule>` | Save a repository/path rule learning (prompt-injection validated & role-gated) |
+| `@drixy pause` / `@drixy resume` | Pause or resume automatic reviews on a PR path (manageable in **Paused PR Paths**) |
+| `@drixy resolve` / `@drixy ignore this wont-fix` | Resolve or dismiss a finding with audit trail feedback |
+| `@drixy explain` | Explain the inline finding rationale and evidence |
+| `@drixy generate tests` / `generate docstrings` / `generate diagram` | Synthesize targeted unit tests, docstrings, or Mermaid sequence diagrams |
+| `@drixy create ticket` | Create a tracked issue in your connected PM integration (Jira / Linear) |
+| `@drixy -v business-logic` | Validate changes against the linked Jira/Linear task acceptance criteria |
+| `@drixy <question>` | Conversational Q&A anchored to the PR diff (`CommandChat`) |
+
+## What Drixy does
+
+1. Checks that the PR can be reviewed: license, filters, cadence and new commits.
+2. Resolves the settings that apply (global, repository, directory) and validates them.
+3. When [risk assessment](/en/how_to_use/code_review/configs/risk) is on, assesses the PR and picks the review mode.
+4. Loads the changed files and context, skipping ignored files.
+5. Posts the opening comment, if enabled in **What Drixy writes**.
+6. Checks the PR against its task, if the PR references one and **Business Logic** is on.
+7. Reviews the changes: finds issues, applies Drixy Rules and custom agents, verifies each finding, removes duplicates and applies the **Minimum severity to post**.
+8. Posts inline comments, PR-level comments and the summary.
+9. Approves the PR or requests changes, if enabled.
+
+Drixy keeps the last reviewed commit, so the next review covers only what changed since. After a rebase or force-push, Drixy reviews only what changed where it can compare the new diff with the one it reviewed, and the whole PR otherwise.
+
+## Tips
+
+- Keep PRs small. Large diffs reduce review quality.
+- Link the task in the PR title, branch or description so Drixy can check the PR against it.

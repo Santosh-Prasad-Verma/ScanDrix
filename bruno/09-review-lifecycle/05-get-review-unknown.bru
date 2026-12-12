@@ -1,0 +1,32 @@
+meta {
+  name: 05 - Get Unknown Review Returns 404 (Negative)
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/reviews/{{unknownReviewId}}
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+script:pre-request {
+  // Random UUID v4 shape: cannot collide with a real review
+  const h = () => Math.floor(Math.random() * 16).toString(16);
+  const s = (n) => Array.from({ length: n }, h).join('');
+  bru.setVar('unknownReviewId', `${s(8)}-${s(4)}-4${s(3)}-a${s(3)}-${s(12)}`);
+}
+
+tests {
+  test("Unknown review id returns 404 Not Found", function() {
+    expect(res.getStatus()).to.equal(404);
+  });
+
+  test("Error body states review not found", function() {
+    expect(res.getBody().error).to.equal("review not found");
+  });
+}

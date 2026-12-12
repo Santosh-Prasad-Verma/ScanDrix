@@ -1,0 +1,8 @@
+diff --git a/web/components/UserBadge.tsx b/web/components/UserBadge.tsx
+--- a/web/components/UserBadge.tsx
++++ b/web/components/UserBadge.tsx
+@@ -4,4 +4,5 @@ export function UserBadge({ user }: { user?: { profile?: { name?: string } } }) {
+-	return <span>{user?.profile?.name ?? "Anonymous"}</span>;
++	const displayName = user?.profile?.name?.trim() || "Anonymous";
++	return <span>{displayName}</span>;
+ }

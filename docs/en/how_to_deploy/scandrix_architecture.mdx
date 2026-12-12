@@ -1,0 +1,58 @@
+---
+title: "ScanDrix Architecture"
+description: "Services, data stores, ports, and async review flow for ScanDrix deployments."
+icon: "puzzle-piece"
+---
+
+## Overview
+
+ScanDrix runs a modular **Go microservice backend** paired with a **Next.js 16 dashboard (`scandrix-dashboard`)**, backed by **PostgreSQL 16 + `pgvector`**, **Redis 7.2**, and **RabbitMQ 3.13** (with multi-tier queue failover and dual-rail S3-compatible artifact storage).
+
+```mermaid
+graph LR
+    Git[Git Provider] -->|webhook :8081| Webhooks[scandrix-webhooks]
+    Browser[Browser] -->|HTTP :3001| Web[scandrix-dashboard]
+    Web -->|BFF Proxy :8080| API[scandrix-api]
+    API --> MCP[scandrix-mcp-manager :3101]
+    API -->|SQL / Outbox| Postgres[(PostgreSQL 16 + pgvector)]
+    Webhooks -->|Outbox| Postgres
+    Webhooks -->|Publish| RabbitMQ[(RabbitMQ 3.13)]
+    Postgres -->|Outbox Relay| Worker[scandrix-worker :8082]
+    Worker <--> RabbitMQ
+    Worker -->|Artifacts zstd| S3[(S3 / R2 / B2 / MinIO)]
+    Worker -->|Redacted + Nonce Prompts| LLM[BYOK / Managed / Local LLM]
+```
+
+## Services & Ports
+
+| Service / Container | Binary / Runtime | Default Port | Responsibility |
+| :--- | :--- | :--- | :--- |
+| `scandrix-dashboard` | Next.js 16 (`npm run start`) | `3001` | Web UI, SSO login handoff, and BFF `/api/proxy/api/*` proxy |
+| `scandrix-api` | `/app/bin/scandrix-api` (Go) | `8080` | Auth (Ed25519 JWKS, OAuth, SAML/OIDC), RBAC, PR views, rules, pre-merge gates, fix commits, SSE streams, `/mcp` |
+| `scandrix-webhooks` | `/app/bin/scandrix-webhooks` (Go) | `8081` | Signed webhook ingestion (`github`, `gitlab`, `bitbucket`, `azure-repos`, `forgejo`, `jira`, `linear`, Razorpay) + `webhook_idempotency_keys` |
+| `scandrix-worker` | `/app/bin/scandrix-worker` (Go) | `8082` (probe) | Async PR review pipeline, AST indexing, specialist deliberation, outbox relay, retention/DORA crons (`WORKER_ROLE=all\|code-review\|analytics`) |
+| `scandrix-migrate` | `/app/bin/scandrix-migrate` (Go) | One-shot job | Forward-only PostgreSQL migration runner (`migrations/001`–`101`) |
+| `scandrix-mcp-manager` | `/app/bin/scandrix-mcp-manager` (Go) | `3101` | Optional external MCP connector host (`mcp-manager` schema in PostgreSQL) |
+| `scandrix-server` | `/app/bin/scandrix-server` (Go) | `8080` | Optional unified binary combining API, webhooks, and scheduled crons |
+
+### Health Endpoints
+
+| Service | Probes |
+| :--- | :--- |
+| `scandrix-api` (`:8080`) | `GET /healthz`, `GET /livez`, `GET /readyz`, `GET /metrics` |
+| `scandrix-webhooks` (`:8081`) | `GET /healthz`, `GET /livez`, `GET /readyz`, `GET /metrics` |
+| `scandrix-worker` (`:8082`) | `GET /healthz`, `GET /livez`, `GET /readyz` (`HEALTH_PROBE_PORT`) |
+| `scandrix-mcp-manager` (`:3101`) | `GET /health`, `GET /healthz` |
+
+## Data Stores & Persistence
+
+- **PostgreSQL 16 + `pgvector`:** Single relational & 1536-dim HNSW vector store (`migrations/001`–`101`, Neon primary + Supabase backup/test). App services connect as least-privilege role `scandrix_runtime` with `FORCE ROW LEVEL SECURITY` enforced across **105 tables**; only `scandrix-migrate` uses owner credentials to apply extensions and DDL. *(ScanDrix does not use MongoDB.)*
+- **Redis 7.2:** Distributed locks, token-bucket rate limiters, SSE review progress channels, token budgets, and webhook replay protection (`--requirepass` enabled).
+- **RabbitMQ 3.13 (and Failover Chain):** Quorum queues (`scandrix.reviews.v1`, `scandrix.fast.commands.v1`, `scandrix.billing.v1`, `scandrix.sandbox.invalidate.v1`, `scandrix.dlx`, `scandrix.delayed`), cascading through Fallback AMQP → AWS SQS FIFO → Cloudflare Queues → Upstash QStash → PostgreSQL In-Process Outbox Relay.
+- **Object Storage (`internal/storage/`):** Dual-rail zstd-compressed S3-compatible buckets (Backblaze B2 primary, AWS S3, Cloudflare R2, MinIO) for review artifacts, plus Neon Object Storage primary with Supabase Storage fallback for avatars. Skipped automatically when workspace **Zero Data Retention** is enabled.
+
+## Review Flow
+
+1. Your Git provider delivers an HTTPS webhook to `scandrix-webhooks` (`:8081`), which verifies HMAC/token signatures, checks `webhook_idempotency_keys`, writes to PostgreSQL (`outbox_events`), and enqueues the job.
+2. `scandrix-worker` consumes the task, parses unified diffs (`diff.ParseUnifiedDiff`), acquires an isolated sandbox lease (`internal/sandbox/factory.go`), runs static/AST/Drixy rules analysis, redacts secrets (`RedactSecrets`), fences untrusted code in cryptographic XML nonces (`PromptGuard`), and runs AI synthesis + verifier checks.
+3. Findings, pre-merge gate evaluations, and review comments publish back to your SCM and stream live to `scandrix-dashboard`.

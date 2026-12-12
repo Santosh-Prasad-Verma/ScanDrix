@@ -1,0 +1,33 @@
+meta {
+  name: 02 - Subscribe Review Progress SSE Stream
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/pull-requests/executions/events
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Accept: text/event-stream
+}
+
+tests {
+  // The handler (pull_request_controller.go handleExecutionEvents) sets the SSE
+  // headers and flushes {"type":"connected"} immediately. The connection then
+  // stays open with 15s pings, so Bruno can assert the status and headers only.
+  test("Stream handshake returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Content-Type is text/event-stream", function() {
+    expect(res.getHeader('content-type')).to.include('text/event-stream');
+  });
+
+  test("Response disables caching", function() {
+    expect(res.getHeader('cache-control')).to.include('no-cache');
+  });
+}

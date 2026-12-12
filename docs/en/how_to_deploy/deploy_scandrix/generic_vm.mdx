@@ -1,0 +1,116 @@
+---
+title: "Single-Host VM (Docker Compose)"
+description: "Deploy self-hosted ScanDrix on a Linux VM with Docker Compose, PostgreSQL + pgvector, Redis, RabbitMQ, and Next.js Dashboard."
+icon: "server"
+---
+
+import DeployBasicSetup from '/snippets/deploy-basic-setup.mdx';
+import DeployInstallation from '/snippets/deploy-installation.mdx';
+import LlmApiKeys from '/snippets/llm-api-keys.mdx';
+
+This guide walks through deploying ScanDrix on a single Linux VM using `docker-compose.yml` (bundled PostgreSQL 16 + `pgvector`, Redis 7.2, RabbitMQ 3.13) or `docker-compose.prod.yml` (external/managed PostgreSQL + bundled Redis and Go containers).
+
+<DeployBasicSetup />
+
+## Environment Configuration (.env)
+
+Copy `.env.example` to `.env` in the repository root and configure the sections below before starting containers.
+
+### 1. Core URLs & Runtime
+
+```env
+APP_ENV=production
+API_CLOUD_MODE=false
+SCANDRIX_CLOUD_MODE=false
+WEB_NODE_ENV=self-hosted
+APP_BASE_URL=https://app.yourdomain.com
+API_PUBLIC_URL=https://api.yourdomain.com
+```
+
+### 2. PostgreSQL (Least-Privilege Runtime + Migration DSN)
+
+ScanDrix separates migration DDL privileges from runtime query privileges:
+
+```env
+POSTGRES_USER=scandrix_app
+POSTGRES_PASSWORD=replace_with_strong_password
+POSTGRES_DB=scandrix
+
+# Non-superuser least-privilege role used by scandrix-api, scandrix-webhooks, scandrix-worker
+SCANDRIX_RUNTIME_USER=scandrix_runtime
+SCANDRIX_RUNTIME_PASSWORD=replace_with_strong_runtime_password
+```
+
+Using an external managed PostgreSQL (`DATABASE_URL` + `DIRECT_URL`) instead of the bundled container? Use `docker-compose.prod.yml` and ensure the `vector` (`pgvector`) extension is enabled.
+
+### 3. Redis, RabbitMQ & Cryptography Secrets
+
+```env
+REDIS_PASSWORD=replace_with_strong_redis_password
+RABBITMQ_USER=scandrix_admin
+RABBITMQ_PASSWORD=replace_with_strong_rabbitmq_password
+
+# Distinct cryptographically random keys (openssl rand -base64 32)
+JWT_SECRET=
+SCANDRIX_ENCRYPTION_KEY=
+KMS_MASTER_KEY=
+INTEGRATION_ENCRYPTION_KEY=
+PROVENANCE_SIGNING_KEY=
+```
+
+### 4. LLM Provider Configuration
+
+At least one funded provider credential (system-managed env key or workspace BYOK via `/byok`) is required for AI review stages:
+
+<LlmApiKeys />
+
+For strict network isolation with local models (Ollama/vLLM/LM Studio):
+
+```env
+OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+OPENAI_API_KEY=ollama
+API_LLM_PROVIDER_MODEL=qwen2.5-coder:32b
+AIR_GAPPED=true
+SCANDRIX_TELEMETRY_DISABLED=true
+```
+
+### 5. SCM Webhook Secrets & Public Callback URLs
+
+Configure webhook verification secrets matching your connected Git provider integrations (`scandrix-webhooks` listens on port `8081`):
+
+```env
+GITHUB_WEBHOOK_SECRET=
+GITLAB_WEBHOOK_SECRET=
+BITBUCKET_WEBHOOK_SECRET=
+AZURE_DEVOPS_WEBHOOK_SECRET=
+FORGEJO_WEBHOOK_SECRET=
+
+# Optional GitHub App credentials
+GITHUB_APP_ID=
+GITHUB_APP_SLUG=
+GITHUB_APP_CLIENT_ID=
+GITHUB_APP_CLIENT_SECRET=
+GITHUB_APP_PRIVATE_KEY_PATH=
+```
+
+### 6. Optional Object Storage, Sandboxes & Enterprise Licensing
+
+- **Artifact Storage (`internal/storage/`):** Configure `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (supports AWS S3, Cloudflare R2, Backblaze B2, MinIO). Not required if workspaces enable Zero Data Retention.
+- **Remote Sandboxes (`SANDBOX_PROVIDER=auto`):** Set `E2B_API_KEY` (and optionally `E2B_FALLBACK_API_KEY` or `VERCEL_TOKEN` with `VERCEL_SANDBOX_ENABLED=true`). Production fails closed if unset; non-production testing only may set `ALLOW_LOCAL_SANDBOX=true`.
+- **Offline Signed Enterprise License:** Set `SCANDRIX_LICENSE_PUBLIC_KEY` and `SCANDRIX_LICENSE_KEY` (or `SCANDRIX_LICENSE_FILE`) generated via `scandrix-keygen`.
+
+<DeployInstallation />
+
+## Post-Deploy Verification
+
+Confirm all Go services, health checks, JWKS, and webhook HMAC signatures pass using the built-in canary CLI:
+
+```bash
+go run ./cmd/canary \
+  -api-url http://localhost:8080 \
+  -dashboard-url http://localhost:3001
+```
+
+Next steps:
+- Configure TLS termination with [Reverse Proxy](/en/how_to_deploy/deploy_scandrix/reverse_proxy).
+- Connect a repository via [GitHub App](/en/how_to_deploy/platforms/github/github_app) or [GitLab OAuth](/en/how_to_deploy/platforms/gitlab/gitlab_oauth).

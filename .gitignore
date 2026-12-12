@@ -1,0 +1,201 @@
+# 1. Compiled Binaries & Build Output
+bin/
+dist/
+build/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+/email_previews/
+/review_previews/
+
+# Root-level compiled binaries. These are named explicitly rather than with a
+# `/scandrix-*` glob: the glob also matched the sibling `scandrix-dashboard/`
+# checkout, which is a separate repository and must never be pulled into this
+# one. `go build` without -o writes the binary next to the package, so these
+# names have to stay listed as they are added under cmd/.
+/envcheck
+/export-review-previews
+/canary
+/scandrix-canary
+/scandrix-keygen
+/scandrix-api
+/scandrix-server
+/scandrix-webhooks
+/scandrix-worker
+/scandrix-mcp-manager
+/scandrix-ast-cli
+/scandrix-analytics-cli
+/scandrix-try
+/scandrix-migrate
+/scandrix-devserver
+/scandrix-covmerge
+/scandrix-e2e-setup
+/scandrix-export-emails
+/loadtest
+/analytics-cli
+/ast-cli
+/covmerge
+/devserver
+/e2e-setup
+/export-emails
+/mcp-manager
+/migrate
+/server
+/try
+/webhooks
+/worker
+/api
+
+# Sibling repositories & external reference clones. ScanDrix-Dashboard and
+# ScanDrix-website are separate GitHub repositories with their own remotes
+# and release cadence, and open-code-review/ / strix/ are local external
+# reference checkouts. Listing them here keeps `git add -A` from ever staging
+# nested checkouts.
+/scandrix-dashboard/
+/ScanDrix-website/
+/open-code-review/
+/strix/
+
+# 2. Test Coverage, CI Outputs & Go Profiling Artifacts
+coverage/
+*.out
+*.prof
+*.pprof
+coverage.html
+coverage.xml
+coverage.txt
+junit.xml
+covparts/
+covpairs.txt
+cpu.pprof
+mem.pprof
+trace.out
+*.sarif
+*-summary.md
+/test-results/
+/playwright-report/
+playwright/.cache/
+tests/load/results/
+.turbo/
+.eslintcache
+
+# Logs & Debugging
+*.log
+logs/
+security_audit_log.jsonl
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Node modules & Package caches (for local tools / scripts)
+node_modules/
+.pnpm-store/
+
+# Legacy test collections
+test/legacy-bruno/
+test/legacy/
+
+# Eval suites & run artifacts
+/evals/
+evals/**/results/
+evals/**/runs/
+
+# 3. Environment Variables & Secret Credentials (Master Rule 1.5)
+.env
+.env.*
+.env.prod
+.env.production
+.env.extra
+.env.local
+!.env.example
+!.env.production.template
+*.pem
+*.key
+*.p12
+*.crt
+*.cer
+
+# 4. OS-Specific Metadata Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# 5. IDE, Editor & Workspace Artifacts
+.idea/
+.vscode/
+.agents/
+.claude/
+.cursor/
+*.swp
+*.swo
+*~
+*.sublime-workspace
+*.sublime-project
+
+# 6. Temporary Directories & Local Documentation
+tmp/
+temp/
+.scratch/
+scratch/
+audits/
+MD_Files/
+/provider-migration-guide.md
+/cli
+prompt.md
+SCANDRIX_ENGINEERING_MASTERCLASS.md
+SCANDRIX_ARCHITECTURE_TECH_STACK.md
+MARKETING_LAUNCH_PACK.md
+
+# Scratch, draft & local temporary markdown files
+*.draft.md
+*.scratch.md
+*.tmp.md
+*SCRATCH*.md
+*NOTES*.md
+TODO.md
+NOTES.md
+scratch.md
+
+# 7. Terraform State & Provider Binaries
+# tfstate holds secrets in plaintext (RDS passwords, Secrets Manager values,
+# IAM attributes). .tfvars holds local variable values. Both stay local.
+# Tracked on purpose: *.tf and *.tfvars.example
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+tfplan
+!*.tfvars.example
+
+# Terraform backend config: environment-specific endpoints and credentials
+infra/terraform/backend.hcl
+
+# Python caches (wake-gateway Lambda tests & Locust scripts)
+__pycache__/
+*.py[cod]
+
+# Lighthouse & DAST local scan reports
+.lighthouse-reports/
+.lighthouseci/
+zap_report.html
+zap_report.json
+zap_report.md
+
+# Test Companion onboarding (local, per-machine)
+.test-companion/
+.neon
+.wrangler/
+*.tsbuildinfo
+/scandrix-cli
+skills-lock.json
+.opencode
+CODE.md
+cta.md

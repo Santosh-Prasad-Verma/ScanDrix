@@ -1,0 +1,45 @@
+---
+title: "Introduction"
+description: "Review pull requests with Drixy."
+---
+
+## What is ScanDrix
+
+**Drixy** reviews pull requests on GitHub, GitLab, Bitbucket, Azure Repos and Forgejo. It checks the changes against your team’s rules. ScanDrix is open source and can run on your own infrastructure.
+
+<div className="my-6 flex justify-center">
+  <img src="/images/drixy/drixy_floating_waving.png" alt="Drixy, the ScanDrix review agent" width="240" className="!bg-transparent !border-0 !shadow-none" />
+</div>
+
+## Run your first review
+
+<CardGroup cols={1}>
+  <Card title="Review a pull request" icon="code-branch" href="/en/how_to_use/quickstart">
+    Connect your Git provider, choose a repository and review an open PR.
+  </Card>
+</CardGroup>
+
+## What ScanDrix does
+
+- [Read a review](/en/how_to_use/code_review/flow#what-you-get). Learn what Drixy posts to a PR and how to request another review.
+- [Tune what Drixy checks](/en/how_to_use/code_review/configs/what_to_review). Choose review categories, the minimum severity and where Drixy should look.
+- [Teach Drixy your standards](/en/how_to_use/code_review/configs/drixy_rules). Use Drixy Rules and memories to apply your team’s conventions across reviews.
+- [Check a PR against its task](/en/how_to_use/code_review/business_logic_validation). Compare the implementation with the requirements in your issue tracker.
+
+## Extend and track your reviews
+
+- [Custom agents](/en/how_to_use/code_review/custom_agents). Add focused reviewers with their own instructions, repository guides and tools.
+- [Plugins](/en/how_to_use/code_review/plugins). Use external tools such as issue trackers as context for reviews.
+- [Cockpit](/en/how_to_use/cockpit/overview). Track review effectiveness and delivery metrics.
+- [Drixy Issues](/en/how_to_use/issues/overview). Track review suggestions that were left unresolved after a PR closed.
+
+## Set up your workspace
+
+- [AI providers](/en/how_to_use/byok). Connect your own provider key and select models.
+- [Roles and permissions](/en/how_to_use/workspace_roles). Choose who can manage settings and repositories.
+- [Plans and licenses](/en/how_to_use/pricing). Check plan access, trial limits and per-developer licenses.
+- [Self-hosted installation](/en/how_to_deploy/deploy_scandrix/generic_vm). Run ScanDrix in your own infrastructure.
+
+## Supported Languages
+
+Drixy works with any programming language or file type out of the box using semantic (LLM) analysis, backed by code search (grep-style) for precise, repository-wide context.

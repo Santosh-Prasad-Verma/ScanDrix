@@ -1,0 +1,120 @@
+---
+title: Creating a Webhook
+description: "Manually register the Azure Repos webhook when Drixy couldn't create the service hook for you, including the signed token the URL requires."
+icon: webhook
+---
+
+Drixy usually creates the service hooks automatically, per repository, when you save the repository selection. That needs the **Edit subscriptions** permission on the project (Project Administrators have it). This page covers the **manual setup** path you take when automatic registration didn't happen. **Repositories** lists the repository with the reason.
+
+<Note>
+  Webhook URLs must reach `scandrix-webhooks` (port `8081`). Using the API domain works only if your reverse proxy routes `/azure-repos/webhook` paths to port `8081`.
+</Note>
+
+## Azure Repos webhook URL requires a signed token
+
+Unlike GitHub, GitLab, Bitbucket and Forgejo, Azure Repos webhook requests **must include an encrypted `token` query parameter**. ScanDrix validates this token on every incoming request and rejects calls without it with `403 Unauthorized`. The token is derived from two environment variables you already configured during self-hosted setup:
+
+- `CODE_MANAGEMENT_SECRET` — the 32-byte encryption key (hex-encoded).
+- `CODE_MANAGEMENT_WEBHOOK_TOKEN` — the plaintext the key encrypts.
+
+So the Azure webhook URL looks like:
+
+```
+https://scandrix-api.yourdomain.com/azure-repos/webhook?token=<generated>
+```
+
+The `<generated>` value is produced by encrypting `CODE_MANAGEMENT_WEBHOOK_TOKEN` with `CODE_MANAGEMENT_SECRET` using AES-256-CBC, formatted as `<ivHex>:<cipherHex>`.
+
+<Note>
+  Drixy generates this token automatically when it creates the webhook for you via the UI-driven integration flow. You only need to generate it by hand when you're registering the webhook manually in Azure DevOps.
+</Note>
+
+## Generating the `?token=` parameter (or `Authorization` header)
+
+`internal/webhooks/controllers/azure_repos_controller.go` verifies either:
+1. An AES-256-CBC `?token=<iv_hex>:<ciphertext_hex>` query parameter encrypted using your `.env` `CODE_MANAGEMENT_SECRET` and `CODE_MANAGEMENT_WEBHOOK_TOKEN`, **or**
+2. An `Authorization` header verified against `AZURE_DEVOPS_WEBHOOK_SECRET`.
+
+To generate the `?token=` query value locally on any host with Node.js (the minimal Alpine Go container does not ship Node):
+
+```bash
+export CODE_MANAGEMENT_SECRET="<same 32-byte hex key as in .env>"
+export CODE_MANAGEMENT_WEBHOOK_TOKEN="<same value as in .env>"
+
+node -e "
+const crypto = require('crypto');
+const key = Buffer.from(process.env.CODE_MANAGEMENT_SECRET, 'hex');
+const iv = crypto.randomBytes(16);
+const c = crypto.createCipheriv('aes-256-cbc', key, iv);
+let e = c.update(process.env.CODE_MANAGEMENT_WEBHOOK_TOKEN, 'utf8', 'hex');
+e += c.final('hex');
+console.log(iv.toString('hex') + ':' + e);
+"
+```
+
+The output is the value you paste as `?token=...` on the webhook URL, for example:
+
+```
+8f3c1a4b9e2d6f8a1c3e5f7091a4b7c2:d1e9a23c78...
+```
+
+<Warning>
+  Both env var values must match **exactly** the ones loaded by `scandrix-webhooks`. A mismatch causes ScanDrix to reject deliveries with `403 Unauthorized`.
+</Warning>
+
+<Tip>
+  The generated token can be reused across Azure Repos service hooks in the same deployment unless `CODE_MANAGEMENT_SECRET` or `CODE_MANAGEMENT_WEBHOOK_TOKEN` changes.
+</Tip>
+
+## Creating the webhook subscription in Azure DevOps
+
+1. Navigate to your Azure DevOps project.
+2. Click **Project settings** in the bottom-left corner.
+3. Under **General**, select **Service hooks**.
+4. Click **+ Create subscription**.
+5. Configure the webhook:
+
+   - **Service:** **Web Hooks**
+   - **Trigger on this type of event:** select one of the supported events (see below)
+   - **URL:** your ScanDrix Azure Repos webhook URL with the token appended:
+
+     ```
+     https://scandrix-api.yourdomain.com/azure-repos/webhook?token=<generated>
+     ```
+
+   - **Filters** (optional): filter by repository or branch if needed.
+   - **Action:** send a POST request to the given URL.
+
+6. Click **Finish**.
+
+Create one subscription per event type. These three are the ones Drixy creates itself and needs to review:
+
+- `git.pullrequest.created` — Pull request created
+- `git.pullrequest.updated` — Pull request updated
+- `ms.vss-code.git-pullrequest-comment-event` — Pull request commented
+
+ScanDrix also accepts `git.pullrequest.merge.attempted` — Pull request merge attempted — but does not need it to review.
+
+<Note>
+  Make sure the URL is reachable from Azure DevOps and accepts incoming POST requests on `scandrix-webhooks` port `8081` (directly or through your reverse proxy).
+</Note>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="Azure sends the webhook but ScanDrix returns 403">
+    The `?token=` value or `Authorization` secret is missing, truncated, or generated with different `CODE_MANAGEMENT_SECRET` / `CODE_MANAGEMENT_WEBHOOK_TOKEN` values than `scandrix-webhooks`. Regenerate the token cleanly and update the subscription URL in Azure DevOps.
+  </Accordion>
+
+  <Accordion title="Webhook never arrives">
+    Azure DevOps retries failed deliveries a limited number of times. Verify in **Service hooks** that the URL is reachable over HTTPS and that your reverse proxy forwards `/azure-repos/webhook` to `scandrix-webhooks` on port `8081`.
+  </Accordion>
+
+  <Accordion title="Works for one event but not others">
+    Each event type needs its own subscription in Azure DevOps. If you only created "Pull request created", updates and comments won't trigger reviews.
+  </Accordion>
+
+  <Accordion title="ScanDrix returns 400 Unrecognized event">
+    The token was accepted, but the request body has no `eventType`. Azure DevOps service hooks always send it, so something else is posting to the URL, for example a manual test request.
+  </Accordion>
+</AccordionGroup>

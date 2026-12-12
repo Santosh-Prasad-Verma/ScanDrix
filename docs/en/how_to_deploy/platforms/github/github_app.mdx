@@ -1,0 +1,124 @@
+---
+title: Creating a GitHub App
+description: "Create the GitHub App that lets Drixy read your repositories, comment on pull requests, and receive webhooks — with the exact permissions to grant."
+icon: github
+---
+
+If you want to run Drixy with a GitHub App, you need to create one. This app enables Drixy to interact with your repositories, manage pull requests, and receive webhooks.
+
+<Note>If you want to enable "Sign in with GitHub" for platform users, that's a separate OAuth App process and doesn't interfere with the GitHub App permissions. This guide focuses on the functional integration. See <a href="/en/how_to_deploy/platforms/github/github_oauth">GitHub OAuth App</a>.</Note>
+
+## Prerequisites
+
+Have your application domains ready:
+
+- **WEB_DOMAIN**: Your Frontend URL (e.g., `https://app.yourdomain.com` or `http://localhost:3001`). Set `APP_BASE_URL` in your `.env` to this URL.
+- **API_DOMAIN**: Your Go API URL (e.g., `https://api.yourdomain.com` or `http://localhost:8080`).
+- **WEBHOOK_DOMAIN**: Public URL that reaches `scandrix-webhooks` (e.g., `https://webhooks.yourdomain.com` on port `8081`). Your API domain works if your reverse proxy routes `/github/webhook` to port `8081`.
+
+## Step 1: Create the GitHub App
+
+1. On GitHub, go to **Settings** > **Developer Settings** > **GitHub Apps**
+2. Click **New GitHub App**
+3. Fill in the basic information (Name, Homepage URL) according to your preference
+
+## Step 2: Configure Callback and Setup URLs
+
+This step is critical to ensure installation and redirection work properly. Fill in the fields below, replacing `WEB_DOMAIN` with your actual URL:
+
+- **Callback URL**:
+  ```
+  WEB_DOMAIN/api/auth/callback/github/installation
+  API_DOMAIN/api/v1/auth/oauth/github/callback
+  ```
+  `WEB_DOMAIN/api/auth/callback/github/installation` completes GitHub App installations (`github_controller.go` builds it from `APP_BASE_URL`), and `/api/v1/auth/oauth/github/callback` completes user OAuth handoffs cleanly.
+
+- **Setup URL**:
+  ```
+  WEB_DOMAIN/setup/github
+  ```
+
+- Check the option: **Redirect on update**
+  This ensures that after installing the app, users are redirected back to ScanDrix to complete the setup.
+
+## Step 3: Configure the Webhook
+
+The webhook notifies ScanDrix about events in your pull requests.
+
+<Note>
+  Webhooks are handled by `scandrix-webhooks` (port `8081`). If you use the API domain here, ensure your reverse proxy routes `/github/webhook` to port `8081`. Otherwise use a dedicated webhooks domain.
+</Note>
+
+- **Webhook URL**:
+  ```
+  WEBHOOK_DOMAIN/github/webhook
+  ```
+
+- Make sure **Active** is checked
+- Set a strong **Webhook secret** matching `GITHUB_WEBHOOK_SECRET` in `.env` (unverified deliveries are dropped when signature verification is enabled).
+
+## Step 4: Set permissions and subscribe to events
+
+Under **Repository permissions**, set:
+
+| Permission | Access |
+| --- | --- |
+| Contents | Read-only |
+| Pull requests | Read and write |
+| Issues | Read and write |
+| Checks | Read and write |
+| Commit statuses | Read-only |
+| Metadata | Read-only |
+
+Under **Organization permissions**, set **Members** to **Read-only**. Drixy uses it to list the organization's members, for example in the PR author filters on **Repositories**.
+
+**Contents: Read-only** is sufficient for code review; grant **Contents: Read and write** if your team uses [Fix Commits](/en/how_to_use/code_review/pre_merge_gates) to push verified fix branches/commits back to PRs. Install the app on intended repositories and approve updated permissions when prompted.
+
+Under **Subscribe to events**, select:
+
+- **Pull request**
+- **Pull request review comment**
+- **Issue comment**
+- **Push**
+- **Repository** (optional): lets Drixy set up a repository created after the app was installed with access to all repositories as soon as GitHub reports it, when [Review every repository](/en/how_to_use/code_review/configs/review_all_repositories) is on.
+
+Drixy ignores other events. GitHub still receives a `200` for them.
+
+### Merge queue
+
+Drixy only acts on a **Push** to a merge queue branch (`gh-readonly-queue/...`) and ignores every other push. GitHub's merge queue tests each queued PR on that branch. On that push, Drixy copies the PR's last finished `Drixy Code Review` result onto the queue commit, so the check can stay required with a merge queue. No new review runs, and no permission beyond **Checks** is needed. If the PR has no finished Drixy review, the check fails and the queue removes the PR; see [Troubleshooting](/en/how_to_use/code_review/troubleshooting).
+
+## Step 5: Collect Credentials and Add to .env
+
+Add the generated GitHub App settings (`internal/config/config.go` & `.env.example`) to your ScanDrix `.env`:
+
+```bash
+GITHUB_APP_ID=123456
+GITHUB_APP_SLUG=your-github-app-slug
+NEXT_PUBLIC_GITHUB_APP_SLUG=your-github-app-slug
+GITHUB_APP_CLIENT_ID=Iv1.example123
+GITHUB_APP_CLIENT_SECRET=example_secret_123
+GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+# Or provide path inside container:
+# GITHUB_APP_PRIVATE_KEY_PATH=/app/secrets/github-app.pem
+GITHUB_WEBHOOK_SECRET=replace_with_matching_webhook_secret
+```
+
+ScanDrix accepts `GITHUB_APP_PRIVATE_KEY` multiline or single-line with `\n` escapes, or mounted from file via `GITHUB_APP_PRIVATE_KEY_PATH`. Restart `scandrix-api`, `scandrix-webhooks`, `scandrix-worker`, and `scandrix-dashboard` after updating `.env`.
+
+## Verify the connection
+
+The webhook URL must reach the webhooks service, not the frontend login page. A `200` or `307` response alone does not prove correct delivery; see [How to fix webhook issues](/en/knowledge_base/how-to-fix-webhook-issues) for a request that does.
+
+Keep **Redirect on update** enabled. After installing or changing repository access, finish the **Setup URL** browser round trip back to ScanDrix. A successful `ping` or an ignored `installation` event does not create the ScanDrix integration.
+
+In ScanDrix, open **Repositories** in the sidebar and confirm that the expected repository is listed. Then open a test pull request and check both the GitHub delivery response and the ScanDrix webhooks and worker logs.
+
+If the connection is missing:
+
+- The person connecting must be able to see the installation on GitHub, for example an organization owner. Otherwise ScanDrix refuses the link.
+- An installation links to one ScanDrix organization. Connecting it to a second one is refused.
+- Start and finish the connection in the same browser within 10 minutes. After that GitHub's authorization expires and you start again.
+- Check the installation's repository access, the approved permissions, the Setup URL, the Callback URL and the proxy routing.
+
+[GitHub registration reference](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).

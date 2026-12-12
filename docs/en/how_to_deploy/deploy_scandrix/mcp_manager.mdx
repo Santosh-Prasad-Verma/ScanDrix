@@ -1,0 +1,59 @@
+---
+title: "MCP Manager"
+description: "Deploy and configure scandrix-mcp-manager to broker external MCP integrations."
+icon: "puzzle-piece"
+---
+
+## Architecture
+
+`scandrix-mcp-manager` (`cmd/mcp-manager/main.go`) is an optional Go microservice that brokers external Model Context Protocol (MCP) connections, OAuth discovery with SSRF protections, encrypted connector credentials, and curated/custom tool catalogs for ScanDrix workspaces.
+
+- **Default Port:** `3101` (configurable via `API_MCP_MANAGER_PORT` or `MCP_MANAGER_PORT`)
+- **Health Endpoints:** `GET /health` and `GET /healthz`
+- **Database Schema:** Manages its own `mcp-manager` schema in PostgreSQL automatically on boot (`repository.EnsureSchemaAndTables`), rejecting superuser DSNs by design (`rejectSuperuserDSN`).
+- **Local stdio Mode:** Run `scandrix-mcp-manager --stdio` to connect local agents (Cursor / Claude Code) over stdio JSON-RPC.
+
+```mermaid
+graph LR
+    API[scandrix-api :8080] --> Manager[scandrix-mcp-manager :3101]
+    Manager --> PG[(PostgreSQL: mcp-manager schema)]
+    Manager --> Curated[ScanDrix Curated Catalog]
+    Manager --> Custom[Workspace Custom MCPs]
+```
+
+## Configuration
+
+Configure the following environment variables in `.env` (verified in `internal/mcp/manager/config/config.go` and `docker-compose.cluster.yml`):
+
+```env
+# Enable /mcp HTTP endpoint on scandrix-api and MCP Manager integration lookups
+SCANDRIX_MCP_SERVER_ENABLED=true
+
+# Service address reached by scandrix-api & worker
+SCANDRIX_MCP_MANAGER_URL=http://scandrix-mcp-manager:3101
+MCP_MANAGER_PORT=3101
+
+# Non-superuser PostgreSQL runtime DSN
+DATABASE_URL=postgres://scandrix_runtime:password@postgres:5432/scandrix?sslmode=disable
+
+# Required cryptographic secrets (fails closed if omitted)
+JWT_SECRET=...                      # or API_MCP_MANAGER_JWT_SECRET
+MCP_MANAGER_SECRET=...              # or API_MCP_MANAGER_ENCRYPTION_SECRET / KMS_MASTER_KEY
+
+# OAuth callback back to scandrix-dashboard
+MCP_OAUTH_REDIRECT_URI=https://app.yourdomain.com/setup/mcp/oauth
+```
+
+Build and launch via `docker-compose.cluster.yml` or directly from binary:
+
+```bash
+go build -o ./bin/scandrix-mcp-manager ./cmd/mcp-manager
+./bin/scandrix-mcp-manager
+```
+
+## Built-in Catalog & Custom Providers
+
+`scandrix-mcp-manager` registers two provider namespaces (`internal/mcp/manager/providers/`):
+
+1. **`scandrixmcp` (Curated Integrations):** ScanDrix Docs (`docs.scandrix.io/mcp`), Git Issues (`/mcp/issues`), Sentry, Exa Search, ScanDrix OSV (`mcp-osv.scandrix.io/mcp`), Linear, Atlassian Rovo, Notion, and Fireflies.
+2. **`custom`:** Organization-scoped custom HTTP/SSE MCP endpoints added through **Plugins** with SSRF-checked URL validation (`oauth_ssrf_test.go`) and encrypted bearer/basic/API-key/OAuth credentials.

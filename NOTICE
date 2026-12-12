@@ -1,0 +1,37 @@
+ScanDrix AI
+Copyright (c) 2026 ScanDrix AI (https://scandrix.dev)
+
+This product is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+See LICENSE in the repository root for full license text. Commercial enterprise
+licenses are available from legal@scandrix.dev.
+
+================================================================================
+Third-Party Open-Source Software & Attribution Notices
+================================================================================
+
+ScanDrix incorporates unmodified and permissively licensed open-source packages,
+including but not limited to:
+
+1. Go Ecosystem (go.mod / go.sum)
+   - Go Standard Library & golang.org/x/* packages (BSD-3-Clause)
+   - github.com/go-chi/chi/v5 (MIT)
+   - github.com/google/uuid (BSD-3-Clause)
+   - github.com/jackc/pgx/v5 (MIT)
+   - github.com/redis/go-redis/v9 (BSD-2-Clause)
+   - github.com/beevik/etree (BSD-2-Clause)
+   - github.com/russellhaering/gosaml2 & goxmldsig (Apache-2.0)
+   - github.com/coreos/go-oidc/v3 (Apache-2.0)
+   - github.com/golang-jwt/jwt/v5 (MIT)
+   - github.com/pquerna/otp (Apache-2.0)
+   - github.com/prometheus/client_golang (Apache-2.0)
+   - github.com/playwright-community/playwright-go (Apache-2.0)
+   - gopkg.in/yaml.v3 (MIT / Apache-2.0)
+
+2. TypeScript / Next.js Ecosystem (scandrix-dashboard & ScanDrix-website)
+   - Next.js, React, React-DOM (MIT)
+   - Tailwind CSS, Lucide Icons, Radix UI, TanStack Query (MIT / ISC)
+   - Vitest, Zod, class-variance-authority, framer-motion (MIT)
+
+3. Verification
+   Run `make license-check` to inspect module inventories and ensure LICENSE and
+   NOTICE files are present prior to release packaging.

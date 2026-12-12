@@ -1,0 +1,27 @@
+---
+title: "Organization Settings"
+description: "Where to manage your organization: general settings, SSO, Cockpit visibility, notifications, and billing."
+---
+
+The **Organization** group in the sidebar holds everything that applies to the whole organization. What you see depends on your role; see [Workspace Roles](/en/how_to_use/workspace_roles).
+
+| Page | What it is for |
+| --- | --- |
+| **General** | Timezone and auto join. See below. |
+| **SSO** | SAML single sign-on. See [Single Sign-On](/en/how_to_use/security/sso). |
+| **Cockpit visibility** | Hide Cockpit tabs and metrics for everyone. See [Cockpit Configuration](/en/how_to_use/cockpit/configuration). |
+| **Notifications** | Email and in-app notifications per event and role. See [Notifications](/en/how_to_use/organization/notifications). |
+| **Subscription** | Your plan, developer licenses, and workspace members. See [Plans and Licenses](/en/how_to_use/pricing) and [Workspace Roles](/en/how_to_use/workspace_roles). |
+| **Activity logs** | Who changed what. See [Activity Logs](/en/how_to_use/organization/activity_logs). |
+| **Token usage** | Tokens and estimated cost. See [Token Usage](/en/how_to_use/organization/token_usage). |
+
+General, SSO, Cockpit visibility, and Notifications are for Owners.
+
+## General settings
+
+Open **Organization → General** (**General settings**).
+
+- **Timezone**: **New York** or **São Paulo**. It sets the timezone of the exact date and time shown on the **Pull Requests** page, in the tooltip on a relative time ("opened 2 hours ago") and in the **Started** time of each review stage. Opening **General** for the first time stores New York; until then those times show in UTC. Nothing else reads it: scheduled jobs, notifications, email reports, Cockpit date ranges and Token usage use fixed time zones.
+- **Auto Join**: turn on **Enable Auto Join** and list your verified email domains so users signing up with that domain can join the organization automatically. Public webmail domains such as gmail.com are rejected. Joiners enter as **`MEMBER`**; see [Workspace Roles](/en/how_to_use/workspace_roles#auto-join--sso-provisioning).
+
+Click **Save settings** to apply.

@@ -1,0 +1,55 @@
+---
+title: "Sandbox & AST Graph"
+description: "Configure execution sandboxes and PostgreSQL AST graph indexing for ScanDrix workers."
+icon: "box"
+---
+
+ScanDrix workers combine **Go AST & call-graph indexing** persisted in PostgreSQL (`code_ast_nodes`, `code_ast_edges`, `code_symbols`, `code_chunks`) with **ephemeral execution sandboxes** (`internal/sandbox/factory.go`) for dynamic checks and rule/fix verification.
+
+## Sandbox Resolution (`SANDBOX_PROVIDER`)
+
+`internal/sandbox/factory.go` selects the sandbox driver based on `SANDBOX_PROVIDER` (defaults to `auto`):
+
+| Value | Behavior | Recommended Use |
+| :--- | :--- | :--- |
+| `auto` *(default)* | Cascades configured remote credentials in priority order (`e2b`, `e2b-fallback`, `vercel`). If none are set, falls back to local host shell **only** when `ALLOW_LOCAL_SANDBOX=true` outside production; otherwise **fails closed** (`null.NewUnavailableSandboxProvider`). | Cloud & Self-Hosted Production |
+| `e2b` | Remote microVM execution via `E2B_API_KEY` (and optional `E2B_ENDPOINT`). | Cloud / Isolated SaaS |
+| `vercel` | Remote sandbox execution via `VERCEL_TOKEN` and `VERCEL_SANDBOX_ENABLED=true`. | Non-Prod / Optional Fallback |
+
+<Warning>
+  In production environments (`APP_ENV=production`), host shell fallback is disabled. If no remote sandbox token is configured, dynamic verification steps fail closed gracefully rather than executing untrusted repository code directly on worker hosts, and unverified suggestions are never silently labeled as sandbox-verified.
+</Warning>
+
+## AST Indexing & `scandrix-ast-cli`
+
+ScanDrix stores repository syntax graphs and semantic vector chunks directly inside **PostgreSQL 16 + `pgvector`** (`vector(1536)`). When connected repositories are synced or reviewed, AST symbols and file chunks update automatically.
+
+To inspect files, parse diffs locally, or trigger controlled AST graph backfills from the CLI (`cmd/ast-cli/main.go`):
+
+```bash
+# Inspect local source file AST structure
+go run ./cmd/ast-cli -file path/to/file.go
+
+# Inspect unified diff hunks
+go run ./cmd/ast-cli -diff changes.patch
+
+# Trigger database AST backfill for one organization (dry-run preview first)
+go run ./cmd/ast-cli -org <workspace-uuid> --dry-run
+go run ./cmd/ast-cli -org <workspace-uuid> -limit 25
+
+# Force rebuild existing graphs for a specific repository
+go run ./cmd/ast-cli -org <workspace-uuid> -repo <repo-uuid> -force
+```
+
+Available flags on `scandrix-ast-cli`:
+- `-org <uuid>`: Restrict backfill to one workspace/organization
+- `-repo <uuid>`: Restrict backfill to one repository
+- `-file <path>` / `-diff <path>`: Local AST or unified diff inspection
+- `-limit <n>`: Cap queued backfill jobs per batch (default `10`)
+- `-dry-run`: Report candidate repositories without enqueueing writes
+- `-force`: Rebuild graphs even when already indexed
+
+## Resource Sizing
+
+- For isolated workers handling parallel AST parses and heavy specialist stages, allocate at least **2 vCPU / 2–4 GB RAM** per `scandrix-worker` replica (see `docker-compose.yml` defaults).
+- Sandbox leases (`sandbox_leases`) are automatically garbage-collected by `lease.NewReaperCronJob` and `lease.NewIdleKillCronJob` in `cmd/worker/main.go`.

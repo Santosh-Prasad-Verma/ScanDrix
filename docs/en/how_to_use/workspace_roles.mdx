@@ -1,0 +1,47 @@
+---
+title: "Workspace Roles"
+description: "Canonical Role-Based Access Control (RBAC) in ScanDrix workspaces: OWNER, ADMIN, MEMBER, and VIEWER."
+---
+
+import RbacMatrix from "/snippets/rbac-matrix-generated.mdx";
+
+<Note>
+**Workspace Members vs. PR Licenses:** These are independent in ScanDrix:
+
+- **Workspace Members:** Users with ScanDrix accounts in the workspace (`OWNER`, `ADMIN`, `MEMBER`, or `VIEWER`).
+- **PR Licenses / Seats:** Developers from your Git organization counted against plan seat quotas (`organization_billing_seats`). See [Auto License Assignment](/en/how_to_use/auto_license_assignment).
+</Note>
+
+## Canonical Roles (`internal/enterprise/rbac`)
+
+Every member holds one of four canonical roles verified in `internal/enterprise/rbac/policy.go`:
+
+### `OWNER`
+Full administrative control across all resources (`ActionManage` on `ResourceAll`), including billing/subscription mutations, KMS/sovereignty settings, audit exports, member management, integrations, rules, and reviews.
+
+### `ADMIN`
+Workspace and engineering administrator: manages `rules`, `reviews`, `repository`, `integrations`, and `members`, updates `workspace` settings, and reads `billing` and `audit_logs`. Cannot mutate billing subscriptions or transfer ownership.
+
+### `MEMBER`
+Standard developer role: creates, reads, and updates `reviews` (triggers PR reviews, resolves or triages suggestions) and reads `rules`, `repository`, and `workspace` metadata. Defaults for SSO and domain auto-join provisioning.
+
+### `VIEWER`
+Strict read-only observer across `reviews`, `rules`, `repository`, and `workspace` metadata. Cannot create reviews, mutate settings, or access billing/audit logs.
+
+## Role Permissions Matrix
+
+<RbacMatrix />
+
+## Managing Workspace Members
+
+Owners and Admins invite members and adjust roles (subject to role guards so non-Owners cannot elevate to `OWNER`) under **Organization → Subscription → Workspace members** or **Organization → General**:
+
+1. Open **Organization → General** ([app.scandrix.dev/organization/general](https://app.scandrix.dev/organization/general)) or **Workspace members**.
+2. Invite members by email (invited/auto-joined accounts default to **`MEMBER`**).
+3. Update or revoke access immediately at any time.
+
+*(Optional `user_repository_assignments` allowlists scope which repositories non-Owner members can inspect or trigger reviews on.)*
+
+## Auto-Join & SSO Provisioning
+
+- Enable **Auto Join** for verified company domains (public webmail domains are rejected). New auto-joined or SAML/OIDC SSO users enter as **`MEMBER`** unless mapped via IdP `role_mapping` (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`). See [Single Sign-On (SSO)](/en/how_to_use/security/sso).

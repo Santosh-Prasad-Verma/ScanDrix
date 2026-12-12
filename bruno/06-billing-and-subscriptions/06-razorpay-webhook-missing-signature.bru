@@ -1,0 +1,28 @@
+meta {
+  name: 06 - Razorpay Webhook Without Signature Is Rejected (Negative)
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/webhooks/billing/webhook
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "event": "subscription.charged",
+    "payload": {}
+  }
+}
+
+tests {
+  test("Missing signature header returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

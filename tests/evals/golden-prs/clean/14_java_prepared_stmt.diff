@@ -1,0 +1,9 @@
+diff --git a/src/main/java/com/scandrix/dao/AccountDao.java b/src/main/java/com/scandrix/dao/AccountDao.java
+--- a/src/main/java/com/scandrix/dao/AccountDao.java
++++ b/src/main/java/com/scandrix/dao/AccountDao.java
+@@ -14,5 +14,7 @@ public Optional<String> findAccountName(Connection conn, long accountId) throws SQLException {
++    try (PreparedStatement stmt = conn.prepareStatement("SELECT name FROM accounts WHERE id = ?")) {
++        stmt.setLong(1, accountId);
++        return executeLookup(stmt);
++    }
+ }

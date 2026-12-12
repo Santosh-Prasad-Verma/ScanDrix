@@ -1,0 +1,42 @@
+meta {
+  name: 01 - List Tracked Pull Requests
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/pull-requests/executions
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Status code is 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Body is a paginated envelope", function() {
+    const data = res.getBody();
+    expect(data.data).to.be.an('array');
+    ['total', 'page', 'limit', 'total_pages'].forEach(function(k) {
+      expect(data[k], k).to.be.a('number');
+    });
+    // Default page size is 20 unless SCANDRIX_PR_PAGE_LIMIT overrides it
+    expect(data.limit).to.be.above(0);
+    expect(data.data.length).to.be.at.most(data.limit);
+  });
+
+  test("Extract first reviewId if present", function() {
+    const list = res.getBody().data;
+    if (list.length > 0) {
+      const id = list[0].id || list[0].review_id;
+      if (id) {
+        bru.setVar('reviewId', id);
+      }
+    }
+  });
+}

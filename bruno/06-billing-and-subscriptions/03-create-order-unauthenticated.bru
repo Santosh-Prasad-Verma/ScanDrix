@@ -1,0 +1,27 @@
+meta {
+  name: 03 - Create Order Without Token Is Rejected (Negative)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/billing/order
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "plan": "team"
+  }
+}
+
+tests {
+  test("Unauthenticated order creation returns 401", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+}

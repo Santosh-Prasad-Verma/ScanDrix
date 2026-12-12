@@ -1,0 +1,10 @@
+diff --git a/src/queue_worker.rs b/src/queue_worker.rs
+--- a/src/queue_worker.rs
++++ b/src/queue_worker.rs
+@@ -18,5 +18,7 @@ pub fn dispatch_job(queue: &Arc<Mutex<Vec<Job>>>, job: Job) {
++    {
++        let mut guard = queue.lock().expect("queue mutex");
++        guard.push(job);
++    }
++    std::thread::spawn(|| run_background_flush());
+ }

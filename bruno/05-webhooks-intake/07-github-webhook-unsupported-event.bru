@@ -1,0 +1,32 @@
+meta {
+  name: 07 - GitHub Webhook Unsupported Event Is Ignored Without Signature Check
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{webhooksBaseUrl}}/webhooks/github
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+  X-GitHub-Event: ping
+}
+
+body:json {
+  {
+    "zen": "Keep it logically awesome."
+  }
+}
+
+tests {
+  test("Unsupported event type is acknowledged with 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Body says the webhook was ignored", function() {
+    expect(res.getBody()).to.contain("Webhook ignored (event not supported)");
+  });
+}

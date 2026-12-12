@@ -1,0 +1,474 @@
+#content:has(> .scandrix-feature-badges:first-child) {
+    margin-top: 0.875rem;
+}
+
+.scandrix-feature-badges {
+    --badge-detail-bg: #fffdfa;
+    --badge-detail-fg: #332b25;
+    --badge-detail-border: #e3d8cd;
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    margin-bottom: 1.625rem;
+}
+
+.dark .scandrix-feature-badges {
+    --badge-detail-bg: #21212c;
+    --badge-detail-fg: #efebe6;
+    --badge-detail-border: #3b3540;
+}
+
+.scandrix-feature-badges button {
+    padding: 0.125rem 0;
+    border-radius: 0.5rem;
+    cursor: pointer;
+}
+
+.scandrix-feature-badges button:focus-visible {
+    outline: 2px solid #d58a48;
+    outline-offset: 2px;
+}
+
+:root:not(.dark) .scandrix-feature-badges button > [data-shape] {
+    --color-text: #604631;
+}
+
+.scandrix-feature-badge-detail {
+    position: absolute;
+    z-index: 2;
+    inset-inline-start: 0;
+    inset-block-start: 100%;
+    width: min(100%, 22rem);
+    padding: 0.75rem 0.875rem;
+    border: 1px solid var(--badge-detail-border);
+    border-radius: 0.625rem;
+    background: var(--badge-detail-bg);
+    color: var(--badge-detail-fg);
+    box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 14%);
+    font-size: 0.875rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.scandrix-feature-badge-detail[hidden] {
+    display: none;
+}
+
+#content-area:has(.scandrix-changelog-release) #header .eyebrow {
+    display: none;
+}
+
+body:has(.scandrix-changelog-release) div.ml-4.flex.text-sm.leading-6.whitespace-nowrap.min-w-0.space-x-3.overflow-hidden {
+    display: none;
+}
+
+body:has(.scandrix-changelog-release) #content-side-layout,
+body:has(.scandrix-changelog-release) #table-of-contents-layout,
+body:has(.scandrix-changelog-release) #table-of-contents {
+    display: none !important;
+}
+
+body:has(.scandrix-changelog-release) #content-container {
+    max-width: none !important;
+    padding-right: 24rem !important;
+}
+
+body:has(.scandrix-changelog-release) #content-area {
+    width: 100% !important;
+    max-width: 54rem !important;
+    margin-right: auto !important;
+    margin-left: 0 !important;
+}
+
+body:has(.scandrix-changelog-release) header a[href*="changelog"] {
+    position: relative;
+    color: #faf8f6 !important;
+}
+
+body:has(.scandrix-changelog-release) header a[href*="changelog"] *,
+body:has(.scandrix-changelog-release) header a[href*="changelog"] svg {
+    color: #faf8f6 !important;
+    stroke: currentColor;
+}
+
+body:has(.scandrix-changelog-release) header a[href*="changelog"]::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    bottom: -1px;
+    left: 0;
+    height: 2px;
+    background: #f8b76d;
+}
+
+body:has(.scandrix-changelog-release) header a[href*="changelog"]:hover,
+header a[href*="changelog"]:hover {
+    color: #f8b76d !important;
+}
+
+body:has(.scandrix-changelog-release) header a[href*="changelog"]:hover *,
+body:has(.scandrix-changelog-release) header a[href*="changelog"]:hover svg,
+header a[href*="changelog"]:hover *,
+header a[href*="changelog"]:hover svg {
+    color: #f8b76d !important;
+    stroke: currentColor;
+}
+
+.scandrix-changelog-release {
+    display: grid;
+    grid-template-columns: minmax(6.5rem, 8rem) minmax(0, 36rem);
+    column-gap: 1.75rem;
+    align-items: start;
+    margin-top: 2.5rem;
+    padding-top: 2rem;
+    border-top: 1px solid rgba(248, 183, 109, 0.18);
+}
+
+.scandrix-changelog-release[hidden] {
+    display: none !important;
+}
+
+.scandrix-changelog-meta {
+    position: sticky;
+    top: 8.5rem;
+    align-self: start;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.65rem;
+}
+
+.scandrix-changelog-date {
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    line-height: inherit;
+}
+
+.scandrix-changelog-rss-source {
+    display: none;
+}
+
+.scandrix-changelog-content {
+    min-width: 0;
+    max-width: 36rem;
+}
+
+.scandrix-changelog-shell {
+    position: relative;
+}
+
+.scandrix-changelog-filter-panel {
+    margin-top: 0;
+}
+
+.scandrix-changelog-filter-control {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: inherit;
+    background: transparent;
+    cursor: pointer;
+}
+
+.scandrix-changelog-filter-sidebar {
+    position: fixed;
+    top: 12rem;
+    right: max(2rem, calc((100vw - 88rem) / 2 + 2rem));
+    width: 20rem;
+    z-index: 9999;
+    pointer-events: auto;
+}
+
+.scandrix-changelog-filter-heading {
+    margin: 0 0 0.7rem;
+    color: #faf8f6;
+    font: inherit;
+    font-size: 0.78em;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.scandrix-changelog-filter-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+}
+
+.scandrix-changelog-filter-button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-height: 1.85rem;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    color: inherit;
+    cursor: pointer;
+    padding: 0.24rem 0.78rem;
+    font: inherit;
+    font-size: 0.78em;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    user-select: none;
+    overflow: hidden;
+    transition:
+        background-color 140ms ease,
+        color 140ms ease;
+}
+
+.scandrix-changelog-filter-button span {
+    position: relative;
+    z-index: 2;
+    pointer-events: none;
+}
+
+.scandrix-changelog-filter-button:hover .scandrix-changelog-filter-control:not(:checked) {
+    background: rgba(248, 183, 109, 0.12);
+}
+
+.scandrix-changelog-filter-button:hover span {
+    color: #f8b76d;
+}
+
+.scandrix-changelog-filter-button.is-selected,
+.scandrix-changelog-filter-button:has(.scandrix-changelog-filter-control:checked) {
+    border-color: rgba(248, 183, 109, 0.22) !important;
+    background: rgba(248, 183, 109, 0.14) !important;
+    color: #f8b76d !important;
+}
+
+.scandrix-changelog-filter-control:checked {
+    border-color: rgba(248, 183, 109, 0.22) !important;
+    background: rgba(248, 183, 109, 0.14) !important;
+}
+
+.scandrix-changelog-filter-control:checked + span {
+    color: #f8b76d !important;
+}
+
+.scandrix-changelog-shell:has(.scandrix-changelog-filter-control:checked) .scandrix-changelog-filterable,
+.scandrix-changelog-shell:has(.scandrix-changelog-filter-control:checked) .scandrix-changelog-section {
+    display: none;
+}
+
+.scandrix-changelog-shell:has(.scandrix-changelog-filter-control:checked) .scandrix-changelog-release {
+    display: none;
+}
+
+.scandrix-changelog-shell:has(#scandrix-filter-security:checked) .filter-security,
+.scandrix-changelog-shell:has(#scandrix-filter-cockpit:checked) .filter-cockpit,
+.scandrix-changelog-shell:has(#scandrix-filter-byok:checked) .filter-byok,
+.scandrix-changelog-shell:has(#scandrix-filter-ai-engine:checked) .filter-ai-engine,
+.scandrix-changelog-shell:has(#scandrix-filter-self-hosted:checked) .filter-self-hosted,
+.scandrix-changelog-shell:has(#scandrix-filter-git-provider:checked) .filter-git-provider,
+.scandrix-changelog-shell:has(#scandrix-filter-performance:checked) .filter-performance,
+.scandrix-changelog-shell:has(#scandrix-filter-ux-interface:checked) .filter-ux-interface,
+.scandrix-changelog-shell:has(#scandrix-filter-notifications:checked) .filter-notifications,
+.scandrix-changelog-shell:has(#scandrix-filter-drixy-rules:checked) .filter-drixy-rules,
+.scandrix-changelog-shell:has(#scandrix-filter-mcp:checked) .filter-mcp,
+.scandrix-changelog-shell:has(#scandrix-filter-custom-agents:checked) .filter-custom-agents,
+.scandrix-changelog-shell:has(#scandrix-filter-billing-licenses:checked) .filter-billing-licenses,
+.scandrix-changelog-shell:has(#scandrix-filter-cli:checked) .filter-cli,
+.scandrix-changelog-shell:has(#scandrix-filter-security:checked) .scandrix-changelog-section:has(.filter-security),
+.scandrix-changelog-shell:has(#scandrix-filter-cockpit:checked) .scandrix-changelog-section:has(.filter-cockpit),
+.scandrix-changelog-shell:has(#scandrix-filter-byok:checked) .scandrix-changelog-section:has(.filter-byok),
+.scandrix-changelog-shell:has(#scandrix-filter-ai-engine:checked) .scandrix-changelog-section:has(.filter-ai-engine),
+.scandrix-changelog-shell:has(#scandrix-filter-self-hosted:checked) .scandrix-changelog-section:has(.filter-self-hosted),
+.scandrix-changelog-shell:has(#scandrix-filter-git-provider:checked) .scandrix-changelog-section:has(.filter-git-provider),
+.scandrix-changelog-shell:has(#scandrix-filter-performance:checked) .scandrix-changelog-section:has(.filter-performance),
+.scandrix-changelog-shell:has(#scandrix-filter-ux-interface:checked) .scandrix-changelog-section:has(.filter-ux-interface),
+.scandrix-changelog-shell:has(#scandrix-filter-notifications:checked) .scandrix-changelog-section:has(.filter-notifications),
+.scandrix-changelog-shell:has(#scandrix-filter-drixy-rules:checked) .scandrix-changelog-section:has(.filter-drixy-rules),
+.scandrix-changelog-shell:has(#scandrix-filter-mcp:checked) .scandrix-changelog-section:has(.filter-mcp),
+.scandrix-changelog-shell:has(#scandrix-filter-custom-agents:checked) .scandrix-changelog-section:has(.filter-custom-agents),
+.scandrix-changelog-shell:has(#scandrix-filter-billing-licenses:checked) .scandrix-changelog-section:has(.filter-billing-licenses),
+.scandrix-changelog-shell:has(#scandrix-filter-cli:checked) .scandrix-changelog-section:has(.filter-cli) {
+    display: block;
+}
+
+.scandrix-changelog-shell:has(#scandrix-filter-security:checked) .scandrix-changelog-release:has(.filter-security),
+.scandrix-changelog-shell:has(#scandrix-filter-cockpit:checked) .scandrix-changelog-release:has(.filter-cockpit),
+.scandrix-changelog-shell:has(#scandrix-filter-byok:checked) .scandrix-changelog-release:has(.filter-byok),
+.scandrix-changelog-shell:has(#scandrix-filter-ai-engine:checked) .scandrix-changelog-release:has(.filter-ai-engine),
+.scandrix-changelog-shell:has(#scandrix-filter-self-hosted:checked) .scandrix-changelog-release:has(.filter-self-hosted),
+.scandrix-changelog-shell:has(#scandrix-filter-git-provider:checked) .scandrix-changelog-release:has(.filter-git-provider),
+.scandrix-changelog-shell:has(#scandrix-filter-performance:checked) .scandrix-changelog-release:has(.filter-performance),
+.scandrix-changelog-shell:has(#scandrix-filter-ux-interface:checked) .scandrix-changelog-release:has(.filter-ux-interface),
+.scandrix-changelog-shell:has(#scandrix-filter-notifications:checked) .scandrix-changelog-release:has(.filter-notifications),
+.scandrix-changelog-shell:has(#scandrix-filter-drixy-rules:checked) .scandrix-changelog-release:has(.filter-drixy-rules),
+.scandrix-changelog-shell:has(#scandrix-filter-mcp:checked) .scandrix-changelog-release:has(.filter-mcp),
+.scandrix-changelog-shell:has(#scandrix-filter-custom-agents:checked) .scandrix-changelog-release:has(.filter-custom-agents),
+.scandrix-changelog-shell:has(#scandrix-filter-billing-licenses:checked) .scandrix-changelog-release:has(.filter-billing-licenses),
+.scandrix-changelog-shell:has(#scandrix-filter-cli:checked) .scandrix-changelog-release:has(.filter-cli) {
+    display: grid;
+}
+
+.scandrix-changelog-empty {
+    display: none;
+    margin: 0;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+}
+
+.scandrix-changelog-section + .scandrix-changelog-section {
+    margin-top: 3rem;
+    padding-top: 2rem;
+    border-top: 1px solid rgba(248, 183, 109, 0.16);
+}
+
+.scandrix-changelog-section-label {
+    display: block;
+    margin: 0 0 2rem;
+    color: #f8b76d;
+    font: inherit;
+    font-size: 1em;
+    font-weight: 700;
+    letter-spacing: 0;
+    line-height: inherit;
+    text-transform: none;
+}
+
+.scandrix-changelog-item + .scandrix-changelog-item {
+    margin-top: 2.5rem;
+}
+
+.scandrix-changelog-copy + .scandrix-changelog-title,
+.scandrix-changelog-list + .scandrix-changelog-title,
+.scandrix-changelog-video + .scandrix-changelog-title {
+    margin-top: 1.75rem;
+}
+
+.scandrix-changelog-title {
+    margin: 0;
+    color: #ffffff;
+    font: inherit;
+    font-size: 1.25em;
+    font-weight: 700;
+    letter-spacing: 0;
+    line-height: 1.35;
+}
+
+.scandrix-changelog-copy {
+    display: block;
+    margin: 0.85rem 0 0;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+}
+
+.scandrix-changelog-link {
+    color: #f8b76d;
+    font-weight: 700;
+    text-decoration: underline;
+    text-decoration-color: rgba(248, 183, 109, 0.7);
+    text-underline-offset: 0.2em;
+}
+
+.scandrix-changelog-code {
+    border-radius: 0.35rem;
+    background: rgba(248, 183, 109, 0.14);
+    color: #f8b76d;
+    padding: 0.1rem 0.35rem;
+    font-size: 0.9em;
+}
+
+.scandrix-changelog-video {
+    display: block;
+    width: 100%;
+    margin: 1.25rem 0 0;
+    border: 1px solid rgba(248, 183, 109, 0.22);
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.25);
+}
+
+.scandrix-changelog-list {
+    margin: 0.85rem 0 0;
+    padding-left: 1.25rem;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+}
+
+.scandrix-changelog-list li + li {
+    margin-top: 0.5rem;
+}
+
+.scandrix-changelog-fix-list {
+    margin-top: 0.85rem;
+}
+
+.scandrix-changelog-fix {
+    padding-left: 1.25rem;
+    position: relative;
+}
+
+.scandrix-changelog-fix .scandrix-changelog-copy {
+    margin-top: 0;
+}
+
+.scandrix-changelog-fix-label {
+    color: #ffffff;
+    font-weight: 700;
+}
+
+.scandrix-changelog-fix::before {
+    content: "";
+    position: absolute;
+    top: 0.75em;
+    left: 0.15rem;
+    width: 0.35rem;
+    height: 0.35rem;
+    border-radius: 999px;
+    background: currentColor;
+    opacity: 0.68;
+}
+
+.scandrix-changelog-fix + .scandrix-changelog-fix {
+    margin-top: 1.1rem;
+}
+
+@media (max-width: 1120px) {
+    .scandrix-changelog-release {
+        grid-template-columns: 6.5rem minmax(0, 1fr);
+        column-gap: 1.25rem;
+    }
+
+    .scandrix-changelog-filter-sidebar {
+        grid-column: 1 / -1;
+        grid-row: 1;
+        position: static;
+        margin-bottom: 1.5rem;
+        width: auto;
+    }
+
+    .scandrix-changelog-meta {
+        grid-column: 1;
+        grid-row: 2;
+    }
+
+    .scandrix-changelog-content {
+        grid-column: 2;
+        grid-row: 2;
+    }
+
+}
+
+@media (prefers-color-scheme: light) {
+    .scandrix-changelog-title {
+        color: #111827;
+    }
+
+    .scandrix-changelog-fix-label {
+        color: #111827;
+    }
+}

@@ -1,0 +1,28 @@
+meta {
+  name: 07 - Daily Digest Returns Four Non-Negative Counters
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/pull-requests/executions/summary
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Digest returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Digest has the four PullRequestsDailyDigest counters", function() {
+    const d = res.getBody();
+    ['reviewed_count', 'needs_attention_count', 'errored_count', 'awaiting_count'].forEach(function(k) {
+      expect(d[k], k).to.be.a('number').and.at.least(0);
+    });
+  });
+}

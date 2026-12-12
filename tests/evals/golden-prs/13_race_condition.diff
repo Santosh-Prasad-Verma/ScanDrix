@@ -1,0 +1,8 @@
+diff --git a/pkg/counter/counter.go b/pkg/counter/counter.go
+--- a/pkg/counter/counter.go
++++ b/pkg/counter/counter.go
+@@ -8,4 +8,2 @@ func (c *Counter) Increment() {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+ 	c.count++
+ }

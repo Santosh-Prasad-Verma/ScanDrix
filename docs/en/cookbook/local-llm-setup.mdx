@@ -1,0 +1,62 @@
+---
+title: "Local & Air-Gapped LLM Setup (vLLM / Ollama)"
+description: "Run ScanDrix with private OpenAI-compatible inference servers and strict air-gapped egress controls."
+icon: "shield"
+---
+
+For environments where source code and review prompts must stay inside your private network, ScanDrix supports private OpenAI-compatible model endpoints (**vLLM**, **Ollama**, or internal gateways) combined with `AIR_GAPPED=true` egress enforcement.
+
+## 1. Run a Private Inference Endpoint
+
+<Tabs>
+  <Tab title="vLLM">
+    Start an OpenAI-compatible vLLM server inside your VPC or cluster:
+
+    ```bash
+    python3 -m vllm.entrypoints.openai.api_server \
+      --model Qwen/Qwen2.5-Coder-32B-Instruct \
+      --tensor-parallel-size 2 \
+      --port 8000 \
+      --max-model-len 8192
+    ```
+  </Tab>
+  <Tab title="Ollama">
+    Expose Ollama's OpenAI-compatible `/v1` API to your ScanDrix workers:
+
+    ```bash
+    ollama pull qwen2.5-coder:32b
+    OLLAMA_HOST=0.0.0.0:11434 ollama serve
+    ```
+  </Tab>
+</Tabs>
+
+## 2. Configure ScanDrix Environment Variables
+
+Point ScanDrix at your internal OpenAI-compatible server using the real gateway variables read by `internal/config`:
+
+```bash
+# LLM routing (self-hosted environment)
+API_LLM_PROVIDER=openai_compatible
+OPENAI_BASE_URL=http://vllm-cluster.internal:8000/v1
+OPENAI_API_KEY=your-internal-gateway-token
+# Or point the local inference slot directly to vLLM/Ollama:
+VLLM_ENDPOINT=http://vllm-cluster.internal:8000/v1
+
+# Enforce deny-by-default outbound HTTP egress
+AIR_GAPPED=true
+AIRGAP_ALLOWED_HOSTS=localhost,127.0.0.1,::1,vllm-cluster.internal,gitlab.internal
+```
+
+When connecting a workspace model via the Dashboard (**AI providers → Custom → OpenAI-compatible**), note that SSRF guardrails require HTTPS public addresses for hosted SaaS workspaces, whereas self-hosted instances can configure internal endpoints via environment variables or allowlisted `AIRGAP_ALLOWED_HOSTS` entries.
+
+## 3. Enable Air-Gapped Egress & Disable Telemetry
+
+On air-gapped deployments:
+
+- Set `AIR_GAPPED=true` and list only internal SCM, IdP, storage, and local inference hosts/CIDRs in `AIRGAP_ALLOWED_HOSTS` (enforced by `internal/platform/security/airgap.go`).
+- Set `SCANDRIX_TELEMETRY_DISABLED=true` so `SelfHostedBeaconService` emits zero outbound heartbeats.
+- Keep `SANDBOX_PROVIDER=null` (or configure an internal sandbox provider) and omit `SENTRY_DSN` so Sentry stays inert.
+
+<Note>
+  Verify air-gapped isolation before production cutover by running `go test -race ./internal/platform/security/...` and checking your network firewall logs while triggering a test PR review against your internal inference endpoint.
+</Note>

@@ -1,0 +1,104 @@
+name: "ScanDrix Quality: PR Gate"
+
+on:
+  pull_request:
+    branches: [ main, develop ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege. These workflows check out the repo and run linters,
+# tests and image scans; none of them needs write access. Without this the
+# workflow inherits the repository default, which is often write-all.
+# AUDIT_REMEDIATION.md F-70.
+permissions:
+  contents: read
+
+jobs:
+  backend-gate:
+    name: "Go Engine: Verify, Test & Build"
+    runs-on: ubuntu-latest
+
+    # Same rationale as ci.yml: the database-backed security tests skip without
+    # a database, so this gate previously reported green without running the
+    # RLS, tenant-isolation, or drift checks.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: scandrix_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: scandrix_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      MIGRATION_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_ANALYTICS_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_E2E_RUNTIME_DSN: postgres://scandrix_runtime:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      # Throwaway test-only signing secrets for ephemeral CI security/webhook suites.
+      JWT_SECRET: ci-ephemeral-test-jwt-secret-key-minimum-32-bytes
+      GITHUB_WEBHOOK_SECRET: ci-ephemeral-test-webhook-secret-key-32b
+      SCANDRIX_CI_SIGNING_KEY: ci-ephemeral-test-signing-key-minimum-32b
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Verify Module Integrity & Cleanliness
+        run: |
+          go mod verify
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Install gotestsum
+        run: go install gotest.tools/gotestsum@v1.13.0
+
+      - name: Apply Database Migrations
+        run: go run ./cmd/migrate migrations
+
+      # The RLS tests refuse to run against a superuser, because a superuser
+      # bypasses RLS and would make them vacuous. See ci.yml for the rationale.
+      - name: Provision Least-Privilege Runtime Role
+        env:
+          PGPASSWORD: test_password
+        run: |
+          psql -h localhost -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 \
+            -f migrations/ops/002_least_privilege_runtime_role.sql
+          psql -h localhost -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE scandrix_runtime WITH LOGIN PASSWORD 'test_password'"
+
+      - name: Run Test Suite with Race Detector & Coverage
+        run: |
+          gotestsum --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out ./...
+          total_pct=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
+          echo "Total Go statement coverage: ${total_pct}%"
+          awk -v pct="$total_pct" 'BEGIN { if (pct + 0 < 40.0) { printf "Coverage %.2f%% is below minimum 40.0%% gate\n", pct; exit 1 } }'
+
+      - name: Compile All 10 ScanDrix Binaries
+        run: |
+          make build
+
+  # The Next.js dashboard lives in its own repository (Santosh-Prasad-Verma/ScanDrix-Dashboard)
+  # with dedicated CI and is gitignored from this repository.

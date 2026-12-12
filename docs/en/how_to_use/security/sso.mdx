@@ -1,0 +1,70 @@
+---
+title: "Single Sign-On"
+description: "Enable Single Sign-On (SSO) for secure and efficient access to ScanDrix."
+---
+
+import { FeatureBadge } from "/snippets/feature-badge.jsx";
+
+<div className="scandrix-feature-badges">
+  <FeatureBadge id="enterprise" detail="Available on ScanDrix Cloud with Enterprise or an active trial.">
+    <Badge icon="shield-check" stroke>Enterprise</Badge>
+  </FeatureBadge>
+  <FeatureBadge id="self-hosted" detail="Requires an Enterprise license.">
+    <Badge icon="server" stroke>Self-hosted</Badge>
+  </FeatureBadge>
+</div>
+
+## Overview
+
+Single Sign-On (SSO) lets your team sign in to ScanDrix through your identity provider over SAML 2.0.
+
+Owners configure SAML SSO in **Organization → SSO**.
+
+## Getting Started
+
+<Steps>
+    <Step title="Access SSO settings">
+        In the sidebar, open **Organization → SSO**
+        ([app.scandrix.dev/organization/sso](https://app.scandrix.dev/organization/sso)).
+        SSO is available on the Enterprise plan (and during a trial); on other plans the page shows a locked preview.
+    </Step>
+
+    <Step title="Fill in your IdP configuration">
+        Under **SAML SSO Configuration**, turn on **Enable SAML SSO** to show the settings, then fill in your IdP's settings: **IDP Issuer**, **SSO URL** and **X.509 Certificate**. These can be filled in manually or by providing either your IdP's **Metadata URL (optional)** (then **Fetch**) or a metadata XML file (**Upload Metadata XML File**).
+
+        <Info>
+            These values can usually be found in your IdP's documentation or in their admin console.
+        </Info>
+    </Step>
+
+    <Step title="Configure ScanDrix in your IdP (SAML 2.0 or OIDC)">
+        ScanDrix supports both **SAML 2.0** and **OIDC** (`clientId`, `authorizeUrl`, `tokenUrl`). For SAML 2.0, provide your IdP with ScanDrix's **Service Provider Entity ID** and **Assertion Consumer Service (ACS) / Callback URL** from the SSO settings page, and map the NameID format to email.
+
+        <Warning>
+            Keep SAML assertion signing **enabled** and configure your IdP X.509 signing certificate in ScanDrix. ScanDrix enforces strict XMLDSig verification and rejects unsigned SAML assertions.
+        </Warning>
+    </Step>
+
+    <Step title="Verify your domains">
+        Add your email domains under **Allowed Domains** (public webmail domains are rejected) and verify ownership via either the **verification email link** sent by ScanDrix or a **DNS TXT record** (`POST /sso-config/verify-domain`). All installations (Cloud and Self-Hosted) verify domains before enabling SSO.
+    </Step>
+
+    <Step title="Test and enable SSO">
+        Save your SAML or OIDC configuration, verify at least one domain, complete an IdP test sign-in, and enable SSO for your organization.
+    </Step>
+
+</Steps>
+
+## Optional Configuration
+
+### Mapping Attributes &amp; Roles
+
+-   First Name (`firstName` in SAML / `given_name` or `name` in OIDC)
+-   Last Name (`lastName` in SAML / `family_name` in OIDC)
+-   Group-to-Role Mapping (`role_mapping`): Map IdP group claims directly to ScanDrix RBAC roles (`OWNER`, `ADMIN`, `MEMBER`, `VIEWER`).
+
+## Signing in
+
+On the sign-in page, enter your work email. When its domain has SSO active, ScanDrix redirects you through your configured SAML 2.0 or OIDC Identity Provider.
+
+The first time someone signs in through SSO, ScanDrix provisions them in your organization with the **`MEMBER`** role by default (or the highest mapped role from your IdP `role_mapping`). Owners and Admins can manage member roles from organization settings; see [Workspace Roles](/en/how_to_use/workspace_roles).

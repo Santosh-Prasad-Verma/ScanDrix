@@ -1,0 +1,143 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	cmcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
+	"github.com/scandrix/backend/internal/platform/domain/types"
+	"github.com/scandrix/backend/pkg/models"
+)
+
+// SCMContextResolver resolves workspace credentials and adapter handles for live SCM operations.
+type SCMContextResolver struct {
+	source       SCMSourceRepository
+	byProvider   map[models.SCMProvider]cmcontracts.ICodeManagementService
+	tokenRotator InstallationTokenSource
+}
+
+// NewSCMContextResolver constructs a shared SCM resolver from full provider adapters.
+func NewSCMContextResolver(
+	source SCMSourceRepository,
+	byProvider map[models.SCMProvider]cmcontracts.ICodeManagementService,
+	tokenRotator InstallationTokenSource,
+) *SCMContextResolver {
+	return &SCMContextResolver{
+		source:       source,
+		byProvider:   byProvider,
+		tokenRotator: tokenRotator,
+	}
+}
+
+// ResolvedSCMContext bundles the tracked repository, adapter, and credentials for one call.
+type ResolvedSCMContext struct {
+	Tracked    *models.TrackedRepository
+	OrgData    types.OrganizationAndTeamData
+	Descriptor types.RepositoryDescriptor
+	Adapter    cmcontracts.ICodeManagementService
+}
+
+// Resolve resolves credentials and returns the SCM adapter for a tracked repository.
+func (r *SCMContextResolver) Resolve(ctx context.Context, wsID, repositoryID uuid.UUID) (*ResolvedSCMContext, error) {
+	if r == nil || r.source == nil {
+		return nil, fmt.Errorf("scm context resolver unavailable")
+	}
+	tracked, err := r.source.GetTrackedRepositoryByID(ctx, wsID, repositoryID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRepositoryNotFound
+		}
+		return nil, fmt.Errorf("could not resolve repository: %w", err)
+	}
+	if tracked == nil {
+		return nil, ErrRepositoryNotFound
+	}
+	if !tracked.IsActive {
+		return nil, fmt.Errorf("repository %s is not active: %w", tracked.NamespacePath, ErrNotConnected)
+	}
+	adapter, ok := r.byProvider[tracked.Provider]
+	if !ok || adapter == nil {
+		return nil, fmt.Errorf("provider %s: %w", tracked.Provider, ErrNoSCMProvider)
+	}
+	conn, token, err := r.resolveConnectionToken(ctx, wsID, tracked.Provider)
+	if err != nil {
+		return nil, err
+	}
+	owner, name := splitNamespace(tracked.NamespacePath)
+	return &ResolvedSCMContext{
+		Tracked: tracked,
+		OrgData: types.OrganizationAndTeamData{
+			OrganizationID: wsID.String(),
+			WorkspaceID:    wsID,
+			Provider:       string(tracked.Provider),
+			ProviderID:     tracked.ExternalID,
+			IntegrationCredentials: map[string]any{
+				"token": token,
+				"org":   conn.AccountName,
+			},
+		},
+		Descriptor: types.RepositoryDescriptor{
+			ID:       tracked.ExternalID,
+			Name:     name,
+			Owner:    owner,
+			FullName: tracked.NamespacePath,
+		},
+		Adapter: adapter,
+	}, nil
+}
+
+// ResolveProvider resolves the active adapter and token for a connected workspace provider.
+func (r *SCMContextResolver) ResolveProvider(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (*ResolvedSCMContext, error) {
+	if r == nil || r.source == nil {
+		return nil, fmt.Errorf("scm context resolver unavailable")
+	}
+	adapter, ok := r.byProvider[provider]
+	if !ok || adapter == nil {
+		return nil, fmt.Errorf("provider %s: %w", provider, ErrNoSCMProvider)
+	}
+	conn, token, err := r.resolveConnectionToken(ctx, wsID, provider)
+	if err != nil {
+		return nil, err
+	}
+	return &ResolvedSCMContext{
+		OrgData: types.OrganizationAndTeamData{
+			OrganizationID: wsID.String(),
+			WorkspaceID:    wsID,
+			Provider:       string(provider),
+			IntegrationCredentials: map[string]any{
+				"token": token,
+				"org":   conn.AccountName,
+			},
+		},
+		Adapter: adapter,
+	}, nil
+}
+
+func (r *SCMContextResolver) resolveConnectionToken(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider) (*models.IntegrationConnection, string, error) {
+	conn, err := r.source.GetIntegrationConnection(ctx, wsID, provider)
+	if err != nil {
+		return nil, "", fmt.Errorf("could not read %s credentials: %w", provider, err)
+	}
+	if conn == nil || !conn.IsConnected {
+		return nil, "", fmt.Errorf("%s: %w", provider, ErrNotConnected)
+	}
+	token := strings.TrimSpace(conn.AccessTokenEnc)
+	if provider == models.ProviderGitHub && (conn.AuthType == "app" || token == "") && conn.InstallationID > 0 {
+		if r.tokenRotator == nil {
+			return nil, "", fmt.Errorf("github app token rotator unavailable: %w", ErrNotConnected)
+		}
+		minted, tErr := r.tokenRotator.GetInstallationToken(ctx, conn.InstallationID)
+		if tErr != nil {
+			return nil, "", fmt.Errorf("failed obtaining github installation token: %w", tErr)
+		}
+		token = minted
+	}
+	if token == "" {
+		return nil, "", fmt.Errorf("%s credential is empty: %w", provider, ErrNotConnected)
+	}
+	return conn, token, nil
+}

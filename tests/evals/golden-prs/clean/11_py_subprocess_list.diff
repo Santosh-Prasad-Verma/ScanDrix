@@ -1,0 +1,7 @@
+diff --git a/services/pdf_export.py b/services/pdf_export.py
+--- a/services/pdf_export.py
++++ b/services/pdf_export.py
+@@ -6,4 +6,5 @@ def export_pdf(target_path: str) -> int:
++    res = subprocess.run(["wkhtmltopdf", "--quiet", target_path, "out.pdf"], shell=False, check=True)
++    return res.returncode
+ }

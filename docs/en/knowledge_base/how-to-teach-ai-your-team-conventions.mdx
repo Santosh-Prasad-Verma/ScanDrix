@@ -1,0 +1,68 @@
+---
+title: "How to teach AI your team's coding conventions"
+description: "Use Memories to make Drixy learn your coding preferences, architectural decisions, and team conventions through natural conversation."
+---
+
+Every team has unwritten context — technology preferences, naming conventions, architectural decisions, migration details. Instead of documenting them all upfront, you can teach Drixy through natural conversation so future reviews are more relevant and repetitive bad suggestions go away.
+
+## How it works
+
+When you ask Drixy in a PR comment to remember something, it saves it as a **Memory**. When you only state codebase context or a team preference, Drixy offers to save it and saves it once you say so. Memories are then used as high-priority context in future code reviews and conversations.
+
+### Explicit teaching
+
+Directly tell Drixy to remember something:
+
+```
+@drixy remember: this repo mirrors a third-party API, so some payload fields intentionally stay snake_case.
+```
+
+```
+@drixy please remember: this service follows hexagonal architecture and keeps adapters at the edge.
+```
+
+### Stating a convention
+
+State a convention, or explain why a suggestion doesn't apply, and Drixy offers to save it as a memory. Reply `@drixy yes` to save it. For example:
+
+```
+@drixy this repo mirrors a third-party API, so some payload fields intentionally stay snake_case.
+```
+
+```
+@drixy in this service, tests usually live next to the implementation files rather than in a central test folder.
+```
+
+```
+@drixy the billing module is mid-migration, so prefer incremental fixes over broad refactors.
+```
+
+## What Drixy won't save
+
+Drixy is selective about what becomes a memory:
+
+- Temporary instructions ("fix this now", "skip this for today")
+- Questions ("what's the deadline?")
+- Debugging chatter ("I see an error")
+- Vague statements without actionable information
+- Requests scoped to a single PR or task
+
+## Memory scopes
+
+Each memory applies at a specific level:
+
+| Scope | Example |
+|-------|---------|
+| **Directory** | "In `src/components/ui`, always use our design system tokens" |
+| **Repository** | "This repo uses hexagonal architecture" |
+| **Organization** | "All repos use ESLint flat config" |
+
+## Approval workflow
+
+If you want to review memories Drixy creates before they take effect, open **Code review → Drixy Rules**, click **Configuration**, and turn on **Drixy knowledge approval**. New memories (and Drixy-generated rules) then wait in the **Pending review** section until you **Approve** or **Discard** them. Memories you write with **New memory** are active right away.
+
+## Managing memories
+
+Go to **Code review → Drixy Rules** → **Memories** tab to view, edit, or delete memories. You can also create memories manually with **New memory**.
+
+For details, see [Drixy Rules — Memories](/en/how_to_use/code_review/configs/drixy_rules#memories).

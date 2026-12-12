@@ -1,0 +1,43 @@
+### Run the Deployment Stack
+
+<Tip>
+  See the [Docker Compose files](https://github.com/Santosh-Prasad-Verma/ScanDrix/blob/main/docker-compose.yml) (`docker-compose.yml`, `docker-compose.prod.yml`, `docker-compose.cluster.yml`) for single-node and clustered deployment topologies.
+</Tip>
+
+1. Clone the repository and prepare `.env`:
+
+```bash
+git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git
+cd ScanDrix
+cp .env.example .env
+```
+
+2. Validate required secrets and configuration contracts before booting containers:
+
+```bash
+go run ./cmd/envcheck
+```
+
+3. Start the core backend stack (`postgres`, `redis`, `rabbitmq`, `scandrix-migrate`, `scandrix-api`, `scandrix-webhooks`, `scandrix-worker`):
+
+```bash
+docker compose up -d
+```
+
+4. Start the Next.js dashboard (`scandrix-dashboard` on port `3001`):
+
+```bash
+cd scandrix-dashboard
+npm ci
+npm run build && npm run start
+```
+
+### What Boots
+
+- **`scandrix-migrate`** applies PostgreSQL migrations (`migrations/001`–`101`, including `pgvector` and RLS policies for `scandrix_runtime`) automatically before services start.
+- **`scandrix-api`** listens on **`:8080`**, **`scandrix-webhooks`** on **`:8081`**, **`scandrix-worker`** health probe on **`:8082`**, and optional **`scandrix-mcp-manager`** on **`:3101`**.
+- Verify deployment health with `./bin/scandrix-canary` (`go run ./cmd/canary -api-url http://localhost:8080`) or `curl -f http://localhost:8080/healthz`.
+
+<Warning>
+  Automated pull request webhooks require an HTTPS public endpoint (or reverse proxy) forwarding provider webhook paths (`/github/webhook`, `/gitlab/webhook`, `/bitbucket/webhook`, `/azure-repos/webhook`, `/forgejo/webhook`) to `scandrix-webhooks` on port `8081`.
+</Warning>

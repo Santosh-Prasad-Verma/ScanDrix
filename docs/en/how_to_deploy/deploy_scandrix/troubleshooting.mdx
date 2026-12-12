@@ -1,0 +1,63 @@
+---
+title: "Troubleshooting Guide"
+description: "Diagnose and resolve common ScanDrix self-hosted deployment, webhook, database, and worker issues."
+icon: "headset"
+---
+
+## Quick Diagnostics
+
+Run the built-in Go environment and synthetic deployment probes first:
+
+```bash
+# 1. Verify required and optional env contract keys
+go run ./cmd/envcheck
+
+# 2. Run synthetic health, JWKS, signed webhook, and dashboard header probes
+go run ./cmd/canary -api-url http://localhost:8080 -dashboard-url http://localhost:3001
+```
+
+Inspect running containers and service probes:
+
+```bash
+docker compose ps
+curl -i http://localhost:8080/healthz   # scandrix-api
+curl -i http://localhost:8081/healthz   # scandrix-webhooks
+curl -i http://localhost:8082/healthz   # scandrix-worker
+curl -i http://localhost:3101/healthz   # scandrix-mcp-manager (if enabled)
+```
+
+## Common Problems
+
+### Reviews Never Start After Opening a PR
+
+1. **AI Model Missing (`BYOK_REQUIRED`):** Ensure at least one LLM credential is set in `.env` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.) or connected on **AI providers** (`/byok`).
+2. **Webhook Secret / Routing Mismatch:** `scandrix-webhooks` runs on **port `8081`** (not `8080`). Check `docker compose logs scandrix-webhooks` for `401`/`403` signature errors and verify your reverse proxy forwards `/github/webhook`, `/gitlab/webhook`, `/bitbucket/webhook`, `/azure-repos/webhook`, and `/forgejo/webhook` to `8081`.
+3. **Worker Consumer Disabled:** Check that `WORKER_ROLE` is `all` (default) or `code-review` on `scandrix-worker`. Setting `WORKER_ROLE=analytics` intentionally disables RabbitMQ review queue consumers.
+
+### Cannot Reach Dashboard (`http://localhost:3001`)
+
+Check `scandrix-dashboard` logs and confirm `SCANDRIX_API_URL` points to `http://127.0.0.1:8080` (or `http://scandrix-api:8080` inside Docker):
+
+```bash
+cd scandrix-dashboard
+npm run start   # listens on port 3001
+```
+
+### Database Permission or Row-Level Security Errors
+
+- Ensure **`scandrix-migrate`** exited cleanly before API/webhooks/workers booted (`docker compose logs scandrix-migrate`).
+- Verify `scandrix-api`, `scandrix-webhooks`, and `scandrix-worker` use the non-superuser **`scandrix_runtime`** role (`DATABASE_URL`), while **`scandrix-migrate`** uses owner credentials (`DIRECT_URL` / `MIGRATION_DATABASE_URL`) so `CREATE EXTENSION vector` and DDL succeed.
+- Run the live RLS bypass check:
+
+```bash
+go test -race ./internal/database -run "TestNoNewRLSBypass|TestRLSTableInventoryIsCurrent"
+```
+
+### Outbox Messages Stuck in `PENDING`
+
+Inspect PostgreSQL `outbox_events`, RabbitMQ queues (`scandrix.reviews.v1`, `scandrix.fast.commands.v1`, `scandrix.dlx`), and worker logs (`docker compose logs scandrix-worker`). When primary RabbitMQ is unavailable, the worker cascades through fallback AMQP, SQS FIFO, Cloudflare Queues, QStash, and the PostgreSQL in-process outbox relay (`cmd/worker/main.go`).
+
+## Need Further Help?
+
+- Report reproducible issues on [GitHub Issues](https://github.com/Santosh-Prasad-Verma/ScanDrix/issues).
+- Security disclosures: `security@scandrix.dev`.

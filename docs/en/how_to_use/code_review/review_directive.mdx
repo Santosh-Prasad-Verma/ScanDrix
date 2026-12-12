@@ -1,0 +1,124 @@
+---
+title: "Steer a Review (Focus)"
+description: "Direct Drixy's attention to a specific area of a pull request with a one-off review directive via a PR comment"
+---
+
+A **review directive** lets you tell Drixy where to focus its deepest analysis for a single review. Instead of changing any configuration, you attach a short instruction when you trigger the review — for example, "focus on the auth and session logic" — and Drixy spends its hardest analysis on the changed code that matches.
+
+<Note>
+  A directive is **ephemeral**: it applies to that one review run only. It is not saved to your settings and does not affect future reviews. To change Drixy's behavior permanently, use category instructions and Drixy's personality ([Instructions & Personality](/en/how_to_use/code_review/configs/custom_prompts)) or [Drixy Rules](/en/how_to_use/code_review/configs/drixy_rules) instead.
+</Note>
+
+## When to Use It
+
+- A PR touches many files but you care most about one risky area (auth, payments, a migration).
+- You want Drixy to trace the callers and callees of a specific change and challenge it harder.
+- You're re-running a review and want to steer attention without editing any config.
+
+## Priority, Not a Filter
+
+This is the most important thing to understand:
+
+<Warning>
+  A directive sets **priority, not a filter**. Drixy prioritizes the focus area, but it still reports any concrete bug, security, or performance issue it notices **elsewhere** in the diff. It never suppresses findings outside the focus, and it never approves the rest of the PR unseen.
+</Warning>
+
+Use a directive to say *"look here hardest"* — not *"only look here."*
+
+## How to Trigger It
+
+Add your focus text right after the review command in a pull request comment:
+
+```text
+@drixy review focus on the auth and session logic
+```
+
+You can also use `start-review`, and combine it with `--force`:
+
+```text
+@drixy start-review focus on the new database migration
+@drixy review --force focus on error handling in the webhook parser
+```
+
+<Note>
+  `--force` re-runs the review even when Drixy would normally skip it ("no new commits since the last review"). Use it — with or without a focus directive — to get a fresh pass after fixing whatever made the previous run fail, or to apply updated settings to an already-reviewed PR.
+</Note>
+
+<Note>
+  Only the **first line** after the command is used as the directive. Everything on later lines is ignored, so keep your focus to a single line.
+</Note>
+
+Works on GitHub, GitLab, Azure DevOps, Bitbucket, and Forgejo.
+
+## Heavy mode
+
+<Badge color="yellow" size="sm">Beta</Badge>
+
+Teams and Enterprise, including the Cloud workspace trial. Self-hosted accepts a valid Teams or Enterprise license.
+
+A focus directive tells Drixy *where* to look hardest. `--heavy` tells it to run deeper multi-specialist inspection: alongside the main synthesis pass, **6 specialist reviewers** (`orchestrator/specialists`) inspect the diff from dedicated angles:
+
+- **Generalist** — overall correctness, logic regressions, and maintainability
+- **Bug** — nil dereferences, off-by-one errors, invalid state transitions, and race conditions
+- **Security** — authentication/authorization gaps, tenant isolation, injection, and secret exposure
+- **Performance** — N+1 database queries, memory allocations, lock contention, and hot-path bottlenecks
+- **Architecture** — layer violations, cross-module contract drift, and abstraction leaks
+- **Business Logic** — broken domain invariants, mismatched validation, and requirement gaps
+
+Every specialist candidate passes through the verifier and deduplication/severity filtering before anything is posted, so unsupported guesses are dropped cleanly.
+
+### Heavy by default, or for one review
+
+**Code review → Routing** picks how reviews of a repository run: **Balanced** (the default, the main review alone) or **Heavy**. With [risk assessment](/en/how_to_use/code_review/configs/risk) on, the risk result picks the mode of pull request reviews. The setting applies to automatic reviews and to `@drixy review`. A flag on a command overrides it for that review:
+
+```text
+@drixy review --heavy
+@drixy review --heavy focus on the payment reconciliation logic
+@drixy review --balanced
+```
+
+`--heavy` runs a heavy review on a repository set to Balanced; `--balanced` runs a balanced review on a repository set to Heavy. If a command carries both, `--heavy` wins.
+
+Either flag can sit anywhere on the command line, before or after your focus text, and it is stripped from the directive either way, so `@drixy review focus on the retry logic --heavy` focuses on "the retry logic".
+
+Flags combine in any order: `@drixy review --heavy --force` runs a forced heavy review. On a pull request Drixy already reviewed, a flag asking for a different mode than the last review used reviews the whole pull request, not only the commits since then.
+
+A dash is required: a bare `heavy` or `balanced` is read as directive text, so `@drixy review heavy checkout path` focuses on "heavy checkout path" rather than enabling the flag.
+
+### What to expect
+
+- If your plan does not include Heavy, the review runs Balanced and Drixy reports the fallback.
+- **Your categories still apply.** The specialists of a category you turned off do not run: seven of them are Bug, two are Security. Drixy Rules and custom agents run as they always do.
+- **It runs on the Heavy model.** At Global scope, **Code review → Routing** has a **Heavy model** and a **Balanced model**. With no Heavy model set, a heavy review uses the organization's default model. A **Code review model override** on a repository or directory runs both modes.
+- **It costs more and takes longer.** On our evaluation of 30 pull requests, against Balanced on the same model, a heavy review took up to about twice as long and about 2.5 times the model cost per pull request. It found about one more real issue every two pull requests, and posted about one more comment per pull request that was not a real problem. On your own model key (BYOK) the extra cost is on your provider's bill, and a provider with a low concurrency limit may queue the calls.
+- **Without repository access** (no sandbox), the specialists read the diff alone, as the main review does in that case.
+- See the [Pull requests list](/en/how_to_use/reviews/pull_requests) for review mode badges and the **Specialist Agents** timeline.
+
+<Tip>
+  Set Heavy as the review mode of the repositories where missing something is expensive — a
+  payments service, an auth module — or ask for it with `--heavy` on a single risky change.
+</Tip>
+
+## Writing a Good Directive
+
+- **Be specific about the area, not the verdict.** "focus on concurrency in the queue consumer" works better than "find bugs".
+- **Name the code, not the outcome.** Point at a module, flow, or concern ("the retry logic", "the SQL in the reports service").
+- **Keep it short.** Directives are capped at **500 characters**; only the first line of a comment is read.
+
+<AccordionGroup>
+  <Accordion title="Good examples">
+    - `@drixy review focus on the authentication and token-refresh flow`
+    - `@drixy review focus on the new Stripe webhook handling`
+  </Accordion>
+  <Accordion title="Weak examples">
+    - `@drixy review please be thorough` — no area to prioritize.
+    - `@drixy review only comment on file X` — a directive is not a filter; use [Ignored files](/en/how_to_use/code_review/configs/general) to scope files instead.
+  </Accordion>
+</AccordionGroup>
+
+## Notes & Limits
+
+- **Length:** directives are truncated at 500 characters.
+- **First line only:** for PR comments, only the first line after the command becomes the directive.
+- **Untrusted by design:** because anyone who can comment on the PR can supply a directive, the text is sanitized before use (control characters and angle brackets are stripped). This does not change your focus — it only prevents the text from tampering with Drixy's internal prompt.
+- **Not persisted:** nothing is written to your repository or organization settings.

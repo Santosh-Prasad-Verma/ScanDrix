@@ -1,0 +1,57 @@
+---
+title: "How to automate code review on GitHub, GitLab, and Bitbucket"
+description: "Set up AI-powered code review that runs automatically on every pull request across GitHub, GitLab, Bitbucket, and Azure DevOps."
+---
+
+Manual code reviews create bottlenecks. Reviewers context-switch, PRs queue up, and feedback quality varies. AI-powered code review runs instantly on every PR, catching issues before a human reviewer even looks at the code.
+
+## How ScanDrix automates code review
+
+Once connected, ScanDrix automatically reviews every pull request. It analyzes code for security vulnerabilities, performance issues, error handling, maintainability, and your custom rules — then posts comments directly in the PR.
+
+### Supported platforms
+
+- **GitHub** — via GitHub App (or a personal access token)
+- **GitLab** — via OAuth (or a personal access token)
+- **Bitbucket** — via API token
+- **Azure DevOps** (Azure Repos) — via personal access token
+- **Forgejo** — via personal access token
+
+### What gets analyzed
+
+By default, ScanDrix checks the categories you can switch on or off in **Code review → What to review**, plus your own rules:
+- Security issues (SQL injection, XSS, hardcoded secrets)
+- Performance problems (N+1 queries, missing indexes)
+- Potential bugs (null pointers, resource leaks, error handling gaps)
+- Business logic compliance (validates against linked task requirements)
+- Your custom Drixy Rules (use them for code style and team conventions)
+
+### Review cadence options
+
+Set the cadence in **Code review → General** under **Automated code review** → **Review Cadence**.
+
+| Mode | Behavior |
+|------|----------|
+| **Automatic** | Reviews every push, for continuous feedback |
+| **Auto-pause** | Pauses a PR after a burst of reviews (default: 3 in 15 minutes) to avoid noise |
+| **Manual** | Reviews the PR when it is opened, then only when you comment `@drixy start-review` |
+
+You can also run a review on demand on any PR with `@drixy start-review`. See [Code Review Flow](/en/how_to_use/code_review/flow) for every command and for the reasons a review is skipped.
+
+### What happens after the review
+
+Drixy can also approve clean PRs (see [Auto-approve](/en/how_to_use/code_review/configs/auto_approve)) and request changes on critical issues (see [Review Policy](/en/how_to_use/code_review/policy)). Both are off by default. ScanDrix never merges a PR.
+
+## Getting started
+
+1. Create a workspace at [scandrix.dev](https://scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
+2. Connect your Git provider (GitHub, GitLab, Bitbucket, Azure DevOps, or Forgejo)
+3. Select which repositories to monitor
+4. Open a PR — ScanDrix reviews it automatically
+
+For platform-specific setup, see:
+- [GitHub setup](/en/knowledge_base/how-to-set-up-ai-code-review-on-github)
+- [GitLab setup](/en/knowledge_base/how-to-set-up-ai-code-review-on-gitlab)
+- [Azure DevOps setup](/en/knowledge_base/how-to-set-up-ai-code-review-on-azure-devops)
+- [Bitbucket setup](/en/knowledge_base/how-to-set-up-ai-code-review-on-bitbucket)
+- [Forgejo setup](/en/knowledge_base/how-to-set-up-ai-code-review-on-forgejo)

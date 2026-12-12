@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "scandrix-cloudflare-ops",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "workflows": [
+    {
+      "name": "scandrix-ops-workflow",
+      "binding": "SCANDRIX_OPS_WORKFLOW",
+      "class_name": "ScanDrixOpsWorkflow"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "SCANDRIX_WEBHOOK_ORIGIN": "https://hooks.scandrix.dev"
+  }
+}

@@ -1,0 +1,118 @@
+name: "ScanDrix Security: SAST & Supply Chain Audit"
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 0 * * 1' # Weekly on Mondays
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: "Google Govulncheck Audit"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: 'stable'
+          cache: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+
+      - name: Run Vulnerability Check
+        run: govulncheck ./...
+        continue-on-error: false
+
+  gosec-sast:
+    name: "Gosec AST Security Scan"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Download Go Dependencies
+        run: go mod download
+
+      - name: Install Gosec
+        run: go install github.com/securego/gosec/v2/cmd/gosec@v2.29.0
+
+      # -exclude-dir=.agents matters and was not cosmetic. gosec walks the
+      # filesystem rather than the module graph, so it descended into
+      # .agents/skills/, which holds third-party example programs that are not
+      # part of this module and do not compile together. gosec reported
+      # "package main has type errors" for them and exited non-zero, so the gate
+      # could not pass even with zero findings in the actual codebase.
+      - name: Run Gosec SAST Analysis
+        run: |
+          gosec -severity=high -confidence=high -fmt=sarif -out=gosec-results.sarif -exclude-dir=test ./cmd/... ./internal/...
+
+      - name: Upload SARIF Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: gosec-security-report
+          path: gosec-results.sarif
+
+      - name: Upload SARIF to GitHub Security Tab
+        uses: github/codeql-action/upload-sarif@945b7d9e1ef2ede408e4a42d45f0579c33fc53ec # v3
+        if: always()
+        continue-on-error: true
+        with:
+          sarif_file: gosec-results.sarif
+
+  repo-hygiene:
+    name: "Tracked Secrets & Dockerignore Check"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Reject Tracked Keys, PEMs, or Env Files
+        run: |
+          set -euo pipefail
+          tracked=$(git ls-files '*.pem' '*.key' '.env*' | grep -v -E '^\.env\.(example|production\.template|sample)$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::Untracked-only credential files are committed in git:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - name: Verify .dockerignore Excludes Env and Private Keys
+        run: |
+          set -euo pipefail
+          test -f .dockerignore
+          grep -Fqx '**/.env' .dockerignore
+          grep -Fqx '**/.env.*' .dockerignore
+          grep -Fqx '**/*.pem' .dockerignore
+          grep -Fqx '**/*.key' .dockerignore
+
+  # There is deliberately no frontend dependency-audit job in this workflow.
+  # The dashboard and the website are separate repositories, each with its own
+  # CI that runs `npm audit` against its own lockfile. The job that used to
+  # live here looked for a `scandrix-dashboard` directory, did not find one,
+  # and fell through to its else branch on every run -- a job that reported
+  # success while auditing nothing. It also invoked pnpm against a project
+  # that uses npm, so it could not have worked as written.
+

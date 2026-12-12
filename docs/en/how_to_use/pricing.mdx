@@ -1,0 +1,90 @@
+---
+title: "Plans and Licenses"
+description: "The Free, Teams, and Enterprise plans, what the free trial includes, what each plan unlocks, and how developer licenses work."
+---
+
+Plans differ by capabilities, workspace controls, and managed AI quotas. For commercial terms or Enterprise licensing, contact `legal@scandrix.dev`.
+
+<Note>
+  **PR reviews and workspace members are unlimited on paid Cloud plans and self-hosted Community.** On a paid Cloud plan, developer licenses decide whose pull requests are reviewed. On Self-Hosted Community and Teams, reviews run on your own AI key (BYOK). Drixy skips a review when it has more than **2,000 reviewable files**, including any files that only a custom agent reviews.
+</Note>
+
+## Plans
+
+<CardGroup cols={3}>
+  <Card title="Community (Self-Hosted)" icon="github">
+    Self-hosted on your own infrastructure. Unlimited PRs on your own AI key (BYOK), up to 10 active rules and 3 plugins.
+  </Card>
+  <Card title="Teams" icon="users">
+    Cloud. Per-developer licenses, with Team features unlocked. Reviews run on your own AI key (BYOK) or ScanDrix Credits.
+  </Card>
+  <Card title="Enterprise" icon="building">
+    Cloud, or self-hosted with a license key. Adds SSO and activity logs.
+  </Card>
+</CardGroup>
+
+A self-hosted instance without a license key (`API_CLOUD_MODE=false`) runs **Community Edition** for free with BYOK. ScanDrix Cloud (`API_CLOUD_MODE=true`) includes a complimentary trial per GitHub organization/account, after which **Teams** or **Enterprise** is required for Cloud reviews. To unlock Enterprise on a self-hosted instance, paste the key you received from ScanDrix under **Subscription → Activate a license key**. When the key expires, the Enterprise features turn off until you paste a renewed one.
+
+Under **Subscription**, **Choose a plan** opens the plan chooser. On a paid plan, **Manage billing** opens Razorpay, where you change developer licenses and payment details.
+
+## The free trial
+
+A new eligible ScanDrix Cloud workspace starts a **14-day trial** (one complimentary trial per GitHub user, account/installation, and repository). Access to features and the number of reviews ScanDrix pays for are tracked separately.
+
+<CardGroup cols={2}>
+  <Card title="14 days of access" icon="calendar">
+    The trial includes Teams features and access to Enterprise SSO and activity logs. Global Rule Sources can import up to five rules total during the trial.
+  </Card>
+  <Card title="Your first 5 PR reviews on us" icon="gift">
+    ScanDrix covers the AI tokens, so you can try Drixy with no API key. Trial reviews run on efficient models ScanDrix provides. Connect your own key to use larger ones during the trial window.
+  </Card>
+</CardGroup>
+
+**Subscription** shows how to earn more trial reviews: sign up with a company email, invite teammates, or connect a Git organization with 10 or more developers. **Request review** asks ScanDrix to look at your trial and extend it.
+
+When the trial reviews run out or the 14-day Cloud trial ends, Drixy pauses automated Cloud PR reviews until you choose **Teams** or **Enterprise** under **Subscription** (or deploy **Self-Hosted Community Edition** on your own infrastructure with BYOK). With **Show status feedback** on, Drixy posts a status notice on skipped pull requests.
+
+On a self-hosted instance without a key, **Request a trial** on **Subscription** asks ScanDrix for a license key to try.
+
+## What each plan unlocks
+
+| Feature | Free / Community | Teams | Enterprise |
+| --- | --- | --- | --- |
+| **PR reviews and workspace members** | Unlimited | Unlimited | Unlimited |
+| **[Drixy Rules](/en/how_to_use/code_review/configs/drixy_rules)** | Up to 10 active | No cap | No cap |
+| **[Global Rule Sources](/en/how_to_use/code_review/configs/global_rule_sources)** | No | No cap | No cap |
+| **[Plugins](/en/how_to_use/code_review/plugins)** | Up to 3 run at a time | No cap | No cap |
+| **[Heavy review mode (beta)](/en/how_to_use/code_review/review_directive#heavy-mode)** | No | Yes | Yes |
+| **[Automatic approval without conditions](/en/how_to_use/code_review/configs/auto_approve)** | Yes | Yes | Yes |
+| **[Conditional approval (beta)](/en/how_to_use/code_review/configs/auto_approve)** | No | Yes | Yes |
+| **[Risk assessment (beta)](/en/how_to_use/code_review/configs/risk)** | No | Yes | Yes |
+| **[Custom agents](/en/how_to_use/code_review/custom_agents)** | No | Yes | Yes |
+| **[Linked repositories](/en/how_to_use/code_review/configs/linked_repositories)** | No | Yes | Yes |
+| **[Cockpit](/en/how_to_use/cockpit/overview)** | No | Yes | Yes |
+| **[Pre-Merge Gates & Verified Fix Commits](/en/how_to_use/code_review/pre_merge_gates)** | Basic | Yes | Yes |
+| **[Sovereignty, ZDR & Customer-Managed Keys](/en/how_to_use/security/sovereignty_and_kms)** | No | ZDR | Full CMEK + EU Residency |
+| **[Drixy Issues](/en/how_to_use/issues/overview)** | Yes | Yes | Yes |
+| **[SSO (SAML)](/en/how_to_use/security/sso)** | No | No | Yes |
+| **[Activity logs](/en/how_to_use/organization/activity_logs)** | No | No | Yes |
+
+Rules above plan caps appear as locked and are skipped during evaluations. Self-hosted Enterprise unlocks SSO/SCIM, CMEK, Cockpit analytics, and compliance Evidence Packs via offline signed Ed25519 licenses (`scandrix-keygen`); see [Single-Host VM (Docker Compose)](/en/how_to_deploy/deploy_scandrix/generic_vm) and [Kubernetes & OpenShift](/en/how_to_deploy/deploy_scandrix/kubernetes).
+
+## Developer licenses
+
+On a paid plan with seats, a developer's pull requests are reviewed when they hold a license. Licenses count developers from your Git organization. Workspace members, the people who configure ScanDrix, are separate and unlimited.
+
+- Owners assign or release licenses on the **PR licenses** tab of **Subscription**.
+- With **Auto-assign licenses** on, a developer's first PR is reviewed without a seat, and a seat is assigned when they open another one, if one is free. See [Auto License Assignment](/en/how_to_use/auto_license_assignment).
+- The Free plan and the trial have no per-developer licenses.
+
+## BYOK on every plan
+
+You connect your own provider, and the provider bills you for tokens. On Enterprise, ScanDrix can instead run the models under your agreement. See [BYOK](/en/how_to_use/byok) for providers and setup, and [Monthly Spend Limit](/en/how_to_use/spend-limit) for spend alerts.
+
+## Payments
+
+Paid plans are billed through Razorpay. **Manage billing** on **Subscription** opens Razorpay billing management for payment methods and invoices, and is available to `OWNER` and `ADMIN` (read-only) users (`manage billing` RBAC required for billing mutations). If a payment fails, reviews pause until billing is updated. A canceled or expired subscription also pauses reviews until you subscribe again.
+
+---
+
+Questions? Contact `support@scandrix.dev` or explore our self-hosted deployment guides in these docs.

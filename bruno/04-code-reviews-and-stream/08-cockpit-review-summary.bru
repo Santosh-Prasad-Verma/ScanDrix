@@ -1,0 +1,43 @@
+meta {
+  name: 08 - Cockpit Review Summary Matches ReviewAnalytics Contract
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/cockpit/review-summary
+  body: none
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+}
+
+tests {
+  test("Review summary returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Counters are non-negative numbers and the window is ISO dates", function() {
+    const d = res.getBody();
+    ['total', 'completed', 'failed', 'active', 'findings'].forEach(function(k) {
+      expect(d[k], k).to.be.a('number').and.at.least(0);
+    });
+    expect(new Date(d.start).toString()).to.not.equal('Invalid Date');
+    expect(new Date(d.end).toString()).to.not.equal('Invalid Date');
+    expect(new Date(d.start).getTime()).to.be.below(new Date(d.end).getTime());
+  });
+
+  test("Counters are internally consistent", function() {
+    const d = res.getBody();
+    expect(d.completed + d.failed + d.active).to.be.at.most(d.total);
+  });
+
+  test("Bucket collections are arrays or null", function() {
+    const d = res.getBody();
+    ['weekly', 'severity', 'categories', 'repositories'].forEach(function(k) {
+      expect(d[k] === null || Array.isArray(d[k]), k).to.equal(true);
+    });
+  });
+}

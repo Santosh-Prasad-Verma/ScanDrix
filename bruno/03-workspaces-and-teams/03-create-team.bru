@@ -1,0 +1,47 @@
+meta {
+  name: 03 - Create Workspace Team (Dynamic)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/teams
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "name": "{{dynamicTeamName}}"
+  }
+}
+
+script:pre-request {
+  const nonce = Date.now().toString(36);
+  bru.setVar('dynamicTeamName', `SecOps-Team-${nonce}`);
+}
+
+tests {
+  test("Team creation returns 201 Created", function() {
+    expect(res.getStatus()).to.equal(201);
+  });
+
+  test("Response matches TeamResponse schema", function() {
+    const data = res.getBody();
+    expect(data.id).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    expect(data.workspace_id).to.be.a('string').and.not.empty;
+    expect(data.name).to.equal(bru.getVar('dynamicTeamName'));
+    expect(data.description).to.be.a('string');
+    expect(data.member_count).to.equal(0);
+    expect(new Date(data.created_at).toString()).to.not.equal('Invalid Date');
+  });
+
+  test("Extract and store teamId", function() {
+    bru.setVar('teamId', res.getBody().id);
+  });
+}

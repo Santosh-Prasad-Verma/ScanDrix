@@ -1,0 +1,34 @@
+---
+title: "Pre-Merge Quality Gates & Release Notes"
+description: "Configure deterministic merge gates and generate Conventional Commits release notes."
+---
+
+ScanDrix evaluates deterministic **Pre-Merge Quality Gates** alongside AI reviews (`internal/review/gates/`) and generates release notes from merged pull requests (`internal/review/releasenotes/`).
+
+## Enforcement Modes
+
+Configure workspace gate policies in **Code review → General → Pre-Merge Check Gates** or via `PUT /api/v1/gates/policy` (requires Owner or Admin role):
+
+| Mode | Behavior |
+|---|---|
+| `dry-run` | Evaluates every configured check, persists the result, and posts a non-blocking report (`status=pass` or advisory summary). |
+| `warn` | Evaluates checks and publishes a neutral check run when thresholds fail without blocking merges. |
+| `enforce` | Publishes a failing SCM check run / build status when any enabled gate check fails. |
+
+## Available Gate Checks
+
+- **Max Critical Findings (`maxCritical`)** and **Max High Findings (`maxHigh`)**: Caps allowed unresolved findings at each severity.
+- **Block Unresolved Threads (`blockUnresolvedThreads`)**: Fails when inline review threads remain unresolved (`fail` if unresolved count exceeds 0; `skipped` if thread telemetry is unavailable).
+- **Max Blast Radius Score (`maxBlastRadiusScore`)**: Caps AST change impact score (`skipped` if unmeasured).
+- **Require Linked Ticket (`requireLinkedTicket`)**: Verifies at least one tracked Jira, Linear, Notion, or Git issue reference is linked.
+- **Require Sandbox Tests Pass (`requireSandboxTestsPass`)**: Requires verified sandbox test execution before passing.
+
+<Note>
+  **Protected-branch policy precedence:** Gate policies configured on the workspace or protected base branch always take precedence (`fromProtectedBranch: true`). Unmerged PRs cannot weaken or disable base-branch gate thresholds.
+</Note>
+
+## API & PR Inspection
+
+- **Inspect gate results for a PR:** Opened pull request detail pages render the **Gates & Releases** panel backed by `GET /api/v1/gates/evaluations?repositoryId=<repo>&pullNumber=<pr>`.
+- **Automated Fix Commits & Revert:** Findings with patch suggestions can be previewed in `dry_run` mode (`POST /api/v1/fixes/apply`), committed to a new branch (`new_branch`) or PR branch (`commit_to_pr`) when sandbox verification passes, or reverted via `POST /api/v1/fixes/{fixId}/revert` (in-toto DSSE attested).
+- **Release Notes:** Generate or list release notes per tag range via `POST /api/v1/release-notes` and `GET /api/v1/release-notes`.

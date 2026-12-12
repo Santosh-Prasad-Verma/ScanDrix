@@ -1,0 +1,61 @@
+---
+title: GitLab OAuth App
+description: "Create the GitLab OAuth application for Sign in with GitLab and OAuth repository linking."
+icon: gitlab
+---
+
+One GitLab OAuth application powers both **Sign in with GitLab** and OAuth repository linking in ScanDrix.
+
+Skip this page if users sign in with email and connect GitLab using a personal/group access token.
+
+## Prerequisites
+
+- **WEB_DOMAIN**: Dashboard URL (`https://app.yourdomain.com` or `http://localhost:3001`)
+- **API_DOMAIN**: Go API URL (`https://api.yourdomain.com` or `http://localhost:8080`)
+
+## Step 1: Create the GitLab Application
+
+1. In GitLab, go to **User Settings** > **Applications**
+2. Click **New application**
+3. Enter an application name
+
+## Step 2: Configure Redirect URIs
+
+Add your callback URLs in **Redirect URI**:
+
+```
+API_DOMAIN/api/v1/auth/oauth/gitlab/callback
+WEB_DOMAIN/setup/gitlab
+```
+
+Ensure the scheme (`http`/`https`) matches your live deployment URLs.
+
+## Step 3: Configure Scopes
+
+Select these scopes:
+
+- `api`
+- `read_user`
+- `read_repository`
+
+ScanDrix needs `api` to read pull requests cleanly, post inline comments/fix branches, and manage webhooks. (`scandrix-dashboard` defaults `WEB_GITLAB_SCOPES` to `"api read_user read_repository"`.)
+
+## Step 4: Add Credentials to .env
+
+Copy the GitLab **Application ID** and **Secret** into `.env`:
+
+```bash
+# Go Backend (Sign in & Workspace OAuth link handoff)
+GITLAB_OAUTH_CLIENT_ID="your_application_id_here"
+GITLAB_OAUTH_CLIENT_SECRET="your_secret_here"
+GITLAB_OAUTH_REDIRECT_URI="https://api.yourdomain.com/api/v1/auth/oauth/gitlab/callback"
+
+# Dashboard OAuth link configuration
+GLOBAL_GITLAB_CLIENT_ID="your_application_id_here"
+GLOBAL_GITLAB_CLIENT_SECRET="your_secret_here"
+GLOBAL_GITLAB_REDIRECT_URL="https://app.yourdomain.com/setup/gitlab"
+WEB_GITLAB_SCOPES="api read_user read_repository"
+WEB_GITLAB_OAUTH_URL="https://gitlab.com/oauth/authorize"
+```
+
+For self-managed GitLab, replace `gitlab.com` in `WEB_GITLAB_OAUTH_URL` with your GitLab instance URL. Restart `scandrix-api` and `scandrix-dashboard` to apply the changes.

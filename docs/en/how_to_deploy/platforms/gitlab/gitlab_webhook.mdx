@@ -1,0 +1,33 @@
+---
+title: Creating a Webhook
+description: "Manually create the GitLab webhook when automatic registration didn't happen, and select the events ScanDrix consumes."
+icon: webhook
+---
+
+ScanDrix usually creates the webhook automatically when you save the repository selection. That needs the **Maintainer** or **Owner** role on the project. If it didn't happen, **Repositories** lists the project with the reason, and you can set the webhook up manually:
+
+<Note>
+  Webhook URLs must reach `scandrix-webhooks` (port `8081`). Using the API domain works only if your reverse proxy routes `/gitlab/webhook` paths to port `8081`.
+</Note>
+
+1. Navigate to your GitLab project
+2. Go to "Settings" > "Webhooks"
+3. Configure your webhook:
+
+   - **URL**: Enter the URL from your `.env` file: `API_GITLAB_CODE_MANAGEMENT_WEBHOOK` (it ends with `/gitlab/webhook`)
+   - **Check Show full URL**
+   - **Name**: (optional) ScanDrix Code Review
+   - **Description**: (optional) ScanDrix Code Review Webhook
+   - **Secret token**: Enter your `GITLAB_WEBHOOK_SECRET` value from `.env` (for `X-Gitlab-Token` verification)
+   - **SSL verification**: Enable SSL verification
+   - **Trigger**: Select the following events:
+     - Comments
+     - Merge request events
+
+4. Click "Add webhook"
+
+You've successfully set up a webhook for code reviews in your GitLab project.
+
+<Note>
+  ScanDrix consumes comment and merge request events only. Issue events are discarded on arrival.
+</Note>

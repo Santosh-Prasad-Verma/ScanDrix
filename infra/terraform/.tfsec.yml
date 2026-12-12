@@ -1,0 +1,14 @@
+# Documented baseline exclusions for infra/terraform tfsec gate.
+# Security-critical checks (public DB/cache ingress, unencrypted Redis/S3,
+# wildcard IAM policies, missing rule descriptions, etc.) remain strictly enforced.
+exclude:
+  # ECS tasks intentionally make outbound TLS/AMQP/Postgres/SMTP calls to external SaaS endpoints (GitHub, LLMs, Supabase, CloudAMQP).
+  - aws-ec2-no-public-egress-sgr
+  # Public subnets auto-assign public IPs for the NAT-less topology (enable_nat_gateway=false).
+  - aws-ec2-no-public-ip-subnet
+  # VPC Flow Logs and Customer-Managed KMS CMKs are deferred to the enterprise-tier AWS budget phase.
+  - aws-ec2-require-vpc-flow-logs-for-all-vpcs
+  - aws-sns-enable-topic-encryption
+  - aws-cloudwatch-log-group-customer-key
+  - aws-ecr-repository-customer-key
+  - aws-ssm-secret-use-customer-key

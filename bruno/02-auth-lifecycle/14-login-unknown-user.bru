@@ -1,0 +1,38 @@
+meta {
+  name: 14 - Login With Unknown Email Matches Wrong-Password Response (Negative)
+  type: http
+  seq: 14
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/auth/login
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "email": "{{unknownEmail}}",
+    "password": "{{unknownPassword}}"
+  }
+}
+
+script:pre-request {
+  const nonce = Date.now().toString(36) + Math.random().toString(36).substring(2, 6);
+  bru.setVar('unknownEmail', `no.such.user.${nonce}@scandrix.internal`);
+  bru.setVar('unknownPassword', 'Unknown-' + nonce);
+}
+
+tests {
+  test("Unknown account returns 401 Unauthorized", function() {
+    expect(res.getStatus()).to.equal(401);
+  });
+
+  test("Same generic error as a wrong password (no user enumeration)", function() {
+    expect(res.getBody().error).to.equal("invalid email or password");
+  });
+}

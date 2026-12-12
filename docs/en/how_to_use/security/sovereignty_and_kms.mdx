@@ -1,0 +1,32 @@
+---
+title: "Data Sovereignty, CMEK & Evidence Packs"
+description: "Configure regional AI routing, Customer-Managed Encryption Keys (CMEK), Zero Diff Retention, and signed provenance."
+---
+
+Enterprise workspaces can manage regional routing, zero diff retention, Customer-Managed Encryption Keys (**CMEK**), and Compliance Evidence Packs under **Settings → Sovereignty** (`/settings/sovereignty`).
+
+## Regional Routing & Zero Diff Retention
+
+Stored per workspace under `organization_parameters` (`data_sovereignty_config`) and enforced during LLM gateway slot resolution (`internal/llm/sovereignty.go`) and worker review orchestration (`internal/review/orchestrator.go`):
+
+- **Region Pinned Inference (`region`, `strictGdpr`, `privateVpcOnly`)**: Restricts inference routing to regional endpoints compatible with workspace policy.
+- **Zero Diff Retention (`zeroDiffRetention`)**: Skips review artifact object-store uploads (`review_artifacts`) during PR reviews.
+- **Scheduled Retention Sweeper (`RetentionPurgeCron`)**: Runs hourly in `scandrix-worker` and `scandrix-server` (`internal/enterprise/retention/purger.go`), purging `review_artifacts` and nullifying review summaries (`[PURGED_ZERO_RETENTION]`) when `zero_retention_enabled = true` or `data_retention_days` expires, as well as expired `webhook_idempotency_keys`.
+
+## Customer-Managed Encryption Keys (CMEK)
+
+Workspaces with KMS bindings configured in **Settings → Sovereignty** (or `GET/PUT /api/v1/kms/binding`, `POST /api/v1/kms/rotate`) wrap tenant credentials using:
+
+- `aws_kms` (AWS KMS)
+- `gcp_kms` (Google Cloud KMS)
+- `azure_kv` (Azure Key Vault)
+- `vault_transit` (HashiCorp Vault Transit)
+- `local_env` (Platform `KMS_MASTER_KEY` fallback)
+
+Cloud KMS providers validate URLs through `internal/netguard` SSRF protections, and decoded workspace keys are zeroized upon bounded cache eviction (`internal/security/kms/router.go`).
+
+## In-Toto DSSE Attestations & Compliance Evidence Packs
+
+- **Provenance Attestations:** Review results and automated fix commits generate in-toto DSSE envelopes (`POST /api/v1/enterprise/attestations/verify`, `GET /api/v1/reviews/{id}/attestation`). In production (`APP_ENV=production`), startup requires `PROVENANCE_SIGNING_KEY`.
+- **Compliance Evidence Pack (`FEATURE_AUDIT_WAREHOUSE`):** Export an aligned SOC 2 CC6.1, ISO 27001 A.8, and HIPAA 164.312 readiness evidence summary in JSON or PDF via `GET /api/v1/workspaces/{workspaceId}/audit-logs/evidence-pack?format=pdf`. Missing inputs (such as zero pentest reports) report explicit `null` metrics with machine-readable `unavailable` reasons rather than placeholder numbers.
+- **Air-Gap Mode (`AIR_GAPPED=true`):** Enforces a default-deny HTTP egress filter (`internal/platform/security/airgap.go`) allowing only hosts/CIDRs listed in `AIRGAP_ALLOWED_HOSTS`.

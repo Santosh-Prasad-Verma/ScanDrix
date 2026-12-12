@@ -1,0 +1,18 @@
+{/* Verified against internal/enterprise/rbac/policy.go (roleMatrix) */}
+
+<sub>
+**Legend** — `C` create · `R` read · `U` update · `D` delete · `M` full manage (`create/read/update/delete`) · `—` no access.
+Per-repository assignment allowlists (`user_repository_assignments`) can further narrow repository scope for `ADMIN` / `MEMBER` / `VIEWER`.
+</sub>
+
+| Resource (`internal/enterprise/rbac`) | `OWNER` | `ADMIN` | `MEMBER` | `VIEWER` |
+| :--- | :---: | :---: | :---: | :---: |
+| `all` (Full Workspace Control) | M | — | — | — |
+| `workspace` (Settings, KMS, Sovereignty) | M | R / U | R | R |
+| `billing` (Plans, Checkout, Seats) | M | R | — | — |
+| `audit_logs` (Audit & Evidence Packs) | M | R | — | — |
+| `members` (Invites, Roles, SCIM) | M | M | — | — |
+| `integrations` (SCM, PM, MCP Plugins) | M | M | — | — |
+| `repository` (Connected Repos & Config) | M | M | R | R |
+| `rules` (Drixy Rules & Pre-Merge Policy) | M | M | R | R |
+| `reviews` (PR Reviews, Findings, Gates) | M | M | C / R / U | R |

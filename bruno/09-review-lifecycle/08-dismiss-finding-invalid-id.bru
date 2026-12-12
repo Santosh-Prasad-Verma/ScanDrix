@@ -1,0 +1,32 @@
+meta {
+  name: 08 - Dismiss Finding With Non-UUID Id Is Rejected (Negative)
+  type: http
+  seq: 8
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reviews/findings/not-a-uuid/dismiss
+  body: json
+  auth: none
+}
+
+headers {
+  Authorization: Bearer {{authToken}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "reason": "false positive"
+  }
+}
+
+tests {
+  test("Invalid finding id returns 400 Bad Request", function() {
+    expect(res.getStatus()).to.equal(400);
+  });
+
+  test("Error body states invalid finding id", function() {
+    expect(res.getBody().error).to.equal("invalid finding id");
+  });
+}
