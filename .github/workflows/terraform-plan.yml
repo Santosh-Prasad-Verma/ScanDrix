@@ -70,7 +70,7 @@ jobs:
           soft_fail: false
 
       - name: IaC Security Scan (Checkov)
-        uses: bridgecrewio/checkov-action@ff57ccd7030b021e82aaf32ec655caea04f3ed83 # v12.2626.0
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           directory: ${{ env.TF_ROOT }}
           config_file: ${{ env.TF_ROOT }}/.checkov.yaml
