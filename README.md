@@ -36,16 +36,6 @@
   <strong><a href="https://docs.scandrix.dev/how-to-deploy/self-hosted">Self-Host Guide</a></strong>
 </div>
 
-<br />
-
-<div align="center">
-  <img
-    src="assets/drixy_review_example.png"
-    alt="Drixy AI code review grouping multi-file findings and concrete fixes directly inside a pull request"
-    width="760"
-  />
-</div>
-
 ## 60-Second Self-Hosted Quickstart
 
 ```bash
@@ -125,58 +115,40 @@ Choose the workflow that matches how you want to use ScanDrix.
 
 <table>
   <tr>
-    <td width="50%">
-      <strong>Try ScanDrix Cloud</strong>
-      <br />
-      Start reviewing pull requests without managing infrastructure.
-      <br />
-      <br />
-      <a href="https://app.scandrix.dev/sign-up">Create a free account</a>
-      ·
+    <td width="50%" valign="top">
+      <h3>☁️ Try ScanDrix Cloud</h3>
+      Start reviewing pull requests in minutes with zero infrastructure management, BYOK or ScanDrix Credits, and Cockpit delivery metrics.
+      <br /><br />
+      <a href="https://app.scandrix.dev/sign-up">Create a free account</a> ·
       <a href="https://www.scandrix.dev/pricing">View pricing</a>
     </td>
-    <td width="50%">
-      <strong>Self-host ScanDrix</strong>
+    <td width="50%" valign="top">
+      <h3>🐳 Self-Host ScanDrix</h3>
+      Deploy on Docker Compose, Kubernetes, or AWS ECS Terraform with GitHub, GitLab, Bitbucket, Azure DevOps, Forgejo, and Ollama/vLLM.
       <br />
-      Run reviews entirely inside your own infrastructure with Docker Compose, Kubernetes containers, or AWS ECS Terraform.
-      Connects to GitHub, GitLab, Bitbucket, Azure DevOps, and Forgejo, and supports self-hosted vLLM/Ollama models
-      on infrastructure with at least 4 vCPU, 8 GB RAM, PostgreSQL 16 (`pgvector`), Redis, and RabbitMQ.
-      <br />
-      <br />
-      <a href="https://docs.scandrix.dev/how-to-deploy/self-hosted">Installation guide</a>
-      ·
+      <sub>Requires ≥ 4 vCPU, 8 GB RAM, PostgreSQL 16 (<code>pgvector</code>), Redis, and RabbitMQ.</sub>
+      <br /><br />
+      <a href="https://docs.scandrix.dev/how-to-deploy/self-hosted">Installation guide</a> ·
       <a href="https://www.scandrix.dev/book">Schedule a demo</a>
     </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>Explore Documentation</strong>
-      <br />
-      Connect repositories, configure BYOK or Cloud AI, author custom Drixy Rules,
-      and inspect Cockpit metrics.
-      <br />
-      <br />
-      <a href="https://docs.scandrix.dev/en/how_to_use/quickstart">Quickstart</a>
-      ·
-      <a href="https://docs.scandrix.dev/en/how_to_use/code_review/configs/drixy_rules">Drixy Rules</a>
-      ·
+    <td width="50%" valign="top">
+      <h3>📚 Explore Documentation</h3>
+      Connect repositories, configure BYOK or local models, write custom Drixy Rules, and inspect security &amp; DORA analytics.
+      <br /><br />
+      <a href="https://docs.scandrix.dev/en/how_to_use/quickstart">Quickstart</a> ·
+      <a href="https://docs.scandrix.dev/en/how_to_use/code_review/configs/drixy_rules">Drixy Rules</a> ·
       <a href="https://docs.scandrix.dev/en/how_to_use/byok">BYOK</a>
     </td>
-    <td width="50%">
-      <strong>Contribute Locally</strong>
-      <br />
-      Run the ScanDrix Go backend, worker, webhooks service, and infrastructure locally.
-      <br />
-      <br />
-      <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code>
-      <br />
-      <code>cd ScanDrix</code>
-      <br />
-      <code>cp .env.example .env && make docker-up && make build</code>
-      <br />
-      <br />
-      <a href="./CONTRIBUTING.md">Contributing guide</a>
-      ·
+    <td width="50%" valign="top">
+      <h3>🛠️ Contribute Locally</h3>
+      Run the Go backend API, worker, webhooks gateway, and backing services locally:
+      <br /><br />
+      <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code><br />
+      <code>cd ScanDrix &amp;&amp; cp .env.example .env &amp;&amp; make docker-up build</code>
+      <br /><br />
+      <a href="./CONTRIBUTING.md">Contributing guide</a> ·
       <a href="https://docs.scandrix.dev/how-to-use/quickstart">Quickstart docs</a>
     </td>
   </tr>
