@@ -7,7 +7,7 @@ ScanDrix connects to Bitbucket with an API token and receives pull request event
 
 ## Steps
 
-1. **Create an account** at [scandrix.dev](https://scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
+1. **Create an account** at [scandrix.dev](https://www.scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
 2. **Connect Bitbucket** — in the **Connect your Git tool** step of onboarding, open the **Bitbucket** tab, click **Connect via token**, and enter your Bitbucket username, email and API token (you can also connect later from **Repositories** in the sidebar: click **Bitbucket** under **Connect a provider**). For Bitbucket Data Center, turn on **Bitbucket Data Center** and enter the base URL, your username and the **Basic auth password**
 3. **Select repositories** — choose which Bitbucket repositories ScanDrix should review, or turn on [Review every repository](/en/how_to_use/code_review/configs/review_all_repositories) on **Repositories**
 4. **Webhooks** — ScanDrix creates the pull request webhook automatically when you save the selection. That needs admin access to the repository: on Bitbucket Cloud the token also needs `read:webhook:bitbucket` and `write:webhook:bitbucket`, on Data Center the **Repository admin** permission. If it didn't happen, **Repositories** lists the repository with the reason; add the webhook manually with the [Bitbucket Webhooks](/en/how_to_deploy/platforms/bitbucket/bitbucket_webhook) guide

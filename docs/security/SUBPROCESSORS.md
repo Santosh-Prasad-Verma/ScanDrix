@@ -1,3 +1,8 @@
+---
+title: "Subprocessors Registry"
+description: "Authorized cloud infrastructure, database, sandbox, AI inference, observability, billing, and email subprocessors for ScanDrix Cloud."
+---
+
 # Subprocessors Registry — ScanDrix
 
 _Effective Date: December 6, 2026_

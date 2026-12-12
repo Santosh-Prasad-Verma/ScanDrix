@@ -1,3 +1,8 @@
+---
+title: "DPA & GDPR Compliance"
+description: "Enterprise Data Processing Addendum support, zero data retention controls, EU residency routing, and India DPDP Act safeguards."
+---
+
 # Data Processing Addendum (DPA) & GDPR Compliance
 
 ScanDrix supports enterprise Data Processing Addendums (DPA), Standard Contractual Clauses (SCCs), and regional data isolation controls.

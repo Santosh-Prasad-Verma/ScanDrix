@@ -1,3 +1,8 @@
+---
+title: "Privacy Policy"
+description: "ScanDrix privacy policy explaining multi-tenant data isolation, retention rules, GDPR, CCPA, and India DPDP Act rights."
+---
+
 # Privacy Policy — ScanDrix
 
 _Effective Date: December 8, 2026 (Notice Version `2026-12`)_
@@ -44,8 +49,8 @@ ScanDrix supports Data Principal and Data Subject rights under GDPR, CCPA/CPRA, 
 
 ## 5. Subprocessors
 
-See [SUBPROCESSORS.md](./SUBPROCESSORS.md) and the live web directory at `https://scandrix.dev/subprocessors` for the complete list of authorized Cloud subprocessors.
+See [SUBPROCESSORS.md](./SUBPROCESSORS.md) and the live web directory at `https://www.scandrix.dev/subprocessors` for the complete list of authorized Cloud subprocessors.
 
 ## 6. Privacy Inquiries, Grievance Officer & Data Protection Officer
 
-Contact `privacy@scandrix.dev` (or file a request in-product under **Account Profile -> Privacy & Grievance Redressal**) for Data Processing Addendums (`https://scandrix.dev/legal/dpa`), subprocessor notifications, GDPR/CCPA rights, or India DPDP Act grievance escalation.
+Contact `privacy@scandrix.dev` (or file a request in-product under **Account Profile -> Privacy & Grievance Redressal**) for Data Processing Addendums (`https://www.scandrix.dev/legal/dpa`), subprocessor notifications, GDPR/CCPA rights, or India DPDP Act grievance escalation.

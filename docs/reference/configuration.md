@@ -1,3 +1,8 @@
+---
+title: "Configuration Reference"
+description: "Complete environment variable reference for ScanDrix Cloud and Self-Hosted deployments, covering database, Redis, RabbitMQ, and S3."
+---
+
 # ScanDrix Configuration Reference
 
 Single table of every environment variable. Source of truth order: `internal/config.Load()` (fail-fast validation) → this doc → `.env.example` (names only). If they disagree, code wins and this doc must be fixed in the same PR.

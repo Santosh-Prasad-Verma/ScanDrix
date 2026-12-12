@@ -7,7 +7,7 @@ ScanDrix connects to a Forgejo instance with an access token and receives pull r
 
 ## Steps
 
-1. **Create an account** at [scandrix.dev](https://scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
+1. **Create an account** at [scandrix.dev](https://www.scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
 2. **Connect Forgejo** — in the **Connect your Git tool** step of onboarding, open the **Forgejo** tab, click **Connect via token**, and enter your **Forgejo Instance URL** and **Personal Access Token** (you can also connect later from **Repositories** in the sidebar: click **Forgejo** under **Connect a provider**)
 3. **Select repositories** — choose which Forgejo repositories ScanDrix should review, or turn on [Review every repository](/en/how_to_use/code_review/configs/review_all_repositories) on **Repositories**
 4. **Webhooks** — ScanDrix creates the pull request webhook automatically when you save the selection. That needs admin access to the repository and the `write:repository` scope on the token. If it didn't happen, **Repositories** lists the repository with the reason; add the webhook manually with the [Forgejo Webhooks](/en/how_to_deploy/platforms/forgejo/forgejo_webhook) guide

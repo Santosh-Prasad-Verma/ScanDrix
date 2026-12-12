@@ -1,3 +1,8 @@
+---
+title: "Architecture Overview"
+description: "Complete system architecture map of ScanDrix Go binaries, API control plane, webhooks, worker queues, and storage layers."
+---
+
 # System Architecture Overview
 
 Whole-system map: what runs, what owns what, and where the sync/async lines are. Enterprise EE specifics live in `enterprise/TRD.md`; this doc is the anatomy of the product as built.

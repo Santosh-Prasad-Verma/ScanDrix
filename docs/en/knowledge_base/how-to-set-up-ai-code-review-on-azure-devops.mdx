@@ -7,7 +7,7 @@ ScanDrix connects to Azure DevOps Services (`dev.azure.com`) with a personal acc
 
 ## Steps
 
-1. **Create an account** at [scandrix.dev](https://scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
+1. **Create an account** at [scandrix.dev](https://www.scandrix.dev) or [self-host ScanDrix](/en/how_to_deploy/deploy_scandrix/generic_vm)
 2. **Connect Azure DevOps** — in the **Connect your Git tool** step of onboarding, open the **Azure Repos** tab, click **Connect via token**, and enter your Azure Repos organization name and Personal Access Token (you can also connect later from **Repositories** in the sidebar: click **Azure Repos** under **Connect a provider**)
 3. **Select repositories** — choose which Azure DevOps repositories ScanDrix should review, or turn on [Review every repository](/en/how_to_use/code_review/configs/review_all_repositories) on **Repositories**
 4. **Webhooks** — ScanDrix creates the pull request service hooks automatically when you save the selection. That needs the **Edit subscriptions** permission on the project (Project Administrators have it). Check them under **Project settings** → **Service hooks**; **Repositories** lists a repository whose hooks failed, with the reason, only when **Review every repository** is on. If they are missing, register the hooks manually with the [Azure DevOps Webhooks](/en/how_to_deploy/platforms/azure_devops/azdevops_webhook) guide

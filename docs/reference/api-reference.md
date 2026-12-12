@@ -1,3 +1,8 @@
+---
+title: "API Reference"
+description: "Enterprise REST and SSE API reference covering authentication, SSO, workspace policies, review controls, gates, and audit endpoints."
+---
+
 # ScanDrix API Reference (Enterprise Surface)
 
 Base paths: `/api/v1/*` and mirrored at root `/*` (Next.js proxy compatibility). Auth: `Authorization: Bearer <JWT>` unless noted. Errors are JSON `{"error":"..."}` with 401 (missing/invalid auth or workspace context), 403 (RBAC or entitlement), 404/409/429 where noted. All authenticated routes are workspace-scoped; cross-workspace IDs return 403, never data.

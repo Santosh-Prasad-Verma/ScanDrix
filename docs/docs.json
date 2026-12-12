@@ -563,10 +563,6 @@
       "destination": "/en/cookbook/novita"
     },
     {
-      "source": "/changelog",
-      "destination": "/changelog/index"
-    },
-    {
       "source": "/how_to_use/overview",
       "destination": "/en/how_to_use/overview"
     },

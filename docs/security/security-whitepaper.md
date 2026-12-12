@@ -1,3 +1,8 @@
+---
+title: "Security Whitepaper"
+description: "Technical overview of ScanDrix security architecture, PostgreSQL Force RLS isolation, envelope encryption, CMEK, and DSSE provenance."
+---
+
 # ScanDrix Enterprise Security Whitepaper
 
 _Updated December 8, 2026_

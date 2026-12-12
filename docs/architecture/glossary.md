@@ -1,4 +1,7 @@
-# Glossary
+---
+title: "Glossary"
+description: "Normative ScanDrix glossary defining workspace, organization, role, permission, seat, license, plan, and review pipeline terminology."
+---
 
 Canonical terms. Terminology drift caused the roles/tiers contradictions fixed in `decisions/ADR-0004`, so this list is normative: use these words in code, docs, UI, and contracts.
 

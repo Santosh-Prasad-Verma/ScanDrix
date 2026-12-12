@@ -1,8 +1,13 @@
+---
+title: "Terms of Service"
+description: "Terms governing access to ScanDrix Cloud, Self-Hosted Enterprise, documentation, and AGPL-3.0 open-source components."
+---
+
 # Terms of Service — ScanDrix
 
 _Effective Date: December 8, 2026_
 
-By accessing or using **ScanDrix Cloud**, **Self-Hosted ScanDrix Enterprise**, or the public website at `scandrix.dev`, `app.scandrix.dev`, and `docs.scandrix.dev` (collectively, the "Service"), operated by ScanDrix AI, you ("Customer") agree to these Terms of Service ("Terms"). Where Customer has a signed Enterprise Order Form or Data Processing Addendum (`https://scandrix.dev/legal/dpa`), those executed agreements govern in the event of a conflict.
+By accessing or using **ScanDrix Cloud**, **Self-Hosted ScanDrix Enterprise**, or the public website at `scandrix.dev`, `app.scandrix.dev`, and `docs.scandrix.dev` (collectively, the "Service"), operated by ScanDrix AI, you ("Customer") agree to these Terms of Service ("Terms"). Where Customer has a signed Enterprise Order Form or Data Processing Addendum (`https://www.scandrix.dev/legal/dpa`), those executed agreements govern in the event of a conflict.
 
 ## 1. Eligibility & License Scope
 
@@ -28,7 +33,7 @@ Customer agrees not to:
 
 - **Plans & Seats:** Paid tiers (**Teams / Pro** and **Enterprise**) are billed in advance (monthly or annually) per assigned developer Git seat via **Razorpay** or Enterprise order form. Prices exclude applicable taxes.
 - **Cancellation:** Customer may cancel renewals at any time from workspace billing settings or by emailing `legal@scandrix.dev`. Cancellation stops the next renewal cycle.
-- **Refund Policy:** First-time paid subscribers may request a full refund within **7 days** of their initial charge (`https://scandrix.dev/refund`). After 7 days or on subsequent renewals, fees are non-refundable unless required by law.
+- **Refund Policy:** First-time paid subscribers may request a full refund within **7 days** of their initial charge (`https://www.scandrix.dev/refund`). After 7 days or on subsequent renewals, fees are non-refundable unless required by law.
 - **Failed Payments:** After failed renewal retries, the workspace reverts to the Free plan without deleting repository history or rules.
 - **BYOK Model Billing:** When using **Bring Your Own Key (BYOK)**, inference token fees are billed directly to Customer by the selected AI provider with zero ScanDrix markup.
 
