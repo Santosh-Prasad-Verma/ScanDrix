@@ -71,7 +71,9 @@ func ValidateTarget(raw string) error {
 	assert.True(t, report.PreFixVulnerable)
 	assert.True(t, report.CompilerPassed)
 	assert.True(t, report.PostFixNeutralized)
-	assert.Equal(t, 1.0, report.ConfidenceScore)
+	if assert.NotNil(t, report.ConfidenceScore) {
+		assert.Equal(t, 1.0, *report.ConfidenceScore)
+	}
 
 	// Confirm original vulnerable file restored and generated test file cleaned up.
 	origAfter, rErr := os.ReadFile(filepath.Join(dir, "proxy/fetch.go"))

@@ -226,3 +226,93 @@ func TestDispatcherWorkspaceChannelsDispatch(t *testing.T) {
 		t.Fatalf("expected MAJOR event to trigger HIGH Discord channel, got %d deliveries", len(discordMajor.delivered))
 	}
 }
+
+type stubWebhookSubscriptionStore struct {
+	targets  []models.OutboundWebhookTarget
+	recorded []*models.OutboundWebhookDelivery
+}
+
+func (s *stubWebhookSubscriptionStore) ListMatchingEnabledWebhookTargets(_ context.Context, _ uuid.UUID, _ string) ([]models.OutboundWebhookTarget, error) {
+	return s.targets, nil
+}
+
+func (s *stubWebhookSubscriptionStore) RecordOutboundWebhookDelivery(_ context.Context, rec *models.OutboundWebhookDelivery) error {
+	s.recorded = append(s.recorded, rec)
+	return nil
+}
+
+type statusWebhookAdapter struct {
+	delivered  []contracts.DeliveryContext
+	failForURL string
+}
+
+func (a *statusWebhookAdapter) Channel() enums.Channel { return enums.ChannelWebhook }
+
+func (a *statusWebhookAdapter) Deliver(ctx context.Context, d contracts.DeliveryContext) error {
+	_, err := a.DeliverWithStatus(ctx, d)
+	return err
+}
+
+func (a *statusWebhookAdapter) DeliverWithStatus(_ context.Context, d contracts.DeliveryContext) (int, error) {
+	a.delivered = append(a.delivered, d)
+	if u, _ := d.Metadata["webhookUrl"].(string); u == a.failForURL {
+		return 503, context.DeadlineExceeded
+	}
+	return 202, nil
+}
+
+func TestDispatcherOutboundWebhookSubscriptionsDispatch(t *testing.T) {
+	ctx := context.Background()
+	orgID := uuid.New()
+	okSubID := uuid.New()
+	failSubID := uuid.New()
+
+	webhookAd := &statusWebhookAdapter{failForURL: "https://hooks.example.com/down"}
+	store := &stubWebhookSubscriptionStore{
+		targets: []models.OutboundWebhookTarget{
+			{
+				Subscription:  models.OutboundWebhookSubscription{ID: okSubID, WorkspaceID: orgID, URL: "https://hooks.example.com/ok"},
+				SigningSecret: "whsec_ok",
+			},
+			{
+				Subscription:  models.OutboundWebhookSubscription{ID: failSubID, WorkspaceID: orgID, URL: "https://hooks.example.com/down"},
+				SigningSecret: "whsec_fail",
+			},
+		},
+	}
+
+	disp := application.NewNotificationDispatcherService(
+		[]contracts.ChannelAdapter{webhookAd},
+		repositories.NewMemoryDeliveryRepository(),
+		repositories.NewMemoryRoutingRuleRepository(),
+		nil,
+		application.NewNotificationSseService(),
+		nil,
+	)
+	disp.SetWebhookSubscriptionStore(store)
+
+	if err := disp.Dispatch(ctx, application.NotificationMessage{
+		Event:          catalog.EventReviewCompleted,
+		Payload:        map[string]interface{}{"repoName": "acme/core", "summary": "All good"},
+		OrganizationID: orgID.String(),
+		CorrelationID:  "corr-sub-1",
+	}); err != nil {
+		t.Fatalf("dispatch failed: %v", err)
+	}
+
+	if len(webhookAd.delivered) != 2 {
+		t.Fatalf("expected 2 webhook adapter calls, got %d", len(webhookAd.delivered))
+	}
+	if webhookAd.delivered[0].Metadata["webhookSecret"] != "whsec_ok" {
+		t.Fatalf("expected signing secret injected for first target")
+	}
+	if len(store.recorded) != 2 {
+		t.Fatalf("expected 2 recorded delivery logs, got %d", len(store.recorded))
+	}
+	if store.recorded[0].Status != "delivered" || store.recorded[0].HTTPStatus == nil || *store.recorded[0].HTTPStatus != 202 {
+		t.Fatalf("unexpected success delivery log: %+v", store.recorded[0])
+	}
+	if store.recorded[1].Status != "failed" || store.recorded[1].HTTPStatus == nil || *store.recorded[1].HTTPStatus != 503 || store.recorded[1].ErrorMessage == nil {
+		t.Fatalf("unexpected failed delivery log: %+v", store.recorded[1])
+	}
+}

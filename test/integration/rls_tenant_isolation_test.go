@@ -33,6 +33,11 @@ func TestRLSTenantIsolation(t *testing.T) {
 		testRLSSessionContextLogic(t)
 		return
 	}
+	if err := database.ValidateSafeTestDSN(dbURL); err != nil {
+		t.Logf("%v; falling back to session contract tests", err)
+		testRLSSessionContextLogic(t)
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

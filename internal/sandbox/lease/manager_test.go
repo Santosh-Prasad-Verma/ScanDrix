@@ -14,7 +14,7 @@ import (
 	"github.com/scandrix/backend/internal/sandbox/null"
 )
 
-func TestLeaseManager_CreatorAndJoiner(t *testing.T) {
+func TestLeaseManager_IsolatedPerJobLeases_NeverShared(t *testing.T) {
 	ctx := context.Background()
 	repo := lease.NewMemorySandboxLeaseRepository()
 	nullProvider := null.NewNullSandboxProvider()
@@ -27,52 +27,38 @@ func TestLeaseManager_CreatorAndJoiner(t *testing.T) {
 		t.Fatalf("BuildPrKey failed: %v", err)
 	}
 
-	// 1. First caller: Creator path
+	// 1. First caller allocates isolated sandbox
 	res1, err := mgr.Acquire(ctx, prKey, "review", 30*time.Minute, nil)
 	if err != nil {
-		t.Fatalf("Acquire creator failed: %v", err)
+		t.Fatalf("Acquire first failed: %v", err)
 	}
-	if !res1.WasCreated {
-		t.Error("expected res1.WasCreated = true")
-	}
-	if res1.LeaseID == "" {
-		t.Error("expected non-empty leaseID")
+	if !res1.WasCreated || res1.LeaseID == "" {
+		t.Fatalf("expected WasCreated=true and non-empty leaseID, got %+v", res1)
 	}
 
-	// 2. Second caller: Joiner path (doc is already READY)
+	// 2. Second caller passing the EXACT same prKey must NOT share or join sandbox 1
 	res2, err := mgr.Acquire(ctx, prKey, "chat", 30*time.Minute, nil)
 	if err != nil {
-		t.Fatalf("Acquire joiner failed: %v", err)
+		t.Fatalf("Acquire second failed: %v", err)
 	}
-	if res2.WasCreated {
-		t.Error("expected res2.WasCreated = false for joiner")
+	if !res2.WasCreated {
+		t.Error("expected res2.WasCreated = true; prKey must never be shared across jobs")
 	}
-	if res2.SandboxID != res1.SandboxID {
-		t.Errorf("expected same sandboxID, got %s vs %s", res1.SandboxID, res2.SandboxID)
+	if res2.LeaseID == res1.LeaseID {
+		t.Errorf("expected distinct leaseIDs, both got %s", res1.LeaseID)
 	}
 
-	// 3. Release first lease (lease count becomes 1, not 0)
-	if err := mgr.Release(ctx, res1.LeaseID, nil); err != nil {
+	// 3. Releasing first lease sets KillAt ONLY on first lease without affecting second lease
+	if err := mgr.Release(ctx, res1.LeaseID, &contracts.ReleaseOptions{IdleTimeout: 10 * time.Second}); err != nil {
 		t.Fatalf("Release res1 failed: %v", err)
 	}
-	doc, _ := repo.FindByPrKey(ctx, prKey)
-	if doc.LeaseCount != 1 {
-		t.Errorf("expected leaseCount=1 after first release, got %d", doc.LeaseCount)
-	}
-	if doc.KillAt != nil {
-		t.Error("expected KillAt to be nil when leases remain active")
+	doc1, _ := repo.FindByPrKey(ctx, prKey)
+	if doc1 == nil || doc1.LeaseCount != 0 || doc1.KillAt == nil {
+		t.Errorf("expected first lease decremented to 0 with KillAt scheduled, got %+v", doc1)
 	}
 
-	// 4. Release second lease (lease count becomes 0 -> idle-kill scheduled)
 	if err := mgr.Release(ctx, res2.LeaseID, &contracts.ReleaseOptions{IdleTimeout: 10 * time.Second}); err != nil {
 		t.Fatalf("Release res2 failed: %v", err)
-	}
-	docAfter, _ := repo.FindByPrKey(ctx, prKey)
-	if docAfter.LeaseCount != 0 {
-		t.Errorf("expected leaseCount=0 after second release, got %d", docAfter.LeaseCount)
-	}
-	if docAfter.KillAt == nil {
-		t.Error("expected KillAt to be set when last lease released")
 	}
 }
 
@@ -81,7 +67,6 @@ func TestLeaseManager_LocalImmediateCleanup(t *testing.T) {
 	repo := lease.NewMemorySandboxLeaseRepository()
 	mgr := lease.NewSandboxLeaseManager(nil, repo, nil)
 
-	// Create real temporary local sandbox directory
 	tmpDir := os.TempDir()
 	localSandboxDir := filepath.Join(tmpDir, "scandrix-sandbox-cleanup-test")
 	if err := os.MkdirAll(localSandboxDir, 0700); err != nil {
@@ -91,31 +76,24 @@ func TestLeaseManager_LocalImmediateCleanup(t *testing.T) {
 	orgID := uuid.New().String()
 	prKey, _ := contracts.BuildPrKey(orgID, "local-repo", 200)
 
-	// Manually set existing READY lease pointing to local sandbox
-	doc, _ := repo.UpsertAcquire(ctx, prKey, 10*time.Minute, "review")
-	_ = repo.UpdateReady(ctx, prKey, localSandboxDir)
-
-	// Acquire via joiner
+	// Acquire isolated local sandbox record via UpsertAcquire -> UpdateReady
 	res, err := mgr.Acquire(ctx, prKey, "review", 10*time.Minute, nil)
 	if err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
-
-	// Release: with leaseCount=0 and local path, it must be cleaned up immediately!
-	_, _ = repo.DecrementLease(ctx, prKey) // decrement initial doc count so this release drops to 0
-	_ = doc
-
+	// Simulate local worktree path stored on the lease record before cleanup
+	_ = repo.Delete(ctx, prKey)
+	_, _ = repo.UpsertAcquire(ctx, prKey, 10*time.Minute, "review")
+	_ = repo.UpdateReady(ctx, prKey, localSandboxDir)
 
 	if err := mgr.Release(ctx, res.LeaseID, nil); err != nil {
 		t.Fatalf("Release failed: %v", err)
 	}
 
-	// Directory should be deleted
 	if _, err := os.Stat(localSandboxDir); !os.IsNotExist(err) {
 		t.Errorf("expected local sandbox dir %s to be deleted, but it still exists", localSandboxDir)
 	}
 
-	// Lease record should be deleted
 	afterDoc, _ := repo.FindByPrKey(ctx, prKey)
 	if afterDoc != nil {
 		t.Errorf("expected lease doc to be deleted after local cleanup, got: %+v", afterDoc)
@@ -130,9 +108,8 @@ func TestLeaseManager_MidCreateInvalidation(t *testing.T) {
 	prKey, _ := contracts.BuildPrKey(orgID, "mid-repo", 300)
 
 	// Pre-invalidate
-	doc, _ := repo.UpsertAcquire(ctx, prKey, 10*time.Minute, "creator")
+	_, _ = repo.UpsertAcquire(ctx, prKey, 10*time.Minute, "creator")
 	_ = repo.MarkInvalidated(ctx, prKey)
-	_ = doc
 
 	mgr := lease.NewSandboxLeaseManager(nil, repo, nil)
 
@@ -148,38 +125,30 @@ func TestLeaseManager_MidCreateInvalidation(t *testing.T) {
 	}
 }
 
-func TestLeaseManager_StaleConnectionRecovery(t *testing.T) {
+func TestLeaseManager_BasePrKeyInvalidationMarksJobLeases(t *testing.T) {
 	ctx := context.Background()
 	repo := lease.NewMemorySandboxLeaseRepository()
-	nullProvider := null.NewNullSandboxProvider()
-
-	mgr := lease.NewSandboxLeaseManager(nullProvider, repo, nil)
+	mgr := lease.NewSandboxLeaseManager(null.NewNullSandboxProvider(), repo, nil)
 
 	orgID := uuid.New().String()
-	prKey, _ := contracts.BuildPrKey(orgID, "stale-repo", 400)
-
-	// Seed existing lease with dead sandbox ID
-	_, _ = repo.UpsertAcquire(ctx, prKey, 10*time.Minute, "first")
-	_ = repo.UpdateReady(ctx, prKey, "sbx-stale-999")
-
-	// Mock hook that fails on "sbx-stale-999" (simulating 404 from E2B)
-	// and succeeds on newly created sandboxes
-	callCount := 0
-	mgr.SetConnectExistingHook(func(ctx context.Context, sandboxID string) (contracts.SandboxInstance, error) {
-		callCount++
-		if sandboxID == "sbx-stale-999" {
-			return nil, errors.New("404 sandbox not found")
-		}
-		return null.NewNullSandboxInstance(), nil
-	})
-
-	// Acquire should detect stale sandbox, delete old lease, cold-create fresh sandbox, and succeed!
-	res, err := mgr.Acquire(ctx, prKey, "joiner", 10*time.Minute, nil)
+	baseKey, err := contracts.BuildPrKey(orgID, "repo-inv", 400)
 	if err != nil {
-		t.Fatalf("Acquire with stale recovery failed: %v", err)
+		t.Fatalf("BuildPrKey: %v", err)
+	}
+	jobKey1, err := contracts.BuildJobPrKey(orgID, "repo-inv", 400, uuid.NewString())
+	if err != nil {
+		t.Fatalf("BuildJobPrKey: %v", err)
 	}
 
-	if !res.WasCreated {
-		t.Error("expected res.WasCreated = true after recovering from stale sandbox")
+	// Mark CREATING job lease directly via UpsertAcquire then invalidate by baseKey
+	if _, err := repo.UpsertAcquire(ctx, jobKey1, 10*time.Minute, "review"); err != nil {
+		t.Fatalf("UpsertAcquire jobKey1: %v", err)
+	}
+	if err := mgr.Invalidate(ctx, baseKey); err != nil {
+		t.Fatalf("Invalidate baseKey: %v", err)
+	}
+	doc, err := repo.FindByPrKey(ctx, jobKey1)
+	if err != nil || doc == nil || doc.State != lease.StateInvalidated {
+		t.Fatalf("expected jobKey1 lease to be INVALIDATED via baseKey, got doc=%+v err=%v", doc, err)
 	}
 }

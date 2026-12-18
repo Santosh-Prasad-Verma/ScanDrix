@@ -15,11 +15,13 @@ type mockTestProvider struct {
 	id string
 }
 
-func (m *mockTestProvider) ID() string                                                    { return m.id }
-func (m *mockTestProvider) Aliases() []string                                             { return nil }
-func (m *mockTestProvider) Label() string                                                 { return "Mock Test" }
-func (m *mockTestProvider) Doc() string                                                   { return "" }
-func (m *mockTestProvider) Capabilities(model string) kernel.ModelCapabilities           { return kernel.ModelCapabilities{} }
+func (m *mockTestProvider) ID() string        { return m.id }
+func (m *mockTestProvider) Aliases() []string { return nil }
+func (m *mockTestProvider) Label() string     { return "Mock Test" }
+func (m *mockTestProvider) Doc() string       { return "" }
+func (m *mockTestProvider) Capabilities(model string) kernel.ModelCapabilities {
+	return kernel.ModelCapabilities{}
+}
 func (m *mockTestProvider) ReasoningTraits(cfg byok.NormalizedModel) kernel.ModelReasoningTraits {
 	return kernel.ModelReasoningTraits{}
 }
@@ -28,7 +30,7 @@ func (m *mockTestProvider) TemperaturePolicy(cfg byok.NormalizedModel) *kernel.T
 }
 func (m *mockTestProvider) SystemCacheControl(cfg byok.NormalizedModel) map[string]any { return nil }
 func (m *mockTestProvider) UIFields() []kernel.FieldDescriptor                         { return nil }
-func (m *mockTestProvider) ModelListing(providerID string) *kernel.ModelListing         { return nil }
+func (m *mockTestProvider) ModelListing(providerID string) *kernel.ModelListing        { return nil }
 func (m *mockTestProvider) Execute(ctx context.Context, cfg byok.NormalizedModel, req kernel.ExecutionRequest) (*kernel.ExecutionResult, error) {
 	if req.ResponseSchema != nil {
 		return &kernel.ExecutionResult{

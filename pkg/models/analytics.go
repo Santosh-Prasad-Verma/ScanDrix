@@ -21,9 +21,9 @@ const (
 
 // AnalyticsUnavailable names a metric that is not in the response and why.
 type AnalyticsUnavailable struct {
-	Metric string                   `json:"metric"`
-	Reason UnavailableMetricReason  `json:"reason"`
-	Detail string                   `json:"detail,omitempty"`
+	Metric string                  `json:"metric"`
+	Reason UnavailableMetricReason `json:"reason"`
+	Detail string                  `json:"detail,omitempty"`
 }
 
 // CockpitOverview is the workspace activity summary.
@@ -33,10 +33,10 @@ type AnalyticsUnavailable struct {
 type CockpitOverview struct {
 	WorkspaceID string `json:"workspaceId"`
 
-	ActiveReviews      int  `json:"activeReviews"`
-	ActiveRepositories int  `json:"activeRepositories"`
-	CompletedReviews   int  `json:"completedReviews"`
-	FailedReviews      int  `json:"failedReviews"`
+	ActiveReviews      int `json:"activeReviews"`
+	ActiveRepositories int `json:"activeRepositories"`
+	CompletedReviews   int `json:"completedReviews"`
+	FailedReviews      int `json:"failedReviews"`
 
 	MeanTimeToReviewMin *float64 `json:"meanTimeToReviewMin"`
 	PassRatePercentage  *float64 `json:"passRatePercentage"`
@@ -58,21 +58,21 @@ type CockpitOverview struct {
 // ReasonNoDataSource. This is the honest representation: reporting a rating such
 // as ELITE without a single deployment record would be fabrication.
 type DoraMetrics struct {
-	DeploymentFrequency *string `json:"deploymentFrequency"`
-	LeadTimeForChanges  *string `json:"leadTimeForChanges"`
+	DeploymentFrequency *string  `json:"deploymentFrequency"`
+	LeadTimeForChanges  *string  `json:"leadTimeForChanges"`
 	ChangeFailureRate   *float64 `json:"changeFailureRate"`
-	TimeToRestore       *string `json:"timeToRestore"`
-	Rating              *string `json:"rating"`
+	TimeToRestore       *string  `json:"timeToRestore"`
+	Rating              *string  `json:"rating"`
 
 	Unavailable []AnalyticsUnavailable `json:"unavailable"`
 }
 
 // ProductivityMetrics are review throughput and turnaround measures.
 type ProductivityMetrics struct {
-	CycleTimeHours       *float64 `json:"cycleTimeHours"`
-	ReviewTurnaroundMin  *float64 `json:"reviewTurnaroundMin"`
-	ThroughputPerWeek    *int     `json:"throughputPerWeek"`
-	PrsReviewedByScanDrix *int    `json:"prsReviewedByScanDrix"`
+	CycleTimeHours        *float64 `json:"cycleTimeHours"`
+	ReviewTurnaroundMin   *float64 `json:"reviewTurnaroundMin"`
+	ThroughputPerWeek     *int     `json:"throughputPerWeek"`
+	PrsReviewedByScanDrix *int     `json:"prsReviewedByScanDrix"`
 
 	Unavailable []AnalyticsUnavailable `json:"unavailable"`
 }
@@ -83,14 +83,14 @@ type ProductivityMetrics struct {
 // recorded anywhere: code_ast_nodes carries kinds and symbols but no complexity
 // measure. It is therefore reported as unavailable rather than approximated.
 type CodeHealthMetrics struct {
-	WorkspaceID         string `json:"workspaceId"`
-	HealthScore         *float64 `json:"healthScore"`
-	CriticalDebtFiles   *int     `json:"criticalDebtFiles"`
-	ComplexityHotspots  *int     `json:"complexityHotspots"`
-	TotalFindings       int      `json:"totalFindings"`
-	OpenFindings        int      `json:"openFindings"`
-	Trend               *string  `json:"trend"`
-	EvaluatedAt         string   `json:"evaluatedAt"`
+	WorkspaceID        string   `json:"workspaceId"`
+	HealthScore        *float64 `json:"healthScore"`
+	CriticalDebtFiles  *int     `json:"criticalDebtFiles"`
+	ComplexityHotspots *int     `json:"complexityHotspots"`
+	TotalFindings      int      `json:"totalFindings"`
+	OpenFindings       int      `json:"openFindings"`
+	Trend              *string  `json:"trend"`
+	EvaluatedAt        string   `json:"evaluatedAt"`
 
 	Unavailable []AnalyticsUnavailable `json:"unavailable"`
 }
@@ -100,9 +100,9 @@ type CodeHealthMetrics struct {
 // Populated from real finding counts per file. Complexity score and risk tier
 // are omitted rather than invented, because no complexity measurement exists.
 type CodeHotspotFile struct {
-	FilePath      string  `json:"filePath"`
-	FindingsCount int     `json:"findingsCount"`
-	CriticalCount int     `json:"criticalCount"`
+	FilePath        string   `json:"filePath"`
+	FindingsCount   int      `json:"findingsCount"`
+	CriticalCount   int      `json:"criticalCount"`
 	ComplexityScore *float64 `json:"complexityScore"`
-	RiskTier      *string `json:"riskTier"`
+	RiskTier        *string  `json:"riskTier"`
 }

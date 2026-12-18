@@ -24,16 +24,16 @@ Targets are contractual only at the tier that pays for the standby infrastructur
 
 Seat state restores from PG backup only — never reconstructed from worker memory or beacon caches. After any restore: run the seat reconciliation (sum of active seats vs license `MaxSeats` per workspace); over-quota workspaces are frozen for new provisions (409) until reconciled, not silently allowed.
 
-## Two-Database Topology (Neon Primary + Supabase Backup)
+## Database Topology (Neon Primary + Ephemeral/Branch Restore Verification)
 
-| Role | Provider | Tier / Quota | Branch / Connection Variables |
+| Role | Provider | Tier / Purpose | Branch / Connection Variables |
 |---|---|---|---|
-| **Main database** | Neon | `1 GB` storage; auto-suspend; copy-on-write branching | `DATABASE_URL` (`NEON_DATABASE_URL` pooler), `DATABASE_URL_UNPOOLED` / `MIGRATION_DATABASE_URL` / `DIRECT_URL` (`main` branch) |
-| **Backup & keepalive target** | Supabase | `500 MB`; pauses after 7 days idle | `SUPABASE_DIRECT_URL`, `SUPABASE_POOLER_URL` |
-| **Test target** | Supabase / local Docker PG | Shared isolated test database | `SCANDRIX_TEST_DATABASE_URL`, `SCANDRIX_ANALYTICS_TEST_DATABASE_URL` |
+| **Main database** | Neon PostgreSQL + `pgvector` | Managed Postgres with copy-on-write branching | `DATABASE_URL` (`NEON_DATABASE_URL` pooler), `DATABASE_URL_UNPOOLED` / `MIGRATION_DATABASE_URL` / `DIRECT_URL` (`main` branch) |
+| **Backup restore target** | Ephemeral PG16 container in CI or Neon `restore` branch | Isolated non-production restore verification | `TARGET_DATABASE_URL`, `NEON_RESTORE_DATABASE_URL` |
+| **Test target** | Neon `test` branch / local Docker PG | Isolated test database | `SCANDRIX_TEST_DATABASE_URL`, `SCANDRIX_ANALYTICS_TEST_DATABASE_URL` |
 
-- **Anti-pause & backup cadence:** `.github/workflows/supabase-keepalive-and-neon-backup.yml` pings Supabase every 3 days (and warns at `>= 400 MB`) and runs a weekly `pg_dump` from Neon (`main`) → restore verification into Supabase via `scripts/db-backup-restore-drill.sh`.
-- **Local commands:** `make supabase-keepalive`, `make db-verify-rls`, `make db-backup-neon`, `make neon-migrate`, and `make neon-test`.
+- **Backup cadence:** `.github/workflows/neon-backup-restore.yml` runs a weekly `pg_dump` from Neon (`main`) → restore verification into an ephemeral PG16 service container via `scripts/db-backup-restore-drill.sh` (failing loudly if secrets are unset).
+- **Local commands:** `make db-verify-rls`, `make db-backup-neon`, `make neon-migrate`, and `make neon-test`.
 
 ## Restore runbook (quarterly drill, recorded)
 

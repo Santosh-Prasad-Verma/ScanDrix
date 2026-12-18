@@ -1,10 +1,12 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,11 +18,11 @@ import (
 func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	var req dtos.RefreshTokenRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefreshToken == "" {
-		http.Error(w, `{"error":"refresh_token is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "refresh_token is required", nil)
 		return
 	}
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -28,12 +30,12 @@ func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		switch {
 		case errors.Is(err, authsvc.ErrRepositoryUnavailable):
-			http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		case errors.Is(err, authsvc.ErrRefreshTokenReuse):
 			slog.Warn("Security alert: refresh token reuse detected; all active sessions revoked for user")
-			http.Error(w, `{"error":"security violation: token reuse detected; all active sessions revoked"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "security violation: token reuse detected; all active sessions revoked", nil)
 		default:
-			http.Error(w, `{"error":"invalid or expired refresh token"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired refresh token", nil)
 		}
 		return
 	}
@@ -52,7 +54,7 @@ func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Reque
 
 	newAccess, err := c.authService.GenerateTokenWithEmail(userID, wsID, userRole, user.Email)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating rotated tokens"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating rotated tokens", nil)
 		return
 	}
 
@@ -70,6 +72,13 @@ func (c *AuthController) handleRefreshToken(w http.ResponseWriter, r *http.Reque
 	))
 }
 
+func (c *AuthController) persistRefreshToken(ctx context.Context, userID uuid.UUID, refreshToken string) error {
+	if c.repo == nil || strings.TrimSpace(refreshToken) == "" {
+		return nil
+	}
+	return c.repo.CreateRefreshToken(ctx, userID, refreshToken, time.Now().Add(30*24*time.Hour))
+}
+
 func (c *AuthController) handleLogout(w http.ResponseWriter, r *http.Request) {
 	var req dtos.LogoutRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -79,29 +88,59 @@ func (c *AuthController) handleLogout(w http.ResponseWriter, r *http.Request) {
 	setAuthCookie(w, r, "scandrix_cli_code", "", -1)
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"logout incomplete: the session could not be ended, please retry"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "logout incomplete: the session could not be ended, please retry", nil)
 		return
 	}
-	if req.RefreshToken == "" {
+
+	var accessClaimsUserID uuid.UUID
+	if c.authService != nil {
+		rawAccess := ""
+		if ah := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(ah), "bearer ") {
+			rawAccess = strings.TrimSpace(ah[7:])
+		}
+		if rawAccess == "" {
+			rawAccess = getAuthCookie(r, "scandrix_token")
+		}
+		if rawAccess != "" {
+			if claims, err := c.authService.VerifyToken(rawAccess); err == nil && claims != nil {
+				accessClaimsUserID = claims.UserID
+			}
+		}
+	}
+
+	if req.RefreshToken == "" && accessClaimsUserID == uuid.Nil {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"logged out successfully"}`))
 		return
 	}
 
-	userID, err := c.tokenService.RevokeSession(r.Context(), c.repo, req.RefreshToken)
-	if err != nil {
-		if errors.Is(err, authsvc.ErrRevokeRefreshToken) {
-			slog.Error("failed to mark refresh token used on logout", "error", err)
-			http.Error(w, `{"error":"logout incomplete: the session could not be ended, please retry"}`, http.StatusServiceUnavailable)
-			return
+	var revokedUserID uuid.UUID
+	if req.RefreshToken != "" {
+		uid, err := c.tokenService.RevokeSession(r.Context(), c.repo, req.RefreshToken)
+		if err != nil {
+			if errors.Is(err, authsvc.ErrRevokeRefreshToken) {
+				slog.Error("failed to mark refresh token used on logout", "error", err)
+				writeJSONError(w, r, http.StatusServiceUnavailable, "logout incomplete: the session could not be ended, please retry", nil)
+				return
+			}
+			if errors.Is(err, authsvc.ErrRevokeAccessTokens) {
+				slog.Error("failed to revoke access tokens on logout", "user_id", uid, "error", err)
+				writeJSONError(w, r, http.StatusServiceUnavailable, "logout incomplete: the session could not be fully ended, please retry", nil)
+				return
+			}
+			if uid == uuid.Nil {
+				slog.Warn("refresh token lookup on logout returned nothing", "error", err)
+			}
 		}
-		if errors.Is(err, authsvc.ErrRevokeAccessTokens) {
-			slog.Error("failed to revoke access tokens on logout", "user_id", userID, "error", err)
-			http.Error(w, `{"error":"logout incomplete: the session could not be fully ended, please retry"}`, http.StatusServiceUnavailable)
+		revokedUserID = uid
+	}
+
+	// Revoke access tokens immediately even when logout was called with only a Bearer/cookie access token (SEC-010).
+	if accessClaimsUserID != uuid.Nil && revokedUserID != accessClaimsUserID {
+		if err := c.repo.RevokeAccessTokensUpTo(r.Context(), accessClaimsUserID, time.Now().UTC().Unix()); err != nil {
+			slog.Error("failed to revoke caller access tokens on logout", "user_id", accessClaimsUserID, "error", err)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "logout incomplete: the session could not be fully ended, please retry", nil)
 			return
-		}
-		if userID == uuid.Nil {
-			slog.Warn("refresh token lookup on logout returned nothing", "error", err)
 		}
 	}
 

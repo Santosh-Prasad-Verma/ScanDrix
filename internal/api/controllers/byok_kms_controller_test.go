@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/api/controllers"
+	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/assert"
@@ -18,7 +19,9 @@ import (
 )
 
 type memOrgParamsRepo struct {
-	params map[string]*models.OrganizationParameter
+	params    map[string]*models.OrganizationParameter
+	setErr    error
+	deleteErr error
 }
 
 func (m *memOrgParamsRepo) ListWorkspacesForUser(context.Context, string) ([]models.Workspace, error) {
@@ -28,6 +31,9 @@ func (m *memOrgParamsRepo) GetOrganizationParameter(_ context.Context, _ uuid.UU
 	return m.params[key], nil
 }
 func (m *memOrgParamsRepo) SetOrganizationParameter(_ context.Context, wsID uuid.UUID, key string, val []byte, desc string) error {
+	if m.setErr != nil {
+		return m.setErr
+	}
 	m.params[key] = &models.OrganizationParameter{
 		ID:          uuid.New(),
 		WorkspaceID: wsID,
@@ -38,6 +44,9 @@ func (m *memOrgParamsRepo) SetOrganizationParameter(_ context.Context, wsID uuid
 	return nil
 }
 func (m *memOrgParamsRepo) DeleteOrganizationParameter(_ context.Context, _ uuid.UUID, key string) error {
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
 	delete(m.params, key)
 	return nil
 }
@@ -138,4 +147,61 @@ func TestOrganizationParametersController_TenantCMKRevocationFailsClosed(t *test
 	require.Equal(t, http.StatusOK, findRevokedRec.Code)
 	assert.NotContains(t, findRevokedRec.Body.String(), "sk-live-secret-tenant-cmek-key-42")
 	assert.NotContains(t, findRevokedRec.Body.String(), "tenant_kms_v1")
+}
+
+func TestOrganizationParametersController_RejectsUnknownSettingsChecksDeleteErrAndJSON404(t *testing.T) {
+	t.Setenv("KMS_MASTER_KEY", "test-controller-master-key-32bytes!")
+	wsID := uuid.New()
+	repo := &memOrgParamsRepo{params: make(map[string]*models.OrganizationParameter)}
+	ctrl := controllers.NewOrganizationParametersController(repo)
+	routes := ctrl.Routes()
+	withWS := func(req *http.Request) *http.Request {
+		return req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	}
+
+	// 1. Unknown setting key must be rejected instead of storing unencrypted secrets
+	badSettingsPayload := `{
+		"key": "byok_config",
+		"configValue": {
+			"version": 2,
+			"credentials": [
+				{"id": "c1", "provider": "openai", "apiKey": "sk-test-12345678", "settings": {"headers": {"Authorization": "Bearer secret"}}}
+			],
+			"models": [{"id": "m1", "credentialId": "c1", "model": "gpt-4o"}],
+			"routing": {"defaultModelId": "m1"}
+		}
+	}`
+	badReq := withWS(httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader([]byte(badSettingsPayload))))
+	badRec := httptest.NewRecorder()
+	routes.ServeHTTP(badRec, badReq)
+	require.Equal(t, http.StatusBadRequest, badRec.Code, badRec.Body.String())
+	assert.Contains(t, badRec.Body.String(), "Unsupported setting key")
+
+	// 2. Save valid config then verify delete error propagates as HTTP 500
+	okPayload := `{
+		"key": "byok_config",
+		"configValue": {
+			"version": 2,
+			"credentials": [{"id": "c1", "provider": "openai", "apiKey": "sk-test-12345678"}],
+			"models": [{"id": "m1", "credentialId": "c1", "model": "gpt-4o"}],
+			"routing": {"defaultModelId": "m1"}
+		}
+	}`
+	saveReq := withWS(httptest.NewRequest(http.MethodPost, "/create-or-update", bytes.NewReader([]byte(okPayload))))
+	saveRec := httptest.NewRecorder()
+	routes.ServeHTTP(saveRec, saveReq)
+	require.Equal(t, http.StatusOK, saveRec.Code, saveRec.Body.String())
+
+	repo.deleteErr = errors.New("db write unavailable")
+	delReq := withWS(httptest.NewRequest(http.MethodDelete, "/delete-byok-config", nil))
+	delRec := httptest.NewRecorder()
+	routes.ServeHTTP(delRec, delReq)
+	require.Equal(t, http.StatusInternalServerError, delRec.Code, delRec.Body.String())
+
+	// 3. Unknown key 404 returns application/json (not text/plain)
+	notFoundReq := withWS(httptest.NewRequest(http.MethodGet, "/find-by-key?key=does_not_exist", nil))
+	notFoundRec := httptest.NewRecorder()
+	routes.ServeHTTP(notFoundRec, notFoundReq)
+	require.Equal(t, http.StatusNotFound, notFoundRec.Code)
+	assert.Contains(t, notFoundRec.Header().Get("Content-Type"), "application/json")
 }

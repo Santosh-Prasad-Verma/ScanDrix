@@ -40,22 +40,22 @@ type UserSuggestionFeedback struct {
 
 // RuleHealthMetrics tracks statistical performance and developer sentiment for a review rule.
 type RuleHealthMetrics struct {
-	RuleID            string       `json:"rule_id"`
-	TotalFired        int          `json:"total_fired"`
-	HelpfulCount      int          `json:"helpful_count"`
-	FalsePositiveCount int         `json:"false_positive_count"`
-	IrrelevantCount   int          `json:"irrelevant_count"`
-	NoiseRatio        float64      `json:"noise_ratio"` // (FP + Irrelevant) / TotalFired
-	PrecisionScore    float64      `json:"precision_score"` // Helpful / TotalFired
-	RecommendedAction string       `json:"recommended_action"` // "HEALTHY", "NEEDS_TUNING", "AUTO_SUPPRESS"
-	SynthesizedExclusion string    `json:"synthesized_exclusion,omitempty"`
+	RuleID               string  `json:"rule_id"`
+	TotalFired           int     `json:"total_fired"`
+	HelpfulCount         int     `json:"helpful_count"`
+	FalsePositiveCount   int     `json:"false_positive_count"`
+	IrrelevantCount      int     `json:"irrelevant_count"`
+	NoiseRatio           float64 `json:"noise_ratio"`        // (FP + Irrelevant) / TotalFired
+	PrecisionScore       float64 `json:"precision_score"`    // Helpful / TotalFired
+	RecommendedAction    string  `json:"recommended_action"` // "HEALTHY", "NEEDS_TUNING", "AUTO_SUPPRESS"
+	SynthesizedExclusion string  `json:"synthesized_exclusion,omitempty"`
 }
 
 // DeepFeedbackRefinementService collects feedback and automatically suggests negative pattern rules.
 type DeepFeedbackRefinementService struct {
-	mu           sync.RWMutex
-	feedbacks    []UserSuggestionFeedback
-	noiseWarnThresh float64
+	mu                  sync.RWMutex
+	feedbacks           []UserSuggestionFeedback
+	noiseWarnThresh     float64
 	noiseSuppressThresh float64
 }
 

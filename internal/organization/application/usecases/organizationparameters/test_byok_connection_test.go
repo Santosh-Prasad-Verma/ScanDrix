@@ -117,3 +117,33 @@ func TestBYOKConnectionUseCaseGeminiModelNormalizationAndErrors(t *testing.T) {
 		t.Fatalf("expected 402 to classify as payment, got %+v", payRes)
 	}
 }
+
+func TestBYOKConnectionUseCase_EscapesAzureModelAndScrubsExactKey(t *testing.T) {
+	var capturedPath string
+	uc := NewTestBYOKConnectionUseCase().WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			capturedPath = r.URL.EscapedPath()
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid custom token myrawtok_9988776655"}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	})
+
+	res := uc.Execute(context.Background(), ByokTestInput{
+		Provider: "azure_openai",
+		APIKey:   "myrawtok_9988776655",
+		BaseURL:  "https://example-resource.openai.azure.com",
+		ModelID:  "gpt-4o/../../admin",
+	})
+	if res.Success || res.Code != "auth" {
+		t.Fatalf("expected auth failure, got %+v", res)
+	}
+	if strings.Contains(capturedPath, "/../../") {
+		t.Fatalf("expected escaped Azure model path segment, got %q", capturedPath)
+	}
+	if strings.Contains(res.ProviderMessage, "myrawtok_9988776655") || strings.Contains(res.Message, "myrawtok_9988776655") {
+		t.Fatalf("expected exact API key scrubbed from probe error messages, got %+v", res)
+	}
+}

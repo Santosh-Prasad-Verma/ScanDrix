@@ -150,13 +150,13 @@ func CalculateIntervalCoverageRatio(targets []LineInterval, sources []LineInterv
 
 // CoverageTouch records an individual tool inspection action.
 type CoverageTouch struct {
-	ToolName    string    `json:"tool_name"`
-	FilePath    string    `json:"file_path"`
-	StartLine   int       `json:"start_line"`
-	EndLine     int       `json:"end_line"`
-	Step        int       `json:"step"`
-	Timestamp   time.Time `json:"timestamp"`
-	ObservedBy  string    `json:"observed_by,omitempty"`
+	ToolName   string    `json:"tool_name"`
+	FilePath   string    `json:"file_path"`
+	StartLine  int       `json:"start_line"`
+	EndLine    int       `json:"end_line"`
+	Step       int       `json:"step"`
+	Timestamp  time.Time `json:"timestamp"`
+	ObservedBy string    `json:"observed_by,omitempty"`
 }
 
 // CoverageTarget represents the verification status of a changed file in a pull request.
@@ -189,21 +189,21 @@ func (ct *CoverageTarget) CoverageRatio() float64 {
 
 // CoverageSummary provides aggregate review progress statistics.
 type CoverageSummary struct {
-	TotalTargets    int      `json:"total_targets"`
-	TouchedTargets  int      `json:"touched_targets"`
-	PendingTargets  int      `json:"pending_targets"`
-	OverallRatio    float64  `json:"overall_ratio"` // 0.0 to 1.0
-	TouchedFiles    []string `json:"touched_files"`
-	PendingFiles    []string `json:"pending_files"`
+	TotalTargets   int      `json:"total_targets"`
+	TouchedTargets int      `json:"touched_targets"`
+	PendingTargets int      `json:"pending_targets"`
+	OverallRatio   float64  `json:"overall_ratio"` // 0.0 to 1.0
+	TouchedFiles   []string `json:"touched_files"`
+	PendingFiles   []string `json:"pending_files"`
 
 	// Tier counters
 	CriticalTotal   int `json:"critical_total"`
 	CriticalTouched int `json:"critical_touched"`
 	CriticalPending int `json:"critical_pending"`
 
-	WarmTotal       int `json:"warm_total"`
-	WarmTouched     int `json:"warm_touched"`
-	WarmPending     int `json:"warm_pending"`
+	WarmTotal   int `json:"warm_total"`
+	WarmTouched int `json:"warm_touched"`
+	WarmPending int `json:"warm_pending"`
 
 	OptionalTotal   int `json:"optional_total"`
 	OptionalTouched int `json:"optional_touched"`
@@ -402,9 +402,7 @@ func (cl *CoverageLedger) MarkFileTouched(filePath string, toolName string, step
 		return
 	}
 
-	for _, hunk := range target.ChangedRanges {
-		target.TouchedRanges = append(target.TouchedRanges, hunk)
-	}
+	target.TouchedRanges = append(target.TouchedRanges, target.ChangedRanges...)
 	target.TouchedRanges = MergeLineIntervals(target.TouchedRanges)
 
 	target.TouchedBy = append(target.TouchedBy, CoverageTouch{

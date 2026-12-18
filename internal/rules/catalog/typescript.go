@@ -14,7 +14,7 @@ func GetTypeScriptRules() []RuleDefinition {
 			PathPattern: "*.{ts,tsx,js,jsx}",
 			Severity:    models.SeverityHigh,
 			CWE:         "CWE-79",
-			RegexRule:   `dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html:\s*(?:req|input|data|props\.\w+)\s*\}\s*\}`,
+			RegexRule:   `dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html:\s*[a-zA-Z_$][\w$.\[\]]*\s*\}\s*\}`,
 			Description: "Passing unescaped user content directly to dangerouslySetInnerHTML introduces DOM XSS.",
 			Remediation: "Sanitize user HTML strings using DOMPurify.sanitize() before setting innerHTML.",
 		},

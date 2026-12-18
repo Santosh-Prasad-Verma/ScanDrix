@@ -27,8 +27,8 @@ type IPullRequestDataProvider interface {
 
 // PRUseCases coordinates PR files, suggestion queries, and summary generation.
 type PRUseCases struct {
-	provider   IPullRequestDataProvider
-	templates  domain.IMessageTemplateProcessor
+	provider  IPullRequestDataProvider
+	templates domain.IMessageTemplateProcessor
 }
 
 // NewPRUseCases creates a new PR use case coordinator.
@@ -58,9 +58,9 @@ type PRSuggestionsQuery struct {
 
 // PRSuggestionsResult holds formatted or raw suggestions.
 type PRSuggestionsResult struct {
-	Count       int                      `json:"count"`
-	Suggestions []domain.CodeSuggestion  `json:"suggestions,omitempty"`
-	Markdown    string                   `json:"markdown,omitempty"`
+	Count       int                     `json:"count"`
+	Suggestions []domain.CodeSuggestion `json:"suggestions,omitempty"`
+	Markdown    string                  `json:"markdown,omitempty"`
 }
 
 // GetPullRequestSuggestions queries and filters delivered suggestions for a pull request.

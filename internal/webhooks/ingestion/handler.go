@@ -1,20 +1,29 @@
 package ingestion
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue/relay"
+	"github.com/scandrix/backend/internal/review/cancellation"
+	"github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/telemetry"
+	"github.com/scandrix/backend/internal/triage"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -23,13 +32,22 @@ import (
 // ═══════════════════════════════════════════════════════════════
 
 // IngestionHandler handles inbound webhook HTTP requests from Git providers.
+type PushDriftHandler func(ctx context.Context, workspaceID, repoID uuid.UUID, event *NormalizedWebhookEvent)
+
 type IngestionHandler struct {
-	verifier    *WebhookVerifier
-	parser      *WebhookParser
-	resolver    SecretResolver
-	outbox      *relay.OutboxStore
-	repo        *database.Repository
-	replayGuard *ReplayGuard
+	verifier        *WebhookVerifier
+	parser          *WebhookParser
+	resolver        SecretResolver
+	outbox          *relay.OutboxStore
+	repo            *database.Repository
+	replayGuard     *ReplayGuard
+	cancelRedis     *redis.Client
+	ipLimiter       limiter.RateLimiter
+	instLimiter     limiter.RateLimiter
+	azureCodeSecret string
+	azurePlainToken string
+	pushDriftFn     PushDriftHandler
+	triageStore     *triage.PostgresStore
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -40,10 +58,12 @@ type IngestionHandler struct {
 func NewIngestionHandler(resolver SecretResolver, outbox *relay.OutboxStore, repo ...*database.Repository) *IngestionHandler {
 	var r *database.Repository
 	var guard *ReplayGuard
+	var tStore *triage.PostgresStore
 	if len(repo) > 0 {
 		r = repo[0]
 		if r != nil && r.Client() != nil {
 			guard = NewReplayGuard(nil, NewPgReplayStore(r.Client()))
+			tStore = triage.NewPostgresStore(r.Client())
 		}
 	}
 	return &IngestionHandler{
@@ -53,15 +73,81 @@ func NewIngestionHandler(resolver SecretResolver, outbox *relay.OutboxStore, rep
 		outbox:      outbox,
 		repo:        r,
 		replayGuard: guard,
+		ipLimiter:   newWebhookMemoryLimiter(120, 30), // generous per-IP front-door cap without background goroutine leaks
+		instLimiter: newWebhookMemoryLimiter(60, 15),  // per-installation burst cap
+		triageStore: tStore,
 	}
 }
 
+// WithRateLimiters overrides the per-IP and per-installation front-door rate limiters
+// (for example with distributed Redis token-bucket limiters in cmd/webhooks and internal/api).
+func (h *IngestionHandler) WithRateLimiters(ipLim, instLim limiter.RateLimiter) *IngestionHandler {
+	if h != nil {
+		if ipLim != nil {
+			h.ipLimiter = ipLim
+		}
+		if instLim != nil {
+			h.instLimiter = instLim
+		}
+	}
+	return h
+}
+
+// NewDefaultRedisRateLimiters returns the canonical distributed Redis per-IP and
+// per-installation token-bucket rate limiters shared between cmd/webhooks and cmd/api.
+func NewDefaultRedisRateLimiters(rdb *redis.Client) (limiter.RateLimiter, limiter.RateLimiter) {
+	if rdb == nil {
+		return nil, nil
+	}
+	ipLim := limiter.NewRedisTokenBucketLimiter(rdb, limiter.RateLimitConfig{
+		Capacity:          120,
+		RefillRatePerSec:  20,
+		ExpirationTimeout: 10 * time.Minute,
+	})
+	instLim := limiter.NewRedisTokenBucketLimiter(rdb, limiter.RateLimitConfig{
+		Capacity:          60,
+		RefillRatePerSec:  5,
+		ExpirationTimeout: 10 * time.Minute,
+	})
+	return ipLim, instLim
+}
+
 // WithReplayGuard configures an explicit Redis + Postgres webhook replay deduplication guard.
+// WithPushDriftHandler registers an optional callback invoked after a push webhook event is persisted.
+func (h *IngestionHandler) WithPushDriftHandler(fn PushDriftHandler) *IngestionHandler {
+	h.pushDriftFn = fn
+	return h
+}
+
 func (h *IngestionHandler) WithReplayGuard(guard *ReplayGuard) *IngestionHandler {
 	if h != nil {
 		h.replayGuard = guard
 	}
 	return h
+}
+
+// WithCancellationRedis attaches a Redis client for broadcasting PR abort signals when a commit supersedes an active review.
+func (h *IngestionHandler) WithCancellationRedis(rdb *redis.Client) *IngestionHandler {
+	if h != nil {
+		h.cancelRedis = rdb
+	}
+	return h
+}
+
+// WithAzureTokenConfig configures AES webhook query-token decryption credentials for Azure DevOps webhooks.
+func (h *IngestionHandler) WithAzureTokenConfig(codeSecret, plainToken string) *IngestionHandler {
+	if h != nil {
+		h.azureCodeSecret = codeSecret
+		h.azurePlainToken = plainToken
+	}
+	return h
+}
+
+// ServeProvider returns an HTTP handler bound explicitly to the given SCM provider.
+func (h *IngestionHandler) ServeProvider(provider models.SCMProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h.serveHTTP(w, r, provider)
+	}
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -70,9 +156,33 @@ func (h *IngestionHandler) WithReplayGuard(guard *ReplayGuard) *IngestionHandler
 
 // ServeHTTP routes and processes inbound webhook payloads.
 func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.serveHTTP(w, r, "")
+}
+
+func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, forcedProvider models.SCMProvider) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+
+	// 0. Per-IP front-door rate limit BEFORE reading up-to-10 MiB payload bodies (P0-07 Vector 5).
+	if h.ipLimiter != nil {
+		clientIP := webhookClientIP(r)
+		res, lErr := h.ipLimiter.Allow(r.Context(), "wh_ip:"+clientIP, 1)
+		if lErr != nil {
+			slog.Warn("Webhook IP rate limiter error", "provider", forcedProvider, "error", lErr)
+			if limiter.DistributedRequired() {
+				telemetry.GetMetrics().RecordWebhookRateLimited("ip_unavailable", string(forcedProvider))
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "webhook rate limiter unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		} else if res != nil && !res.Allowed {
+			telemetry.GetMetrics().RecordWebhookRateLimited("ip", string(forcedProvider))
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "webhook rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
 	}
 
 	// 1. Limit max payload to 10MB
@@ -83,18 +193,39 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Identify provider from header or path
-	provider, eventType := detectProvider(r)
+	// 2. Identify provider from explicit route hint, header, or path
+	provider, eventType := detectProviderWithHint(r, forcedProvider)
 	if provider == "" {
 		http.Error(w, "unknown SCM webhook provider", http.StatusBadRequest)
 		return
 	}
 
-	// 3. Resolve secret and verify signature
-	repo, _ := ExtractRepoNamespace(body)
-	secret, _ := h.resolver.ResolveSecret(provider, repo)
-
-	if !h.verifyRequest(provider, r, body, secret) {
+	// 3. Verify HMAC/signature BEFORE JSON unmarshaling whenever global secrets apply (P0-07 Vector 5).
+	var repo string
+	verified := false
+	if h.resolver != nil {
+		globalSecret, _ := h.resolver.ResolveSecret(provider, "")
+		if h.verifyRequest(provider, r, body, globalSecret) {
+			verified = true
+		} else {
+			allowRepoLookup := true
+			if scopedAware, ok := h.resolver.(RepoScopedSecretAwareResolver); ok {
+				allowRepoLookup = scopedAware.HasRepoScopedSecrets()
+			}
+			if allowRepoLookup {
+				repo, _ = ExtractRepoNamespace(body)
+				if repo != "" {
+					if repoSecret, _ := h.resolver.ResolveSecret(provider, repo); repoSecret != "" && repoSecret != globalSecret {
+						verified = h.verifyRequest(provider, r, body, repoSecret)
+					}
+				}
+			}
+		}
+	} else if provider == models.ProviderAzure {
+		verified = h.verifyRequest(provider, r, body, "")
+	}
+	if !verified {
+		telemetry.GetMetrics().RecordWebhookHMACInvalid(string(provider))
 		http.Error(w, "invalid webhook signature or unauthorized token", http.StatusUnauthorized)
 		return
 	}
@@ -131,6 +262,24 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 4.5. Per-installation / repository rate cap AFTER signature authentication.
+	if h.instLimiter != nil {
+		instKey := ""
+		if event.InstallationID > 0 {
+			instKey = fmt.Sprintf("wh_inst:%s:%d", provider, event.InstallationID)
+		} else if ns := firstNonEmptyStr(event.RepoNamespace, repo); ns != "" {
+			instKey = fmt.Sprintf("wh_repo:%s:%s", provider, strings.ToLower(ns))
+		}
+		if instKey != "" {
+			if res, lErr := h.instLimiter.Allow(r.Context(), instKey, 1); lErr == nil && res != nil && !res.Allowed {
+				telemetry.GetMetrics().RecordWebhookRateLimited("installation", string(provider))
+				w.Header().Set("Retry-After", "10")
+				http.Error(w, "installation webhook rate limit exceeded", http.StatusTooManyRequests)
+				return
+			}
+		}
+	}
+
 	// Replay / Delivery Deduplication: Extract unique delivery IDs from SCM providers
 	deliveryID := r.Header.Get("X-GitHub-Delivery")
 	if deliveryID == "" {
@@ -141,6 +290,9 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if deliveryID == "" {
 		deliveryID = r.Header.Get("X-Delivery")
+	}
+	if deliveryID == "" {
+		deliveryID = r.Header.Get("X-Vss-Subscriptionid")
 	}
 	if deliveryID == "" {
 		deliveryID = r.Header.Get("X-Request-Id")
@@ -174,6 +326,22 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ignored", "reason": "action does not trigger review"})
 		return
+	}
+
+	// Publish pre-review cancellation signal after authentication and dedup when a PR receives new commits.
+	if event.Action == ActionSynchronize && h.cancelRedis != nil && event.PullRequestNumber > 0 && event.HeadSHA != "" {
+		cancelRepoNS := event.RepoNamespace
+		if cancelRepoNS == "" {
+			cancelRepoNS = repo
+		}
+		_ = cancellation.PublishSuperseded(
+			r.Context(),
+			h.cancelRedis,
+			cancelRepoNS,
+			extractNumericRepoID(body),
+			event.PullRequestNumber,
+			event.HeadSHA,
+		)
 	}
 
 	// Read-only workspace and repository lookup BEFORE claiming durable deduplication so ClaimDurable
@@ -274,6 +442,35 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}); err == nil && event.Action == ActionClosed {
 				closedRecorded = true
 			}
+			// Project live PR state into CodeRabbit Triage read-model synchronously.
+			if h.triageStore != nil {
+				tState := "open"
+				if event.Action == ActionClosed {
+					if event.Merged {
+						tState = "merged"
+					} else {
+						tState = "closed"
+					}
+				}
+				_, _ = h.triageStore.ProjectPullRequestEvent(r.Context(), triage.TriagePR{
+					WorkspaceID:   event.WorkspaceID,
+					RepositoryID:  repoID,
+					Provider:      string(provider),
+					ExternalPRID:  fmt.Sprintf("%d", event.PullRequestNumber),
+					PRNumber:      event.PullRequestNumber,
+					PRURL:         event.PRURL,
+					HeadSHA:       event.HeadSHA,
+					BaseBranch:    event.BaseBranch,
+					State:         tState,
+					IsDraft:       event.IsDraft,
+					IsTracked:     true,
+					AuthorGitID:   event.Sender,
+					Title:         event.Title,
+					Additions:     event.Additions,
+					Deletions:     event.Deletions,
+					ModifiedPaths: event.PushedFiles,
+				})
+			}
 		}
 	}
 
@@ -302,10 +499,14 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		eventTypePrefix := "scm.pull_request."
 		if strings.HasPrefix(string(event.Action), "INSTALLATION_") || strings.HasPrefix(string(event.Action), "REPOS_") {
 			eventTypePrefix = "scm.lifecycle."
+		} else if event.Action == ActionPush {
+			eventTypePrefix = "scm.push."
 		}
 		actionSuffix := strings.ToLower(string(event.Action))
 		if event.Action == ActionCommentCreated {
 			actionSuffix = "comment_trigger"
+		} else if event.Action == ActionPush {
+			actionSuffix = "pushed"
 		}
 		outboxEvent := &models.OutboxRecord{
 			ID:          event.ID,
@@ -348,6 +549,32 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"failed to record outbox event"}`, http.StatusInternalServerError)
 			return
 		}
+
+		// Emit sandbox.invalidate event when a PR closes or is superseded by new commits.
+		if event.PullRequestNumber > 0 && event.WorkspaceID != uuid.Nil &&
+			(event.Action == ActionClosed || event.Action == ActionSynchronize) {
+			reason := contracts.ReasonPRClosed
+			if event.Action == ActionSynchronize {
+				reason = contracts.ReasonForcePushed
+			}
+			repoNS := event.RepoNamespace
+			if repoNS == "" {
+				repoNS = targetRepo
+			}
+			if prKey, keyErr := contracts.BuildPrKey(event.WorkspaceID.String(), repoNS, event.PullRequestNumber); keyErr == nil {
+				invalPayload, _ := json.Marshal(contracts.SandboxInvalidatePayload{
+					PrKey:  prKey,
+					Reason: reason,
+				})
+				_ = h.repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
+					ID:          uuid.New(),
+					WorkspaceID: event.WorkspaceID,
+					EventType:   contracts.RoutingKeySandboxInvalidate,
+					Payload:     invalPayload,
+					Status:      models.OutboxPending,
+				})
+			}
+		}
 	} else if h.outbox != nil {
 		_ = h.outbox.Insert(r.Context(), relay.OutboxMessage{
 			ID:          event.ID,
@@ -356,6 +583,17 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Payload:     eventBytes,
 			CreatedAt:   time.Now().UTC(),
 		})
+	}
+
+	if event.Action == ActionPush && h.triageStore != nil && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil {
+		branch := event.HeadBranch
+		if branch == "" {
+			branch = event.BaseBranch
+		}
+		_, _ = h.triageStore.WithdrawSignalsOnPush(r.Context(), event.WorkspaceID, repoID, branch, event.HeadSHA)
+	}
+	if event.Action == ActionPush && h.pushDriftFn != nil && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && len(event.PushedFiles) > 0 {
+		h.pushDriftFn(r.Context(), event.WorkspaceID, repoID, event)
 	}
 
 	// 6. Return 202 Accepted immediately
@@ -374,28 +612,81 @@ func (h *IngestionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ═══════════════════════════════════════════════════════════════
 
 func detectProvider(r *http.Request) (models.SCMProvider, string) {
-	if r.Header.Get("X-GitHub-Event") != "" {
-		return models.ProviderGitHub, r.Header.Get("X-GitHub-Event")
-	}
-	if r.Header.Get("X-Gitlab-Event") != "" {
-		return models.ProviderGitLab, r.Header.Get("X-Gitlab-Event")
-	}
-	if r.Header.Get("X-Event-Key") != "" {
-		return models.ProviderBitbucket, r.Header.Get("X-Event-Key")
-	}
-	if r.Header.Get("X-Gitea-Event") != "" {
-		return models.ProviderForgejo, r.Header.Get("X-Gitea-Event")
-	}
-	if r.Header.Get("X-Vss-Subscriptionid") != "" || r.URL.Query().Get("provider") == "azure" {
-		return models.ProviderAzure, "git.pullrequest.created"
+	return detectProviderWithHint(r, "")
+}
+
+func detectProviderWithHint(r *http.Request, forced models.SCMProvider) (models.SCMProvider, string) {
+	if forced != "" {
+		switch forced {
+		case models.ProviderGitHub:
+			return models.ProviderGitHub, r.Header.Get("X-GitHub-Event")
+		case models.ProviderGitLab:
+			return models.ProviderGitLab, r.Header.Get("X-Gitlab-Event")
+		case models.ProviderBitbucket:
+			return models.ProviderBitbucket, r.Header.Get("X-Event-Key")
+		case models.ProviderForgejo:
+			evt := firstNonEmptyHeader(r, "X-Forgejo-Event", "X-Gitea-Event", "X-GitHub-Event", "X-Gogs-Event")
+			return models.ProviderForgejo, evt
+		case models.ProviderAzure:
+			return models.ProviderAzure, firstNonEmptyHeader(r, "X-Vss-Event", "X-Azure-Event")
+		}
+		return forced, ""
 	}
 
-	// Path fallback
-	path := r.URL.Path
-	if len(path) > 0 {
-		return models.ProviderGitHub, "pull_request"
+	if evt := firstNonEmptyHeader(r, "X-Forgejo-Event", "X-Gogs-Event"); evt != "" {
+		return models.ProviderForgejo, evt
+	}
+	if evt := r.Header.Get("X-Gitea-Event"); evt != "" {
+		return models.ProviderForgejo, evt
+	}
+	if evt := r.Header.Get("X-GitHub-Event"); evt != "" {
+		return models.ProviderGitHub, evt
+	}
+	if evt := r.Header.Get("X-Gitlab-Event"); evt != "" {
+		return models.ProviderGitLab, evt
+	}
+	if evt := r.Header.Get("X-Event-Key"); evt != "" {
+		return models.ProviderBitbucket, evt
+	}
+	if r.Header.Get("X-Vss-Subscriptionid") != "" || r.URL.Query().Get("provider") == "azure" {
+		return models.ProviderAzure, firstNonEmptyHeader(r, "X-Vss-Event", "X-Azure-Event")
+	}
+
+	path := strings.ToLower(r.URL.Path)
+	switch {
+	case strings.Contains(path, "/azure-repos") || strings.Contains(path, "/azure"):
+		return models.ProviderAzure, firstNonEmptyHeader(r, "X-Vss-Event", "X-Azure-Event")
+	case strings.Contains(path, "/forgejo"):
+		return models.ProviderForgejo, firstNonEmptyHeader(r, "X-Forgejo-Event", "X-Gitea-Event", "X-GitHub-Event", "X-Gogs-Event")
+	case strings.Contains(path, "/gitlab"):
+		return models.ProviderGitLab, r.Header.Get("X-Gitlab-Event")
+	case strings.Contains(path, "/bitbucket"):
+		return models.ProviderBitbucket, r.Header.Get("X-Event-Key")
+	case strings.Contains(path, "/github"):
+		return models.ProviderGitHub, r.Header.Get("X-GitHub-Event")
 	}
 	return "", ""
+}
+
+func firstNonEmptyHeader(r *http.Request, names ...string) string {
+	for _, n := range names {
+		if v := r.Header.Get(n); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractNumericRepoID(body []byte) string {
+	var partial struct {
+		Repository struct {
+			ID int64 `json:"id"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(body, &partial); err == nil && partial.Repository.ID > 0 {
+		return strconv.FormatInt(partial.Repository.ID, 10)
+	}
+	return ""
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -403,27 +694,116 @@ func detectProvider(r *http.Request) (models.SCMProvider, string) {
 // ═══════════════════════════════════════════════════════════════
 
 func (h *IngestionHandler) verifyRequest(provider models.SCMProvider, r *http.Request, body []byte, secret string) bool {
-	if secret == "" {
-		return false
-	}
-
 	switch provider {
-	case models.ProviderGitHub:
-		sig := r.Header.Get("X-Hub-Signature-256")
-		return h.verifier.VerifyGitHub(sig, body, secret)
-	case models.ProviderGitLab:
-		tok := r.Header.Get("X-Gitlab-Token")
-		return h.verifier.VerifyGitLab(tok, secret)
-	case models.ProviderBitbucket:
-		sig := r.Header.Get("X-Hub-Signature")
-		return h.verifier.VerifyBitbucket(sig, body, secret)
-	case models.ProviderForgejo:
-		sig := r.Header.Get("X-Gitea-Signature")
-		return h.verifier.VerifyForgejo(sig, body, secret)
 	case models.ProviderAzure:
-		auth := r.Header.Get("Authorization")
-		return h.verifier.VerifyAzureDevOps(auth, secret)
+		if encTok := r.URL.Query().Get("token"); encTok != "" && h.azureCodeSecret != "" && h.azurePlainToken != "" {
+			if h.verifier.VerifyAzureWebhookToken(encTok, h.azureCodeSecret, h.azurePlainToken) {
+				return true
+			}
+		}
+		if secret == "" {
+			return false
+		}
+		return h.verifier.VerifyAzureDevOps(r.Header.Get("Authorization"), secret)
+	case models.ProviderGitHub:
+		if secret == "" {
+			return false
+		}
+		return h.verifier.VerifyGitHub(r.Header.Get("X-Hub-Signature-256"), body, secret)
+	case models.ProviderGitLab:
+		if secret == "" {
+			return false
+		}
+		return h.verifier.VerifyGitLab(r.Header.Get("X-Gitlab-Token"), secret)
+	case models.ProviderBitbucket:
+		if secret == "" {
+			return false
+		}
+		return h.verifier.VerifyBitbucket(r.Header.Get("X-Hub-Signature"), body, secret)
+	case models.ProviderForgejo:
+		if secret == "" {
+			return false
+		}
+		sig := firstNonEmptyHeader(r, "X-Gitea-Signature", "X-Hub-Signature-256")
+		return h.verifier.VerifyForgejo(sig, body, secret)
 	default:
 		return false
 	}
+}
+
+func firstNonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}
+
+func webhookClientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			return strings.TrimSpace(xff[:idx])
+		}
+		return xff
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
+		return ra
+	}
+	return "unknown"
+}
+
+type webhookMemoryBucket struct {
+	tokens     float64
+	lastRefill time.Time
+}
+
+type webhookMemoryLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*webhookMemoryBucket
+	cap     float64
+	rate    float64
+}
+
+func newWebhookMemoryLimiter(capacity, ratePerSec float64) *webhookMemoryLimiter {
+	return &webhookMemoryLimiter{
+		buckets: make(map[string]*webhookMemoryBucket),
+		cap:     capacity,
+		rate:    ratePerSec,
+	}
+}
+
+func (l *webhookMemoryLimiter) Allow(_ context.Context, key string, tokens float64) (*limiter.RateLimitResult, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if len(l.buckets) > 8192 {
+		cutoff := now.Add(-10 * time.Minute)
+		for k, b := range l.buckets {
+			if b.lastRefill.Before(cutoff) {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b, ok := l.buckets[key]
+	if !ok {
+		b = &webhookMemoryBucket{tokens: l.cap, lastRefill: now}
+		l.buckets[key] = b
+	} else {
+		b.tokens = min(l.cap, b.tokens+now.Sub(b.lastRefill).Seconds()*l.rate)
+		b.lastRefill = now
+	}
+	allowed := b.tokens >= tokens
+	if allowed {
+		b.tokens -= tokens
+	}
+	return &limiter.RateLimitResult{
+		Allowed:   allowed,
+		Remaining: int(max(0, b.tokens)),
+	}, nil
 }

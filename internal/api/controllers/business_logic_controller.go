@@ -22,9 +22,9 @@ import (
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 	mcpclient "github.com/scandrix/backend/internal/mcp/manager/client"
 	"github.com/scandrix/backend/internal/mcp/manager/internalauth"
-	"github.com/scandrix/backend/internal/review/rulesengine"
 	mcpmodels "github.com/scandrix/backend/internal/mcp/manager/models"
 	"github.com/scandrix/backend/internal/platform/domain/types"
+	"github.com/scandrix/backend/internal/review/rulesengine"
 )
 
 // BusinessLogicController exposes /business-logic endpoints for task-tracker intent validation.
@@ -485,12 +485,12 @@ func (c *BusinessLogicController) handleTryReadTask(w http.ResponseWriter, r *ht
 	re := defaultTaskKeyRe
 	if pat := strings.TrimSpace(req.Settings.TaskIDPattern); pat != "" {
 		if !rulesengine.IsDetectorRegexSafe(pat) {
-			http.Error(w, `{"error":"unsafe taskIdPattern regex"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "unsafe taskIdPattern regex", nil)
 			return
 		}
 		compiled, compErr := regexp.Compile(pat)
 		if compErr != nil {
-			http.Error(w, `{"error":"invalid taskIdPattern regex syntax"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid taskIdPattern regex syntax", nil)
 			return
 		}
 		re = compiled
@@ -634,12 +634,12 @@ func (c *BusinessLogicController) handleTestOnPullRequest(w http.ResponseWriter,
 	re := defaultTaskKeyRe
 	if pat := strings.TrimSpace(req.Settings.TaskIDPattern); pat != "" {
 		if !rulesengine.IsDetectorRegexSafe(pat) {
-			http.Error(w, `{"error":"unsafe taskIdPattern regex"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "unsafe taskIdPattern regex", nil)
 			return
 		}
 		compiled, compErr := regexp.Compile(pat)
 		if compErr != nil {
-			http.Error(w, `{"error":"invalid taskIdPattern regex syntax"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid taskIdPattern regex syntax", nil)
 			return
 		}
 		re = compiled
@@ -678,8 +678,8 @@ func (c *BusinessLogicController) handleTestOnPullRequest(w http.ResponseWriter,
 	verdictTasks := make([]map[string]any, 0)
 
 	type fetchedTask struct {
-		ID      string
-		Lookup  mcpTaskLookupResult
+		ID     string
+		Lookup mcpTaskLookupResult
 	}
 	var fetchedTasks []fetchedTask
 
@@ -972,7 +972,7 @@ func (c *BusinessLogicController) handlePostTestResult(w http.ResponseWriter, r 
 	}
 	scmCtx, err := c.scmResolver.Resolve(r.Context(), wsID, *repoID)
 	if err != nil {
-		writeJSONError(w, r, http.StatusBadGateway, err.Error(), err)
+		writeJSONError(w, r, http.StatusBadGateway, "failed resolving workspace SCM integration", err)
 		return
 	}
 	if _, err := scmCtx.Adapter.CreateCommentInPullRequest(r.Context(), scmCtx.OrgData, &scmCtx.Descriptor, prNum, commentBody); err != nil {

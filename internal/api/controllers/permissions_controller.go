@@ -98,7 +98,7 @@ func (c *PermissionsController) handleGetPermissionMatrix(w http.ResponseWriter,
 func (c *PermissionsController) handleCheckPermission(w http.ResponseWriter, r *http.Request) {
 	var req dtos.PermissionCheckRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Permission == "" {
-		http.Error(w, `{"error":"permission is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "permission is required", nil)
 		return
 	}
 
@@ -176,14 +176,14 @@ func (c *PermissionsController) handleCanAccess(w http.ResponseWriter, r *http.R
 func (c *PermissionsController) handleAssignRepositories(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := uuid.Parse(userIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid userId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid userId", nil)
 		return
 	}
 
@@ -191,7 +191,7 @@ func (c *PermissionsController) handleAssignRepositories(w http.ResponseWriter, 
 		RepoIDs []uuid.UUID `json:"repo_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
@@ -214,14 +214,14 @@ func (c *PermissionsController) handleAssignRepositories(w http.ResponseWriter, 
 func (c *PermissionsController) handleGetAssignedRepositories(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := uuid.Parse(userIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid userId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid userId", nil)
 		return
 	}
 
@@ -242,21 +242,21 @@ func (c *PermissionsController) handleGetAssignedRepositories(w http.ResponseWri
 func (c *PermissionsController) handleRevokeRepository(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := uuid.Parse(userIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid userId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid userId", nil)
 		return
 	}
 
 	repoIDStr := chi.URLParam(r, "repoId")
 	repoID, err := uuid.Parse(repoIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid repoId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid repoId", nil)
 		return
 	}
 
@@ -278,13 +278,13 @@ func (c *PermissionsController) handleAssignRepositoriesLegacy(w http.ResponseWr
 		RepoIDs []uuid.UUID `json:"repoIds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == "" {
-		http.Error(w, `{"error":"userId and repoIds required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "userId and repoIds required", nil)
 		return
 	}
 
 	uid, err := uuid.Parse(req.UserID)
 	if err != nil {
-		http.Error(w, `{"error":"invalid userId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid userId", nil)
 		return
 	}
 
@@ -310,7 +310,7 @@ func (c *PermissionsController) handleGetAssignedRepositoriesLegacy(w http.Respo
 
 	uid, err := uuid.Parse(userIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"userId required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "userId required", nil)
 		return
 	}
 

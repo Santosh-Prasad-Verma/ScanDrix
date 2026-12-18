@@ -14,29 +14,29 @@ import (
 
 // CallGraphLimits bounds context assembly to fit model token budgets.
 type CallGraphLimits struct {
-	MaxCallGraphChars       int
-	MaxChangedFiles         int
-	MaxFunctionsPerFile     int
-	MaxTotalFunctions       int
-	MaxCallersPerFunction   int
-	MaxCalleesPerFunction   int
+	MaxCallGraphChars        int
+	MaxChangedFiles          int
+	MaxFunctionsPerFile      int
+	MaxTotalFunctions        int
+	MaxCallersPerFunction    int
+	MaxCalleesPerFunction    int
 	MaxAssembledContextChars int
-	ChangedSnippetRadius    int
-	RelatedSnippetRadius    int
+	ChangedSnippetRadius     int
+	RelatedSnippetRadius     int
 }
 
 // DefaultCallGraphLimits returns production token-balanced limits.
 func DefaultCallGraphLimits() CallGraphLimits {
 	return CallGraphLimits{
-		MaxCallGraphChars:       6000,
-		MaxChangedFiles:         20,
-		MaxFunctionsPerFile:     15,
-		MaxTotalFunctions:       50,
-		MaxCallersPerFunction:   4,
-		MaxCalleesPerFunction:   4,
+		MaxCallGraphChars:        6000,
+		MaxChangedFiles:          20,
+		MaxFunctionsPerFile:      15,
+		MaxTotalFunctions:        50,
+		MaxCallersPerFunction:    4,
+		MaxCalleesPerFunction:    4,
 		MaxAssembledContextChars: 9000,
-		ChangedSnippetRadius:    10,
-		RelatedSnippetRadius:    8,
+		ChangedSnippetRadius:     10,
+		RelatedSnippetRadius:     8,
 	}
 }
 
@@ -67,10 +67,10 @@ type CallGraphEntry struct {
 
 // CallGraphHelper analyzes cross-file symbols and invocation graphs.
 type CallGraphHelper struct {
-	limits        CallGraphLimits
-	noiseWords    map[string]struct{}
-	nameRegexes   []*regexp.Regexp
-	callRegex     *regexp.Regexp
+	limits      CallGraphLimits
+	noiseWords  map[string]struct{}
+	nameRegexes []*regexp.Regexp
+	callRegex   *regexp.Regexp
 }
 
 // NewCallGraphHelper constructs an AST/symbol call graph analyzer.

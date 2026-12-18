@@ -179,10 +179,28 @@ func (h *HTTPServer) processRequest(w http.ResponseWriter, r *http.Request, hand
 		"metadata", reqMeta,
 	)
 
-	// Listen for client aborts / context cancellations
+	// Bind verified OAuth JWT scopes (`scp` claim) onto context cleanly; X-MCP-Scopes may further narrow but never widen JWT scopes.
 	ctx := r.Context()
-	if scopeHdr := r.Header.Get("X-MCP-Scopes"); scopeHdr != "" {
-		ctx = WithMCPScopes(ctx, ParseScopeHeader(scopeHdr))
+	claims, hasClaims := auth.ClaimsFromContext(ctx)
+	hdrScopes := ParseScopeHeader(r.Header.Get("X-MCP-Scopes"))
+	if hasClaims && claims != nil && len(claims.Scopes) > 0 {
+		effective := claims.Scopes
+		if len(hdrScopes) > 0 {
+			hdrSet := make(map[string]bool, len(hdrScopes))
+			for _, s := range hdrScopes {
+				hdrSet[s] = true
+			}
+			var narrowed []string
+			for _, s := range claims.Scopes {
+				if hdrSet[s] {
+					narrowed = append(narrowed, s)
+				}
+			}
+			effective = narrowed
+		}
+		ctx = WithMCPScopes(ctx, effective)
+	} else if len(hdrScopes) > 0 {
+		ctx = WithMCPScopes(ctx, hdrScopes)
 	}
 	doneChan := make(chan struct{})
 	go func() {

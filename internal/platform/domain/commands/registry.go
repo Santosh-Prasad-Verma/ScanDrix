@@ -49,9 +49,23 @@ const (
 	CommandGenerateTests      CommandKind = "generate_tests"
 	CommandGenerateDocstrings CommandKind = "generate_docstrings"
 	CommandGenerateDiagram    CommandKind = "generate_diagram"
-	CommandExplain            CommandKind = "explain"
-	CommandCreateTicket       CommandKind = "create_ticket"
+	CommandExplain               CommandKind = "explain"
+	CommandPlan                  CommandKind = "plan"
+	CommandCreateTicket          CommandKind = "create_ticket"
 	CommandStatus             CommandKind = "status"
+
+	CommandConfiguration         CommandKind = "configuration"
+	CommandGenerateConfiguration CommandKind = "generate_configuration"
+	CommandEmitPathInstructions  CommandKind = "emit_path_instructions"
+	CommandGenerateVocabulary    CommandKind = "generate_project_vocabulary"
+	CommandTrack                 CommandKind = "track"
+	CommandFixed                 CommandKind = "fixed"
+	CommandApprove               CommandKind = "approve"
+	CommandSkipPostMerge         CommandKind = "skip_post_merge"
+	CommandRateLimit             CommandKind = "rate_limit"
+	CommandAutofix               CommandKind = "autofix"
+	CommandLocalCommit           CommandKind = "local_commit"
+	CommandEvaluatePreMergeCheck CommandKind = "evaluate_pre_merge_check"
 )
 
 // RateLimit defines per-user and per-PR token-bucket budgets for a command verb.
@@ -219,11 +233,118 @@ func DefaultRegistry() *Registry {
 			{
 				Name:      "resolve",
 				Kind:      CommandResolve,
-				Aliases:   []string{"fixed"},
 				Scope:     ScopeInline,
 				MinRole:   RoleWriter,
 				RateLimit: RateLimit{PerUserPerHour: 60, PerPRPerHour: 100},
 				OutboxKey: "command.resolve.requested",
+			},
+			{
+				Name:      "track",
+				Kind:      CommandTrack,
+				Aliases:   []string{"track finding"},
+				Scope:     ScopeBoth,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 60, PerPRPerHour: 100},
+				OutboxKey: "command.track.applied",
+			},
+			{
+				Name:      "fixed",
+				Kind:      CommandFixed,
+				Aliases:   []string{"mark fixed"},
+				Scope:     ScopeBoth,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 60, PerPRPerHour: 100},
+				OutboxKey: "command.fixed.applied",
+			},
+			{
+				Name:      "configuration",
+				Kind:      CommandConfiguration,
+				Aliases:   []string{"show configuration", "show config", "config"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleReader,
+				RateLimit: RateLimit{PerUserPerHour: 40, PerPRPerHour: 80},
+				OutboxKey: "command.configuration.requested",
+			},
+			{
+				Name:      "generate configuration",
+				Kind:      CommandGenerateConfiguration,
+				Aliases:   []string{"generate config", "gen config"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 15, PerPRPerHour: 20},
+				OutboxKey: "command.configuration.generate",
+			},
+			{
+				Name:      "emit path instructions",
+				Kind:      CommandEmitPathInstructions,
+				Aliases:   []string{"path instructions"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleReader,
+				RateLimit: RateLimit{PerUserPerHour: 40, PerPRPerHour: 80},
+				OutboxKey: "command.configuration.path_instructions",
+			},
+			{
+				Name:      "generate project vocabulary",
+				Kind:      CommandGenerateVocabulary,
+				Aliases:   []string{"project vocabulary", "vocabulary"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 15, PerPRPerHour: 20},
+				OutboxKey: "command.configuration.vocabulary",
+			},
+			{
+				Name:      "approve",
+				Kind:      CommandApprove,
+				Aliases:   []string{"approve pr", "lgtm"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 20, PerPRPerHour: 30},
+				OutboxKey: "command.approve.requested",
+			},
+			{
+				Name:      "skip post-merge actions",
+				Kind:      CommandSkipPostMerge,
+				Aliases:   []string{"skip post merge actions", "skip post-merge"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 20, PerPRPerHour: 30},
+				OutboxKey: "command.post_merge.skip",
+			},
+			{
+				Name:      "rate limit",
+				Kind:      CommandRateLimit,
+				Aliases:   []string{"ratelimit"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleReader,
+				RateLimit: RateLimit{PerUserPerHour: 60, PerPRPerHour: 120},
+				OutboxKey: "command.rate_limit.requested",
+			},
+			{
+				Name:      "autofix",
+				Kind:      CommandAutofix,
+				Aliases:   []string{"auto-fix", "fix"},
+				Scope:     ScopeBoth,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 20, PerPRPerHour: 30},
+				OutboxKey: "command.autofix.requested",
+			},
+			{
+				Name:      "local commit",
+				Kind:      CommandLocalCommit,
+				Aliases:   []string{"apply local commit"},
+				Scope:     ScopeBoth,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 20, PerPRPerHour: 30},
+				OutboxKey: "command.local_commit.requested",
+			},
+			{
+				Name:      "evaluate custom pre-merge check",
+				Kind:      CommandEvaluatePreMergeCheck,
+				Aliases:   []string{"evaluate pre-merge check", "evaluate pre-merge checks", "evaluate checks"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 20, PerPRPerHour: 30},
+				OutboxKey: "command.pre_merge_check.evaluate",
 			},
 			{
 				Name:      "generate tests",
@@ -260,6 +381,15 @@ func DefaultRegistry() *Registry {
 				MinRole:   RoleReader,
 				RateLimit: RateLimit{PerUserPerHour: 40, PerPRPerHour: 80},
 				OutboxKey: "command.explain.requested",
+			},
+			{
+				Name:      "plan",
+				Kind:      CommandPlan,
+				Aliases:   []string{"create plan", "coding plan"},
+				Scope:     ScopePRThread,
+				MinRole:   RoleWriter,
+				RateLimit: RateLimit{PerUserPerHour: 15, PerPRPerHour: 20},
+				OutboxKey: "command.plan.requested",
 			},
 			{
 				Name:      "create-ticket",
@@ -547,17 +677,36 @@ func (r *Registry) classifyAnchoredRest(handle, rest string, ctx CommentContext)
 		}
 	}
 
-	// 5. Resolve (`resolve [finding-id]`, `fixed`)
-	for _, verb := range []string{"resolve", "fixed"} {
-		if rem, ok := matchVerbPrefix(lowerFirst, firstLine, verb); ok {
-			return r.validateAndBuildScoped(CommandResolve, verb, handle, rem, ctx, func(arg string) Parsed {
+	// 5. Resolve (`resolve [finding-id]`)
+	if rem, ok := matchVerbPrefix(lowerFirst, firstLine, "resolve"); ok {
+		return r.validateAndBuildScoped(CommandResolve, "resolve", handle, rem, ctx, func(arg string) Parsed {
+			return Parsed{
+				Command:       r.commands[CommandResolve],
+				Kind:          CommandResolve,
+				Mentioned:     true,
+				MentionHandle: handle,
+				VerbMatched:   "resolve",
+				Args:          map[string]any{"finding_id": strings.Fields(arg)},
+				Valid:         true,
+			}
+		})
+	}
+
+	// 5b. Table-driven command suite (`configuration`, `generate configuration`, `emit path instructions`,
+	// `generate project vocabulary`, `track`, `fixed`, `approve`, `skip post-merge actions`, `rate limit`,
+	// `autofix`, `local commit`, `evaluate custom pre-merge check`) — longest aliases ordered first.
+	for _, spec := range extendedCommandSpecs {
+		if rem, ok := matchVerbPrefix(lowerFirst, firstLine, spec.verb); ok {
+			return r.validateAndBuildScoped(spec.kind, spec.verb, handle, rem, ctx, func(arg string) Parsed {
+				trimmed := strings.TrimSpace(arg)
 				return Parsed{
-					Command:       r.commands[CommandResolve],
-					Kind:          CommandResolve,
+					Command:       r.commands[spec.kind],
+					Kind:          spec.kind,
 					Mentioned:     true,
 					MentionHandle: handle,
-					VerbMatched:   verb,
-					Args:          map[string]any{"finding_id": strings.Fields(arg)},
+					VerbMatched:   spec.verb,
+					RawQuery:      trimmed,
+					Args:          map[string]any{"target": trimmed, "finding_id": strings.Fields(trimmed)},
 					Valid:         true,
 				}
 			})
@@ -707,6 +856,47 @@ func (r *Registry) buildReviewParsed(handle, rem string) Parsed {
 		Args:          map[string]any{"directive": strings.TrimSpace(rem)},
 		Valid:         true,
 	}
+}
+
+type extendedVerbSpec struct {
+	verb string
+	kind CommandKind
+}
+
+var extendedCommandSpecs = []extendedVerbSpec{
+	{"evaluate custom pre-merge check", CommandEvaluatePreMergeCheck},
+	{"evaluate pre-merge checks", CommandEvaluatePreMergeCheck},
+	{"evaluate pre-merge check", CommandEvaluatePreMergeCheck},
+	{"evaluate checks", CommandEvaluatePreMergeCheck},
+	{"generate project vocabulary", CommandGenerateVocabulary},
+	{"project vocabulary", CommandGenerateVocabulary},
+	{"vocabulary", CommandGenerateVocabulary},
+	{"generate configuration", CommandGenerateConfiguration},
+	{"generate config", CommandGenerateConfiguration},
+	{"gen config", CommandGenerateConfiguration},
+	{"show configuration", CommandConfiguration},
+	{"configuration", CommandConfiguration},
+	{"show config", CommandConfiguration},
+	{"config", CommandConfiguration},
+	{"emit path instructions", CommandEmitPathInstructions},
+	{"path instructions", CommandEmitPathInstructions},
+	{"skip post-merge actions", CommandSkipPostMerge},
+	{"skip post merge actions", CommandSkipPostMerge},
+	{"skip post-merge", CommandSkipPostMerge},
+	{"apply local commit", CommandLocalCommit},
+	{"local commit", CommandLocalCommit},
+	{"track finding", CommandTrack},
+	{"track", CommandTrack},
+	{"mark fixed", CommandFixed},
+	{"fixed", CommandFixed},
+	{"approve pr", CommandApprove},
+	{"approve", CommandApprove},
+	{"lgtm", CommandApprove},
+	{"rate limit", CommandRateLimit},
+	{"ratelimit", CommandRateLimit},
+	{"auto-fix", CommandAutofix},
+	{"autofix", CommandAutofix},
+	{"fix", CommandAutofix},
 }
 
 func matchVerbPrefix(lowerFirst, rawFirst, verb string) (string, bool) {

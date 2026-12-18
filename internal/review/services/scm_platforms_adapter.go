@@ -175,13 +175,13 @@ func (a *AzureDevOpsPlatformAdapter) UpdateComment(ctx context.Context, repo str
 
 // MockSCMPlatformAdapter provides thread-safe in-memory state tracking for unit testing.
 type MockSCMPlatformAdapter struct {
-	mu            sync.Mutex
-	Batches       []SCMReviewBatch
+	mu             sync.Mutex
+	Batches        []SCMReviewBatch
 	SingleComments []SCMReviewComment
-	Replies       map[string][]SCMReviewComment // threadID -> replies
-	Resolved      map[string]ThreadStatus       // threadID -> status
-	Minimized     map[string]MinimizationReason // commentID -> reason
-	Existing      []CommentThreadState
+	Replies        map[string][]SCMReviewComment // threadID -> replies
+	Resolved       map[string]ThreadStatus       // threadID -> status
+	Minimized      map[string]MinimizationReason // commentID -> reason
+	Existing       []CommentThreadState
 }
 
 // NewMockSCMPlatformAdapter initializes the mock adapter.
@@ -246,4 +246,3 @@ func (m *MockSCMPlatformAdapter) UpdateComment(ctx context.Context, repo string,
 	defer m.mu.Unlock()
 	return nil
 }
-

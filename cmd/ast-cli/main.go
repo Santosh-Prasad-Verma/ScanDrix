@@ -90,6 +90,7 @@ func main() {
 	}
 
 	// 3. Database backfill daemon mode
+	config.LoadEnvFiles()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

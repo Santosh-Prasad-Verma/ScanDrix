@@ -557,4 +557,32 @@ func TestCapabilitiesRouteIsReachableThroughTheFullRouter(t *testing.T) {
 			t.Fatalf("%s must report BYOK for an unlicensed workspace", path)
 		}
 	}
+
+	// SEC-001: Community Owner and Admin must receive 403 on /api/v1/auth/sso/domains/* & /sso/test-connection/*
+	ownerTok, err := authService.GenerateToken(userID, wsID, models.RoleOwner)
+	if err != nil {
+		t.Fatalf("failed generating owner token: %v", err)
+	}
+	adminTok, err := authService.GenerateToken(uuid.New(), wsID, models.RoleAdmin)
+	if err != nil {
+		t.Fatalf("failed generating admin token: %v", err)
+	}
+	for _, tc := range []struct {
+		tok  string
+		path string
+		body string
+	}{
+		{adminTok, "/api/v1/auth/sso/domains/request-verification", `{"domain":"acme.com","contact_email":"a@acme.com"}`},
+		{ownerTok, "/api/v1/auth/sso/domains/request-verification", `{"domain":"acme.com","contact_email":"a@acme.com"}`},
+		{ownerTok, "/api/v1/auth/sso/test-connection/start", `{"provider_type":"SAML2","sso_url":"https://idp.acme.com/sso"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tc.tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d: %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
 }

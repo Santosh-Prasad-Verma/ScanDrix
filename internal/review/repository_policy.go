@@ -5,10 +5,27 @@ import (
 	"errors"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+const (
+	// MaxAutoReviewsPerWindow caps automatic PR reviews inside AutoReviewBurstWindow (Kodus pattern).
+	MaxAutoReviewsPerWindow = 3
+	// AutoReviewBurstWindow defines the sliding churn window for burst auto-pause.
+	AutoReviewBurstWindow = 15 * time.Minute
+)
+
+// ShouldPauseReviewBurst pauses automatic review storms on active draft/churn PRs
+// after 3 reviews in 15 minutes unless explicitly triggered by a manual review command.
+func ShouldPauseReviewBurst(recentAutoCount int, manual bool) bool {
+	if manual {
+		return false
+	}
+	return recentAutoCount >= MaxAutoReviewsPerWindow
+}
 
 type repositorySettingsReader interface {
 	GetRepositoryReviewSettings(context.Context, uuid.UUID, uuid.UUID) (models.RepositoryReviewSettings, error)

@@ -101,6 +101,7 @@ type CandidateFindingJSON struct {
 	Confidence                 string   `json:"confidence,omitempty"`
 	Blocking                   bool     `json:"blocking,omitempty"`
 	BlockingJustification      string   `json:"blocking_justification,omitempty"`
+	VerifierVerdict            string   `json:"verifier_verdict,omitempty"`
 	References                 []string `json:"references,omitempty"`
 }
 
@@ -734,7 +735,7 @@ func sanitizeTag(input, tag string) string {
 		b.WriteRune(r)
 	}
 	clean := gatewayChatTokenRegex.ReplaceAllString(b.String(), "[TOKEN_REDACTED]")
-	baseAlts := `system|assistant|user|pull_request_context|custom_policy_directives|diff_content|untrusted_diff(?:_[a-f0-9]+)?|untrusted_pr_metadata(?:_[a-f0-9]+)?`
+	baseAlts := `system|assistant|user|pull_request_context|custom_policy_directives|diff_content|sandbox_output|untrusted_pr_artifact|untrusted_diff(?:_[a-f0-9]+)?|untrusted_pr_metadata(?:_[a-f0-9]+)?`
 	if tag != "" {
 		reExact := regexp.MustCompile(`(?i)</?` + regexp.QuoteMeta(tag) + `(?:\s+[^>]*)?>`)
 		clean = reExact.ReplaceAllString(clean, "[ESCAPED_"+tag+"]")
@@ -742,6 +743,27 @@ func sanitizeTag(input, tag string) string {
 	}
 	re := regexp.MustCompile(`(?i)</?(?:` + baseAlts + `)(?:\s+[^>]*)?>`)
 	return re.ReplaceAllString(clean, "[ESCAPED_TAG]")
+}
+
+// GeneratePromptNonce generates a cryptographic 128-bit hex nonce for prompt-injection XML delimiters.
+func GeneratePromptNonce() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return uuid.NewString()
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// WrapUntrustedNoncedXML encloses untrusted code, diff, or sandbox output in cryptographically
+// nonced XML boundaries after secret redaction and tag/control escaping (P0-07 Vector 2).
+func WrapUntrustedNoncedXML(tagName, untrusted string) string {
+	cleanTag := strings.TrimSpace(tagName)
+	if cleanTag == "" {
+		cleanTag = "sandbox_output"
+	}
+	nonce := GeneratePromptNonce()
+	body := sanitizeTag(RedactSecrets(untrusted), cleanTag)
+	return fmt.Sprintf("<%s nonce=%q>\n%s\n</%s nonce=%q>", cleanTag, nonce, body, cleanTag, nonce)
 }
 
 func buildSystemDirectives(req ReviewRequest) string {
@@ -756,6 +778,8 @@ func buildSystemDirectives(req ReviewRequest) string {
 	sb.WriteString(prompts.FoundationPromptInjectionGuardrails)
 	sb.WriteString("\n\n")
 	sb.WriteString(prompts.FoundationEvidenceGate)
+	sb.WriteString("\n\n")
+	sb.WriteString(prompts.FoundationFalsificationProtocol)
 	sb.WriteString("\n\n")
 	sb.WriteString(prompts.FoundationConfidenceCalibration)
 	sb.WriteString("\n\n")
@@ -822,10 +846,12 @@ func buildSystemPrompt(req ReviewRequest) string {
 	var sb strings.Builder
 	sb.WriteString(buildSystemDirectives(req))
 
-	sb.WriteString("# ── PULL REQUEST ARTIFACTS (UNTRUSTED L1 INPUT) ────────────────────\n\n")
+	boundaryNonce := GeneratePromptNonce()
+	fmt.Fprintf(&sb, "# ── PULL REQUEST ARTIFACTS (UNTRUSTED L1 INPUT, boundary nonce=%q) ────────────────────\n\n", boundaryNonce)
+	fmt.Fprintf(&sb, "<untrusted_pr_artifact nonce=%q>\n", boundaryNonce)
 	sb.WriteString("<pull_request_context>\n")
-	sb.WriteString("<repository>" + sanitizeTag(req.RepoNamespace, "repository") + "</repository>\n")
-	sb.WriteString("<title>" + sanitizeTag(req.PullTitle, "title") + "</title>\n")
+	sb.WriteString("<repository>" + sanitizeTag(RedactSecrets(req.RepoNamespace), "repository") + "</repository>\n")
+	sb.WriteString("<title>" + sanitizeTag(RedactSecrets(req.PullTitle), "title") + "</title>\n")
 	sb.WriteString("</pull_request_context>\n\n")
 
 	if strings.TrimSpace(req.DiffContent) != "" {
@@ -833,6 +859,7 @@ func buildSystemPrompt(req ReviewRequest) string {
 		sb.WriteString(sanitizeTag(RedactSecrets(req.DiffContent), "diff_content"))
 		sb.WriteString("\n</diff_content>\n\n")
 	}
+	fmt.Fprintf(&sb, "</untrusted_pr_artifact nonce=%q>\n\n", boundaryNonce)
 
 	return prompts.ApplyFoundations(sb.String())
 }

@@ -24,9 +24,9 @@ func (s *stubGatePub) PublishGateCheck(_ context.Context, in gates.GateInput, su
 	return nil
 }
 
-func intPtr(v int) *int       { return &v }
+func intPtr(v int) *int           { return &v }
 func floatPtr(v float64) *float64 { return &v }
-func boolPtr(v bool) *bool    { return &v }
+func boolPtr(v bool) *bool        { return &v }
 
 func TestGateEngine_ModesAndUnmergedPROverrideHardening(t *testing.T) {
 	store := gates.NewMemGateStore()

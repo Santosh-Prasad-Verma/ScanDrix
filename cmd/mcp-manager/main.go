@@ -43,6 +43,7 @@ func main() {
 
 	slog.Info("Starting ScanDrix MCP Manager Microservice")
 
+	config.LoadEnvFiles()
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("Configuration failure", "error", err)

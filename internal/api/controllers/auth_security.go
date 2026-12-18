@@ -220,18 +220,25 @@ func (c *AuthController) AuthenticateCredentials(
 
 	user, err := c.repo.GetUserByEmail(ctx, trimmedEmail)
 	verified := false
+	var kdfErr error
 	switch {
 	case err != nil || user == nil:
 		// Anti-enumeration (CWE-208 / ASVS V2.2): perform a real KDF
 		// verification with the same cost parameters as a genuine check.
-		_ = auth.DummyVerify(password)
+		_, kdfErr = auth.DummyVerifyWithContext(ctx, password)
 	case user.Status != "active":
 		// An inactive account is not an authentication failure to be counted as
 		// a password guess, but it must not succeed either. The hash is still
 		// verified so the timing profile matches the active-account path.
-		verified = auth.VerifyPassword(password, user.Password)
+		verified, kdfErr = auth.VerifyPasswordWithContext(ctx, password, user.Password)
 	default:
-		verified = auth.VerifyPassword(password, user.Password)
+		verified, kdfErr = auth.VerifyPasswordWithContext(ctx, password, user.Password)
+	}
+	if errors.Is(kdfErr, auth.ErrHashConcurrencySaturated) {
+		return CredentialAuthResult{
+			Status:     CredentialAuthUnavailable,
+			RetryAfter: 2 * time.Second,
+		}
 	}
 
 	if !verified {

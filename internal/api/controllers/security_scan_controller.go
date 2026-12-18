@@ -231,6 +231,20 @@ func (c *SecurityScanController) handleStartScan(w http.ResponseWriter, r *http.
 	}
 
 	scanID, _ := uuid.Parse(created.UUID)
+	if c.repo != nil && c.repo.Client() != nil {
+		<-c.queueSem
+		if eErr := apiservices.EnqueueDeepSecurityScan(r.Context(), c.repo, c.scmResolver, c.llmGateway, wsID, repoID, scanID, req.Mode, req.ModelID, req.MaxUsd, req.MaxTokens); eErr != nil {
+			msg := eErr.Error()
+			_ = c.repo.UpdateSecurityScanResult(context.Background(), wsID, scanID, "failed", nil, nil, nil, 0, 0, 0, 0, &msg)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "failed enqueueing security scan", eErr)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(created)
+		return
+	}
+
 	c.mu.Lock()
 	if c.draining {
 		c.mu.Unlock()

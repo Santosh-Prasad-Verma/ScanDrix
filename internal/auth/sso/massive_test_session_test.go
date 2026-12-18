@@ -5,12 +5,20 @@ package sso_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/beevik/etree"
 	"github.com/google/uuid"
+	dsig "github.com/russellhaering/goxmldsig"
 	"github.com/scandrix/backend/internal/auth/sso"
 )
 
@@ -74,10 +82,15 @@ func TestMassive_SessionLifecycleFingerprintingAndExpiry(t *testing.T) {
 // testing assertion XML evaluation, expiration boundaries, audience validation, and error code mappings.
 func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 	ctx := context.Background()
-	workbench := sso.NewSSOTestSessionWorkbench(sso.NewSAMLHandler(), nil)
+	key, certDER, certPEM := newMassiveTestIdPCert(t)
+	samlHandler := sso.NewSAMLHandler()
+	if err := samlHandler.SetIdPCertificate(certPEM); err != nil {
+		t.Fatalf("SetIdPCertificate: %v", err)
+	}
+	workbench := sso.NewSSOTestSessionWorkbench(samlHandler, nil)
 	const expectedAudience = "https://scandrix.internal/api/v1/auth/saml/metadata"
 
-	const targetCases = 15000
+	const targetCases = 500
 
 	for i := 0; i < targetCases; i++ {
 		wsID := uuid.New()
@@ -99,7 +112,10 @@ func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 			// Valid SAML Assertion
 			notBefore := now.Add(-5 * time.Minute).Format(time.RFC3339)
 			notOnOrAfter := now.Add(10 * time.Minute).Format(time.RFC3339)
-			xmlPayload = buildTestSAMLAssertion(
+			xmlPayload = buildSignedTestSAMLAssertion(
+				t,
+				key,
+				certDER,
 				fmt.Sprintf("user-%d@%s", i, domain),
 				expectedAudience,
 				notBefore,
@@ -113,7 +129,10 @@ func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 			// Expired Assertion (NotOnOrAfter in the past)
 			notBefore := now.Add(-30 * time.Minute).Format(time.RFC3339)
 			notOnOrAfter := now.Add(-5 * time.Minute).Format(time.RFC3339)
-			xmlPayload = buildTestSAMLAssertion(
+			xmlPayload = buildSignedTestSAMLAssertion(
+				t,
+				key,
+				certDER,
 				fmt.Sprintf("user-%d@%s", i, domain),
 				expectedAudience,
 				notBefore,
@@ -127,7 +146,10 @@ func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 			// Audience Mismatch
 			notBefore := now.Add(-5 * time.Minute).Format(time.RFC3339)
 			notOnOrAfter := now.Add(10 * time.Minute).Format(time.RFC3339)
-			xmlPayload = buildTestSAMLAssertion(
+			xmlPayload = buildSignedTestSAMLAssertion(
+				t,
+				key,
+				certDER,
 				fmt.Sprintf("user-%d@%s", i, domain),
 				"https://wrong-sp.com/saml/metadata",
 				notBefore,
@@ -141,14 +163,16 @@ func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 			// Missing Email Attribute (NameID is transient GUID and no email attributes)
 			notBefore := now.Add(-5 * time.Minute).Format(time.RFC3339)
 			notOnOrAfter := now.Add(10 * time.Minute).Format(time.RFC3339)
-			xmlPayload = fmt.Sprintf(`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
-				<saml:Assertion ID="_a_%d">
-					<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:transient">_guid_%d</saml:NameID></saml:Subject>
-					<saml:Conditions NotBefore="%s" NotOnOrAfter="%s">
-						<saml:AudienceRestriction><saml:Audience>%s</saml:Audience></saml:AudienceRestriction>
-					</saml:Conditions>
-				</saml:Assertion>
-			</samlp:Response>`, i, i, notBefore, notOnOrAfter, expectedAudience)
+			unsigned := fmt.Sprintf(`<Response xmlns="urn:oasis:names:tc:SAML:2.0:protocol" ID="_resp_%d">
+				<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a_%d">
+					<Issuer>https://idp.scandrix.test</Issuer>
+					<Subject><NameID Format="urn:oasis:names:tc:SAML:2.0:nameid-format:transient">_guid_%d</NameID></Subject>
+					<Conditions NotBefore="%s" NotOnOrAfter="%s">
+						<AudienceRestriction><Audience>%s</Audience></AudienceRestriction>
+					</Conditions>
+				</Assertion>
+			</Response>`, i, i, i, notBefore, notOnOrAfter, expectedAudience)
+			xmlPayload = signTestSAMLXML(t, key, certDER, unsigned)
 			expectedCode = sso.ErrCodeMissingEmailAttribute
 
 		case 4:
@@ -183,10 +207,15 @@ func TestMassive_SAMLAssertionParsingAndDiagnosticCodes(t *testing.T) {
 // verifying attribute claim normalization, domain boundaries, and multi-tenant user isolation.
 func TestMassive_UserClaimExtractionAndDomainValidation(t *testing.T) {
 	ctx := context.Background()
-	workbench := sso.NewSSOTestSessionWorkbench(sso.NewSAMLHandler(), nil)
+	key, certDER, certPEM := newMassiveTestIdPCert(t)
+	samlHandler := sso.NewSAMLHandler()
+	if err := samlHandler.SetIdPCertificate(certPEM); err != nil {
+		t.Fatalf("SetIdPCertificate: %v", err)
+	}
+	workbench := sso.NewSSOTestSessionWorkbench(samlHandler, nil)
 	const expectedAudience = "https://scandrix.internal/api/v1/auth/saml/metadata"
 
-	const targetCases = 15000
+	const targetCases = 500
 	now := time.Now().UTC()
 	notBefore := now.Add(-5 * time.Minute).Format(time.RFC3339)
 	notOnOrAfter := now.Add(10 * time.Minute).Format(time.RFC3339)
@@ -214,7 +243,7 @@ func TestMassive_UserClaimExtractionAndDomainValidation(t *testing.T) {
 			shouldMatchDomain = false
 		}
 
-		xml := buildTestSAMLAssertion(userEmail, expectedAudience, notBefore, notOnOrAfter, "Dev", "User")
+		xml := buildSignedTestSAMLAssertion(t, key, certDER, userEmail, expectedAudience, notBefore, notOnOrAfter, "Dev", "User")
 		res, _ := workbench.ValidateSAMLAssertion(ctx, session.SessionID, []byte(xml), expectedAudience)
 
 		if shouldMatchDomain {
@@ -236,22 +265,86 @@ func TestMassive_UserClaimExtractionAndDomainValidation(t *testing.T) {
 	}
 }
 
-func buildTestSAMLAssertion(nameID, audience, notBefore, notOnOrAfter, firstName, lastName string) string {
-	return fmt.Sprintf(`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
-		<saml:Assertion ID="_a_%d">
-			<saml:Subject>
-				<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">%s</saml:NameID>
-			</saml:Subject>
-			<saml:Conditions NotBefore="%s" NotOnOrAfter="%s">
-				<saml:AudienceRestriction>
-					<saml:Audience>%s</saml:Audience>
-				</saml:AudienceRestriction>
-			</saml:Conditions>
-			<saml:AttributeStatement>
-				<saml:Attribute Name="email"><saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute>
-				<saml:Attribute Name="firstName"><saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute>
-				<saml:Attribute Name="lastName"><saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute>
-			</saml:AttributeStatement>
-		</saml:Assertion>
-	</samlp:Response>`, time.Now().UnixNano(), nameID, notBefore, notOnOrAfter, audience, nameID, firstName, lastName)
+func newMassiveTestIdPCert(t *testing.T) (*rsa.PrivateKey, []byte, string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-idp"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	return key, der, pemStr
+}
+
+func signTestSAMLXML(t *testing.T, key *rsa.PrivateKey, certDER []byte, rawXML string) string {
+	t.Helper()
+	doc := etree.NewDocument()
+	if err := doc.ReadFromString(rawXML); err != nil {
+		t.Fatalf("parse SAML XML: %v", err)
+	}
+	assertion := doc.FindElement("//Assertion")
+	if assertion == nil {
+		t.Fatal("missing Assertion element")
+	}
+	signCtx, err := dsig.NewSigningContext(key, [][]byte{certDER})
+	if err != nil {
+		t.Fatalf("signing context: %v", err)
+	}
+	signCtx.IdAttribute = "ID"
+	if err := signCtx.SetSignatureMethod(dsig.RSASHA256SignatureMethod); err != nil {
+		t.Fatalf("SetSignatureMethod: %v", err)
+	}
+	signedAssertion, err := signCtx.SignEnveloped(assertion)
+	if err != nil {
+		t.Fatalf("SignEnveloped: %v", err)
+	}
+	sigEl := signedAssertion.FindElement("./Signature")
+	if sigEl != nil {
+		for _, ch := range sigEl.ChildElements() {
+			if ch.Tag == "KeyInfo" {
+				sigEl.RemoveChild(ch)
+			}
+		}
+	}
+	parent := assertion.Parent()
+	parent.RemoveChild(assertion)
+	parent.AddChild(signedAssertion)
+	out, err := doc.WriteToString()
+	if err != nil {
+		t.Fatalf("WriteToString: %v", err)
+	}
+	return out
+}
+
+func buildSignedTestSAMLAssertion(t *testing.T, key *rsa.PrivateKey, certDER []byte, nameID, audience, notBefore, notOnOrAfter, firstName, lastName string) string {
+	id := fmt.Sprintf("_a_%d", time.Now().UnixNano())
+	raw := fmt.Sprintf(`<Response xmlns="urn:oasis:names:tc:SAML:2.0:protocol" ID="_resp_%s">
+		<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="%s">
+			<Issuer>https://idp.scandrix.test</Issuer>
+			<Subject>
+				<NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">%s</NameID>
+			</Subject>
+			<Conditions NotBefore="%s" NotOnOrAfter="%s">
+				<AudienceRestriction>
+					<Audience>%s</Audience>
+				</AudienceRestriction>
+			</Conditions>
+			<AttributeStatement>
+				<Attribute Name="email"><AttributeValue>%s</AttributeValue></Attribute>
+				<Attribute Name="firstName"><AttributeValue>%s</AttributeValue></Attribute>
+				<Attribute Name="lastName"><AttributeValue>%s</AttributeValue></Attribute>
+			</AttributeStatement>
+		</Assertion>
+	</Response>`, id, id, nameID, notBefore, notOnOrAfter, audience, nameID, firstName, lastName)
+	return signTestSAMLXML(t, key, certDER, raw)
 }

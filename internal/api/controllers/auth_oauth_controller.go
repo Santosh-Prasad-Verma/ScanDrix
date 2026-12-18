@@ -15,8 +15,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/api/dtos"
+	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/oauth"
 	"github.com/scandrix/backend/internal/database"
@@ -215,18 +215,18 @@ func (c *AuthController) handleOAuthProviders(w http.ResponseWriter, r *http.Req
 
 func (c *AuthController) handleCreateOAuthLinkIntent(w http.ResponseWriter, r *http.Request) {
 	if c.oauthService == nil || c.oauthStateStore == nil {
-		http.Error(w, `{"error":"OAuth not configured"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "OAuth not configured", nil)
 		return
 	}
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authenticated user context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authenticated user context required", nil)
 		return
 	}
 
@@ -235,7 +235,7 @@ func (c *AuthController) handleCreateOAuthLinkIntent(w http.ResponseWriter, r *h
 	switch provider {
 	case oauth.ProviderGitHub, oauth.ProviderGitLab, oauth.ProviderBitbucket:
 	default:
-		http.Error(w, `{"error":"provider cannot be linked as an SCM integration"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "provider cannot be linked as an SCM integration", nil)
 		return
 	}
 
@@ -259,7 +259,7 @@ func (c *AuthController) handleCreateOAuthLinkIntent(w http.ResponseWriter, r *h
 		RedirectPath:   redirectPath,
 	})
 	if err != nil {
-		http.Error(w, `{"error":"failed issuing OAuth link ticket"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed issuing OAuth link ticket", nil)
 		return
 	}
 
@@ -644,14 +644,92 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Security (SEC-002): OAuth logins for MFA-enabled accounts must pass MFA challenge
+	// BEFORE minting session/refresh tokens, persisting SCM tokens, or setting auth cookies.
+	if stateData.LinkWorkspaceID == "" {
+		if mfaEnabled, mfaErr := c.userHasMFAEnabled(r.Context(), userID); mfaErr != nil {
+			slog.Error("Failed checking MFA status on OAuth login", "user_id", userID, "error", mfaErr)
+			c.respondOAuthError(w, r, frontendOrigin, "", http.StatusInternalServerError, "Failed checking account security policy.")
+			return
+		} else if mfaEnabled {
+			challengeTok, chErr := c.authService.GenerateMFAChallengeToken(userID, wsID, userRole, sessionEmail)
+			if chErr != nil {
+				c.respondOAuthError(w, r, frontendOrigin, "", http.StatusInternalServerError, "Failed generating MFA challenge.")
+				return
+			}
+			displayName := sessionDisplayName
+			if displayName == "" {
+				displayName = oauthProfile.Username
+			}
+			if r.Method == http.MethodGet {
+				targetOrigin := c.resolveAllowedFrontendOrigin(frontendOrigin)
+				if targetOrigin == "" {
+					targetOrigin = c.resolveAllowedFrontendOrigin(c.appBaseURL)
+				}
+				if targetOrigin != "" && c.oauthStateStore != nil {
+					if handoffCode, hErr := c.oauthStateStore.StoreHandoffSession(oauth.OAuthHandoffSession{
+						MFARequired:       true,
+						MFAChallengeToken: challengeTok,
+						UserID:            userID.String(),
+						WorkspaceID:       wsID.String(),
+						Email:             sessionEmail,
+						DisplayName:       displayName,
+						Role:              string(userRole),
+						RedirectPath:      redirectPath,
+					}); hErr == nil && handoffCode != "" {
+						http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"statusCode":          http.StatusUnauthorized,
+					"mfaRequired":         true,
+					"mfa_required":        true,
+					"mfaChallengeToken":   challengeTok,
+					"mfa_challenge_token": challengeTok,
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"statusCode":          http.StatusOK,
+				"mfaRequired":         true,
+				"mfa_required":        true,
+				"mfaChallengeToken":   challengeTok,
+				"mfa_challenge_token": challengeTok,
+				"user": models.AccountProfile{
+					ID:          userID,
+					WorkspaceID: wsID,
+					Email:       sessionEmail,
+					DisplayName: displayName,
+					Role:        userRole,
+				},
+			})
+			return
+		} else if c.workspaceEnforcesMFA(r.Context(), wsID) {
+			if r.Method == http.MethodGet {
+				c.respondOAuthError(w, r, frontendOrigin, "", http.StatusForbidden, "Your workspace requires multi-factor authentication (TOTP) enrollment before signing in.")
+				return
+			}
+			writeMFAEnrollmentRequiredError(w)
+			return
+		}
+	}
+
 	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, sessionEmail)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating tokens"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating tokens", nil)
 		return
 	}
 
 	if c.repo != nil {
-		_ = c.repo.CreateRefreshToken(r.Context(), userID, refreshToken, time.Now().Add(30*24*time.Hour))
+		if err := c.persistRefreshToken(r.Context(), userID, refreshToken); err != nil {
+			slog.Error("auth.oauth.refresh_token_persist_failed", "user_id", userID, "error", err)
+			c.respondOAuthError(w, r, frontendOrigin, stateData.LinkWorkspaceID, http.StatusInternalServerError, "Failed persisting OAuth authentication session.")
+			return
+		}
 		if oauthProfile.AccessToken != "" && provider != oauth.ProviderGoogle {
 			accountName := oauthProfile.Username
 			if accountName == "" {
@@ -678,10 +756,16 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				}
 				if linkErr != nil && errors.Is(linkErr, database.ErrSCMAlreadyConnectedOtherWorkspace) {
 					if stateData.LinkWorkspaceID != "" {
-						http.Error(w, fmt.Sprintf(`{"error":%q,"code":"SCM_ALREADY_CONNECTED"}`, linkErr.Error()), http.StatusConflict)
+						writeJSONErrorWithCode(w, r, http.StatusConflict, "SCM_ALREADY_CONNECTED", linkErr.Error(), nil)
 						return
 					}
 					slog.Warn("OAuth workspace login skipped duplicate SCM connection", "provider", providerModel, "workspace_id", wsID, "error", linkErr)
+				}
+				// Persist acting user's personal OAuth token separately for Explain live writes.
+				if userTokenRepo, ok := c.repo.(interface {
+					UpsertUserSCMOAuthToken(ctx context.Context, wsID, userID uuid.UUID, provider, login, externalUserID, plaintextToken, scopes string, expiresAt *time.Time) error
+				}); ok {
+					_ = userTokenRepo.UpsertUserSCMOAuthToken(r.Context(), wsID, userID, string(providerModel), accountName, oauthProfile.ProviderID, oauthProfile.AccessToken, "", nil)
 				}
 			}
 		}
@@ -745,7 +829,7 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 
 func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *http.Request) {
 	if c.oauthStateStore == nil {
-		http.Error(w, `{"error":"OAuth state store unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "OAuth state store unavailable", nil)
 		return
 	}
 
@@ -753,13 +837,13 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 		Code string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"handoff code is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "handoff code is required", nil)
 		return
 	}
 
 	session, ok := c.oauthStateStore.ConsumeHandoffSession(strings.TrimSpace(req.Code))
 	if !ok || session == nil {
-		http.Error(w, `{"error":"invalid or expired OAuth handoff code"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired OAuth handoff code", nil)
 		return
 	}
 
@@ -767,6 +851,24 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 	wsUUID, _ := uuid.Parse(session.WorkspaceID)
 
 	w.Header().Set("Content-Type", "application/json")
+	if session.MFARequired {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode":          http.StatusOK,
+			"mfaRequired":         true,
+			"mfa_required":        true,
+			"mfaChallengeToken":   session.MFAChallengeToken,
+			"mfa_challenge_token": session.MFAChallengeToken,
+			"redirectUrl":         sanitizeRelativeRedirectPath(session.RedirectPath),
+			"user": models.AccountProfile{
+				ID:          userUUID,
+				WorkspaceID: wsUUID,
+				Email:       session.Email,
+				DisplayName: session.DisplayName,
+				Role:        models.UserRole(session.Role),
+			},
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"accessToken":  session.AccessToken,
 		"refreshToken": session.RefreshToken,

@@ -27,12 +27,10 @@ type SecurityMemoryRecord struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
-
 // SaveSecurityMemory stores a semantic finding into pgvector security memory.
 func (r *Repository) SaveSecurityMemory(ctx context.Context, wsID uuid.UUID, mem *SecurityMemoryRecord) error {
 	return r.UpsertSecurityMemoryWithEmbedding(ctx, wsID, mem, nil)
 }
-
 
 // UpsertSecurityMemoryWithEmbedding stores or updates a security finding vector in pgvector memory.
 func (r *Repository) UpsertSecurityMemoryWithEmbedding(ctx context.Context, wsID uuid.UUID, mem *SecurityMemoryRecord, embedding []float32) error {
@@ -70,7 +68,7 @@ func (r *Repository) UpsertSecurityMemoryWithEmbedding(ctx context.Context, wsID
 			INSERT INTO security_memory (
 				id, workspace_id, finding_fingerprint, category, rule_id,
 				code_snippet, justification, dismissal_reason, embedding, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, array_fill(0.0::real, ARRAY[1536])::halfvec, $9)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9)
 			ON CONFLICT (id) DO NOTHING;
 		`
 		args = []any{
@@ -84,7 +82,6 @@ func (r *Repository) UpsertSecurityMemoryWithEmbedding(ctx context.Context, wsID
 		return err
 	})
 }
-
 
 // SearchSimilarSecurityFindings executes cosine distance semantic similarity vector search in pgvector.
 func (r *Repository) SearchSimilarSecurityFindings(ctx context.Context, wsID uuid.UUID, embedding []float32, category string, limit int, maxDistance float64) ([]SecurityMemoryRecord, error) {
@@ -104,8 +101,9 @@ func (r *Repository) SearchSimilarSecurityFindings(ctx context.Context, wsID uui
 		       (embedding <=> $2::halfvec) as distance, created_at
 		FROM security_memory
 		WHERE workspace_id = $1 AND ($3 = '' OR category = $3)
+		  AND embedding IS NOT NULL
 		  AND (embedding <=> $2::halfvec) <= $4
-		ORDER BY distance ASC
+		ORDER BY (embedding <=> $2::halfvec) ASC
 		LIMIT $5;
 	`
 	var results []SecurityMemoryRecord
@@ -136,7 +134,6 @@ func (r *Repository) SearchSimilarSecurityFindings(ctx context.Context, wsID uui
 	return results, nil
 }
 
-
 // GetSecurityMemoryByFingerprint checks if a finding has been recorded as a suppressed false positive.
 func (r *Repository) GetSecurityMemoryByFingerprint(ctx context.Context, wsID uuid.UUID, fingerprint string) (*SecurityMemoryRecord, error) {
 	if r == nil || r.client == nil {
@@ -164,6 +161,58 @@ func (r *Repository) GetSecurityMemoryByFingerprint(ctx context.Context, wsID uu
 		return nil, err
 	}
 	return &mem, nil
+}
+
+// GetSecurityMemoriesByFingerprints batch-fetches suppression records for a slice of finding fingerprints in one query.
+func (r *Repository) GetSecurityMemoriesByFingerprints(ctx context.Context, wsID uuid.UUID, fingerprints []string) (map[string]*SecurityMemoryRecord, error) {
+	result := make(map[string]*SecurityMemoryRecord)
+	if r == nil || r.client == nil || len(fingerprints) == 0 {
+		return result, nil
+	}
+
+	seen := make(map[string]struct{}, len(fingerprints))
+	unique := make([]string, 0, len(fingerprints))
+	for _, fp := range fingerprints {
+		if fp == "" {
+			continue
+		}
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		seen[fp] = struct{}{}
+		unique = append(unique, fp)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT DISTINCT ON (finding_fingerprint)
+			       id, workspace_id, finding_fingerprint, category, rule_id,
+			       code_snippet, justification, dismissal_reason, created_at
+			FROM security_memory
+			WHERE workspace_id = $1 AND finding_fingerprint = ANY($2)
+			ORDER BY finding_fingerprint, created_at DESC
+		`, wsID, unique)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec SecurityMemoryRecord
+			if err := rows.Scan(
+				&rec.ID, &rec.WorkspaceID, &rec.FindingFingerprint, &rec.Category, &rec.RuleID,
+				&rec.CodeSnippet, &rec.Justification, &rec.DismissalReason, &rec.CreatedAt,
+			); err != nil {
+				return err
+			}
+			recCopy := rec
+			result[rec.FindingFingerprint] = &recCopy
+		}
+		return rows.Err()
+	})
+	return result, err
 }
 
 // SearchSecurityMemoriesText searches security_memory entries scoped to wsID by substring filter.
@@ -212,7 +261,6 @@ func (r *Repository) SearchSecurityMemoriesText(ctx context.Context, wsID uuid.U
 	return results, nil
 }
 
-
 func formatVector(v []float32) string {
 	var sb strings.Builder
 	sb.WriteByte('[')
@@ -225,4 +273,3 @@ func formatVector(v []float32) string {
 	sb.WriteByte(']')
 	return sb.String()
 }
-

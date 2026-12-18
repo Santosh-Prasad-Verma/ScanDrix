@@ -53,7 +53,7 @@ diff --git a/repo/users.go b/repo/users.go
 		{
 			FilePath:      "api/handler.go",
 			Title:         "Handler call",
-			Severity:      models.SeverityLow,
+			Severity:      models.SeverityMedium,
 			Description:   "Check handler",
 			SuggestedDiff: "@@ -2,1 +2,1 @@\n-func Handle() { callRepo() }\n+func Handle() { callRepoSafe() }",
 		},

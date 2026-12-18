@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/scandrix/backend/internal/agentharness/contracts"
+	"github.com/scandrix/backend/internal/agentharness/infrastructure/policies"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/tools"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/verify"
 )
@@ -20,29 +21,43 @@ const (
 	VerifyDoneTool = "submitVerdict"
 )
 
-// VerdictSchema defines the structured output schema for the verifier agent.
+// VerdictSchema defines the structured output schema for the verifier agent (prove-to-post).
 var VerdictSchema = contracts.JSONSchema{
 	Type: "object",
 	Properties: map[string]contracts.JSONSchema{
-		"keep":       {Type: "boolean", Description: "true to keep the finding, false to refute as false-positive"},
-		"rationale":  {Type: "string", Description: "Technical proof confirming or refuting the issue"},
+		"keep":       {Type: "boolean", Description: "true ONLY when proven with verbatim code evidence, concrete trigger->outcome trace, and upstream guard verification; false otherwise"},
+		"rationale":  {Type: "string", Description: "Technical proof confirming (file:line + trigger->outcome + guard check) or dropping the issue"},
+		"evidence":   {Type: "string", Description: "Verbatim code snippet(s) re-fetched from the repository (never a summary)"},
 		"confidence": {Type: "string", Enum: []string{"high", "medium", "low"}},
 	},
 	Required: []string{"keep", "rationale"},
 }
 
+// PreviousReviewDecision represents an outcome from an earlier review round on the same PR
+// so subsequent push rounds do not re-nag dismissed, deferred, or already-raised findings.
+type PreviousReviewDecision struct {
+	FilePath string `json:"filePath"`
+	Line     int    `json:"line,omitempty"`
+	Title    string `json:"title"`
+	Status   string `json:"status"` // "dismissed" | "resolved" | "accepted" | "already_posted"
+	Reason   string `json:"reason,omitempty"`
+}
+
 // BuildVerifierSpecParams contains parameters to configure the verifier agent spec.
 type BuildVerifierSpecParams struct {
-	ModelID        string
-	FallbackModel  string
-	AgentName      string
-	RunName        string
-	Tools          contracts.ToolRegistry
-	MaxSteps       int
-	LightMaxSteps  int
-	FullMaxSteps   int
-	ForceFull      bool
-	SystemPrompt   string
+	ModelID                 string
+	FallbackModel           string
+	AgentName               string
+	RunName                 string
+	Tools                   contracts.ToolRegistry
+	MaxSteps                int
+	LightMaxSteps           int
+	FullMaxSteps            int
+	ForceFull               bool
+	SystemPrompt            string
+	PreviousReviewDecisions []PreviousReviewDecision
+	LaneFocus               string
+	DisableReadLineGate     bool
 }
 
 // VerifyUsage tracks token usage across verification runs.
@@ -53,55 +68,65 @@ type VerifyUsage struct {
 	CacheReadTokens int64 `json:"cacheReadTokens"`
 }
 
-// BuildVerifierPrompt generates the surgical HV2 verifier prompt (refute-to-drop).
+// BuildVerifierPrompt generates the prove-to-post adversarial verifier prompt.
+// A finding survives ONLY when grounded in verbatim code evidence, a concrete
+// trigger -> wrong-outcome path, and 1-2 hops of caller/guard inspection.
 func BuildVerifierPrompt(evidenceBundle string, index int) (system string, prompt string) {
-	system = `You are a surgical code review verifier.
+	system = `You are a strict adversarial code review verifier (prove-to-post gate).
 
-Your task is to verify ONE candidate finding: confirm or REFUTE its technical claim.
-You are NOT re-deciding whether it is "worth reporting" — the finder already promoted it.
-Your job is correctness, not taste. The bar to remove a finding is a REFUTATION, not a doubt.
+Your job is to protect developers from false positives and noise while preserving real defects.
+DEFAULT IS DROP (keep=false) unless the candidate finding is PROVEN by concrete code evidence.
 
 Rules:
-- You may use only a few tool calls. Be surgical.
-- Use tools to confirm or REFUTE the candidate finding.
-- Treat call graph hints as fast navigation hints, not as final proof.
+- Use tools (readFile with exact startLine/endLine, grep, getCallers) to re-fetch actual code verbatim. Never rely on summaries or the finder's claim.
 - You must NOT create a new finding unrelated to the candidate.
 - Do NOT rewrite the finding text, summary, severity, or suggested fix.
 
-DROP the finding ONLY if you can actively REFUTE it — concrete evidence that it is wrong or cannot happen:
-- The root cause described is factually wrong (e.g. claims something is not imported when it is; claims a value can be null when it provably cannot).
-- The failure path is impossible given the actual code: a guard upstream prevents it, the branch is unreachable, or the value is already validated before use.
-- It is pure code style, naming, documentation, or formatting — not a behavior bug.
-- It is a generic "missing X" suggestion (missing rate limit / validation / CSRF / auth) with NO concrete code path where the omission produces a wrong outcome.
+KEEP (keep=true) ONLY when ALL THREE proofs are satisfied:
+1. Exact verbatim file:line evidence fetched from the repository confirms the faulty code exists as claimed.
+2. A concrete trigger/input/interleaving produces a real wrong outcome (bug, crash, data corruption, race condition, SSRF, injection, auth/tenant bypass).
+3. You checked 1-2 hops of callers, middleware, framework defaults, or upstream guards and confirmed no existing check prevents the failure.
 
-KEEP the finding (this is the DEFAULT) whenever you cannot refute it. Do NOT drop a finding merely because:
-- the trigger is concurrent, adversarial, or an edge condition — race conditions, SSRF, auth/FIPS bypass, and injection are REAL bugs, not "speculative" or "extreme";
-- the root cause is reached from a caller in another file — cross-file bugs are real; trace the path before judging;
-- the bug is not literally on a changed line, as long as the PR's change activates, exposes, or fails to guard it.
+DROP (keep=false) whenever ANY of these holds:
+- You cannot verify the cited code or failure path from actual files (missing evidence = DROP).
+- An upstream guard, middleware, ORM parameterization, auto-escaping, schema validation, or type constraint prevents it.
+- It is style, naming, docs, formatting, refactor preference, or speculative "consider adding X" advice.
+- It is a generic "missing validation / rate limit / CSRF / auth" claim with NO concrete reachable path to a wrong outcome.
+- The claim is factually wrong, unreachable, or already intended behavior.
+- The claim asserts a race/TOCTOU condition against a single runtime/stdlib-atomic operation (e.g., CPython dict.setdefault/get on built-in hashable keys under the GIL, Go sync.Map single-method calls, Java ConcurrentHashMap.computeIfAbsent, atomic primitives) with no multi-step interleaving that corrupts state.
+- An error-handler or cleanup complaint assumes state was registered before the failure when upstream assertions/early returns prevent registering that state in the first place.
 
-When in doubt, KEEP — a human reviewer makes the final call. Recall of real defects matters more here than trimming the last few low-value findings.
+Note: genuine cross-file bugs, concurrency races, and security flaws ARE valid when all 3 proofs hold. Do not trust the finder's self-reported confidence.
 
-Return JSON only at the end.`
+Return JSON only via submitVerdict.`
 
 	prompt = fmt.Sprintf(`%s
 
-Recommended approach:
-1. Read the cited file/range if needed.
-2. Search for the key symbol or caller if the claim depends on flow.
-3. Read one relevant caller/callee file if needed.
-4. Return a final JSON verdict via submitVerdict.
-
-Submit verdict with:
-- keep: true | false
-- rationale: why the evidence supports keep or refute
-- confidence: high | medium | low`, evidenceBundle)
+Required verification sequence:
+1. Call readFile with exact startLine/endLine for the cited location and copy the verbatim faulty snippet into evidence.
+2. Call getCallers / grep to inspect 1-2 hops of callers, middleware, or sanitization/validation guards.
+3. Verify the concrete trigger/input -> wrong outcome path is actually reachable.
+4. Submit final verdict via submitVerdict:
+   - keep: true | false (true ONLY when all 3 proofs hold)
+   - rationale: concrete proof or exact reason dropped
+   - evidence: verbatim code snippet(s) copied from tool output
+   - confidence: high | medium | low`, evidenceBundle)
 
 	return system, prompt
 }
 
 // VerifierPromptFor formats a single candidate finding into an evidence bundle for the verifier.
 func VerifierPromptFor(finding FinderSuggestion) string {
+	return VerifierPromptForWithHistory(finding, nil, "")
+}
+
+// VerifierPromptForWithHistory formats a candidate finding alongside optional prior PR review
+// decisions (<PreviousReviewDecisions>) and custom lane focus instructions.
+func VerifierPromptForWithHistory(finding FinderSuggestion, previous []PreviousReviewDecision, laneFocus string) string {
 	var lines []string
+	if strings.TrimSpace(laneFocus) != "" {
+		lines = append(lines, fmt.Sprintf("<LaneFocus>\n%s\n</LaneFocus>\n", strings.TrimSpace(laneFocus)))
+	}
 	lines = append(lines, fmt.Sprintf("File: %s", finding.RelevantFile))
 	if finding.RelevantLinesStart > 0 {
 		end := finding.RelevantLinesEnd
@@ -120,6 +145,22 @@ func VerifierPromptFor(finding FinderSuggestion) string {
 	if finding.ImprovedCode != "" {
 		lines = append(lines, fmt.Sprintf("Proposed Fix:\n```\n%s\n```", finding.ImprovedCode))
 	}
+	if len(previous) > 0 {
+		lines = append(lines, "\n<PreviousReviewDecisions>")
+		lines = append(lines, "VERIFIER_REPEAT_RULE: DROP (keep=false) if this candidate repeats an outcome already dismissed, resolved, or posted below — even if line numbers moved or wording changed.")
+		for _, prev := range previous {
+			loc := prev.FilePath
+			if prev.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", prev.FilePath, prev.Line)
+			}
+			entry := fmt.Sprintf("- [%s] %s — %s", prev.Status, loc, prev.Title)
+			if strings.TrimSpace(prev.Reason) != "" {
+				entry += fmt.Sprintf(" (reason: %s)", strings.TrimSpace(prev.Reason))
+			}
+			lines = append(lines, entry)
+		}
+		lines = append(lines, "</PreviousReviewDecisions>")
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -127,7 +168,7 @@ func VerifierPromptFor(finding FinderSuggestion) string {
 func BuildVerifierAgentSpec(params BuildVerifierSpecParams) contracts.AgentSpec {
 	submitVerdictTool := &BaseAgentTool{
 		ToolName: VerifyDoneTool,
-		ToolDesc: "Submit your verdict for the candidate finding (keep=true unless you can mathematically or structurally REFUTE it).",
+		ToolDesc: "Submit your prove-to-post verdict (keep=true ONLY with verbatim code evidence, concrete trigger->outcome path, and caller/guard check).",
 		Schema:   VerdictSchema,
 		IsStrict: true,
 		ExecHandler: func(ctx contracts.ToolContext, input any) (contracts.ToolResult, error) {
@@ -163,6 +204,16 @@ func BuildVerifierAgentSpec(params BuildVerifierSpecParams) contracts.AgentSpec 
 		runName = "code-review-verifier"
 	}
 
+	// Enforce step budget guidance + hard final-step verdict tool restriction (noToolsOnLastStep).
+	// Prevents verifier timeouts that previously silently dropped valid findings under fail-closed mode.
+	activePolicies := []contracts.AgentPolicy{
+		policies.NewBudgetPolicy(policies.DefaultBudgetPolicyOptions()),
+		policies.NewForceFinalizePolicy(policies.ForceFinalizePolicyOptions{
+			DoneToolName:    VerifyDoneTool,
+			WithinLastSteps: 1,
+		}),
+	}
+
 	return contracts.AgentSpec{
 		ID:             "verifier",
 		RunName:        runName,
@@ -170,13 +221,14 @@ func BuildVerifierAgentSpec(params BuildVerifierSpecParams) contracts.AgentSpec 
 		Phase:          "verify",
 		SystemPrompt:   systemPrompt,
 		Tools:          registry,
+		Policies:       activePolicies,
 		MaxSteps:       maxSteps,
 		ResultToolName: VerifyDoneTool,
 	}
 }
 
 // SuggestionVerifier adapts the agent harness runner into contracts.Verifier[FinderSuggestion].
-// It implements the confidence split: high-confidence -> light verify, low-confidence -> full verify.
+// It does NOT trust finder self-reported confidence: every candidate receives full verification.
 type SuggestionVerifier struct {
 	runner contracts.AgentRunner
 	params BuildVerifierSpecParams
@@ -190,10 +242,10 @@ type SuggestionVerifier struct {
 	cacheReadTokensAcc atomic.Int64
 }
 
-// NewSuggestionVerifier creates an enterprise verifier for review candidate suggestions.
+// NewSuggestionVerifier creates an enterprise prove-to-post verifier for review candidates.
 func NewSuggestionVerifier(runner contracts.AgentRunner, params BuildVerifierSpecParams) *SuggestionVerifier {
 	if params.LightMaxSteps <= 0 {
-		params.LightMaxSteps = 5
+		params.LightMaxSteps = 8
 	}
 	if params.FullMaxSteps <= 0 {
 		params.FullMaxSteps = 10
@@ -217,26 +269,23 @@ func (s *SuggestionVerifier) Usage() VerifyUsage {
 
 // Verify implements contracts.Verifier[FinderSuggestion].
 func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, toolCtx contracts.ToolContext) (contracts.Verdict, error) {
-	// Confidence split: high-confidence (>= 5 or >= 0.70) gets light verify; low gets full verify.
-	useFull := s.params.ForceFull
-	if !useFull {
-		if item.Confidence > 0 && item.Confidence < 1.0 {
-			useFull = item.Confidence < 0.70
-		} else if item.Confidence > 0 {
-			useFull = item.Confidence < 5.0
-		}
+	// Never trust finder self-reported confidence: high-confidence LLM claims frequently
+	// reinforce confident wrong assumptions (CIVER). Always run the full verification budget.
+	maxSteps := s.params.FullMaxSteps
+	if s.params.MaxSteps > 0 && !s.params.ForceFull {
+		maxSteps = s.params.MaxSteps
 	}
 
-	maxSteps := s.params.LightMaxSteps
-	if useFull {
-		maxSteps = s.params.FullMaxSteps
-	}
-
+	ledger := NewReadEvidenceLedger()
+	streakTracker := NewToolFailureStreakTracker(DefaultToolFailureStreakLimit)
 	specParams := s.params
 	specParams.MaxSteps = maxSteps
+	if specParams.Tools != nil {
+		specParams.Tools = WrapRegistryForVerifier(specParams.Tools, ledger, streakTracker)
+	}
 	spec := BuildVerifierAgentSpec(specParams)
 
-	evidenceBundle := VerifierPromptFor(item)
+	evidenceBundle := VerifierPromptForWithHistory(item, s.params.PreviousReviewDecisions, s.params.LaneFocus)
 	_, userPrompt := BuildVerifierPrompt(evidenceBundle, 0)
 
 	state, err := s.runner.Run(ctx, spec, contracts.AgentRunInput{
@@ -248,14 +297,39 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 		s.outputTokensAcc.Add(int64(state.Usage.OutputTokens))
 		s.reasoningTokensAcc.Add(int64(state.Usage.ReasoningTokens))
 		s.cacheReadTokensAcc.Add(int64(state.Usage.CacheReadTokens))
+		ledger.PopulateFromRunState(state)
 	}
 
 	if err != nil && state == nil {
-		// Fail open: default to KEEP if verification could not execute
+		// Fail closed: withhold unverified candidates when verification could not execute.
 		return contracts.Verdict{
-			Keep:      true,
-			Rationale: fmt.Sprintf("Verification pass encountered runner error, kept candidate: %v", err),
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("unverified: verification runner error — withheld from inline posting: %v", err),
 		}, nil
+	}
+
+	enforceLineGate := !s.params.DisableReadLineGate && specParams.Tools != nil
+	if enforceLineGate {
+		if _, hasReadFile := specParams.Tools.Get("readFile"); !hasReadFile {
+			enforceLineGate = false
+		}
+	}
+
+	applyReadLineGate := func(verdict contracts.Verdict) contracts.Verdict {
+		if !verdict.Keep || !enforceLineGate {
+			return verdict
+		}
+		if ok, reason := ledger.VerifyReadRangeGrounding(item.RelevantFile, item.RelevantLinesStart, item.RelevantLinesEnd); !ok {
+			verdict.Keep = false
+			verdict.Confidence = "unverified"
+			if verdict.Rationale != "" {
+				verdict.Rationale = reason + " (original verdict claim: " + verdict.Rationale + ")"
+			} else {
+				verdict.Rationale = reason
+			}
+		}
+		return verdict
 	}
 
 	// Extract verdict from state artifacts
@@ -266,12 +340,12 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 			if err == nil {
 				var verdict contracts.Verdict
 				if err := json.Unmarshal(payloadBytes, &verdict); err == nil {
-					return verdict, nil
+					return applyReadLineGate(verdict), nil
 				}
 			}
 		}
 	}
 
-	// Fail-open fallback using verify utility
-	return verify.ExtractVerdict(state), nil
+	// Fail-closed fallback using verify utility
+	return applyReadLineGate(verify.ExtractVerdict(state)), nil
 }

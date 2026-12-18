@@ -74,34 +74,34 @@ type userStatusChangeRequest struct {
 func (c *UserLogController) handleStatusChange(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace authorization context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace authorization context", nil)
 		return
 	}
 
 	var req userStatusChangeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
 	if req.UserID == "" && req.Email == "" {
-		http.Error(w, `{"error":"userId or email is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "userId or email is required", nil)
 		return
 	}
 
 	if req.OrganizationID != "" && req.OrganizationID != wsID.String() {
-		http.Error(w, `{"error":"organizationId does not match authenticated workspace"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "organizationId does not match authenticated workspace", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"user log repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "user log repository unavailable", nil)
 		return
 	}
 
 	if err := c.repo.LogUserStatusChange(r.Context(), wsID, req.UserID, req.Email, req.Status, req.Reason); err != nil {
 		slog.Error("Failed to persist user status change audit log", "error", err, "workspace_id", wsID)
-		http.Error(w, `{"error":"failed recording user status change"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed recording user status change", nil)
 		return
 	}
 
@@ -119,7 +119,7 @@ func (c *UserLogController) handleStatusChange(w http.ResponseWriter, r *http.Re
 func (c *UserLogController) handleListCodeReviewSettingsLogs(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace authorization context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace authorization context", nil)
 		return
 	}
 
@@ -146,7 +146,7 @@ func (c *UserLogController) handleListCodeReviewSettingsLogs(w http.ResponseWrit
 	rawLogs, err := c.repo.ListAuditLogs(r.Context(), wsID, limit)
 	if err != nil {
 		slog.Error("Failed querying code review settings logs", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying audit logs"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying audit logs", nil)
 		return
 	}
 

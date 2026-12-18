@@ -22,12 +22,17 @@ const (
 
 // Workspace represents an enterprise organization boundary isolating code, policies, and audit data.
 type Workspace struct {
-	ID        uuid.UUID    `json:"id" db:"id"`
-	Slug      string       `json:"slug" db:"slug"`
-	Name      string       `json:"name" db:"name"`
-	Status    TenantStatus `json:"status" db:"status"`
-	CreatedAt time.Time    `json:"created_at" db:"created_at"`
-	UpdatedAt time.Time    `json:"updated_at" db:"updated_at"`
+	ID                   uuid.UUID    `json:"id" db:"id"`
+	Slug                 string       `json:"slug" db:"slug"`
+	Name                 string       `json:"name" db:"name"`
+	Status               TenantStatus `json:"status" db:"status"`
+	ZeroRetentionEnabled bool         `json:"zero_retention_enabled" db:"zero_retention_enabled"`
+	EnforceMFA           bool         `json:"enforce_mfa" db:"enforce_mfa"`
+	GLBBSandboxEnabled   bool         `json:"gl_bb_sandbox_enabled" db:"gl_bb_sandbox_enabled"`
+	SandboxPaused        bool         `json:"sandbox_paused" db:"sandbox_paused"`
+	SandboxPausedReason  string       `json:"sandbox_paused_reason,omitempty" db:"sandbox_paused_reason"`
+	CreatedAt            time.Time    `json:"created_at" db:"created_at"`
+	UpdatedAt            time.Time    `json:"updated_at" db:"updated_at"`
 }
 
 // UserRole defines access permissions within a workspace.
@@ -101,14 +106,14 @@ const (
 
 // PullRequestReview holds metadata and execution state for a PR review run.
 type PullRequestReview struct {
-	ID             uuid.UUID   `json:"id" db:"id"`
-	WorkspaceID    uuid.UUID   `json:"workspace_id" db:"workspace_id"`
-	RepositoryID   uuid.UUID   `json:"repository_id" db:"repository_id"`
-	PullNumber     int         `json:"pull_number" db:"pull_number"`
-	Title          string      `json:"title" db:"title"`
-	HeadSHA        string      `json:"head_sha" db:"head_sha"`
-	BaseSHA        string      `json:"base_sha" db:"base_sha"`
-	AuthorUsername string      `json:"author_username" db:"author_username"`
+	ID               uuid.UUID       `json:"id" db:"id"`
+	WorkspaceID      uuid.UUID       `json:"workspace_id" db:"workspace_id"`
+	RepositoryID     uuid.UUID       `json:"repository_id" db:"repository_id"`
+	PullNumber       int             `json:"pull_number" db:"pull_number"`
+	Title            string          `json:"title" db:"title"`
+	HeadSHA          string          `json:"head_sha" db:"head_sha"`
+	BaseSHA          string          `json:"base_sha" db:"base_sha"`
+	AuthorUsername   string          `json:"author_username" db:"author_username"`
 	State            ReviewState     `json:"state" db:"state"`
 	FindingsCount    int             `json:"findings_count" db:"findings_count"`
 	BehaviorAnalysis json.RawMessage `json:"behavior_analysis,omitempty" db:"behavior_analysis"`
@@ -162,6 +167,7 @@ type FindingEvidence struct {
 	RuleID              string   `json:"ruleId,omitempty"`
 	VerifierVerdict     string   `json:"verifierVerdict,omitempty"`
 	Confidence          *float64 `json:"confidence"`
+	Unavailable         []string `json:"unavailable,omitempty"`
 	ASTSpans            []string `json:"astSpans,omitempty"`
 	DeliberationSummary string   `json:"deliberationSummary,omitempty"`
 }
@@ -320,12 +326,12 @@ type IntegrationConnection struct {
 	ExternalAccountID string      `json:"external_account_id,omitempty" db:"external_account_id"`
 	AuthType          string      `json:"auth_type,omitempty" db:"auth_type"`
 	InstallationID    int64       `json:"installation_id,omitempty" db:"installation_id"`
-	IsConnected    bool        `json:"is_connected" db:"is_connected"`
-	AccessTokenEnc string      `json:"-" db:"access_token_enc"`
-	RepoCount      int         `json:"repo_count" db:"repo_count"`
-	LastSyncedAt   *time.Time  `json:"last_synced_at,omitempty" db:"last_synced_at"`
-	CreatedAt      time.Time   `json:"created_at" db:"created_at"`
-	UpdatedAt      time.Time   `json:"updated_at" db:"updated_at"`
+	IsConnected       bool        `json:"is_connected" db:"is_connected"`
+	AccessTokenEnc    string      `json:"-" db:"access_token_enc"`
+	RepoCount         int         `json:"repo_count" db:"repo_count"`
+	LastSyncedAt      *time.Time  `json:"last_synced_at,omitempty" db:"last_synced_at"`
+	CreatedAt         time.Time   `json:"created_at" db:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at" db:"updated_at"`
 }
 
 // FindingFeedback represents developer sentiment on an identified finding.
@@ -399,14 +405,14 @@ type LicenseSeatAssignment struct {
 
 // BillingTransaction represents a payment or subscription transaction in PostgreSQL.
 type BillingTransaction struct {
-	ID          uuid.UUID `json:"id" db:"id"`
-	WorkspaceID uuid.UUID `json:"workspace_id" db:"workspace_id"`
-	Provider    string    `json:"provider" db:"provider"`
-	OrderID     string    `json:"order_id" db:"order_id"`
-	PaymentID   string    `json:"payment_id" db:"payment_id"`
-	Signature   string    `json:"signature" db:"signature"`
-	Amount      int64     `json:"amount" db:"amount"`
-	Currency    string    `json:"currency" db:"currency"`
+	ID              uuid.UUID `json:"id" db:"id"`
+	WorkspaceID     uuid.UUID `json:"workspace_id" db:"workspace_id"`
+	Provider        string    `json:"provider" db:"provider"`
+	OrderID         string    `json:"order_id" db:"order_id"`
+	PaymentID       string    `json:"payment_id" db:"payment_id"`
+	Signature       string    `json:"signature" db:"signature"`
+	Amount          int64     `json:"amount" db:"amount"`
+	Currency        string    `json:"currency" db:"currency"`
 	PlanTier        string    `json:"plan_tier" db:"plan_tier"`
 	BillingInterval string    `json:"billing_interval,omitempty" db:"billing_interval"`
 	Quantity        int       `json:"quantity" db:"quantity"`
@@ -419,17 +425,17 @@ type BillingTransaction struct {
 
 // PlanConfiguration defines database-driven pricing, quotas, models and features.
 type PlanConfiguration struct {
-	Tier                 string `json:"tier" db:"tier"`
-	DisplayName          string `json:"display_name" db:"display_name"`
-	AmountINR            int64  `json:"amount_inr" db:"amount_inr"`
-	AmountUSD            int64  `json:"amount_usd" db:"amount_usd"`
+	Tier        string `json:"tier" db:"tier"`
+	DisplayName string `json:"display_name" db:"display_name"`
+	AmountINR   int64  `json:"amount_inr" db:"amount_inr"`
+	AmountUSD   int64  `json:"amount_usd" db:"amount_usd"`
 	// AnnualAmountINR and AnnualAmountUSD are pointers because a tier may have no
 	// annual price. Tiers that cannot be sold through checkout, and the free tier,
 	// leave them nil, and the client renders "not offered" for that term. They are
 	// never derived from the monthly amount: a guessed annual figure would be a
 	// fabricated price that a customer could be charged.
-	AnnualAmountINR *int64 `json:"annual_amount_inr" db:"annual_amount_inr"`
-	AnnualAmountUSD *int64 `json:"annual_amount_usd" db:"annual_amount_usd"`
+	AnnualAmountINR      *int64 `json:"annual_amount_inr" db:"annual_amount_inr"`
+	AnnualAmountUSD      *int64 `json:"annual_amount_usd" db:"annual_amount_usd"`
 	MonthlyTokens        int64  `json:"monthly_tokens" db:"monthly_tokens"`
 	BurstLimitPerMin     int64  `json:"burst_limit_per_min" db:"burst_limit_per_min"`
 	MaxSeats             int    `json:"max_seats" db:"max_seats"`

@@ -22,6 +22,7 @@ func TestInTotoDSSEAttestationAndVerification(t *testing.T) {
 	attestor := intoto.NewProvenanceAttestor(keyID, privKey, pubKey)
 
 	wsID := uuid.New()
+	score98 := 0.98
 	pred := intoto.ReviewAttestationPredicate{
 		WorkspaceID:           wsID,
 		RepoNamespace:         "acme/payment-service",
@@ -31,7 +32,7 @@ func TestInTotoDSSEAttestationAndVerification(t *testing.T) {
 		TotalFindings:         0,
 		CriticalCount:         0,
 		HighCount:             0,
-		ConsensusScore:        0.98,
+		ConsensusScore:        &score98,
 		EvaluatedRules:        []string{"SEC001_SQL_INJECTION", "SEC004_HARDCODED_SECRETS"},
 		AttestedAt:            time.Now().UTC(),
 		ReviewerAgentIdentity: "scandrix-agent-consensus-v1",
@@ -88,6 +89,7 @@ func TestSLSAProvenanceAttestationAndVerification(t *testing.T) {
 	privKey, pubKey, keyID := intoto.DeriveTenantKeypair(wsID, "secret_salt_123")
 	attestor := intoto.NewProvenanceAttestor(keyID, privKey, pubKey)
 
+	score100 := 1.0
 	pred := intoto.ReviewAttestationPredicate{
 		WorkspaceID:           wsID,
 		RepoNamespace:         "acme/core-engine",
@@ -97,7 +99,7 @@ func TestSLSAProvenanceAttestationAndVerification(t *testing.T) {
 		TotalFindings:         0,
 		CriticalCount:         0,
 		HighCount:             0,
-		ConsensusScore:        1.0,
+		ConsensusScore:        &score100,
 		EvaluatedRules:        []string{"SEC001_SQLI"},
 		AttestedAt:            time.Now().UTC(),
 		ReviewerAgentIdentity: "scandrix-agent-consensus-v1",

@@ -64,4 +64,3 @@ func TestStaticTaskStrategy(t *testing.T) {
 	verdict = strat.Resolve(byok.TaskDrixyRulesReview, routing.RequestContext{}, cfg)
 	assert.Equal(t, "m-sonnet", verdict.ModelID)
 }
-

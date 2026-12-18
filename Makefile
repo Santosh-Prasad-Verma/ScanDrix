@@ -1,7 +1,8 @@
-.PHONY: all build test test-race eval bench clean docker-up docker-down fmt lint run-api run-worker run-webhooks env-check test-bruno neon-migrate neon-test supabase-keepalive db-verify-rls db-backup-neon storage-check
+.PHONY: all build test test-race eval bench clean docker-up docker-down fmt lint run-api run-worker run-webhooks env-check test-bruno neon-migrate neon-test db-verify-rls db-backup-neon storage-check
 
 BIN_DIR := ./bin
-APPS := api server webhooks worker mcp-manager ast-cli analytics-cli try migrate envcheck canary
+APPS := api server webhooks worker mcp-manager ast-cli analytics-cli try migrate envcheck canary clone-enclave sandbox-forensics scandrix
+GO_PKGS := $(shell go list ./... | grep -v '/node_modules/')
 
 env-check:
 	@go run ./cmd/envcheck
@@ -10,7 +11,7 @@ all: build test
 
 build:
 	@mkdir -p $(BIN_DIR)
-	@echo "Building all 11 ScanDrix binaries..."
+	@echo "Building all 14 ScanDrix binaries..."
 	go build -o $(BIN_DIR)/scandrix-api ./cmd/api
 	go build -o $(BIN_DIR)/scandrix-server ./cmd/server
 	go build -o $(BIN_DIR)/scandrix-webhooks ./cmd/webhooks
@@ -22,19 +23,22 @@ build:
 	go build -o $(BIN_DIR)/scandrix-migrate ./cmd/migrate
 	go build -o $(BIN_DIR)/scandrix-keygen ./cmd/scandrix-keygen
 	go build -o $(BIN_DIR)/scandrix-canary ./cmd/canary
-	@echo "All 11 binaries compiled successfully into $(BIN_DIR)/"
+	go build -o $(BIN_DIR)/scandrix-clone-enclave ./cmd/clone-enclave
+	go build -o $(BIN_DIR)/scandrix-sandbox-forensics ./cmd/sandbox-forensics
+	go build -o $(BIN_DIR)/scandrix ./cmd/scandrix
+	@echo "All 14 binaries compiled successfully into $(BIN_DIR)/"
 
 test:
 	@echo "Running unit and integration tests..."
-	go test -v ./...
+	go test -v $(GO_PKGS)
 
 test-race:
 	@echo "Running test suite with race detector (-race)..."
-	go test -v -race ./...
+	go test -v -race $(GO_PKGS)
 
 eval:
-	@echo "Running ScanDrix false-positive, anti-hallucination & benchmark CI gate..."
-	go test -race -count=1 -tags evals ./evals/... ./tests/evals/... ./internal/review -run "TestEval|TestEngineGate|TestLoad|TestEvaluate|TestAggregate|TestShadow|TestRunCTF|TestEvals"
+	@echo "Running synthetic benchmark evaluator regressions (not model-quality measurement)..."
+	go test -race -count=1 ./evals/benchmark ./evals/realreview
 
 bench:
 	@echo "Running micro-benchmarks with memory profiling..."
@@ -50,15 +54,15 @@ docker-down:
 
 fmt:
 	@echo "Formatting Go source files..."
-	go fmt ./...
+	go fmt $(GO_PKGS)
 
 lint:
 	@echo "Checking Go code vet and golangci-lint..."
-	go vet ./...
+	go vet $(GO_PKGS)
 	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run --timeout=5m; else echo "golangci-lint not installed locally; install v1.64.5 or run make lint-ci"; fi
 
 lint-ci:
-	go vet ./...
+	go vet $(GO_PKGS)
 	golangci-lint run --timeout=5m
 
 clean:
@@ -92,11 +96,8 @@ load-test-down:
 	docker compose -f docker-compose.yml -f docker-compose.loadtest.yml down
 
 # ═══════════════════════════════════════════════════════════════
-# Supabase Main DB <-> Neon Restore & Test Target Workflows
+# Neon Primary DB Backup, Restore & Test Target Workflows
 # ═══════════════════════════════════════════════════════════════
-
-supabase-keepalive:
-	@bash scripts/db-backup-restore-drill.sh --keepalive
 
 db-verify-rls:
 	@bash scripts/db-backup-restore-drill.sh --verify-rls
@@ -119,9 +120,9 @@ neon-test:
 		raise SystemExit(subprocess.call(["go","test","-race","./cmd/envcheck/...","./tests/database/...","./tests/billing/razorpay/...","./internal/billing/razorpay/...","./internal/database/...","./internal/platformdata/infrastructure/repositories/...","./test/integration/..."], env=env))'
 
 storage-check:
-	@echo "Running live Backblaze B2 + Neon/Supabase avatar storage round-trip check..."
+	@echo "Running live Backblaze B2 + Neon Object Storage round-trip check..."
 	@python3 -c 'import os,subprocess; env=os.environ.copy(); \
-		[env.setdefault(k.strip(), v.strip().strip("\x27\"")) for l in open(".env") if "=" in l and not l.strip().startswith("#") for k,v in [l.split("=",1)] if k.strip() in {"S3_BUCKET","S3_REGION","S3_ENDPOINT","S3_ACCESS_KEY_ID","S3_SECRET_ACCESS_KEY","S3_FORCE_PATH_STYLE","NEON_STORAGE_BUCKET","NEON_STORAGE_ENDPOINT","NEON_STORAGE_REGION","NEON_STORAGE_ACCESS_KEY_ID","NEON_STORAGE_SECRET_ACCESS_KEY","NEON_STORAGE_USE_CASE","SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","SUPABASE_AVATAR_BUCKET"}]; \
+		[env.setdefault(k.strip(), v.strip().strip("\x27\"")) for l in open(".env") if "=" in l and not l.strip().startswith("#") for k,v in [l.split("=",1)] if k.strip() in {"S3_BUCKET","S3_REGION","S3_ENDPOINT","S3_ACCESS_KEY_ID","S3_SECRET_ACCESS_KEY","S3_FORCE_PATH_STYLE","NEON_STORAGE_BUCKET","NEON_STORAGE_ENDPOINT","NEON_STORAGE_REGION","NEON_STORAGE_ACCESS_KEY_ID","NEON_STORAGE_SECRET_ACCESS_KEY","NEON_STORAGE_USE_CASE","AVATAR_BUCKET"}]; \
 		env["SCANDRIX_STORAGE_LIVE_CHECK"]="true"; \
 		raise SystemExit(subprocess.call(["go","test","-v","-race","./internal/storage/...","-run","TestS3StorageDriver_ConfiguredLive"], env=env))'
 

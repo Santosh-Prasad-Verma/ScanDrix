@@ -103,4 +103,58 @@ func TestSecurityRiskClassifier_Classification(t *testing.T) {
 		assert.GreaterOrEqual(t, res.ComplexityMultiplier, 1.5)
 		assert.Greater(t, res.CompositeRiskScore, res.DomainMultiplier)
 	})
+
+	t.Run("Infrastructure and CI Workflow Classified as Critical", func(t *testing.T) {
+		res := classifier.ClassifyFile(
+			".github/workflows/deploy-ec2.yml",
+			"permissions:\n  contents: read\n",
+			"@@ -1,2 +1,3 @@\n+iam_role: prod\n",
+		)
+		assert.Equal(t, priority.DomainInfraCICD, res.PrimaryDomain)
+		assert.Equal(t, priority.TierCritical, res.RecommendedTier)
+	})
+}
+
+func TestAssessPRDeepReviewRisk(t *testing.T) {
+	t.Run("Triggers on critical domain", func(t *testing.T) {
+		res := priority.AssessPRDeepReviewRisk([]priority.PRFileRiskInput{
+			{FilePath: "internal/auth/oauth.go", Additions: 12, Deletions: 2, Patch: "verifytoken"},
+		}, nil, 10)
+		assert.True(t, res.ShouldTriggerDeepGate)
+		assert.Equal(t, priority.DomainAuthCredentials, res.HighestDomain)
+		assert.NotEmpty(t, res.Reasons)
+	})
+
+	t.Run("Triggers on large PR exceeding threshold", func(t *testing.T) {
+		files := make([]priority.PRFileRiskInput, 0, 11)
+		for i := 0; i < 11; i++ {
+			files = append(files, priority.PRFileRiskInput{FilePath: "app/feature.go", Additions: 5})
+		}
+		res := priority.AssessPRDeepReviewRisk(files, nil, 10)
+		assert.True(t, res.ShouldTriggerDeepGate)
+		assert.Equal(t, 11, res.CodeFilesChanged)
+	})
+
+	t.Run("Triggers on high call-graph blast radius", func(t *testing.T) {
+		edges := []priority.GraphEdge{
+			{Kind: priority.EdgeCalls, SourceFile: "a.go", TargetFile: "app/util.go"},
+			{Kind: priority.EdgeCalls, SourceFile: "b.go", TargetFile: "app/util.go"},
+			{Kind: priority.EdgeCalls, SourceFile: "c.go", TargetFile: "app/util.go"},
+			{Kind: priority.EdgeCalls, SourceFile: "d.go", TargetFile: "app/util.go"},
+			{Kind: priority.EdgeCalls, SourceFile: "e.go", TargetFile: "app/util.go"},
+		}
+		res := priority.AssessPRDeepReviewRisk([]priority.PRFileRiskInput{
+			{FilePath: "app/util.go", Additions: 3},
+		}, edges, 10)
+		assert.True(t, res.ShouldTriggerDeepGate)
+	})
+
+	t.Run("Does not trigger on small docs and tests only PR", func(t *testing.T) {
+		res := priority.AssessPRDeepReviewRisk([]priority.PRFileRiskInput{
+			{FilePath: "docs/guide.md", Additions: 50},
+			{FilePath: "app/feature_test.go", Additions: 40},
+		}, nil, 10)
+		assert.False(t, res.ShouldTriggerDeepGate)
+		assert.Equal(t, 0, res.CodeFilesChanged)
+	})
 }

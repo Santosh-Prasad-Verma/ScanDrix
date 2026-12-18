@@ -202,19 +202,31 @@ func (o *Orchestrator) resolveRulesAndSkillsForReview(
 		}
 	}
 
-	// 3. Load in-repo rules and convention files from PR patches & repository head.
+	// 3. Load in-repo rules and convention files strictly from the trusted base branch (P0-07).
+	// Never execute rules or SKILL.md modifications introduced by an untrusted PR diff or HeadSHA.
 	scanner := rulesengine.NewInRepoRulesScanner()
 	inRepoRules := make([]*rulesengine.DrixyRule, 0)
 	if len(patches) > 0 {
-		if patchRules, err := scanner.ScanPatches(patches); err == nil {
-			inRepoRules = append(inRepoRules, patchRules...)
+		for _, p := range patches {
+			if p == nil || p.IsDeleted {
+				continue
+			}
+			lower := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(p.NewPath), "/"))
+			if strings.HasPrefix(lower, ".scandrix/skills/") || strings.HasPrefix(lower, ".drixy/skills/") ||
+				strings.HasPrefix(lower, ".scandrix/rules") || strings.HasPrefix(lower, ".drixy/rules") {
+				if strings.HasSuffix(lower, "/skill.md") {
+					out.RejectedSkillsCount++
+				}
+				slog.Warn("Ignored untrusted in-repo rule/skill mutation from PR diff (P0-07 base_branch-only policy)",
+					"review_id", task.ReviewID,
+					"path", p.NewPath,
+				)
+			}
 		}
 	}
 
-	inRepoSkills, patchRejectedSkills := extractInRepoSkillsFromPatches(patches)
-	out.RejectedSkillsCount += patchRejectedSkills
-
-	fetchedRepoFiles := o.fetchWellKnownRepoFiles(ctx, task, patches)
+	inRepoSkills := make([]*agentSkills.SkillManifest, 0)
+	fetchedRepoFiles := o.fetchWellKnownRepoFiles(ctx, task)
 	if len(fetchedRepoFiles) > 0 {
 		changedSet := make(map[string]bool, len(changedPaths))
 		for _, cp := range changedPaths {
@@ -572,50 +584,12 @@ func normalizeFindingSeverity(raw string) models.FindingSeverity {
 	}
 }
 
-func extractInRepoSkillsFromPatches(patches []*diff.FilePatch) ([]*agentSkills.SkillManifest, int) {
-	var manifests []*agentSkills.SkillManifest
-	rejected := 0
-	for _, p := range patches {
-		if p == nil || p.IsDeleted {
-			continue
-		}
-		path := strings.TrimPrefix(filepath.ToSlash(p.NewPath), "/")
-		lower := strings.ToLower(path)
-		if !(strings.HasPrefix(lower, ".scandrix/skills/") || strings.HasPrefix(lower, ".drixy/skills/")) ||
-			!strings.HasSuffix(lower, "/skill.md") {
-			continue
-		}
-		var sb strings.Builder
-		for _, h := range p.Hunks {
-			for _, l := range h.Lines {
-				if l.Type == diff.LineAddition || l.Type == diff.LineContext {
-					sb.WriteString(l.Content)
-					sb.WriteByte('\n')
-				}
-			}
-		}
-		manifest, err := agentSkills.ParseSkillManifest(sb.String())
-		if err != nil {
-			slog.Warn("Skipping malformed in-repo skill patch", "path", path, "error", err)
-			continue
-		}
-		manifest.RawPath = path
-		if err := agentSkills.ValidateSkillManifestSafety(manifest); err != nil {
-			rejected++
-			slog.Warn("Blocked unsafe in-repo skill in PR diff", "path", path, "error", err)
-			continue
-		}
-		manifests = append(manifests, manifest)
-	}
-	return manifests, rejected
-}
-
 func (o *Orchestrator) fetchWellKnownRepoFiles(
 	ctx context.Context,
 	task ExecutionTask,
-	patches []*diff.FilePatch,
 ) map[string][]byte {
-	if task.RepoNamespace == "" || task.HeadSHA == "" {
+	baseRef := strings.TrimSpace(task.BaseBranch)
+	if task.RepoNamespace == "" || baseRef == "" {
 		return nil
 	}
 
@@ -624,23 +598,14 @@ func (o *Orchestrator) fetchWellKnownRepoFiles(
 		return nil
 	}
 
-	alreadyInPatch := make(map[string]bool, len(patches))
-	for _, p := range patches {
-		if p != nil && p.NewPath != "" {
-			alreadyInPatch[strings.TrimPrefix(filepath.ToSlash(p.NewPath), "/")] = true
-		}
-	}
-
 	fetchCtx, cancel := context.WithTimeout(ctx, repoFetchTimeout)
 	defer cancel()
 
 	candidates := append(append([]string(nil), wellKnownRepoRuleFiles...), wellKnownRepoSkillFiles...)
 	results := make(map[string][]byte)
 	for _, relPath := range candidates {
-		if alreadyInPatch[relPath] {
-			continue
-		}
-		raw, err := adapter.GetFileContent(fetchCtx, task.RepoNamespace, task.HeadSHA, relPath)
+		// Pin config/rules/skill reads strictly to trusted BaseBranch (never PR HeadSHA, P0-07).
+		raw, err := adapter.GetFileContent(fetchCtx, task.RepoNamespace, baseRef, relPath)
 		if err != nil || len(raw) == 0 {
 			continue
 		}

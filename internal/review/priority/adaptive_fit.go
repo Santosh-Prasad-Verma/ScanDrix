@@ -5,16 +5,15 @@
 
 package priority
 
-
 // AdaptiveProfileKind classifies the fidelity profile based on model context window constraints.
 type AdaptiveProfileKind string
 
 const (
-	ProfileFull      AdaptiveProfileKind = "full"
-	ProfileLight     AdaptiveProfileKind = "light"
-	ProfileCompact   AdaptiveProfileKind = "compact"
-	ProfileMinimal   AdaptiveProfileKind = "minimal"
-	ProfileUnviable  AdaptiveProfileKind = "unviable"
+	ProfileFull     AdaptiveProfileKind = "full"
+	ProfileLight    AdaptiveProfileKind = "light"
+	ProfileCompact  AdaptiveProfileKind = "compact"
+	ProfileMinimal  AdaptiveProfileKind = "minimal"
+	ProfileUnviable AdaptiveProfileKind = "unviable"
 )
 
 // AdaptiveProfile encapsulates operational flags for context-constrained models.

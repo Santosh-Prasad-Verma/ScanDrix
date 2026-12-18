@@ -194,7 +194,7 @@ func TestSuggestionVerifier_ConfidenceSplitAndVerdict(t *testing.T) {
 		Tools:         tools.NewInMemoryToolRegistry(),
 	})
 
-	// Test 1: High confidence finding -> uses light steps (4)
+	// Test 1: High confidence finding must NOT get light steps — self-reported confidence is untrusted.
 	highConfFinding := FinderSuggestion{
 		RelevantFile:       "src/token.go",
 		SuggestionContent:  "Memory leak in goroutine",
@@ -208,8 +208,8 @@ func TestSuggestionVerifier_ConfidenceSplitAndVerdict(t *testing.T) {
 	if !verdict.Keep {
 		t.Errorf("expected keep=true")
 	}
-	if executedMaxSteps != 4 {
-		t.Errorf("expected light max steps (4) for high confidence, got %d", executedMaxSteps)
+	if executedMaxSteps != 9 {
+		t.Errorf("expected full max steps (9) regardless of self-reported confidence, got %d", executedMaxSteps)
 	}
 
 	// Test 2: Low confidence finding -> uses full steps (9)
@@ -228,6 +228,44 @@ func TestSuggestionVerifier_ConfidenceSplitAndVerdict(t *testing.T) {
 	usage := v.Usage()
 	if usage.InputTokens != 200 || usage.OutputTokens != 100 {
 		t.Errorf("unexpected accumulated usage: %+v", usage)
+	}
+}
+
+func TestSuggestionVerifier_FailsClosedOnRunnerError(t *testing.T) {
+	mock := &mockRunner{
+		runFn: func(ctx context.Context, spec contracts.AgentSpec, input contracts.AgentRunInput, toolCtx contracts.ToolContext) (*contracts.RunState, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	v := NewSuggestionVerifier(mock, BuildVerifierSpecParams{
+		FullMaxSteps: 8,
+		Tools:        tools.NewInMemoryToolRegistry(),
+	})
+	verdict, err := v.Verify(context.Background(), FinderSuggestion{
+		RelevantFile:      "src/auth.go",
+		SuggestionContent: "Possible bypass",
+	}, contracts.ToolContext{})
+	if err != nil {
+		t.Fatalf("expected fail-closed verdict without error, got %v", err)
+	}
+	if verdict.Keep {
+		t.Fatal("expected fail-closed keep=false when verifier runner errors")
+	}
+	if verdict.Confidence != "unverified" {
+		t.Fatalf("expected confidence=unverified, got %q", verdict.Confidence)
+	}
+}
+
+func TestFinderTools_ParseJSONIntAndSelfCorrectingHints(t *testing.T) {
+	if got := parseJSONInt(float64(42)); got != 42 {
+		t.Fatalf("expected float64(42) -> 42, got %d", got)
+	}
+	if got := parseJSONInt("17"); got != 17 {
+		t.Fatalf("expected string 17 -> 17, got %d", got)
+	}
+	hint := formatMissingReadHint("bad/path.go", "not found", []string{"internal/auth.go"})
+	if !strings.Contains(hint, "internal/auth.go") || !strings.Contains(hint, "never guess") {
+		t.Fatalf("expected self-correcting read hint, got %q", hint)
 	}
 }
 

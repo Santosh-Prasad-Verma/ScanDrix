@@ -75,6 +75,7 @@ func TestSetupProxy_UsesConfigFileNotCmdlinePassword(t *testing.T) {
 	defer srv.Close()
 
 	sb := NewMicroVMSandbox("test-key", srv.URL, 5*time.Minute)
+	sb.envdAccessToken = "test-envd-token"
 	err := sb.setupProxy(context.Background(), Config{
 		ProxyHost:     "proxy.internal",
 		ProxyPort:     "8388",
@@ -131,13 +132,14 @@ func TestCloneRepository_FailsClosedOnPatchError(t *testing.T) {
 	defer srv.Close()
 
 	sb := NewMicroVMSandbox("test-key", srv.URL, 5*time.Minute)
+	sb.envdAccessToken = "test-envd-token"
 	err := sb.cloneRepository(context.Background(), sandbox.CreateSandboxParams{
 		CloneURL:    "https://github.com/acme/repo.git",
 		Branch:      "main",
 		UnifiedDiff: "diff --git a/x b/x\n",
 	})
-	if err == nil {
-		t.Fatal("expected cloneRepository to fail closed when patch apply exits non-zero")
+	if err == nil || call != 2 {
+		t.Fatalf("expected cloneRepository to fail closed after patch step (call=%d): err=%v", call, err)
 	}
 }
 

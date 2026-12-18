@@ -76,3 +76,37 @@ func TestRegistryParse_CustomHandleAndFlags(t *testing.T) {
 	assert.Contains(t, parsed.Flags, "--heavy")
 	assert.Contains(t, parsed.Flags, "--force")
 }
+
+func TestRegistryParse_FullSuiteCommands(t *testing.T) {
+	reg := commands.DefaultRegistry()
+
+	cases := []struct {
+		name     string
+		body     string
+		scope    commands.Scope
+		wantKind commands.CommandKind
+		wantOK   bool
+	}{
+		{"configuration pr", "@scandrix configuration", commands.ScopePRThread, commands.CommandConfiguration, true},
+		{"configuration inline rejected", "@scandrix configuration", commands.ScopeInline, commands.CommandInvalidContext, false},
+		{"generate configuration", "@scandrix generate configuration --lang=go", commands.ScopePRThread, commands.CommandGenerateConfiguration, true},
+		{"emit path instructions", "@scandrix emit path instructions internal/auth/", commands.ScopePRThread, commands.CommandEmitPathInstructions, true},
+		{"generate vocabulary", "@scandrix generate project vocabulary", commands.ScopePRThread, commands.CommandGenerateVocabulary, true},
+		{"track finding", "@scandrix track sql-inj-12", commands.ScopeInline, commands.CommandTrack, true},
+		{"fixed finding", "@drixy fixed sql-inj-12", commands.ScopeBoth, commands.CommandFixed, true},
+		{"approve pr", "@scandrix approve looks clean", commands.ScopePRThread, commands.CommandApprove, true},
+		{"skip post-merge", "@scandrix skip post-merge actions", commands.ScopePRThread, commands.CommandSkipPostMerge, true},
+		{"rate limit", "@scandrix rate limit", commands.ScopePRThread, commands.CommandRateLimit, true},
+		{"autofix inline", "@scandrix autofix", commands.ScopeInline, commands.CommandAutofix, true},
+		{"local commit", "@scandrix local commit finding-4", commands.ScopeInline, commands.CommandLocalCommit, true},
+		{"evaluate pre-merge check", "@scandrix evaluate custom pre-merge check SOC2", commands.ScopePRThread, commands.CommandEvaluatePreMergeCheck, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := reg.Parse(tc.body, "alice", commands.CommentContext{Scope: tc.scope})
+			assert.Equal(t, tc.wantKind, parsed.Kind)
+			assert.Equal(t, tc.wantOK, parsed.Valid)
+		})
+	}
+}

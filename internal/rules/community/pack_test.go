@@ -35,6 +35,9 @@ func TestCuratedPacks_Integrity(t *testing.T) {
 		if len(p.Rules) == 0 {
 			t.Errorf("pack %s has no rules", p.ID)
 		}
+		if p.Downloads != nil || p.Stars != nil {
+			t.Errorf("pack %s must not fabricate popularity counts (got downloads=%v stars=%v)", p.ID, p.Downloads, p.Stars)
+		}
 		for _, r := range p.Rules {
 			if r.Name == "" {
 				t.Errorf("rule in pack %s missing name", p.ID)

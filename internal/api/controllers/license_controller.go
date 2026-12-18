@@ -210,7 +210,7 @@ func (c *LicenseController) Routes() chi.Router {
 func (c *LicenseController) handleGetLicense(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -231,7 +231,7 @@ func (c *LicenseController) handleGetLicense(w http.ResponseWriter, r *http.Requ
 	var lic *models.OrganizationLicense
 	if c.repo != nil {
 		if lic, err = c.repo.GetActiveLicense(r.Context(), wsID); err != nil {
-			http.Error(w, `{"error":"failed loading license"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed loading license", nil)
 			return
 		}
 	}
@@ -252,30 +252,30 @@ func (c *LicenseController) handleGetLicense(w http.ResponseWriter, r *http.Requ
 func (c *LicenseController) handleActivateLicense(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	var req dtos.ActivateLicenseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.LicenseKey) == "" {
-		http.Error(w, `{"error":"license_key is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "license_key is required", nil)
 		return
 	}
 
 	if c.verifier == nil {
-		http.Error(w, `{"error":"license verification is not configured on this deployment"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "license verification is not configured on this deployment", nil)
 		return
 	}
 
 	payload, err := c.verifier.LoadLicense(strings.TrimSpace(req.LicenseKey))
 	if err != nil {
 		slog.Warn("Rejected license activation", "error", err)
-		http.Error(w, `{"error":"license key is invalid"}`, http.StatusUnprocessableEntity)
+		writeJSONError(w, r, http.StatusUnprocessableEntity, "license key is invalid", nil)
 		return
 	}
 
@@ -288,7 +288,7 @@ func (c *LicenseController) handleActivateLicense(w http.ResponseWriter, r *http
 		r.Context(), wsID, req.LicenseKey, orgName,
 		string(payload.Tier), payload.MaxSeats, payload.ExpiresAt, payload.Features,
 	); err != nil {
-		http.Error(w, `{"error":"failed activating license"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed activating license", nil)
 		return
 	}
 	c.invalidateLicenseCache(r.Context(), wsID)
@@ -307,7 +307,7 @@ func (c *LicenseController) handleActivateLicense(w http.ResponseWriter, r *http
 func (c *LicenseController) handleGetSeats(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -341,7 +341,7 @@ func (c *LicenseController) handleGetSeats(w http.ResponseWriter, r *http.Reques
 func (c *LicenseController) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -377,7 +377,7 @@ func (c *LicenseController) handleGetStatus(w http.ResponseWriter, r *http.Reque
 func (c *LicenseController) handleGetOrgStatus(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -399,7 +399,7 @@ func (c *LicenseController) handleGetOrgStatus(w http.ResponseWriter, r *http.Re
 func (c *LicenseController) handleGetUsersWithLicense(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -564,13 +564,13 @@ func (c *LicenseController) saveAssignedSeats(ctx context.Context, wsID uuid.UUI
 func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req assignLicenseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
@@ -607,7 +607,7 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 
 		assignedRows, rejectedRows, bErr := batchStore.AssignLicenseSeatsBatchAtomic(r.Context(), wsID, items)
 		if bErr != nil {
-			http.Error(w, `{"error":"failed persisting seat assignments"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting seat assignments", nil)
 			return
 		}
 		for _, a := range assignedRows {
@@ -620,7 +620,7 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 			c.invalidateLicenseCache(r.Context(), wsID)
 		}
 		if len(successful) == 0 && len(failed) > 0 && failed[0].LicenseStatus == "seat_limit_reached" {
-			http.Error(w, `{"error":"seat quota reached for your current plan"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "seat quota reached for your current plan", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -696,14 +696,14 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 
 	if len(successful) > 0 {
 		if err := c.saveAssignedSeats(r.Context(), wsID, existing); err != nil {
-			http.Error(w, `{"error":"failed persisting seat assignments"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting seat assignments", nil)
 			return
 		}
 		c.invalidateLicenseCache(r.Context(), wsID)
 	}
 
 	if len(successful) == 0 && len(failed) > 0 && failed[0].LicenseStatus == "seat_limit_reached" {
-		http.Error(w, `{"error":"seat quota reached for your current plan"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "seat quota reached for your current plan", nil)
 		return
 	}
 
@@ -717,22 +717,22 @@ func (c *LicenseController) handleAssignLicense(w http.ResponseWriter, r *http.R
 func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	target := strings.TrimSpace(chi.URLParam(r, "id"))
 	if target == "" {
-		http.Error(w, `{"error":"seat identifier is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "seat identifier is required", nil)
 		return
 	}
 	if seatStore, ok := c.repo.(SeatAssignmentStore); ok && seatStore != nil {
 		removed, err := seatStore.RevokeLicenseSeatAssignment(r.Context(), wsID, target)
 		if err != nil {
-			http.Error(w, `{"error":"failed removing seat assignment"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed removing seat assignment", nil)
 			return
 		}
 		if !removed {
-			http.Error(w, `{"error":"assigned seat not found"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "assigned seat not found", nil)
 			return
 		}
 		c.invalidateLicenseCache(r.Context(), wsID)
@@ -743,7 +743,7 @@ func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r 
 
 	existing, err := c.loadAssignedSeats(r.Context(), wsID)
 	if err != nil {
-		http.Error(w, `{"error":"failed reading assigned seats"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed reading assigned seats", nil)
 		return
 	}
 	next := make([]persistedSeatAssignment, 0, len(existing))
@@ -756,11 +756,11 @@ func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r 
 		next = append(next, s)
 	}
 	if !removed {
-		http.Error(w, `{"error":"assigned seat not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "assigned seat not found", nil)
 		return
 	}
 	if err := c.saveAssignedSeats(r.Context(), wsID, next); err != nil {
-		http.Error(w, `{"error":"failed removing seat assignment"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed removing seat assignment", nil)
 		return
 	}
 	c.invalidateLicenseCache(r.Context(), wsID)
@@ -779,13 +779,13 @@ func (c *LicenseController) handleRevokeSeatAssignment(w http.ResponseWriter, r 
 func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	ent := c.resolveEntitlement(r.Context(), wsID)
 	if ent == nil {
-		http.Error(w, `{"error":"entitlement unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "entitlement unavailable", nil)
 		return
 	}
 
@@ -839,7 +839,7 @@ func (c *LicenseController) handleGetRemovableSeats(w http.ResponseWriter, r *ht
 func (c *LicenseController) handlePruneSeats(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -952,7 +952,7 @@ func sanitizeDiscordText(raw string, maxLen int) string {
 func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	var userID uuid.UUID
@@ -963,7 +963,7 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req trialExtensionRequestPayload
 	if decErr := json.NewDecoder(r.Body).Decode(&req); decErr != nil && decErr != io.EOF {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
@@ -982,7 +982,7 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 		)
 		if recErr != nil {
 			slog.Error("Failed recording trial extension request", "workspace_id", wsID, "error", recErr)
-			http.Error(w, `{"error":"could not process trial extension request"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "could not process trial extension request", nil)
 			return
 		}
 		if !allowed {
@@ -991,7 +991,7 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			http.Error(w, `{"error":"trial extension already requested recently; please wait before retrying"}`, http.StatusTooManyRequests)
+			writeJSONError(w, r, http.StatusTooManyRequests, "trial extension already requested recently; please wait before retrying", nil)
 			return
 		}
 	} else {
@@ -1007,7 +1007,7 @@ func (c *LicenseController) handleTrialExtensionRequest(w http.ResponseWriter, r
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			http.Error(w, `{"error":"trial extension already requested recently; please wait before retrying"}`, http.StatusTooManyRequests)
+			writeJSONError(w, r, http.StatusTooManyRequests, "trial extension already requested recently; please wait before retrying", nil)
 			return
 		}
 		c.extCooldownUntil[wsID] = now.Add(trialExtensionCooldown)

@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -276,6 +278,74 @@ type OIDCClaims struct {
 	Name          string   `json:"name"`
 	Groups        []string `json:"groups"`
 	HD            string   `json:"hd"` // Hosted domain for Google Workspace
+	Nonce         string   `json:"nonce,omitempty"`
+}
+
+// OIDCTokenResponse represents an OAuth2/OIDC token endpoint response containing an ID token.
+type OIDCTokenResponse struct {
+	AccessToken string `json:"access_token"`
+	IDToken     string `json:"id_token"`
+	TokenType   string `json:"token_type"`
+	Error       string `json:"error"`
+	ErrorDesc   string `json:"error_description"`
+}
+
+// ExchangeAuthorizationCode exchanges an authorization code for OIDC tokens and requires an id_token.
+func (h *OIDCHandler) ExchangeAuthorizationCode(
+	ctx context.Context,
+	tokenURL, clientID, clientSecret, redirectURI, code, codeVerifier string,
+) (*OIDCTokenResponse, error) {
+	if strings.TrimSpace(tokenURL) == "" || strings.TrimSpace(clientID) == "" || strings.TrimSpace(code) == "" {
+		return nil, errors.New("tokenUrl, clientId, and code are required for OIDC exchange")
+	}
+	if _, err := netguard.Validate(tokenURL, oidcNetguardOptions()); err != nil {
+		return nil, fmt.Errorf("blocked unsafe OIDC token endpoint %q: %w", tokenURL, err)
+	}
+	form := url.Values{
+		"grant_type": {"authorization_code"},
+		"code":       {code},
+		"client_id":  {clientID},
+	}
+	if strings.TrimSpace(clientSecret) != "" {
+		form.Set("client_secret", clientSecret)
+	}
+	if strings.TrimSpace(redirectURI) != "" {
+		form.Set("redirect_uri", redirectURI)
+	}
+	if strings.TrimSpace(codeVerifier) != "" {
+		form.Set("code_verifier", codeVerifier)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("OIDC token exchange request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var tok OIDCTokenResponse
+	_ = json.Unmarshal(body, &tok)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || tok.Error != "" {
+		msg := tok.ErrorDesc
+		if msg == "" {
+			msg = tok.Error
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("token endpoint HTTP %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("OIDC token exchange failed: %s", msg)
+	}
+	if strings.TrimSpace(tok.IDToken) == "" {
+		return nil, errors.New("OIDC token endpoint response omitted id_token")
+	}
+	return &tok, nil
 }
 
 // VerifySignature cryptographically validates the JWT signature against a public key or shared secret,
@@ -486,9 +556,10 @@ func (h *OIDCHandler) ParseAndVerifyIDToken(ctx context.Context, rawJWT string, 
 		MappedRole: models.RoleMember,
 		Provider:   ProviderTypeOIDC,
 		RawClaims: map[string]string{
-			"iss": claims.Issuer,
-			"sub": claims.Subject,
-			"hd":  claims.HD,
+			"iss":   claims.Issuer,
+			"sub":   claims.Subject,
+			"hd":    claims.HD,
+			"nonce": claims.Nonce,
 		},
 	}, nil
 }

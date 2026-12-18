@@ -62,6 +62,21 @@ func (o *Orchestrator) suppressAndValidateFindings(ctx context.Context, task Exe
 	if o.repo == nil {
 		return findings
 	}
+	var batchMemories map[string]*database.SecurityMemoryRecord
+	if o.feedbackService == nil && len(findings) > 0 {
+		fps := make([]string, 0, len(findings))
+		for _, f := range findings {
+			if f.Fingerprint != "" {
+				fps = append(fps, f.Fingerprint)
+			}
+		}
+		if len(fps) > 0 {
+			if mems, err := o.repo.GetSecurityMemoriesByFingerprints(ctx, task.WorkspaceID, fps); err == nil {
+				batchMemories = mems
+			}
+		}
+	}
+
 	activeFindings := make([]models.CodeFinding, 0, len(findings))
 	for _, f := range findings {
 		isSuppressed := false
@@ -73,9 +88,11 @@ func (o *Orchestrator) suppressAndValidateFindings(ctx context.Context, task Exe
 					"is_exact", decision.IsExactMatch, "similarity", decision.SimilarityScore, "reason", decision.Reason)
 				isSuppressed = true
 			}
-		} else if mem, err := o.repo.GetSecurityMemoryByFingerprint(ctx, task.WorkspaceID, f.Fingerprint); err == nil && mem != nil {
-			slog.Info("Suppressing repeat finding matching false-positive fingerprint memory", "fingerprint", f.Fingerprint, "title", f.Title)
-			isSuppressed = true
+		} else if batchMemories != nil {
+			if mem := batchMemories[f.Fingerprint]; mem != nil {
+				slog.Info("Suppressing repeat finding matching false-positive fingerprint memory", "fingerprint", f.Fingerprint, "title", f.Title)
+				isSuppressed = true
+			}
 		}
 		if !isSuppressed {
 			activeFindings = append(activeFindings, f)

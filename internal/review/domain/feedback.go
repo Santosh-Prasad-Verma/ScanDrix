@@ -34,18 +34,18 @@ type PRContextRef struct {
 
 // CodeReviewFeedback tracks developer interaction and acceptance rates of suggestions.
 type CodeReviewFeedback struct {
-	ID                         uuid.UUID          `json:"id"`
-	OrganizationID             string             `json:"organizationId"`
-	SuggestionID               string             `json:"suggestionId"`
-	RuleID                     string             `json:"ruleId,omitempty"`
-	Category                   ReviewCategory     `json:"category,omitempty"`
-	Reactions                  FeedbackReactions  `json:"reactions"`
-	Comment                    CommentLocationRef `json:"comment"`
-	PullRequest                PRContextRef       `json:"pullRequest"`
-	SyncedEmbeddedSuggestions  bool               `json:"syncedEmbeddedSuggestions"`
-	DeveloperFeedbackNote      string             `json:"developerFeedbackNote,omitempty"`
-	CreatedAt                  time.Time          `json:"createdAt"`
-	UpdatedAt                  time.Time          `json:"updatedAt"`
+	ID                        uuid.UUID          `json:"id"`
+	OrganizationID            string             `json:"organizationId"`
+	SuggestionID              string             `json:"suggestionId"`
+	RuleID                    string             `json:"ruleId,omitempty"`
+	Category                  ReviewCategory     `json:"category,omitempty"`
+	Reactions                 FeedbackReactions  `json:"reactions"`
+	Comment                   CommentLocationRef `json:"comment"`
+	PullRequest               PRContextRef       `json:"pullRequest"`
+	SyncedEmbeddedSuggestions bool               `json:"syncedEmbeddedSuggestions"`
+	DeveloperFeedbackNote     string             `json:"developerFeedbackNote,omitempty"`
+	CreatedAt                 time.Time          `json:"createdAt"`
+	UpdatedAt                 time.Time          `json:"updatedAt"`
 }
 
 // FeedbackAggregateMetrics summarizes developer sentiment and accuracy for rules and models.

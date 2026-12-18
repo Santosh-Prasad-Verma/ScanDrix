@@ -44,10 +44,13 @@ type RulesAndMemoryBackend interface {
 // LiveBackends bundles durable multi-tenant stores for HTTP MCP mode so handlers never
 // fall back to host CWD files or process-global RAM maps.
 type LiveBackends struct {
-	mu          sync.RWMutex
-	Code        CodeBackend
-	Issues      IssuesBackend
-	RulesMemory RulesAndMemoryBackend
+	mu            sync.RWMutex
+	Code          CodeBackend
+	Issues        IssuesBackend
+	RulesMemory   RulesAndMemoryBackend
+	Security      SecurityBackend
+	Planning      PlanningBackend
+	PlatformSuite PlatformSuiteBackend
 }
 
 func (b *LiveBackends) Set(code CodeBackend, issues IssuesBackend, rulesMem RulesAndMemoryBackend) {

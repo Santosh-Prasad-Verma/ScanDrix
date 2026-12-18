@@ -1,0 +1,26 @@
+---
+title: "Air-Walled Reverse Tunnel Gateway"
+description: "Connect self-hosted GitHub Enterprise, GitLab, Bitbucket Data Center, or internal MCP servers via outbound WSS without inbound firewall rules."
+---
+
+The **ScanDrix Reverse Tunnel Gateway** (`internal/tunnel`, `/settings/integrations/tunnels`, `scandrix tunnel connect`) allows ScanDrix Cloud or self-hosted control planes to reach private internal SCM/MCP APIs over an outbound TLS WebSocket (`WSS`) initiated from inside your private network.
+
+## Provisioning & Connecting
+
+1. Open **Reverse Tunnels** (`/settings/integrations/tunnels`) and provision an agent (`POST /tunnel/agents`) with a name, provider (`ghes`, `gitlab`, `bitbucket`, `mcp`), and internal `target_base_url`.
+2. Copy the one-time `sdxtun_...` connector bearer token (only its SHA-256 hash is stored in PostgreSQL `tunnel_agents`).
+3. Inside the air-walled network, launch the CLI connector with outbound `443` access:
+
+```bash
+scandrix tunnel connect \
+  --ws-url wss://api.scandrix.dev/v1/tunnel/connect \
+  --target-url https://git.corp.internal \
+  --token "$SCANDRIX_TUNNEL_TOKEN" \
+  --ca-cert /etc/ssl/certs/corp-root.pem
+```
+
+## Security Guarantees
+
+- **Strict Tenant Isolation:** `ProxyRequest` checks `workspace_id` ownership against both `tunnel_agents` (under `FORCE ROW LEVEL SECURITY`) and the live in-memory WebSocket session (`ErrForbiddenAgent` → HTTP `403` on cross-tenant attempts).
+- **Path Safety & Bounds:** Blocks `..` path traversal and embedded schemes/hosts (`sanitizeProxyPath`), strips hop-by-hop headers, and bounds proxied response bodies at 2 MiB.
+- **Heartbeat & Instant Revocation:** Connectors emit 25-second `ping` keepalive frames (`last_heartbeat_at` updated in PostgreSQL) and auto-reconnect with exponential backoff. Clicking **Revoke** (`DELETE /tunnel/agents/{agentId}`) marks `status = 'revoked'` and immediately terminates any live WebSocket session.

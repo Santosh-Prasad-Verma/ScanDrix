@@ -78,9 +78,48 @@ func MatchDoublestarGlob(pattern, target string) bool {
 		return true
 	}
 
+	if expanded := expandBracePattern(pClean); len(expanded) > 1 {
+		tSegs := strings.Split(strings.ToLower(tClean), "/")
+		for _, exp := range expanded {
+			pSegs := strings.Split(strings.ToLower(exp), "/")
+			if matchSegments(pSegs, tSegs) {
+				return true
+			}
+		}
+		return false
+	}
+
 	pSegs := strings.Split(strings.ToLower(pClean), "/")
 	tSegs := strings.Split(strings.ToLower(tClean), "/")
 	return matchSegments(pSegs, tSegs)
+}
+
+// expandBracePattern expands a single "{a,b,c}" glob group (e.g. "*.{ts,tsx,js,jsx}").
+func expandBracePattern(pattern string) []string {
+	open := strings.IndexByte(pattern, '{')
+	if open < 0 {
+		return []string{pattern}
+	}
+	close := strings.IndexByte(pattern[open:], '}')
+	if close < 0 {
+		return []string{pattern}
+	}
+	close += open
+	prefix := pattern[:open]
+	suffix := pattern[close+1:]
+	parts := strings.Split(pattern[open+1:close], ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		out = append(out, prefix+part+suffix)
+	}
+	if len(out) == 0 {
+		return []string{pattern}
+	}
+	return out
 }
 
 func matchSegments(pat, seg []string) bool {

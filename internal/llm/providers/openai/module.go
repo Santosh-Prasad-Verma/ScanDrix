@@ -184,11 +184,11 @@ type openAIJSONSchema struct {
 }
 
 type openAIChatRequest struct {
-	Model          string                `json:"model"`
-	Messages       []openAIMessage       `json:"messages"`
-	Tools          []openAIToolWire      `json:"tools,omitempty"`
-	ToolChoice     any                   `json:"tool_choice,omitempty"`
-	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+	Model           string                `json:"model"`
+	Messages        []openAIMessage       `json:"messages"`
+	Tools           []openAIToolWire      `json:"tools,omitempty"`
+	ToolChoice      any                   `json:"tool_choice,omitempty"`
+	ResponseFormat  *openAIResponseFormat `json:"response_format,omitempty"`
 	Temperature     *float64              `json:"temperature,omitempty"`
 	MaxTokens       int                   `json:"max_tokens,omitempty"`
 	ReasoningEffort string                `json:"reasoning_effort,omitempty"`
@@ -207,9 +207,9 @@ type openAIChatResponse struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens      int `json:"prompt_tokens"`
+		CompletionTokens  int `json:"completion_tokens"`
+		TotalTokens       int `json:"total_tokens"`
 		CompletionDetails *struct {
 			ReasoningTokens int `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details,omitempty"`
@@ -405,4 +405,3 @@ func supportsOpenAIStoreFalse(provider byok.BYOKProvider, baseURL string) bool {
 		strings.HasSuffix(host, ".api.openai.com") ||
 		strings.HasSuffix(host, ".openai.azure.com")
 }
-

@@ -207,11 +207,12 @@ func TestSnowflakeDriver_DDL_And_Formatting(t *testing.T) {
 	assert.NotContains(t, injPayload, "\x00")
 	assert.Contains(t, injPayload, "a\\\\b''c")
 
-	// 3. ExportBatch (dry-run mode)
+	// 3. ExportBatch (dry-run mode must not report Success=true or written records)
 	res, err := driver.ExportBatch(context.Background(), cfg, batch)
 	require.NoError(t, err)
-	assert.True(t, res.Success)
-	assert.Equal(t, 4, res.RecordsWritten)
+	assert.False(t, res.Success)
+	assert.True(t, res.DryRun)
+	assert.Equal(t, 0, res.RecordsWritten)
 	assert.Greater(t, res.PayloadBytes, int64(100))
 }
 

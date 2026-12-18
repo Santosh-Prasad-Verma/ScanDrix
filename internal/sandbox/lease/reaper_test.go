@@ -153,8 +153,8 @@ func TestCronJobAdapters(t *testing.T) {
 	if reaperJob.Name() != "SandboxLeaseReaper" {
 		t.Errorf("expected job name SandboxLeaseReaper, got %s", reaperJob.Name())
 	}
-	if reaperJob.Interval() != 5*time.Minute {
-		t.Errorf("expected interval 5m, got %v", reaperJob.Interval())
+	if reaperJob.Interval() != 60*time.Second {
+		t.Errorf("expected interval 60s, got %v", reaperJob.Interval())
 	}
 
 	idleJob := lease.NewIdleKillCronJob(reaper)

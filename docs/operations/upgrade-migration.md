@@ -2,7 +2,7 @@
 
 ## Migration numbering (normative)
 
-- `migrations/NNN_*.sql` sequential; next free number is **039** (001–038 taken).
+- `migrations/NNN_*.sql` sequential (with `.notx.sql` suffix when `CREATE INDEX CONCURRENTLY` or outside-transaction execution is required); next free number is **120** (001–119 taken).
 - One migration = one transactional unit, reversible or explicitly marked irreversible with the forward-only reason.
 - `cmd/migrate` applies in order with `schema_migrations` tracking; never hand-apply out of order.
 - Rollback rule: every migration ships its down-path or a documented restore-from-backup path. Code and schema deploy together — **never restore a newer DB under an older binary** (checked in `backup-restore.md` drill step 2).

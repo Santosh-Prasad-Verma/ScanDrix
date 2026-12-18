@@ -112,7 +112,7 @@ func TestDiffBoundaryValidator_FilterFindings(t *testing.T) {
 	}
 
 	accepted, discarded := v.FilterFindings(findings, files)
-	assert.Len(t, accepted, 2) // main.go line 12 and README.md (no patch)
+	assert.Len(t, accepted, 2)  // main.go line 12 and README.md (no patch)
 	assert.Len(t, discarded, 1) // main.go line 90
 	assert.Equal(t, "Distant issue", discarded[0].Title)
 }

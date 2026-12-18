@@ -29,21 +29,25 @@ const (
 
 // RawShardViolation models the unverified LLM output from a single shard evaluation.
 type RawShardViolation struct {
-	RuleID             any    `json:"ruleId"`
-	AltRuleID          any    `json:"rule_id,omitempty"`
-	RelevantLinesStart *int   `json:"relevantLinesStart,omitempty"`
-	AltLinesStart      *int   `json:"relevant_lines_start,omitempty"`
-	RelevantLinesEnd   *int   `json:"relevantLinesEnd,omitempty"`
-	AltLinesEnd        *int   `json:"relevant_lines_end,omitempty"`
-	Language           string `json:"language,omitempty"`
-	ExistingCode       string `json:"existingCode,omitempty"`
-	AltExistingCode    string `json:"existing_code,omitempty"`
-	ImprovedCode       string `json:"improvedCode,omitempty"`
-	AltImprovedCode    string `json:"improved_code,omitempty"`
-	SuggestionContent  string `json:"suggestionContent"`
-	AltContent         string `json:"suggestion_content,omitempty"`
-	OneSentenceSummary string `json:"oneSentenceSummary,omitempty"`
-	AltSummary         string `json:"one_sentence_summary,omitempty"`
+	RuleID                  any    `json:"ruleId"`
+	AltRuleID               any    `json:"rule_id,omitempty"`
+	RelevantLinesStart      *int   `json:"relevantLinesStart,omitempty"`
+	AltLinesStart           *int   `json:"relevant_lines_start,omitempty"`
+	RelevantLinesEnd        *int   `json:"relevantLinesEnd,omitempty"`
+	AltLinesEnd             *int   `json:"relevant_lines_end,omitempty"`
+	Language                string `json:"language,omitempty"`
+	ExistingCode            string `json:"existingCode,omitempty"`
+	AltExistingCode         string `json:"existing_code,omitempty"`
+	ImprovedCode            string `json:"improvedCode,omitempty"`
+	AltImprovedCode         string `json:"improved_code,omitempty"`
+	SuggestionContent       string `json:"suggestionContent"`
+	AltContent              string `json:"suggestion_content,omitempty"`
+	OneSentenceSummary      string `json:"oneSentenceSummary,omitempty"`
+	AltSummary              string `json:"one_sentence_summary,omitempty"`
+	ClaimKind               string `json:"claimKind,omitempty"` // "unused" | "missing" | "duplicate" | "none"
+	ClaimSymbol             string `json:"claimSymbol,omitempty"`
+	ClaimPath               string `json:"claimPath,omitempty"`
+	NeedsRepositoryEvidence bool   `json:"needsRepositoryEvidence,omitempty"`
 }
 
 // ShardResponse represents the JSON output format expected from the LLM.
@@ -348,8 +352,8 @@ Each diff line is prefixed with its file line number; '+' marks a line ADDED by 
 `+"```diff\n%s\n```"+`
 </File>
 
-%sReturn ONLY JSON (ruleId is the rule's [n] number):
-{"violations":[{"ruleId":<n>,"relevantLinesStart":<line>,"relevantLinesEnd":<line>,"existingCode":"<offending code>","suggestionContent":"WHAT/WHY/HOW","oneSentenceSummary":"<short>"}]}`,
+%sReturn ONLY JSON (ruleId is the rule's [n] number; claimKind is one of unused|missing|duplicate|none):
+{"violations":[{"ruleId":<n>,"relevantLinesStart":<line>,"relevantLinesEnd":<line>,"existingCode":"<offending code>","suggestionContent":"WHAT/WHY/HOW","oneSentenceSummary":"<short>","claimKind":"unused|missing|duplicate|none","claimSymbol":"<optional>","claimPath":"<optional>","needsRepositoryEvidence":<bool>}]}`,
 		FormatRuleBlock(rules), safeFilename, safeDiff, langInst,
 	)
 }
@@ -788,25 +792,35 @@ func parseShardResponse(raw string, defaultFile string, rules []DrixyRule) ([]Ag
 			summary = v.AltSummary
 		}
 
+		claimKind := strings.ToLower(strings.TrimSpace(v.ClaimKind))
+		switch claimKind {
+		case "unused", "missing", "duplicate", "none":
+		default:
+			claimKind = "none"
+		}
 		ruleUUID := matchedRule.ID
 		findings = append(findings, AgentFinding{
-			ID:                 uuid.New(),
-			RuleID:             &ruleUUID,
-			AgentName:          "drixy_rules",
-			FilePath:           defaultFile,
-			StartLine:          startLine,
-			EndLine:            endLine,
-			Severity:           matchedRule.Severity,
-			Confidence:         "HIGH",
-			Category:           "custom_rule",
-			Title:              fmt.Sprintf("Rule Violation: %s", matchedRule.Name),
-			Description:        content,
-			Remediation:        improved,
-			ExistingCode:       existing,
-			ImprovedCode:       improved,
-			OneSentenceSummary: summary,
-			Blocking:           matchedRule.Severity == models.SeverityCritical || matchedRule.Severity == models.SeverityHigh,
-			Fingerprint:        generateFindingFingerprint(defaultFile, startLine, matchedRule.Name),
+			ID:                      uuid.New(),
+			RuleID:                  &ruleUUID,
+			AgentName:               "drixy_rules",
+			FilePath:                defaultFile,
+			StartLine:               startLine,
+			EndLine:                 endLine,
+			Severity:                matchedRule.Severity,
+			Confidence:              "HIGH",
+			Category:                "custom_rule",
+			Title:                   fmt.Sprintf("Rule Violation: %s", matchedRule.Name),
+			Description:             content,
+			Remediation:             improved,
+			ExistingCode:            existing,
+			ImprovedCode:            improved,
+			OneSentenceSummary:      summary,
+			Blocking:                matchedRule.Severity == models.SeverityCritical || matchedRule.Severity == models.SeverityHigh,
+			Fingerprint:             generateFindingFingerprint(defaultFile, startLine, matchedRule.Name),
+			ClaimKind:               claimKind,
+			ClaimSymbol:             strings.TrimSpace(v.ClaimSymbol),
+			ClaimPath:               strings.TrimSpace(v.ClaimPath),
+			NeedsRepositoryEvidence: v.NeedsRepositoryEvidence || claimKind == "unused" || claimKind == "missing" || claimKind == "duplicate",
 		})
 	}
 

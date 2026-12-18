@@ -30,7 +30,7 @@ func TestOpenRouterModuleExecution(t *testing.T) {
 			Choices: []struct {
 				Index   int `json:"index"`
 				Message struct {
-					Role      string `json:"role"`
+					Role      string  `json:"role"`
 					Content   *string `json:"content"`
 					ToolCalls []struct {
 						ID       string `json:"id"`
@@ -46,7 +46,7 @@ func TestOpenRouterModuleExecution(t *testing.T) {
 				{
 					Index: 0,
 					Message: struct {
-						Role      string `json:"role"`
+						Role      string  `json:"role"`
 						Content   *string `json:"content"`
 						ToolCalls []struct {
 							ID       string `json:"id"`

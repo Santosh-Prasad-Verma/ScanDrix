@@ -174,7 +174,5 @@ func (c *SCIMTokenController) handleListGroups(w http.ResponseWriter, r *http.Re
 }
 
 func writeSCIMTokenError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": message})
+	writeJSONError(w, nil, status, message, nil)
 }

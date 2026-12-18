@@ -210,7 +210,7 @@ resource "aws_security_group" "ecs" {
   }
 
   egress {
-    description = "Outbound PostgreSQL direct TLS (Supabase)"
+    description = "Outbound PostgreSQL direct TLS (Neon)"
     from_port   = 5432
     to_port     = 5432
     protocol    = "tcp"
@@ -218,7 +218,7 @@ resource "aws_security_group" "ecs" {
   }
 
   egress {
-    description = "Outbound PostgreSQL pooler TLS (Supabase)"
+    description = "Outbound PostgreSQL pooler TLS (Neon)"
     from_port   = 6543
     to_port     = 6543
     protocol    = "tcp"
@@ -279,6 +279,17 @@ resource "aws_security_group" "ecs" {
     to_port     = 53
     protocol    = "udp"
     cidr_blocks = [var.vpc_cidr]
+  }
+
+  dynamic "egress" {
+    for_each = var.enable_clone_enclave ? [1] : []
+    content {
+      description = "Outbound TCP 8091 from ECS workers to isolated Git clone enclave within VPC"
+      from_port   = 8091
+      to_port     = 8091
+      protocol    = "tcp"
+      cidr_blocks = [var.vpc_cidr]
+    }
   }
 
   tags = {

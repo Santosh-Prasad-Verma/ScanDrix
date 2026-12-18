@@ -761,17 +761,17 @@ type TrialUnlockRecord struct {
 
 // WorkspaceTrialState mirrors OrganizationLicenseTrial for billing endpoints.
 type WorkspaceTrialState struct {
-	Valid                      bool                `json:"valid"`
-	SubscriptionStatus         string              `json:"subscriptionStatus"`
-	PlanType                   string              `json:"planType,omitempty"`
-	TrialStart                 string              `json:"trialStart,omitempty"`
-	TrialEnd                   string              `json:"trialEnd"`
-	BYOK                       bool                `json:"byok"`
-	TrialReviewCreditsTotal    float64             `json:"trialReviewCreditsTotal"`
-	TrialReviewCreditsUsed     float64             `json:"trialReviewCreditsUsed"`
-	TrialReviewCreditsRemaining float64            `json:"trialReviewCreditsRemaining"`
-	TrialCreditTier            string              `json:"trialCreditTier"`
-	TrialUnlocks               []TrialUnlockRecord `json:"trialUnlocks"`
+	Valid                       bool                `json:"valid"`
+	SubscriptionStatus          string              `json:"subscriptionStatus"`
+	PlanType                    string              `json:"planType,omitempty"`
+	TrialStart                  string              `json:"trialStart,omitempty"`
+	TrialEnd                    string              `json:"trialEnd"`
+	BYOK                        bool                `json:"byok"`
+	TrialReviewCreditsTotal     float64             `json:"trialReviewCreditsTotal"`
+	TrialReviewCreditsUsed      float64             `json:"trialReviewCreditsUsed"`
+	TrialReviewCreditsRemaining float64             `json:"trialReviewCreditsRemaining"`
+	TrialCreditTier             string              `json:"trialCreditTier"`
+	TrialUnlocks                []TrialUnlockRecord `json:"trialUnlocks"`
 }
 
 func buildTrialUnlocks(companyEmailVerified bool, wsMembersCount, codeHostMembersCount int, byok bool, existing []TrialUnlockRecord) ([]TrialUnlockRecord, float64) {
@@ -899,7 +899,6 @@ func (r *Repository) StartWorkspaceTrial(ctx context.Context, wsID uuid.UUID, pl
 	return out, err
 }
 
-
 func (r *Repository) readWorkspaceTrialInTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*WorkspaceTrialState, error) {
 	var planTier, tier, trialStatus string
 	var startedAt, endsAt time.Time
@@ -974,8 +973,6 @@ func (r *Repository) GetWorkspaceTrialState(ctx context.Context, wsID uuid.UUID)
 	})
 	return out, err
 }
-
-
 
 // HasActiveWorkspaceTrial reports whether the workspace currently has a live non-expired trial.
 func (r *Repository) HasActiveWorkspaceTrial(ctx context.Context, wsID uuid.UUID) (bool, error) {
@@ -1247,9 +1244,17 @@ func (r *Repository) RecalculateWorkspaceTrialUnlocksFromDB(ctx context.Context,
 		}
 		for emailRows.Next() {
 			var em string
-			if scanErr := emailRows.Scan(&em); scanErr == nil && isWorkEmailDomain(em) {
+			if scanErr := emailRows.Scan(&em); scanErr != nil {
+				emailRows.Close()
+				return scanErr
+			}
+			if isWorkEmailDomain(em) {
 				companyEmailVerified = true
 			}
+		}
+		if rowsErr := emailRows.Err(); rowsErr != nil {
+			emailRows.Close()
+			return rowsErr
 		}
 		emailRows.Close()
 
@@ -1266,9 +1271,6 @@ func (r *Repository) RecalculateWorkspaceTrialUnlocksFromDB(ctx context.Context,
 			) members
 		`, wsID).Scan(&wsMembersCount); err != nil {
 			return err
-		}
-		if wsMembersCount < 1 {
-			wsMembersCount = 1
 		}
 
 		if err := tx.QueryRow(ctx, `

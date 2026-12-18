@@ -35,6 +35,17 @@ type DrixyRuleExample struct {
 	Description string `json:"description,omitempty"`
 }
 
+// RuleContextNeed declares how much repository context a rule needs during evaluation (Kodus pattern).
+type RuleContextNeed string
+
+const (
+	ContextDiffOnly         RuleContextNeed = "diff-only"
+	ContextFullFile         RuleContextNeed = "full-file"
+	ContextSymbolReferences RuleContextNeed = "symbol-references"
+	ContextSiblingFile      RuleContextNeed = "sibling-file"
+	ContextCitedFile        RuleContextNeed = "cited-file"
+)
+
 // DrixyRuleAtom is one atomic requirement decomposed from a compound rule.
 // Atoms are the unit of review deliberation and T0 mechanical compilation.
 type DrixyRuleAtom struct {
@@ -47,6 +58,8 @@ type DrixyRuleAtom struct {
 	Severity       models.FindingSeverity `json:"severity"`
 	Category       string                 `json:"category"`
 	NormativeLevel RFC2119Level           `json:"normative_level,omitempty"`
+	ContextNeed    RuleContextNeed        `json:"context_need,omitempty"`
+	Cosmetic       bool                   `json:"cosmetic,omitempty"`
 	Examples       []DrixyRuleExample     `json:"examples,omitempty"`
 	Detector       *CompiledRuleDetector  `json:"detector,omitempty"`
 	DeclineReason  string                 `json:"decline_reason,omitempty"`

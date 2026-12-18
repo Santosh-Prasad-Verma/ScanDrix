@@ -173,9 +173,10 @@ func (f *FailoverProvider) CreateSandboxWithRepo(ctx context.Context, params san
 }
 
 // provisionCandidate tries tiers in strict priority order:
-//   Pass 1: Healthy & below soft concurrency cap (prevents burst storms from hitting 429 on one provider)
-//   Pass 2: Any healthy tier (even above soft cap, so spikes still succeed)
-//   Pass 3: Recovery probe across cooldown tiers (if all tiers were temporarily marked unhealthy)
+//
+//	Pass 1: Healthy & below soft concurrency cap (prevents burst storms from hitting 429 on one provider)
+//	Pass 2: Any healthy tier (even above soft cap, so spikes still succeed)
+//	Pass 3: Recovery probe across cooldown tiers (if all tiers were temporarily marked unhealthy)
 func (f *FailoverProvider) provisionCandidate(
 	ctx context.Context,
 	params sandbox.CreateSandboxParams,
@@ -605,6 +606,34 @@ func (r *ResilientSandboxInstance) runWithCheckpoint(
 
 func (r *ResilientSandboxInstance) RunCommand(ctx context.Context, req sandbox.CommandRequest) (*sandbox.CommandResult, error) {
 	return sandbox.NewRemoteCommandAdapter(r.GetRepoDir(), r.runReadOnly, r.Run).RunCommand(ctx, req)
+}
+
+var _ sandbox.SnapshotCapableSandbox = (*ResilientSandboxInstance)(nil)
+
+// CaptureSnapshot delegates snapshot/pause to the active sandbox instance when supported.
+func (r *ResilientSandboxInstance) CaptureSnapshot(ctx context.Context) (string, error) {
+	act, _, _, closedErr := r.snapshotActive()
+	if closedErr != nil {
+		return "", closedErr
+	}
+	cap, ok := act.(sandbox.SnapshotCapableSandbox)
+	if !ok {
+		return "", sandbox.ErrSnapshotUnsupported
+	}
+	return cap.CaptureSnapshot(ctx)
+}
+
+// RestoreSnapshot delegates snapshot/resume to the active sandbox instance when supported.
+func (r *ResilientSandboxInstance) RestoreSnapshot(ctx context.Context, snapshotID string) error {
+	act, _, _, closedErr := r.snapshotActive()
+	if closedErr != nil {
+		return closedErr
+	}
+	cap, ok := act.(sandbox.SnapshotCapableSandbox)
+	if !ok {
+		return sandbox.ErrSnapshotUnsupported
+	}
+	return cap.RestoreSnapshot(ctx, snapshotID)
 }
 
 func (r *ResilientSandboxInstance) Cleanup(ctx context.Context) error {

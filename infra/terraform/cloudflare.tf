@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────
 # Cloudflare Free (DNS + CDN + WAF + Tunnel, no R2)
-# DB (Supabase/Neon) + MQ (CloudAMQP) + storage (S3/Supabase) stay external free-tier.
+# DB (Neon) + MQ (CloudAMQP) + storage (S3/B2/R2) stay external.
 # Enable with TF_VAR_cloudflare_api_token + zone/account IDs. No card needed.
 # ─────────────────────────────────────────────────────────────
 locals {
@@ -74,11 +74,11 @@ resource "cloudflare_ruleset" "edge_guard" {
     ratelimit {
       characteristics     = ["cf.colo.id", "cf.ip.src"]
       period              = 60
-      requests_per_period = 100
+      requests_per_period = 1000
       mitigation_timeout  = 60
     }
     expression  = "(http.request.uri.path contains \"/webhooks\")"
-    description = "webhook ingress 100r/m per IP"
+    description = "webhook ingress 1000r/m per IP (allows shared SCM NAT gateways without dropping bursts)"
     enabled     = true
   }
 

@@ -11,13 +11,28 @@ import (
 	cmcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
+	"golang.org/x/sync/singleflight"
 )
+
+// OAuthTokenRefresher refreshes an expiring OAuth token for non-GitHub VCS providers (GitLab, Bitbucket, Azure, Forgejo).
+type OAuthTokenRefresher interface {
+	RefreshProviderToken(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, conn *models.IntegrationConnection) (string, error)
+}
 
 // SCMContextResolver resolves workspace credentials and adapter handles for live SCM operations.
 type SCMContextResolver struct {
-	source       SCMSourceRepository
-	byProvider   map[models.SCMProvider]cmcontracts.ICodeManagementService
-	tokenRotator InstallationTokenSource
+	source         SCMSourceRepository
+	byProvider     map[models.SCMProvider]cmcontracts.ICodeManagementService
+	tokenRotator   InstallationTokenSource
+	oauthRefresher OAuthTokenRefresher
+	refreshSF      singleflight.Group
+}
+
+// SetOAuthTokenRefresher attaches a cross-VCS OAuth token refresher guarded by singleflight locking.
+func (r *SCMContextResolver) SetOAuthTokenRefresher(refresher OAuthTokenRefresher) {
+	if r != nil {
+		r.oauthRefresher = refresher
+	}
 }
 
 // NewSCMContextResolver constructs a shared SCM resolver from full provider adapters.
@@ -136,8 +151,40 @@ func (r *SCMContextResolver) resolveConnectionToken(ctx context.Context, wsID uu
 		}
 		token = minted
 	}
+	if token == "" && provider != models.ProviderGitHub && r.oauthRefresher != nil {
+		refreshed, rErr := r.RefreshProviderTokenSingleflight(ctx, wsID, provider, conn)
+		if rErr != nil {
+			return nil, "", fmt.Errorf("failed refreshing %s oauth token: %w", provider, rErr)
+		}
+		token = refreshed
+	}
 	if token == "" {
 		return nil, "", fmt.Errorf("%s credential is empty: %w", provider, ErrNotConnected)
 	}
 	return conn, token, nil
+}
+
+// RefreshProviderTokenSingleflight coalesces concurrent OAuth refresh calls for the same workspace and VCS provider
+// so single-use refresh tokens are not rotated twice concurrently.
+func (r *SCMContextResolver) RefreshProviderTokenSingleflight(
+	ctx context.Context,
+	wsID uuid.UUID,
+	provider models.SCMProvider,
+	conn *models.IntegrationConnection,
+) (string, error) {
+	if r == nil || r.oauthRefresher == nil {
+		return "", fmt.Errorf("%s oauth refresher unavailable: %w", provider, ErrNotConnected)
+	}
+	sfKey := wsID.String() + ":" + string(provider)
+	res, err, _ := r.refreshSF.Do(sfKey, func() (any, error) {
+		return r.oauthRefresher.RefreshProviderToken(ctx, wsID, provider, conn)
+	})
+	if err != nil {
+		return "", err
+	}
+	tok, _ := res.(string)
+	if strings.TrimSpace(tok) == "" {
+		return "", fmt.Errorf("%s refreshed empty oauth token", provider)
+	}
+	return tok, nil
 }

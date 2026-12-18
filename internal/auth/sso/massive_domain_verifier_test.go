@@ -120,8 +120,13 @@ func TestMassive_TokenEntropyUniquenessAndConfirmation(t *testing.T) {
 
 	// Confirm tokens and verify multi-tenant isolation
 	for i := 0; i < targetCases; i++ {
+		// Cross-workspace token hijack must fail closed
+		if _, err := svc.ConfirmToken(ctx, workspaces[(i+1)%targetCases], tokens[i]); err == nil {
+			t.Fatalf("[Case %d] cross-workspace ConfirmToken should have been rejected", i)
+		}
+
 		// Valid confirmation
-		rec, err := svc.ConfirmToken(ctx, tokens[i])
+		rec, err := svc.ConfirmToken(ctx, workspaces[i], tokens[i])
 		if err != nil {
 			t.Fatalf("[Case %d] ConfirmToken failed: %v", i, err)
 		}
@@ -134,7 +139,7 @@ func TestMassive_TokenEntropyUniquenessAndConfirmation(t *testing.T) {
 
 		// Cross-tenant tamper test: mutated token must fail closed
 		corruptedToken := mutateToken(tokens[i])
-		_, err = svc.ConfirmToken(ctx, corruptedToken)
+		_, err = svc.ConfirmToken(ctx, workspaces[i], corruptedToken)
 		if err == nil {
 			t.Fatalf("[Case %d] corrupted token %q should have been rejected", i, corruptedToken)
 		}
@@ -161,7 +166,7 @@ func TestMassive_DNSTXTExtractionAndMultiRecordParsing(t *testing.T) {
 		}
 
 		// Build DNS TXT records with various noise and real-world records
-		validRecord := fmt.Sprintf("%s%s", sso.TXTRecordPrefix, rec.Token)
+		validRecord := rec.TXTRecordExpected
 		var txtRecords []string
 
 		switch i % 4 {

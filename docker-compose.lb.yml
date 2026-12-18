@@ -2,7 +2,10 @@
 # Start with:
 #   docker compose -f docker-compose.prod.yml -f docker-compose.lb.yml up -d --build
 services:
+  # Disable the single-instance scandrix-api service so only scandrix-api-1 and
+  # scandrix-api-2 run behind nginx-lb (avoids launching a 3rd idle container).
   scandrix-api:
+    profiles: ["single-api"]
     container_name: null
     ports: !reset []
 

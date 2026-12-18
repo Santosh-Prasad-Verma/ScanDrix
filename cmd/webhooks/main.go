@@ -1,16 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -22,7 +18,6 @@ import (
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
 	"github.com/scandrix/backend/internal/core/observability"
 	"github.com/scandrix/backend/internal/database"
-	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/failover"
 	"github.com/scandrix/backend/internal/queue/relay"
@@ -85,7 +80,8 @@ func main() {
 	}
 	resolver := ingestion.NewDynamicSecretResolver(repo, secretsMap)
 	outboxStore := relay.NewOutboxStore()
-	multiIngestion := ingestion.NewIngestionHandler(resolver, outboxStore, repo)
+	multiIngestion := ingestion.NewIngestionHandler(resolver, outboxStore, repo).
+		WithAzureTokenConfig(cfg.CodeManagementSecret, cfg.CodeManagementWebhookToken)
 
 	var broker *queue.Broker
 	if b, amqpTier, dialErr := failover.DialAMQPWithFallback(cfg.RabbitMQURL, cfg.RabbitMQFallbackURL); dialErr == nil {
@@ -122,7 +118,14 @@ func main() {
 		if rc, err := cache.NewClient(ctx, cfg.RedisURL); err == nil {
 			defer rc.Close()
 			enqueueSvc.SetRedisClient(rc.Raw())
-			slog.Info("Redis connection pool initialized for webhook PR cancellation broadcasting")
+			multiIngestion.WithCancellationRedis(rc.Raw())
+			var pgReplay ingestion.ReplayStore
+			if repo != nil && repo.Client() != nil {
+				pgReplay = ingestion.NewPgReplayStore(repo.Client())
+			}
+			multiIngestion.WithReplayGuard(ingestion.NewReplayGuard(rc.Raw(), pgReplay))
+			multiIngestion.WithRateLimiters(ingestion.NewDefaultRedisRateLimiters(rc.Raw()))
+			slog.Info("Redis connection pool initialized for webhook PR cancellation, replay deduplication, and rate limiting")
 		} else {
 			slog.Warn("Redis connection deferred in webhooks", "error", err)
 		}
@@ -147,11 +150,6 @@ func main() {
 		slog.Info("Attached asynchronous SQS FIFO webhook ingestion consumer", "queue", sqsQueueURL)
 	}
 
-	githubCtrl := controllers.NewGitHubController(enqueueSvc)
-	gitlabCtrl := controllers.NewGitLabController(enqueueSvc)
-	bitbucketCtrl := controllers.NewBitbucketController(enqueueSvc)
-	azureCtrl := controllers.NewAzureReposController(enqueueSvc, cfg.CodeManagementSecret, cfg.CodeManagementWebhookToken)
-	forgejoCtrl := controllers.NewForgejoController(enqueueSvc)
 	billingCtrl := controllers.NewBillingController(repo, cfg.BillingWebhookSecret)
 	pmCtrl := controllers.NewPMWebhooksController(repo, cfg.JiraWebhookSecret, cfg.LinearWebhookSecret)
 	botActionsCtrl := controllers.NewBotActionsController(repo, cfg.SlackSigningSecret, cfg.TeamsWebhookSecret)
@@ -183,12 +181,12 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 
 	// Canonical Root Webhook Paths
-	r.Post("/github/webhook", githubCtrl.HandleWebhook)
-	r.Post("/gitlab/webhook", gitlabCtrl.HandleWebhook)
-	r.Post("/bitbucket/webhook", bitbucketCtrl.HandleWebhook)
-	r.Post("/azure-repos/webhook", azureCtrl.HandleWebhook)
-	r.Post("/azure/webhook", azureCtrl.HandleWebhook)
-	r.Post("/forgejo/webhook", forgejoCtrl.HandleWebhook)
+	r.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
+	r.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
+	r.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
+	r.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+	r.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+	r.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
 	r.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
 	r.Post("/linear/webhook", pmCtrl.HandleLinearWebhook)
 
@@ -198,18 +196,18 @@ func main() {
 
 	// API v1 Webhook Namespaces
 	r.Route("/api/v1/webhooks", func(api chi.Router) {
-		api.Post("/github", githubCtrl.HandleWebhook)
-		api.Post("/github/webhook", githubCtrl.HandleWebhook)
-		api.Post("/gitlab", gitlabCtrl.HandleWebhook)
-		api.Post("/gitlab/webhook", gitlabCtrl.HandleWebhook)
-		api.Post("/bitbucket", bitbucketCtrl.HandleWebhook)
-		api.Post("/bitbucket/webhook", bitbucketCtrl.HandleWebhook)
-		api.Post("/azure-repos", azureCtrl.HandleWebhook)
-		api.Post("/azure-repos/webhook", azureCtrl.HandleWebhook)
-		api.Post("/azure", azureCtrl.HandleWebhook)
-		api.Post("/azure/webhook", azureCtrl.HandleWebhook)
-		api.Post("/forgejo", forgejoCtrl.HandleWebhook)
-		api.Post("/forgejo/webhook", forgejoCtrl.HandleWebhook)
+		api.Post("/github", multiIngestion.ServeProvider(models.ProviderGitHub))
+		api.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
+		api.Post("/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
+		api.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
+		api.Post("/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
+		api.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
+		api.Post("/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
+		api.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+		api.Post("/azure", multiIngestion.ServeProvider(models.ProviderAzure))
+		api.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+		api.Post("/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
+		api.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
 		api.Post("/jira", pmCtrl.HandleJiraWebhook)
 		api.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
 		api.Post("/linear", pmCtrl.HandleLinearWebhook)
@@ -226,12 +224,12 @@ func main() {
 	})
 
 	// Legacy / Alternative Fallbacks
-	r.Post("/webhooks/github", githubCtrl.HandleWebhook)
-	r.Post("/webhooks/gitlab", gitlabCtrl.HandleWebhook)
-	r.Post("/webhooks/bitbucket", bitbucketCtrl.HandleWebhook)
-	r.Post("/webhooks/azure-repos", azureCtrl.HandleWebhook)
-	r.Post("/webhooks/azure", azureCtrl.HandleWebhook)
-	r.Post("/webhooks/forgejo", forgejoCtrl.HandleWebhook)
+	r.Post("/webhooks/github", multiIngestion.ServeProvider(models.ProviderGitHub))
+	r.Post("/webhooks/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
+	r.Post("/webhooks/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
+	r.Post("/webhooks/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
+	r.Post("/webhooks/azure", multiIngestion.ServeProvider(models.ProviderAzure))
+	r.Post("/webhooks/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
 	r.Post("/webhooks/jira", pmCtrl.HandleJiraWebhook)
 	r.Post("/webhooks/linear", pmCtrl.HandleLinearWebhook)
 	r.Post("/webhooks/slack/actions", botActionsCtrl.HandleSlackActions)
@@ -289,109 +287,7 @@ func buildWebhooksQStashHandler(
 	router *failover.Router,
 	logger *slog.Logger,
 ) http.HandlerFunc {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	verifier := failover.NewQStashVerifier(cfg.QStashCurrentSigningKey, cfg.QStashNextSigningKey, cfg.QStashCallbackURL)
-	forwardOpts := netguard.Options{
-		AllowHTTPInternal: true,
-		DisableRedirects:  true,
-		MaxResponseBytes:  64 * 1024,
-	}
-	forwardClient := netguard.NewClient(20, forwardOpts)
-
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !verifier.Configured() {
-			http.Error(w, `{"error":"qstash receiver signing keys not configured"}`, http.StatusServiceUnavailable)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
-		rawBody, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, `{"error":"failed reading qstash body"}`, http.StatusBadRequest)
-			return
-		}
-		sig := r.Header.Get("Upstash-Signature")
-		if err := verifier.Verify(sig, rawBody); err != nil {
-			logger.Warn("Rejected QStash webhook due to invalid signature", "error", err)
-			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
-			return
-		}
-
-		env, ok := failover.UnwrapEnvelope(rawBody, "")
-		if !ok || (env.Topic == "" && env.Exchange == "") {
-			http.Error(w, `{"error":"invalid qstash envelope"}`, http.StatusBadRequest)
-			return
-		}
-
-		// 1. Direct webhook ingest payloads routed via QStash
-		if env.Topic == "webhook.ingest" && enqueueSvc != nil {
-			var ingestPayload struct {
-				Provider   string          `json:"provider"`
-				EventType  string          `json:"event_type"`
-				DeliveryID string          `json:"delivery_id"`
-				RawBody    json.RawMessage `json:"raw_body"`
-			}
-			if uErr := json.Unmarshal(env.Payload, &ingestPayload); uErr != nil {
-				http.Error(w, `{"error":"malformed webhook.ingest payload"}`, http.StatusBadRequest)
-				return
-			}
-			provider := models.SCMProvider(strings.ToLower(strings.TrimSpace(ingestPayload.Provider)))
-			if provider == "" {
-				provider = models.ProviderGitHub
-			}
-			eventType := strings.TrimSpace(ingestPayload.EventType)
-			if eventType == "" {
-				eventType = "pull_request"
-			}
-			if eErr := enqueueSvc.EnqueueRawEvent(r.Context(), provider, eventType, ingestPayload.RawBody, ingestPayload.DeliveryID); eErr != nil {
-				logger.Error("Failed enqueuing webhook.ingest QStash payload", "error", eErr)
-				http.Error(w, `{"error":"enqueue failed"}`, http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"enqueued"}`))
-			return
-		}
-
-		// 2. Try relaying internal worker tasks onto higher-priority non-QStash queues if recovered
-		if router != nil {
-			if tier, pubErr := router.Publish(r.Context(), env, "upstash_qstash"); pubErr == nil {
-				logger.Info("Relayed QStash callback envelope onto recovered queue tier", "tier", tier, "topic", env.Topic)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"status":"relayed"}`))
-				return
-			}
-		}
-
-		// 3. Otherwise forward signed payload directly to worker HTTP QStash dispatcher if configured
-		if dispatchURL := strings.TrimSpace(cfg.WorkerQStashDispatchURL); dispatchURL != "" {
-			if _, valErr := netguard.Validate(dispatchURL, forwardOpts); valErr != nil {
-				logger.Warn("Blocked unsafe WORKER_QSTASH_DISPATCH_URL", "error", valErr)
-			} else if fwdReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, dispatchURL, bytes.NewReader(rawBody)); reqErr == nil {
-				fwdReq.Header.Set("Content-Type", "application/json")
-				fwdReq.Header.Set("Upstash-Signature", sig)
-				resp, respErr := forwardClient.Do(fwdReq)
-				if respErr == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-					_ = resp.Body.Close()
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusOK)
-						_, _ = w.Write([]byte(`{"status":"dispatched"}`))
-						return
-					}
-					logger.Warn("Worker QStash forward returned non-2xx", "status", resp.StatusCode)
-				} else {
-					logger.Warn("Worker QStash forward failed", "error", respErr)
-				}
-			}
-		}
-
-		http.Error(w, `{"error":"no downstream queue or worker dispatch endpoint available"}`, http.StatusServiceUnavailable)
-	}
+	return ingestion.NewQStashCallbackHandler(cfg, enqueueSvc, router, logger)
 }
 
 func mountWebhooksMetrics(r chi.Router) {

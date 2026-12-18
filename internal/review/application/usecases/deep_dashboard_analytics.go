@@ -25,19 +25,19 @@ type ReviewTurnaroundMetrics struct {
 
 // SecurityPostureSnapshot aggregates security risk and remediation health across repositories.
 type SecurityPostureSnapshot struct {
-	WorkspaceID           uuid.UUID          `json:"workspace_id"`
-	PostureScore          int                `json:"posture_score"` // 0 to 100
-	OpenCriticalCount     int                `json:"open_critical_count"`
-	OpenHighCount         int                `json:"open_high_count"`
-	OpenMediumCount       int                `json:"open_medium_count"`
-	OpenLowCount          int                `json:"open_low_count"`
-	ResolvedExactCount    int                `json:"resolved_exact_count"`
-	ResolvedManualCount   int                `json:"resolved_manual_count"`
-	FalsePositiveRatio    float64            `json:"false_positive_ratio"`
-	MeanTimeToRemediate   time.Duration      `json:"mean_time_to_remediate"`
-	TopViolatedRuleIDs    []string           `json:"top_violated_rule_ids"`
-	TopVulnerableServices []string           `json:"top_vulnerable_services"`
-	EvaluatedAt           time.Time          `json:"evaluated_at"`
+	WorkspaceID           uuid.UUID     `json:"workspace_id"`
+	PostureScore          int           `json:"posture_score"` // 0 to 100
+	OpenCriticalCount     int           `json:"open_critical_count"`
+	OpenHighCount         int           `json:"open_high_count"`
+	OpenMediumCount       int           `json:"open_medium_count"`
+	OpenLowCount          int           `json:"open_low_count"`
+	ResolvedExactCount    int           `json:"resolved_exact_count"`
+	ResolvedManualCount   int           `json:"resolved_manual_count"`
+	FalsePositiveRatio    float64       `json:"false_positive_ratio"`
+	MeanTimeToRemediate   time.Duration `json:"mean_time_to_remediate"`
+	TopViolatedRuleIDs    []string      `json:"top_violated_rule_ids"`
+	TopVulnerableServices []string      `json:"top_vulnerable_services"`
+	EvaluatedAt           time.Time     `json:"evaluated_at"`
 }
 
 // ContributorVelocityRecord tracks individual or team developer adoption of AI suggestions.
@@ -53,23 +53,23 @@ type ContributorVelocityRecord struct {
 
 // ReviewRecord encapsulates a completed review execution for analytical aggregation.
 type ReviewRecord struct {
-	ReviewID        uuid.UUID              `json:"review_id"`
-	WorkspaceID     uuid.UUID              `json:"workspace_id"`
-	RepositoryID    uuid.UUID              `json:"repository_id"`
-	RepoNamespace   string                 `json:"repo_namespace"`
-	AuthorEmail     string                 `json:"author_email"`
-	Duration        time.Duration          `json:"duration"`
-	FindingsCount   int                    `json:"findings_count"`
-	CriticalCount   int                    `json:"critical_count"`
-	HighCount       int                    `json:"high_count"`
-	MediumCount     int                    `json:"medium_count"`
-	LowCount        int                    `json:"low_count"`
-	AcceptedExact   int                    `json:"accepted_exact"`
-	AcceptedManual  int                    `json:"accepted_manual"`
-	DismissedCount  int                    `json:"dismissed_count"`
-	ViolatedRuleIDs []string               `json:"violated_rule_ids"`
-	PassedReview    bool                   `json:"passed_review"`
-	CreatedAt       time.Time              `json:"created_at"`
+	ReviewID        uuid.UUID     `json:"review_id"`
+	WorkspaceID     uuid.UUID     `json:"workspace_id"`
+	RepositoryID    uuid.UUID     `json:"repository_id"`
+	RepoNamespace   string        `json:"repo_namespace"`
+	AuthorEmail     string        `json:"author_email"`
+	Duration        time.Duration `json:"duration"`
+	FindingsCount   int           `json:"findings_count"`
+	CriticalCount   int           `json:"critical_count"`
+	HighCount       int           `json:"high_count"`
+	MediumCount     int           `json:"medium_count"`
+	LowCount        int           `json:"low_count"`
+	AcceptedExact   int           `json:"accepted_exact"`
+	AcceptedManual  int           `json:"accepted_manual"`
+	DismissedCount  int           `json:"dismissed_count"`
+	ViolatedRuleIDs []string      `json:"violated_rule_ids"`
+	PassedReview    bool          `json:"passed_review"`
+	CreatedAt       time.Time     `json:"created_at"`
 }
 
 // DeepDashboardAnalyticsService processes review histories to generate executive summaries and SLAs.

@@ -65,7 +65,7 @@ type UserController struct {
 	avatarBucket string
 }
 
-// AvatarObjectStore stores sanitized user profile images in external object storage (Supabase Storage).
+// AvatarObjectStore stores sanitized user profile images in external object storage (Neon Object Storage).
 type AvatarObjectStore interface {
 	UploadArtifact(ctx context.Context, bucketID, fileID, filename string, data io.Reader) (string, error)
 	DownloadArtifact(ctx context.Context, bucketID, fileID string) ([]byte, error)
@@ -96,7 +96,7 @@ func (c *UserController) WithMailer(sender mailer.EmailSender, appBaseURL string
 	return c
 }
 
-// WithAvatarStorage configures Supabase Storage as the dedicated object store for user avatars.
+// WithAvatarStorage configures Neon Object Storage as the dedicated object store for user avatars.
 func (c *UserController) WithAvatarStorage(store AvatarObjectStore, bucket string) *UserController {
 	if isNilInterface(store) {
 		store = nil
@@ -175,7 +175,7 @@ func (c *UserController) authMiddleware() func(http.Handler) http.Handler {
 func authenticatedProfile(w http.ResponseWriter, r *http.Request) (*models.AccountProfile, bool) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized", nil)
 		return nil, false
 	}
 	return profile, true
@@ -190,7 +190,7 @@ func (c *UserController) handleCheckEmail(w http.ResponseWriter, r *http.Request
 	// No AuthController is wired. The previous fallback answered
 	// {"exists": email != ""}, which claimed every address was taken. Answer
 	// honestly instead: the check cannot be performed.
-	http.Error(w, `{"error":"email availability check unavailable"}`, http.StatusServiceUnavailable)
+	writeJSONError(w, r, http.StatusServiceUnavailable, "email availability check unavailable", nil)
 }
 
 // handleGetInvite reports the invitation state for the calling account.
@@ -213,7 +213,7 @@ func (c *UserController) handleGetInvite(w http.ResponseWriter, r *http.Request)
 	userUUID := profile.ID
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -269,7 +269,7 @@ func (c *UserController) handleGetUserInfo(w http.ResponseWriter, r *http.Reques
 
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized", nil)
 		return
 	}
 
@@ -291,14 +291,14 @@ func (c *UserController) handleJoinOrganization(w http.ResponseWriter, r *http.R
 		InvitationCode string `json:"invitationCode,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
 	req.OrganizationID = strings.TrimSpace(req.OrganizationID)
 	req.InvitationCode = strings.TrimSpace(req.InvitationCode)
 	if req.OrganizationID == "" {
-		http.Error(w, `{"error":"organizationId is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "organizationId is required", nil)
 		return
 	}
 
@@ -307,12 +307,12 @@ func (c *UserController) handleJoinOrganization(w http.ResponseWriter, r *http.R
 	// and the write landed somewhere unintended.
 	orgUUID, err := uuid.Parse(req.OrganizationID)
 	if err != nil {
-		http.Error(w, `{"error":"organizationId must be a UUID"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "organizationId must be a UUID", nil)
 		return
 	}
 
 	if c.joinOrgUC == nil {
-		http.Error(w, `{"error":"organization join is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "organization join is unavailable", nil)
 		return
 	}
 
@@ -395,13 +395,13 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 
 	rawTarget := strings.TrimSpace(chi.URLParam(r, "targetUserId"))
 	if rawTarget == "" {
-		http.Error(w, `{"error":"targetUserId is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "targetUserId is required", nil)
 		return
 	}
 
 	targetID, err := uuid.Parse(rawTarget)
 	if err != nil {
-		http.Error(w, `{"error":"targetUserId must be a UUID"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "targetUserId must be a UUID", nil)
 		return
 	}
 
@@ -410,7 +410,7 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 	isSelf := targetID == profile.ID
 	isAdmin := profile.Role == models.RoleOwner || profile.Role == models.RoleAdmin
 	if !isSelf && !isAdmin {
-		http.Error(w, `{"error":"forbidden: you may only update your own profile"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: you may only update your own profile", nil)
 		return
 	}
 
@@ -466,13 +466,13 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 	)
 	if nextEmail != "" {
 		if !isSelf {
-			http.Error(w, `{"error":"forbidden: admins cannot change another user's email address"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "forbidden: admins cannot change another user's email address", nil)
 			return
 		}
 		var valErr error
 		canonNewEmail, cleanNewEmail, valErr = auth.ValidateEmailSyntax(nextEmail)
 		if valErr != nil {
-			http.Error(w, `{"error":"invalid email address"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid email address", nil)
 			return
 		}
 		if c.repo != nil {
@@ -486,11 +486,11 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 			emailChangeRequested = true
 			if curUserRecord != nil && strings.TrimSpace(curUserRecord.Password) != "" {
 				if req.CurrentPassword == "" {
-					http.Error(w, `{"error":"current password is required to change your email address"}`, http.StatusUnauthorized)
+					writeJSONError(w, r, http.StatusUnauthorized, "current password is required to change your email address", nil)
 					return
 				}
 				if !auth.VerifyPassword(req.CurrentPassword, curUserRecord.Password) {
-					http.Error(w, `{"error":"invalid current password"}`, http.StatusUnauthorized)
+					writeJSONError(w, r, http.StatusUnauthorized, "invalid current password", nil)
 					return
 				}
 			}
@@ -518,7 +518,7 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 		ecRepo, ok := c.repo.(emailChangeRepo)
 		signingSecret := c.authCtrl.emailChangeSigningSecret()
 		if !ok || signingSecret == "" {
-			http.Error(w, `{"error":"email change verification is not configured on this server"}`, http.StatusServiceUnavailable)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "email change verification is not configured on this server", nil)
 			return
 		}
 
@@ -532,17 +532,17 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 
 		rawToken, tokErr := auth.CreateEmailChangeToken(targetID, profile.WorkspaceID, oldEmail, cleanNewEmail, signingSecret, time.Hour)
 		if tokErr != nil {
-			http.Error(w, `{"error":"failed to create email verification token"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to create email verification token", nil)
 			return
 		}
 		if storeErr := ecRepo.CreateEmailChangeToken(r.Context(), profile.WorkspaceID, targetID, oldEmail, cleanNewEmail, canonNewEmail, rawToken, time.Hour); storeErr != nil {
 			switch {
 			case errors.Is(storeErr, database.ErrEmailAlreadyInUse):
-				http.Error(w, `{"error":"email address is already registered to another user"}`, http.StatusConflict)
+				writeJSONError(w, r, http.StatusConflict, "email address is already registered to another user", nil)
 			case errors.Is(storeErr, database.ErrUserNotFoundInWorkspace):
-				http.Error(w, `{"error":"user not found in workspace"}`, http.StatusNotFound)
+				writeJSONError(w, r, http.StatusNotFound, "user not found in workspace", nil)
 			default:
-				http.Error(w, `{"error":"failed to initiate email change"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed to initiate email change", nil)
 			}
 			return
 		}
@@ -724,7 +724,7 @@ func (c *UserController) handleUploadAvatar(w http.ResponseWriter, r *http.Reque
 	}
 	store, hasRepoAvatarStore := c.repo.(userAvatarStore)
 	if c.avatarStore == nil && (!hasRepoAvatarStore || store == nil) {
-		http.Error(w, `{"error":"avatar storage unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "avatar storage unavailable", nil)
 		return
 	}
 
@@ -733,33 +733,33 @@ func (c *UserController) handleUploadAvatar(w http.ResponseWriter, r *http.Reque
 	var raw []byte
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(maxAvatarUploadBytes + 16*1024); err != nil {
-			http.Error(w, `{"error":"avatar upload too large (max 512 KB)"}`, http.StatusRequestEntityTooLarge)
+			writeJSONError(w, r, http.StatusRequestEntityTooLarge, "avatar upload too large (max 512 KB)", nil)
 			return
 		}
 		file, _, err := r.FormFile("avatar")
 		if err != nil {
-			http.Error(w, `{"error":"multipart field 'avatar' is required"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "multipart field 'avatar' is required", nil)
 			return
 		}
 		defer file.Close()
 		var readErr error
 		raw, readErr = io.ReadAll(io.LimitReader(file, maxAvatarUploadBytes+1))
 		if readErr != nil {
-			http.Error(w, `{"error":"failed reading uploaded image"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "failed reading uploaded image", nil)
 			return
 		}
 	} else {
 		var readErr error
 		raw, readErr = io.ReadAll(io.LimitReader(r.Body, maxAvatarUploadBytes+1))
 		if readErr != nil {
-			http.Error(w, `{"error":"failed reading request payload"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "failed reading request payload", nil)
 			return
 		}
 	}
 
 	cleanPNG, err := SanitizeAvatarImage(raw)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
 
@@ -771,14 +771,14 @@ func (c *UserController) handleUploadAvatar(w http.ResponseWriter, r *http.Reque
 		}
 		if _, err := c.avatarStore.UploadArtifact(r.Context(), bucket, avatarObjectKey(profile.ID), "avatar.png", bytes.NewReader(cleanPNG)); err != nil {
 			slog.Error("Avatar storage upload failed", "user_id", profile.ID, "bucket", bucket, "error", err)
-			http.Error(w, `{"error":"failed persisting profile avatar"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting profile avatar", nil)
 			return
 		}
 		avatarURL = avatarPublicURL(profile.ID, cleanPNG)
 		if urlUpdater, ok := c.repo.(userAvatarURLUpdater); ok && urlUpdater != nil {
 			if err := urlUpdater.SaveUserAvatarURL(r.Context(), profile.ID, avatarURL); err != nil {
 				slog.Error("Avatar metadata persistence failed", "user_id", profile.ID, "error", err)
-				http.Error(w, `{"error":"failed updating profile avatar metadata"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed updating profile avatar metadata", nil)
 				return
 			}
 		}
@@ -786,7 +786,7 @@ func (c *UserController) handleUploadAvatar(w http.ResponseWriter, r *http.Reque
 		avatarURL, err = store.SaveUserAvatar(r.Context(), profile.ID, "image/png", cleanPNG)
 		if err != nil {
 			slog.Error("Avatar persistence failed", "user_id", profile.ID, "error", err)
-			http.Error(w, `{"error":"failed persisting profile avatar"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting profile avatar", nil)
 			return
 		}
 	}
@@ -802,12 +802,12 @@ func (c *UserController) handleGetAvatar(w http.ResponseWriter, r *http.Request)
 	rawID := strings.TrimSpace(chi.URLParam(r, "userId"))
 	uid, err := uuid.Parse(rawID)
 	if err != nil || uid == uuid.Nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid user id", nil)
 		return
 	}
 	store, hasRepoAvatarStore := c.repo.(userAvatarStore)
 	if c.avatarStore == nil && (!hasRepoAvatarStore || store == nil) {
-		http.Error(w, `{"error":"avatar service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "avatar service unavailable", nil)
 		return
 	}
 
@@ -840,7 +840,7 @@ func (c *UserController) handleDeleteAvatar(w http.ResponseWriter, r *http.Reque
 	}
 	store, hasRepoAvatarStore := c.repo.(userAvatarStore)
 	if c.avatarStore == nil && (!hasRepoAvatarStore || store == nil) {
-		http.Error(w, `{"error":"avatar storage unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "avatar storage unavailable", nil)
 		return
 	}
 
@@ -851,7 +851,7 @@ func (c *UserController) handleDeleteAvatar(w http.ResponseWriter, r *http.Reque
 		}
 		if err := c.avatarStore.DeleteArtifact(r.Context(), bucket, avatarObjectKey(profile.ID)); err != nil {
 			slog.Error("Avatar storage delete failed", "user_id", profile.ID, "bucket", bucket, "error", err)
-			http.Error(w, `{"error":"failed removing profile avatar"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed removing profile avatar", nil)
 			return
 		}
 	}
@@ -859,7 +859,7 @@ func (c *UserController) handleDeleteAvatar(w http.ResponseWriter, r *http.Reque
 	if hasRepoAvatarStore && store != nil {
 		if err := store.DeleteUserAvatar(r.Context(), profile.ID); err != nil {
 			slog.Error("Avatar delete failed", "user_id", profile.ID, "error", err)
-			http.Error(w, `{"error":"failed removing profile avatar"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed removing profile avatar", nil)
 			return
 		}
 	}
@@ -904,31 +904,31 @@ func (c *UserController) handleSendReferralInvite(w http.ResponseWriter, r *http
 		Email string `json:"email"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 	rawEmail := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Email, "\r", ""), "\n", ""))
 	parsed, err := mail.ParseAddress(rawEmail)
 	if err != nil || parsed == nil || !strings.Contains(parsed.Address, "@") {
-		http.Error(w, `{"error":"valid recipient email address is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "valid recipient email address is required", nil)
 		return
 	}
 	recipient := strings.ToLower(strings.TrimSpace(parsed.Address))
 	if profile.Email != "" && strings.EqualFold(recipient, strings.TrimSpace(profile.Email)) {
-		http.Error(w, `{"error":"you cannot refer your own email address"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "you cannot refer your own email address", nil)
 		return
 	}
 
 	store, hasStore := c.repo.(userReferralStore)
 	if hasStore && store != nil {
 		if recent, err := store.CountRecentReferrals(r.Context(), profile.ID, time.Hour); err == nil && recent >= maxReferralsPerHour {
-			http.Error(w, `{"error":"hourly referral invite limit reached; please try again later"}`, http.StatusTooManyRequests)
+			writeJSONError(w, r, http.StatusTooManyRequests, "hourly referral invite limit reached; please try again later", nil)
 			return
 		}
 	}
 
 	if c.mailer == nil {
-		http.Error(w, `{"error":"email delivery is not configured on this deployment"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email delivery is not configured on this deployment", nil)
 		return
 	}
 
@@ -945,7 +945,7 @@ func (c *UserController) handleSendReferralInvite(w http.ResponseWriter, r *http
 
 	if err := c.mailer.SendReferralInviteEmail(r.Context(), recipient, referrerName, profile.Email, referralURL); err != nil {
 		slog.Warn("Referral invite email dispatch failed", "user_id", profile.ID, "recipient", recipient, "error", err)
-		http.Error(w, `{"error":"failed sending referral invitation email"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "failed sending referral invitation email", nil)
 		return
 	}
 
@@ -976,24 +976,24 @@ func (c *UserController) handleGetInvitationToken(w http.ResponseWriter, r *http
 		return
 	}
 	if profile.Role != models.RoleOwner && profile.Role != models.RoleAdmin {
-		http.Error(w, `{"error":"forbidden: owner or admin permission required to access invitation tokens"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: owner or admin permission required to access invitation tokens", nil)
 		return
 	}
 	targetID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "targetUserId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid targetUserId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid targetUserId", nil)
 		return
 	}
 	tokenStore, ok := c.repo.(interface {
 		GetOrCreateInvitationTokenForUser(ctx context.Context, wsID, targetUserID uuid.UUID, inviterEmail string) (string, error)
 	})
 	if !ok || tokenStore == nil {
-		http.Error(w, `{"error":"invitation token store unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "invitation token store unavailable", nil)
 		return
 	}
 	token, err := tokenStore.GetOrCreateInvitationTokenForUser(r.Context(), profile.WorkspaceID, targetID, profile.Email)
 	if err != nil || token == "" {
-		http.Error(w, `{"error":"pending workspace member not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "pending workspace member not found", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1018,7 +1018,7 @@ func (c *UserController) HandlePublicUnsubscribe(w http.ResponseWriter, r *http.
 		}
 	}
 	if token == "" {
-		http.Error(w, `{"error":"unsubscribe token is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsubscribe token is required", nil)
 		return
 	}
 
@@ -1028,7 +1028,7 @@ func (c *UserController) HandlePublicUnsubscribe(w http.ResponseWriter, r *http.
 	}
 	email, category, err := mailer.VerifyUnsubscribeToken(token, secret)
 	if err != nil {
-		http.Error(w, `{"error":"invalid or expired unsubscribe token"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired unsubscribe token", nil)
 		return
 	}
 
@@ -1036,11 +1036,11 @@ func (c *UserController) HandlePublicUnsubscribe(w http.ResponseWriter, r *http.
 		UnsubscribeEmailCategory(ctx context.Context, email, category string) error
 	})
 	if !ok || store == nil {
-		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email preferences repository unavailable", nil)
 		return
 	}
 	if err := store.UnsubscribeEmailCategory(r.Context(), email, category); err != nil {
-		http.Error(w, `{"error":"failed saving unsubscribe preference"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed saving unsubscribe preference", nil)
 		return
 	}
 
@@ -1061,12 +1061,12 @@ func (c *UserController) handleGetEmailPreferences(w http.ResponseWriter, r *htt
 		GetUserEmailPreferences(ctx context.Context, userID uuid.UUID) ([]string, error)
 	})
 	if !ok || store == nil {
-		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email preferences repository unavailable", nil)
 		return
 	}
 	unsub, err := store.GetUserEmailPreferences(r.Context(), profile.ID)
 	if err != nil {
-		http.Error(w, `{"error":"failed loading email preferences"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading email preferences", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1085,12 +1085,12 @@ func (c *UserController) handleUpdateEmailPreferences(w http.ResponseWriter, r *
 		UnsubscribedCategories []string `json:"unsubscribedCategories"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request body", nil)
 		return
 	}
 	for _, cat := range req.UnsubscribedCategories {
 		if !mailer.IsValidUnsubscribeCategory(cat) {
-			http.Error(w, fmt.Sprintf(`{"error":"unsupported email preference category %q"}`, cat), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, fmt.Sprintf("unsupported email preference category %q", cat), nil)
 			return
 		}
 	}
@@ -1098,11 +1098,11 @@ func (c *UserController) handleUpdateEmailPreferences(w http.ResponseWriter, r *
 		SetUserEmailPreferences(ctx context.Context, userID uuid.UUID, categories []string) error
 	})
 	if !ok || store == nil {
-		http.Error(w, `{"error":"email preferences repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email preferences repository unavailable", nil)
 		return
 	}
 	if err := store.SetUserEmailPreferences(r.Context(), profile.ID, req.UnsubscribedCategories); err != nil {
-		http.Error(w, `{"error":"failed updating email preferences"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating email preferences", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1126,34 +1126,34 @@ func (c *UserController) handleConfirmEmailChange(w http.ResponseWriter, r *http
 		Token string `json:"token"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request body", nil)
 		return
 	}
 	req.Token = strings.TrimSpace(req.Token)
 	if req.Token == "" {
-		http.Error(w, `{"error":"token is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "token is required", nil)
 		return
 	}
 
 	signingSecret := c.authCtrl.emailChangeSigningSecret()
 	if signingSecret == "" {
-		http.Error(w, `{"error":"email change verification is not configured"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email change verification is not configured", nil)
 		return
 	}
 
 	claims, err := auth.VerifyEmailChangeToken(req.Token, signingSecret)
 	if err != nil {
-		http.Error(w, `{"error":"invalid or expired email change token"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid or expired email change token", nil)
 		return
 	}
 	if claims.UserID != profile.ID || claims.WorkspaceID != profile.WorkspaceID {
-		http.Error(w, `{"error":"email change token does not match the authenticated account"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "email change token does not match the authenticated account", nil)
 		return
 	}
 
 	ecRepo, ok := c.repo.(emailChangeRepo)
 	if !ok || ecRepo == nil {
-		http.Error(w, `{"error":"email change repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email change repository unavailable", nil)
 		return
 	}
 
@@ -1161,13 +1161,13 @@ func (c *UserController) handleConfirmEmailChange(w http.ResponseWriter, r *http
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrEmailAlreadyInUse):
-			http.Error(w, `{"error":"email address is already registered to another user"}`, http.StatusConflict)
+			writeJSONError(w, r, http.StatusConflict, "email address is already registered to another user", nil)
 		case errors.Is(err, database.ErrEmailChangeTokenInvalid):
-			http.Error(w, `{"error":"invalid, expired, or already used email change token"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid, expired, or already used email change token", nil)
 		case errors.Is(err, database.ErrUserNotFoundInWorkspace):
-			http.Error(w, `{"error":"user not found in workspace"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "user not found in workspace", nil)
 		default:
-			http.Error(w, `{"error":"failed completing email change"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed completing email change", nil)
 		}
 		return
 	}
@@ -1200,17 +1200,17 @@ func (c *UserController) handleExportUserData(w http.ResponseWriter, r *http.Req
 	}
 	store, ok := c.repo.(userGDPRStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"gdpr export service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "gdpr export service unavailable", nil)
 		return
 	}
 
 	exported, err := store.ExportUserGDPRData(r.Context(), profile.ID, profile.WorkspaceID)
 	if err != nil {
 		if errors.Is(err, database.ErrUserNotFoundInWorkspace) {
-			http.Error(w, `{"error":"account record not found"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "account record not found", nil)
 			return
 		}
-		http.Error(w, `{"error":"failed exporting personal data"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed exporting personal data", nil)
 		return
 	}
 
@@ -1229,18 +1229,18 @@ func (c *UserController) handleDeleteAccount(w http.ResponseWriter, r *http.Requ
 	}
 	store, ok := c.repo.(userGDPRStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"gdpr account deletion service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "gdpr account deletion service unavailable", nil)
 		return
 	}
 
 	if err := store.DeleteUserAccountGDPR(r.Context(), profile.ID, profile.WorkspaceID); err != nil {
 		switch {
 		case errors.Is(err, database.ErrSoleOwnerHasMembers):
-			http.Error(w, `{"error":"Cannot delete account while you are the sole owner of a workspace with active members. Transfer workspace ownership or remove other members first."}`, http.StatusConflict)
+			writeJSONError(w, r, http.StatusConflict, "Cannot delete account while you are the sole owner of a workspace with active members. Transfer workspace ownership or remove other members first.", nil)
 		case errors.Is(err, database.ErrUserNotFoundInWorkspace):
-			http.Error(w, `{"error":"account record not found"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "account record not found", nil)
 		default:
-			http.Error(w, `{"error":"failed deleting account"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed deleting account", nil)
 		}
 		return
 	}
@@ -1305,17 +1305,17 @@ func (c *UserController) handleGetPrivacyConsent(w http.ResponseWriter, r *http.
 	}
 	store, ok := c.repo.(userPrivacyComplianceStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"privacy compliance service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "privacy compliance service unavailable", nil)
 		return
 	}
 
 	prefs, err := store.GetUserPrivacyPreferences(r.Context(), profile.ID)
 	if err != nil {
 		if errors.Is(err, database.ErrUserNotFoundInWorkspace) {
-			http.Error(w, `{"error":"account record not found"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "account record not found", nil)
 			return
 		}
-		http.Error(w, `{"error":"failed loading privacy preferences"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading privacy preferences", nil)
 		return
 	}
 
@@ -1339,14 +1339,14 @@ func (c *UserController) handleUpdatePrivacyConsent(w http.ResponseWriter, r *ht
 	}
 	store, ok := c.repo.(userPrivacyComplianceStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"privacy compliance service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "privacy compliance service unavailable", nil)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var req database.UserPrivacyPreferencesUpdate
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
@@ -1354,10 +1354,10 @@ func (c *UserController) handleUpdatePrivacyConsent(w http.ResponseWriter, r *ht
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "invalid") || strings.Contains(msg, "exceeds") || strings.Contains(msg, "required") {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
-		http.Error(w, `{"error":"failed updating privacy preferences"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating privacy preferences", nil)
 		return
 	}
 
@@ -1376,7 +1376,7 @@ func (c *UserController) handleWithdrawPrivacyConsent(w http.ResponseWriter, r *
 	}
 	store, ok := c.repo.(userPrivacyComplianceStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"privacy compliance service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "privacy compliance service unavailable", nil)
 		return
 	}
 
@@ -1384,7 +1384,7 @@ func (c *UserController) handleWithdrawPrivacyConsent(w http.ResponseWriter, r *
 		WithdrawAll: true,
 	})
 	if err != nil {
-		http.Error(w, `{"error":"failed withdrawing privacy consents"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed withdrawing privacy consents", nil)
 		return
 	}
 
@@ -1404,13 +1404,13 @@ func (c *UserController) handleListPrivacyGrievances(w http.ResponseWriter, r *h
 	}
 	store, ok := c.repo.(userPrivacyComplianceStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"privacy compliance service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "privacy compliance service unavailable", nil)
 		return
 	}
 
 	items, err := store.ListUserPrivacyGrievances(r.Context(), profile.WorkspaceID, profile.ID)
 	if err != nil {
-		http.Error(w, `{"error":"failed listing privacy grievances"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing privacy grievances", nil)
 		return
 	}
 
@@ -1429,14 +1429,14 @@ func (c *UserController) handleCreatePrivacyGrievance(w http.ResponseWriter, r *
 	}
 	store, ok := c.repo.(userPrivacyComplianceStore)
 	if !ok || store == nil {
-		http.Error(w, `{"error":"privacy compliance service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "privacy compliance service unavailable", nil)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 	var req database.PrivacyGrievanceInput
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
@@ -1444,10 +1444,10 @@ func (c *UserController) handleCreatePrivacyGrievance(w http.ResponseWriter, r *
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "required") || strings.Contains(msg, "exceeds") {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
-		http.Error(w, `{"error":"failed filing privacy grievance"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed filing privacy grievance", nil)
 		return
 	}
 

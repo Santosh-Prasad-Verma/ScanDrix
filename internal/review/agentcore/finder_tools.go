@@ -6,6 +6,7 @@ package agentcore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/tools"
 	agentSkills "github.com/scandrix/backend/internal/agents/skills"
+	"github.com/scandrix/backend/internal/llm"
 )
 
 const (
@@ -53,10 +55,10 @@ type BaseAgentTool struct {
 	ExecHandler func(ctx contracts.ToolContext, input any) (contracts.ToolResult, error)
 }
 
-func (b *BaseAgentTool) Name() string                        { return b.ToolName }
-func (b *BaseAgentTool) Description() string                 { return b.ToolDesc }
-func (b *BaseAgentTool) InputSchema() contracts.JSONSchema   { return b.Schema }
-func (b *BaseAgentTool) Strict() bool                        { return b.IsStrict }
+func (b *BaseAgentTool) Name() string                      { return b.ToolName }
+func (b *BaseAgentTool) Description() string               { return b.ToolDesc }
+func (b *BaseAgentTool) InputSchema() contracts.JSONSchema { return b.Schema }
+func (b *BaseAgentTool) Strict() bool                      { return b.IsStrict }
 func (b *BaseAgentTool) Execute(ctx contracts.ToolContext, input any) (contracts.ToolResult, error) {
 	return b.ExecHandler(ctx, input)
 }
@@ -86,11 +88,11 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 	}
 
 	readOnlyNavTools := map[string]bool{
-		"readFile":                  true,
-		"listDir":                   true,
-		"grep":                      true,
-		"getCallers":                true,
-		"gitDiff":                   true,
+		"readFile":                    true,
+		"listDir":                     true,
+		"grep":                        true,
+		"getCallers":                  true,
+		"gitDiff":                     true,
 		agentSkills.LoadSkillToolName: true,
 	}
 
@@ -116,8 +118,8 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 				return contracts.ToolResult{Output: "Error: path is required", IsError: true}, nil
 			}
 
-			startLine, _ := inputMap["startLine"].(int)
-			endLine, _ := inputMap["endLine"].(int)
+			startLine := parseJSONInt(inputMap["startLine"])
+			endLine := parseJSONInt(inputMap["endLine"])
 
 			if opts.FS == nil {
 				return contracts.ToolResult{Output: "Error: repository FS unavailable", IsError: true}, nil
@@ -125,7 +127,7 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 
 			content, err := opts.FS.ReadFile(ctx.Context, path, startLine, endLine)
 			if err != nil {
-				return contracts.ToolResult{Output: fmt.Sprintf("Error reading file: %v", err), IsError: true}, nil
+				return contracts.ToolResult{Output: formatMissingReadHint(path, err.Error(), opts.ChangedFiles), IsError: true}, nil
 			}
 
 			// OutlineFirst check
@@ -196,7 +198,10 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 
 			matches, err := opts.FS.Grep(ctx.Context, query, path)
 			if err != nil {
-				return contracts.ToolResult{Output: fmt.Sprintf("Error running grep: %v", err), IsError: true}, nil
+				return contracts.ToolResult{Output: fmt.Sprintf("Error running grep for %q (path=%q): %v. Retry with a simpler literal symbol or omit path filter to search the full repo.", query, path, err), IsError: true}, nil
+			}
+			if strings.TrimSpace(matches) == "" {
+				return contracts.ToolResult{Output: fmt.Sprintf("No matches found for %q (path=%q). Do not assume absence proves a bug; try a shorter symbol or omit path filter.", query, path)}, nil
 			}
 			return contracts.ToolResult{Output: matches}, nil
 		},
@@ -224,7 +229,10 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 
 			callers, err := opts.FS.GetCallers(ctx.Context, symbol, file)
 			if err != nil {
-				return contracts.ToolResult{Output: fmt.Sprintf("Error finding callers: %v", err), IsError: true}, nil
+				return contracts.ToolResult{Output: fmt.Sprintf("Error finding callers for %q (file=%q): %v. Fall back to grep with symbol=%q to trace callers before concluding.", symbol, file, err, symbol), IsError: true}, nil
+			}
+			if strings.TrimSpace(callers) == "" {
+				return contracts.ToolResult{Output: fmt.Sprintf("No callers returned for %q (file=%q). Run grep for %q to verify indirect references or middleware wiring before deciding.", symbol, file, symbol)}, nil
 			}
 			return contracts.ToolResult{Output: callers}, nil
 		},
@@ -278,16 +286,54 @@ func BuildFinderToolRegistry(opts FinderToolRegistryOptions) (contracts.ToolRegi
 		}))
 	}
 
+	repoContentTools := map[string]bool{
+		"readFile":   true,
+		"listDir":    true,
+		"grep":       true,
+		"getCallers": true,
+		"gitDiff":    true,
+	}
+
+	streakTracker := NewToolFailureStreakTracker(DefaultToolFailureStreakLimit)
 	for _, t := range rawTools {
+		wrapped := t
 		if readOnlyNavTools[t.Name()] {
-			toolList = append(toolList, tools.NewCachingTool(t, cache))
-		} else {
-			toolList = append(toolList, t)
+			wrapped = tools.NewCachingTool(t, cache)
 		}
+		guarded := WrapToolWithFailureStreak(wrapped, streakTracker)
+		if repoContentTools[t.Name()] {
+			guarded = wrapUntrustedSandboxToolOutput(guarded)
+		}
+		toolList = append(toolList, guarded)
 	}
 
 	registry := tools.NewInMemoryToolRegistry(toolList...)
 	return registry, cache
+}
+
+type untrustedSandboxOutputTool struct {
+	inner contracts.AgentTool
+}
+
+func wrapUntrustedSandboxToolOutput(inner contracts.AgentTool) contracts.AgentTool {
+	if inner == nil {
+		return nil
+	}
+	return &untrustedSandboxOutputTool{inner: inner}
+}
+
+func (u *untrustedSandboxOutputTool) Name() string                      { return u.inner.Name() }
+func (u *untrustedSandboxOutputTool) Description() string               { return u.inner.Description() }
+func (u *untrustedSandboxOutputTool) InputSchema() contracts.JSONSchema { return u.inner.InputSchema() }
+func (u *untrustedSandboxOutputTool) Strict() bool                      { return u.inner.Strict() }
+
+func (u *untrustedSandboxOutputTool) Execute(ctx contracts.ToolContext, input any) (contracts.ToolResult, error) {
+	res, err := u.inner.Execute(ctx, input)
+	if err != nil || res.IsError || strings.TrimSpace(res.Output) == "" {
+		return res, err
+	}
+	res.Output = llm.WrapUntrustedNoncedXML("sandbox_output", res.Output)
+	return res, nil
 }
 
 // generateSymbolOutline produces a fast structural outline of top-level functions and classes.
@@ -340,5 +386,53 @@ func formatMissingDiffHint(requestedPath, reason string, changedFiles []string) 
 		fmt.Fprintf(&sb, " (+ %d more)", len(sorted)-maxDiffHintPaths)
 	}
 	sb.WriteString("\nUse readFile instead of gitDiff to inspect files outside the changed set.")
+	return sb.String()
+}
+
+// parseJSONInt handles int, int64, float64 (standard encoding/json output), json.Number,
+// and numeric strings so tool arguments like startLine/endLine never silently decode to 0.
+func parseJSONInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int32:
+		return int(n)
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case float32:
+		return int(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+	case string:
+		if i, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+			return i
+		}
+	}
+	return 0
+}
+
+// formatMissingReadHint returns a self-correcting error message when readFile fails,
+// surfacing candidate changed paths so the LLM avoids guessing nonexistent paths.
+func formatMissingReadHint(requestedPath, reason string, changedFiles []string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Error reading file %q: %s\n", requestedPath, reason)
+	if len(changedFiles) == 0 {
+		sb.WriteString("Use listDir or grep to locate the exact path; never infer file contents without reading them.")
+		return sb.String()
+	}
+	sorted := append([]string(nil), changedFiles...)
+	sort.Strings(sorted)
+	sb.WriteString("Check path spelling. Changed files in this PR: ")
+	if len(sorted) <= maxDiffHintPaths {
+		sb.WriteString(strings.Join(sorted, ", "))
+	} else {
+		sb.WriteString(strings.Join(sorted[:maxDiffHintPaths], ", "))
+		fmt.Fprintf(&sb, " (+ %d more)", len(sorted)-maxDiffHintPaths)
+	}
+	sb.WriteString("\nUse listDir or grep to locate the exact file; never guess file contents.")
 	return sb.String()
 }

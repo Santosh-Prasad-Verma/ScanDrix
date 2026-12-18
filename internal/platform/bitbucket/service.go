@@ -333,3 +333,35 @@ func (s *BitbucketService) GetRecentRepositoryComments(ctx context.Context, orgD
 	return s.resolveService(orgData).GetRecentRepositoryComments(ctx, orgData, repo, limit)
 }
 
+func (s *BitbucketService) ClosePullRequest(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, tokenOverride string) error {
+	return s.resolveService(orgData).ClosePullRequest(ctx, orgData, repo, prNumber, tokenOverride)
+}
+
+func (s *BitbucketService) AddLabels(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, labels []string, tokenOverride string) error {
+	return s.resolveService(orgData).AddLabels(ctx, orgData, repo, prNumber, labels, tokenOverride)
+}
+
+func (s *BitbucketService) RemoveLabels(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, labels []string, tokenOverride string) error {
+	return s.resolveService(orgData).RemoveLabels(ctx, orgData, repo, prNumber, labels, tokenOverride)
+}
+
+func (s *BitbucketService) ListCheckRuns(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, headSHA string, tokenOverride string) (types.CheckRollupResult, error) {
+	return s.resolveService(orgData).ListCheckRuns(ctx, orgData, repo, headSHA, tokenOverride)
+}
+
+func (s *BitbucketService) EnqueueMergeQueue(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, headSHA string, tokenOverride string) (types.MergeQueueResult, error) {
+	return s.resolveService(orgData).EnqueueMergeQueue(ctx, orgData, repo, prNumber, headSHA, tokenOverride)
+}
+
+func (s *BitbucketService) CompareCommits(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, baseRef, headSHA string, checkPaths []string, tokenOverride string) (types.CommitCompareResult, error) {
+	return s.resolveService(orgData).CompareCommits(ctx, orgData, repo, baseRef, headSHA, checkPaths, tokenOverride)
+}
+
+func (s *BitbucketService) GetFileCommitHistory(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, branch string, paths []string, limit int, tokenOverride string) ([]types.FileCommitAuthor, error) {
+	return s.resolveService(orgData).GetFileCommitHistory(ctx, orgData, repo, branch, paths, limit, tokenOverride)
+}
+
+func (s *BitbucketService) ListAccessibleRepositories(ctx context.Context, userOAuthToken string) ([]string, error) {
+	return s.cloudService.ListAccessibleRepositories(ctx, userOAuthToken)
+}
+

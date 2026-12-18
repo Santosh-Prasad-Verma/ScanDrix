@@ -271,9 +271,9 @@ func TestBenchmark_MultiAgentCoordinatorConcurrency(t *testing.T) {
 			defer wg.Done()
 
 			input := orchestrator.ReviewAgentInput{
-				WorkspaceID:    uuid.New(),
-				RepositoryID:   uuid.New(),
-				PRNumber:       1000 + iteration,
+				WorkspaceID:  uuid.New(),
+				RepositoryID: uuid.New(),
+				PRNumber:     1000 + iteration,
 				ReviewOptions: orchestrator.ReviewOptions{
 					Security:      true,
 					Performance:   true,

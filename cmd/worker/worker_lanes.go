@@ -61,17 +61,29 @@ func ResolveExecutionLane(eventType string, cmdKind commands.CommandKind) (queue
 		commands.CommandDismiss,
 		commands.CommandCreateTicket,
 		commands.CommandExplain,
-		commands.CommandChat:
+		commands.CommandChat,
+		commands.CommandConfiguration,
+		commands.CommandEmitPathInstructions,
+		commands.CommandTrack,
+		commands.CommandFixed,
+		commands.CommandApprove,
+		commands.CommandSkipPostMerge,
+		commands.CommandRateLimit:
 		return queue.FastCommandQueue, LaneFast
 	case commands.CommandReview,
 		commands.CommandBusinessLogic,
 		commands.CommandGenerateTests,
 		commands.CommandGenerateDocstrings,
-		commands.CommandGenerateDiagram:
+		commands.CommandGenerateDiagram,
+		commands.CommandGenerateConfiguration,
+		commands.CommandGenerateVocabulary,
+		commands.CommandAutofix,
+		commands.CommandLocalCommit,
+		commands.CommandEvaluatePreMergeCheck:
 		return queue.ReviewTaskQueue, LaneHeavy
 	}
 
-	if strings.HasPrefix(cleanEvent, "command.") || strings.HasPrefix(cleanEvent, "fast.") {
+	if strings.HasPrefix(cleanEvent, "command.") || strings.HasPrefix(cleanEvent, "fast.") || cleanEvent == "ide.review.requested" {
 		return queue.FastCommandQueue, LaneFast
 	}
 	return queue.ReviewTaskQueue, LaneHeavy

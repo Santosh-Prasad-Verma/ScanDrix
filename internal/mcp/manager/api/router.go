@@ -3,11 +3,13 @@ package api
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
+	"github.com/scandrix/backend/internal/cache/limiter"
 )
 
 // RouterConfig defines settings for wiring the MCP Manager HTTP router.
@@ -17,6 +19,7 @@ type RouterConfig struct {
 	JWTSecret      string
 	InternalSecret string
 	CORSOrigins    []string
+	RateLimiter    limiter.RateLimiter
 	DocsUser       string
 	DocsPass       string
 	DocsEnabled    bool
@@ -33,7 +36,17 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(scandrixMiddleware.SecurityHeaders)
 	r.Use(scandrixMiddleware.RequestBodyLimit(1 << 20))
+	rl := cfg.RateLimiter
+	if rl == nil {
+		rl = limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
+			Capacity:          120,
+			RefillRatePerSec:  2,
+			ExpirationTimeout: 5 * time.Minute,
+		})
+	}
+	r.Use(scandrixMiddleware.RateLimit(rl))
 
 	// CORS configuration
 	allowedOrigins := cfg.CORSOrigins

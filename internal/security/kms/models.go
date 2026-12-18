@@ -20,6 +20,7 @@ const (
 type EncryptedEnvelope struct {
 	Format       string    `json:"format,omitempty"`
 	WorkspaceID  string    `json:"workspace_id,omitempty"`
+	RepositoryID string    `json:"repository_id,omitempty"`
 	Purpose      string    `json:"purpose,omitempty"`
 	Provider     string    `json:"provider,omitempty"`
 	KeyID        string    `json:"key_id"`

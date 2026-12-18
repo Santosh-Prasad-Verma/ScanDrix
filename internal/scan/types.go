@@ -23,14 +23,14 @@ const (
 
 // ScanTarget specifies the repository or directory parameters for a whole-codebase audit.
 type ScanTarget struct {
-	RootDir              string            `json:"root_dir"`
-	IncludePaths         []string          `json:"include_paths,omitempty"`
-	ExcludePaths         []string          `json:"exclude_paths,omitempty"`
-	LanguageFilters      []string          `json:"language_filters,omitempty"`
-	MaxFileSize          int64             `json:"max_file_size,omitempty"`           // default 1MB (1048576 bytes)
-	TokenBudgetPerBatch  int               `json:"token_budget_per_batch,omitempty"` // default 32000
-	Mode                 ScanMode          `json:"mode,omitempty"`                   // quick, deep, security
-	Metadata             map[string]string `json:"metadata,omitempty"`
+	RootDir             string            `json:"root_dir"`
+	IncludePaths        []string          `json:"include_paths,omitempty"`
+	ExcludePaths        []string          `json:"exclude_paths,omitempty"`
+	LanguageFilters     []string          `json:"language_filters,omitempty"`
+	MaxFileSize         int64             `json:"max_file_size,omitempty"`          // default 1MB (1048576 bytes)
+	TokenBudgetPerBatch int               `json:"token_budget_per_batch,omitempty"` // default 32000
+	Mode                ScanMode          `json:"mode,omitempty"`                   // quick, deep, security
+	Metadata            map[string]string `json:"metadata,omitempty"`
 }
 
 // ScannedFile represents an individual codebase file eligible for audit.
@@ -70,16 +70,16 @@ type ScanFinding struct {
 
 // ScanSummary aggregates high-level metrics and overall codebase health.
 type ScanSummary struct {
-	TotalFiles          int                    `json:"total_files"`
-	TotalLines          int                    `json:"total_lines"`
-	TotalBytes          int64                  `json:"total_bytes"`
-	TotalBatches        int                    `json:"total_batches"`
-	TotalTokens         int                    `json:"total_tokens"`
-	FindingsBySeverity  map[string]int         `json:"findings_by_severity"`
-	FindingsByCategory  map[string]int         `json:"findings_by_category"`
-	CodeHealthScore     int                    `json:"code_health_score"` // 0-100
-	Duration            time.Duration          `json:"duration"`
-	ScannedAt           time.Time              `json:"scanned_at"`
+	TotalFiles         int            `json:"total_files"`
+	TotalLines         int            `json:"total_lines"`
+	TotalBytes         int64          `json:"total_bytes"`
+	TotalBatches       int            `json:"total_batches"`
+	TotalTokens        int            `json:"total_tokens"`
+	FindingsBySeverity map[string]int `json:"findings_by_severity"`
+	FindingsByCategory map[string]int `json:"findings_by_category"`
+	CodeHealthScore    int            `json:"code_health_score"` // 0-100
+	Duration           time.Duration  `json:"duration"`
+	ScannedAt          time.Time      `json:"scanned_at"`
 }
 
 // ScanResult is the comprehensive report produced by a whole-repository audit.

@@ -35,6 +35,7 @@ func main() {
 	flag.Parse()
 
 	// Setup graceful cancellation on SIGINT / SIGTERM
+	config.LoadEnvFiles()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

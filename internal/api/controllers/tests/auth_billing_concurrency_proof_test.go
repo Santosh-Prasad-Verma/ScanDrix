@@ -86,7 +86,7 @@ func randomProofHex(n int) string {
 
 func readProofDSN() string {
 	// Only run live DB concurrency proofs when an explicit opt-in test DSN is set.
-	// Never read .env DIRECT_URL / SUPABASE_DIRECT_URL so local test runs cannot
+	// Never read .env DIRECT_URL so local test runs cannot
 	// touch staging or production databases.
 	for _, k := range []string{
 		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
@@ -103,6 +103,10 @@ func initAuthProofDB() {
 	dsn := readProofDSN()
 	if dsn == "" {
 		authProofInitErr = fmt.Errorf("no test Postgres DSN available (SCANDRIX_ANALYTICS_TEST_DATABASE_URL / SCANDRIX_TEST_DATABASE_URL unset)")
+		return
+	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		authProofInitErr = err
 		return
 	}
 

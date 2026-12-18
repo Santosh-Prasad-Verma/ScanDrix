@@ -35,10 +35,18 @@ type MCPManagerConfig struct {
 	DocsSpecPath     string
 }
 
-// Load reads and validates configuration from environment variables.
-func Load() (*MCPManagerConfig, error) {
+// LoadEnvFiles loads local .env overrides when explicitly invoked by cmd/mcp-manager.
+func LoadEnvFiles() {
+	if envFile := strings.TrimSpace(os.Getenv("SCANDRIX_ENV_FILE")); envFile != "" {
+		_ = godotenv.Load(envFile)
+		return
+	}
 	_ = godotenv.Load(".env")
 	_ = godotenv.Load("../.env")
+}
+
+// Load reads and validates configuration from environment variables.
+func Load() (*MCPManagerConfig, error) {
 
 	port := 3101
 	if portStr := os.Getenv("API_MCP_MANAGER_PORT"); portStr != "" {

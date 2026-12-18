@@ -29,7 +29,15 @@ func TestAccessTokenRejectsInvalidSecurityClaims(t *testing.T) {
 	}
 
 	now := time.Now().Unix()
-	baseline := map[string]any{"sub": uuid.NewString(), "ws": uuid.NewString(), "role": "OWNER", "iat": now, "exp": now + 900}
+	baseline := map[string]any{
+		"sub":  uuid.NewString(),
+		"ws":   uuid.NewString(),
+		"role": "OWNER",
+		"iss":  auth.DefaultJWTIssuer,
+		"aud":  auth.DefaultJWTAudience,
+		"iat":  now,
+		"exp":  now + 900,
+	}
 	sign := func(claims map[string]any) string {
 		payload, err := json.Marshal(claims)
 		if err != nil {
@@ -42,6 +50,18 @@ func TestAccessTokenRejectsInvalidSecurityClaims(t *testing.T) {
 	}
 	if _, err := a.VerifyToken(sign(baseline)); err != nil {
 		t.Fatalf("control: a valid EdDSA access token was rejected: %v", err)
+	}
+
+	// Reject missing or mismatched iss/aud claims (SEC-014).
+	for _, badClaims := range []map[string]any{
+		{"sub": baseline["sub"], "ws": baseline["ws"], "role": "OWNER", "aud": auth.DefaultJWTAudience, "iat": now, "exp": now + 900},
+		{"sub": baseline["sub"], "ws": baseline["ws"], "role": "OWNER", "iss": "evil-issuer", "aud": auth.DefaultJWTAudience, "iat": now, "exp": now + 900},
+		{"sub": baseline["sub"], "ws": baseline["ws"], "role": "OWNER", "iss": auth.DefaultJWTIssuer, "iat": now, "exp": now + 900},
+		{"sub": baseline["sub"], "ws": baseline["ws"], "role": "OWNER", "iss": auth.DefaultJWTIssuer, "aud": "scandrix-helpdesk", "iat": now, "exp": now + 900},
+	} {
+		if _, err := a.VerifyToken(sign(badClaims)); err == nil {
+			t.Fatalf("expected invalid iss/aud token to fail verification: %+v", badClaims)
+		}
 	}
 
 	// Reject typed tokens (such as MFA challenge tokens) on the access-token path.

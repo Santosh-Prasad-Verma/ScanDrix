@@ -1,0 +1,26 @@
+meta {
+  name: 01 - Analytics Suite PR Reviews Summary
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/analytics/pr-reviews/summary?days=30
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Returns structured summary envelope", function() {
+    const data = res.getBody();
+    expect(data).to.be.an('object');
+  });
+}

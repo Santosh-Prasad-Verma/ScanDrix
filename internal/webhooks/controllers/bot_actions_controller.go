@@ -11,13 +11,56 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/chatops"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/enterprise/rbac"
 	"github.com/scandrix/backend/internal/integrations/slack"
 	"github.com/scandrix/backend/internal/integrations/teams"
+	"github.com/scandrix/backend/internal/triage"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 const maxBotActionBodyBytes int64 = 2 << 20 // 2 MiB max payload for interactive bot callbacks
+
+// BotActionRepo abstracts the database mutations performed by interactive bot callbacks.
+type BotActionRepo interface {
+	InsertOutboxEvent(ctx context.Context, event *models.OutboxRecord) error
+	ResolveFindingByTicketKey(ctx context.Context, wsID uuid.UUID, platform, ticketKey, targetStatus, dismissalReason string) (int, error)
+}
+
+// BotActionAuthzStore verifies ChatOps workspace bindings, channel approvals, and linked member RBAC roles.
+type BotActionAuthzStore interface {
+	ResolveWorkspaceBinding(ctx context.Context, provider chatops.Provider, teamOrGuildID string) (uuid.UUID, error)
+	ResolveWorkspaceForSlackTeam(ctx context.Context, teamID string) (uuid.UUID, error)
+	IsChannelApproved(ctx context.Context, wsID uuid.UUID, provider chatops.Provider, teamOrGuildID, channelID string) (bool, error)
+	GetWorkspaceMemberRole(ctx context.Context, wsID, userID uuid.UUID) (role string, active bool, err error)
+	ResolveSlackUserByExternalID(ctx context.Context, workspaceID uuid.UUID, teamID, slackUserID string) (*triage.UserSlackLink, error)
+}
+
+type postgresBotAuthzAdapter struct {
+	chatStore   *chatops.PostgresStore
+	triageStore *triage.PostgresStore
+}
+
+func (a *postgresBotAuthzAdapter) ResolveWorkspaceBinding(ctx context.Context, provider chatops.Provider, teamOrGuildID string) (uuid.UUID, error) {
+	return a.chatStore.ResolveWorkspaceBinding(ctx, provider, teamOrGuildID)
+}
+
+func (a *postgresBotAuthzAdapter) ResolveWorkspaceForSlackTeam(ctx context.Context, teamID string) (uuid.UUID, error) {
+	return a.chatStore.ResolveWorkspaceForSlackTeam(ctx, teamID)
+}
+
+func (a *postgresBotAuthzAdapter) IsChannelApproved(ctx context.Context, wsID uuid.UUID, provider chatops.Provider, teamOrGuildID, channelID string) (bool, error) {
+	return a.chatStore.IsChannelApproved(ctx, wsID, provider, teamOrGuildID, channelID)
+}
+
+func (a *postgresBotAuthzAdapter) GetWorkspaceMemberRole(ctx context.Context, wsID, userID uuid.UUID) (string, bool, error) {
+	return a.chatStore.GetWorkspaceMemberRole(ctx, wsID, userID)
+}
+
+func (a *postgresBotAuthzAdapter) ResolveSlackUserByExternalID(ctx context.Context, workspaceID uuid.UUID, teamID, slackUserID string) (*triage.UserSlackLink, error) {
+	return a.triageStore.ResolveSlackUserByExternalID(ctx, workspaceID, teamID, slackUserID)
+}
 
 func readBoundedBotPayload(w http.ResponseWriter, r *http.Request) ([]byte, int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBotActionBodyBytes)
@@ -35,6 +78,9 @@ func readBoundedBotPayload(w http.ResponseWriter, r *http.Request) ([]byte, int,
 // BotActionsController handles inbound interactive button callbacks from Slack Block Kit and MS Teams Adaptive Cards.
 type BotActionsController struct {
 	repo               *database.Repository
+	actionRepo         BotActionRepo
+	authz              BotActionAuthzStore
+	policyEngine       *rbac.PolicyEngine
 	slackSigningSecret string
 	teamsWebhookSecret string
 }
@@ -45,11 +91,34 @@ func NewBotActionsController(
 	slackSigningSecret string,
 	teamsWebhookSecret string,
 ) *BotActionsController {
+	var actionRepo BotActionRepo
+	var authz BotActionAuthzStore
+	if repo != nil {
+		actionRepo = repo
+		if repo.Client() != nil {
+			authz = &postgresBotAuthzAdapter{
+				chatStore:   chatops.NewPostgresStore(repo.Client()),
+				triageStore: triage.NewPostgresStore(repo.Client()),
+			}
+		}
+	}
 	return &BotActionsController{
 		repo:               repo,
+		actionRepo:         actionRepo,
+		authz:              authz,
+		policyEngine:       rbac.NewPolicyEngine(),
 		slackSigningSecret: slackSigningSecret,
 		teamsWebhookSecret: teamsWebhookSecret,
 	}
+}
+
+// WithAuthzStore overrides authorization and mutation stores for unit tests.
+func (c *BotActionsController) WithAuthzStore(authz BotActionAuthzStore, actionRepo BotActionRepo) *BotActionsController {
+	c.authz = authz
+	if actionRepo != nil {
+		c.actionRepo = actionRepo
+	}
+	return c
 }
 
 // HandleSlackActions processes interactive button clicks (e.g. [Approve PR], [Request Changes]).
@@ -98,87 +167,136 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 		actor = "slack-user"
 	}
 
-	var wsUUID uuid.UUID
+	if isExternalActorID(payload.User.ID) {
+		http.Error(w, "External guest accounts cannot execute workspace actions", http.StatusForbidden)
+		return
+	}
+
+	var claimedWS uuid.UUID
 	if actionVal.WorkspaceID != "" {
-		wsUUID, _ = uuid.Parse(actionVal.WorkspaceID)
+		claimedWS, _ = uuid.Parse(actionVal.WorkspaceID)
 	}
 
 	switch action.ActionID {
-	case "approve_pr":
+	case "approve_pr", "request_changes", "resolve_finding":
+		wsUUID, ok := c.authorizeSlackAction(w, ctx, payload.Team.ID, payload.User.ID, claimedWS, true)
+		if !ok {
+			return
+		}
+		if action.ActionID == "resolve_finding" {
+			findingKey := actionVal.FindingID
+			if findingKey != "" && c.actionRepo != nil {
+				if _, err := c.actionRepo.ResolveFindingByTicketKey(ctx, wsUUID, "slack", findingKey, "RESOLVED", "Resolved via Slack Bot action"); err != nil {
+					slog.Error("Failed resolving finding via Slack action", "workspace_id", wsUUID, "finding_key", findingKey, "error", err)
+					http.Error(w, "Failed processing action", http.StatusInternalServerError)
+					return
+				}
+			}
+			resp := map[string]any{
+				"response_type": "ephemeral",
+				"text":          fmt.Sprintf("🎯 Finding `%s` was marked RESOLVED by @%s.", findingKey, actor),
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+
+		eventType := "pr.review.approved"
+		verdict := "APPROVED"
+		if action.ActionID == "request_changes" {
+			eventType = "pr.review.changes_requested"
+			verdict = "CHANGES_REQUESTED"
+		}
 		eventPayload, _ := json.Marshal(map[string]any{
 			"repo":         actionVal.Repo,
 			"pr_number":    actionVal.PRNumber,
 			"actor":        actor,
 			"source":       "slack",
-			"verdict":      "APPROVED",
-			"workspace_id": actionVal.WorkspaceID,
+			"verdict":      verdict,
+			"workspace_id": wsUUID.String(),
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
-		if c.repo != nil {
-			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+		if c.actionRepo != nil {
+			if err := c.actionRepo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
-				EventType:   "pr.review.approved",
+				EventType:   eventType,
 				Payload:     eventPayload,
 			}); err != nil {
-				slog.Error("Failed recording Slack approval outbox event", "workspace_id", wsUUID, "pr_number", actionVal.PRNumber, "error", err)
+				slog.Error("Failed recording Slack outbox event", "workspace_id", wsUUID, "action", action.ActionID, "pr_number", actionVal.PRNumber, "error", err)
 				http.Error(w, "Failed processing action", http.StatusInternalServerError)
 				return
 			}
 		}
 
-		resp := slack.BuildResolutionResponse(actionVal.Repo, actionVal.PRNumber, "approve_pr", actor)
+		resp := slack.BuildResolutionResponse(actionVal.Repo, actionVal.PRNumber, action.ActionID, actor)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 		return
-
-	case "request_changes":
-		eventPayload, _ := json.Marshal(map[string]any{
-			"repo":         actionVal.Repo,
-			"pr_number":    actionVal.PRNumber,
-			"actor":        actor,
-			"source":       "slack",
-			"verdict":      "CHANGES_REQUESTED",
-			"workspace_id": actionVal.WorkspaceID,
-			"timestamp":    time.Now().UTC().Format(time.RFC3339),
-		})
-		if c.repo != nil {
-			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
-				ID:          uuid.New(),
-				WorkspaceID: wsUUID,
-				EventType:   "pr.review.changes_requested",
-				Payload:     eventPayload,
-			}); err != nil {
-				slog.Error("Failed recording Slack changes_requested outbox event", "workspace_id", wsUUID, "pr_number", actionVal.PRNumber, "error", err)
-				http.Error(w, "Failed processing action", http.StatusInternalServerError)
-				return
-			}
+	case "triage_follow_pr", "triage_unfollow_pr", "triage_bump_p0", "triage_ignore_close":
+		var triageVal struct {
+			WorkspaceID string `json:"workspace_id"`
+			TriagePRID  string `json:"triage_pr_id"`
+			PRNumber    int    `json:"pr_number"`
 		}
-
-		resp := slack.BuildResolutionResponse(actionVal.Repo, actionVal.PRNumber, "request_changes", actor)
+		_ = json.Unmarshal([]byte(action.Value), &triageVal)
+		tWsID, _ := uuid.Parse(triageVal.WorkspaceID)
+		tPRID, _ := uuid.Parse(triageVal.TriagePRID)
+		if c.repo == nil || c.repo.Client() == nil || tWsID == uuid.Nil || tPRID == uuid.Nil {
+			http.Error(w, "Missing triage context", http.StatusBadRequest)
+			return
+		}
+		requiresWrite := action.ActionID == "triage_bump_p0" || action.ActionID == "triage_ignore_close"
+		boundWS, ok := c.authorizeSlackAction(w, ctx, payload.Team.ID, payload.User.ID, tWsID, requiresWrite)
+		if !ok {
+			return
+		}
+		tStore := triage.NewPostgresStore(c.repo.Client())
+		link, lErr := tStore.ResolveSlackUserByExternalID(ctx, boundWS, payload.Team.ID, payload.User.ID)
+		if lErr != nil || link == nil || link.UserID == uuid.Nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"response_type": "ephemeral",
+				"text":          "Your Slack profile is not linked to a ScanDrix workspace user yet. Link your Slack identity under Triage -> Slack Settings in the ScanDrix dashboard.",
+			})
+			return
+		}
+		var msgText string
+		switch action.ActionID {
+		case "triage_follow_pr":
+			_, err = tStore.UpsertSlackSubscription(ctx, triage.SlackSubscription{
+				WorkspaceID:   boundWS,
+				UserID:        link.UserID,
+				Kind:          "pr_home_follow",
+				TriagePRID:    &tPRID,
+				EnabledEvents: []string{"ready_to_merge", "checks_failing", "author_action_needed"},
+			})
+			msgText = fmt.Sprintf("Following PR #%d on your Slack Home tab.", triageVal.PRNumber)
+		case "triage_unfollow_pr":
+			subs, _ := tStore.ListSlackSubscriptions(ctx, boundWS, link.UserID)
+			for _, sub := range subs {
+				if sub.Kind == "pr_home_follow" && sub.TriagePRID != nil && *sub.TriagePRID == tPRID {
+					_ = tStore.DeleteSlackSubscription(ctx, boundWS, link.UserID, sub.ID)
+				}
+			}
+			msgText = fmt.Sprintf("Unfollowed PR #%d.", triageVal.PRNumber)
+		case "triage_bump_p0":
+			p0 := string(triage.PriorityP0)
+			err = tStore.SetManualPriority(ctx, boundWS, tPRID, link.UserID, &p0, fmt.Sprintf("Escalated from Slack by %s", actor))
+			msgText = fmt.Sprintf("PR #%d escalated to P0.", triageVal.PRNumber)
+		case "triage_ignore_close":
+			err = tStore.IgnoreCloseCandidate(ctx, boundWS, link.UserID, tPRID)
+			msgText = fmt.Sprintf("Suppressed close-candidate suggestion for PR #%d.", triageVal.PRNumber)
+		}
+		if err != nil {
+			http.Error(w, "Failed updating triage state", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-		return
-
-	case "resolve_finding":
-		findingKey := actionVal.FindingID
-		if findingKey != "" && c.repo != nil {
-			if wsUUID == uuid.Nil {
-				http.Error(w, "Missing workspace_id for finding resolution", http.StatusBadRequest)
-				return
-			}
-			if _, err := c.repo.ResolveFindingByTicketKey(ctx, wsUUID, "slack", findingKey, "RESOLVED", "Resolved via Slack Bot action"); err != nil {
-				slog.Error("Failed resolving finding via Slack action", "workspace_id", wsUUID, "finding_key", findingKey, "error", err)
-				http.Error(w, "Failed processing action", http.StatusInternalServerError)
-				return
-			}
-		}
-		resp := map[string]any{
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"response_type": "ephemeral",
-			"text":          fmt.Sprintf("🎯 Finding `%s` was marked RESOLVED by @%s.", findingKey, actor),
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+			"text":          msgText,
+		})
 		return
 	}
 
@@ -217,65 +335,56 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 		actor = "teams-user"
 	}
 
-	var wsUUID uuid.UUID
+	actorID := invoke.From.AadObjectID
+	if actorID == "" {
+		actorID = invoke.From.ID
+	}
+	if isExternalActorID(actorID) || isExternalActorID(invoke.From.ID) {
+		http.Error(w, "External guest accounts cannot execute workspace actions", http.StatusForbidden)
+		return
+	}
+
+	var claimedWS uuid.UUID
 	if invoke.Value.WorkspaceID != "" {
-		wsUUID, _ = uuid.Parse(invoke.Value.WorkspaceID)
+		claimedWS, _ = uuid.Parse(invoke.Value.WorkspaceID)
 	}
 
 	actionName := invoke.Value.Action
 	switch actionName {
-	case "approve_pr":
+	case "approve_pr", "request_changes":
+		wsUUID, ok := c.authorizeTeamsAction(w, ctx, extractTeamsTenantID(invoke), invoke.Conversation.ID, claimedWS)
+		if !ok {
+			return
+		}
+		eventType := "pr.review.approved"
+		verdict := "APPROVED"
+		if actionName == "request_changes" {
+			eventType = "pr.review.changes_requested"
+			verdict = "CHANGES_REQUESTED"
+		}
 		eventPayload, _ := json.Marshal(map[string]any{
 			"repo":         invoke.Value.Repo,
 			"pr_number":    invoke.Value.PRNumber,
 			"actor":        actor,
 			"source":       "teams",
-			"verdict":      "APPROVED",
-			"workspace_id": invoke.Value.WorkspaceID,
+			"verdict":      verdict,
+			"workspace_id": wsUUID.String(),
 			"timestamp":    time.Now().UTC().Format(time.RFC3339),
 		})
-		if c.repo != nil {
-			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+		if c.actionRepo != nil {
+			if err := c.actionRepo.InsertOutboxEvent(ctx, &models.OutboxRecord{
 				ID:          uuid.New(),
 				WorkspaceID: wsUUID,
-				EventType:   "pr.review.approved",
+				EventType:   eventType,
 				Payload:     eventPayload,
 			}); err != nil {
-				slog.Error("Failed recording Teams approval outbox event", "workspace_id", wsUUID, "pr_number", invoke.Value.PRNumber, "error", err)
+				slog.Error("Failed recording Teams outbox event", "workspace_id", wsUUID, "action", actionName, "pr_number", invoke.Value.PRNumber, "error", err)
 				http.Error(w, "Failed processing action", http.StatusInternalServerError)
 				return
 			}
 		}
 
-		card := teams.BuildResolutionCard(invoke.Value.Repo, invoke.Value.PRNumber, "approve_pr", actor)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(card)
-		return
-
-	case "request_changes":
-		eventPayload, _ := json.Marshal(map[string]any{
-			"repo":         invoke.Value.Repo,
-			"pr_number":    invoke.Value.PRNumber,
-			"actor":        actor,
-			"source":       "teams",
-			"verdict":      "CHANGES_REQUESTED",
-			"workspace_id": invoke.Value.WorkspaceID,
-			"timestamp":    time.Now().UTC().Format(time.RFC3339),
-		})
-		if c.repo != nil {
-			if err := c.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
-				ID:          uuid.New(),
-				WorkspaceID: wsUUID,
-				EventType:   "pr.review.changes_requested",
-				Payload:     eventPayload,
-			}); err != nil {
-				slog.Error("Failed recording Teams changes_requested outbox event", "workspace_id", wsUUID, "pr_number", invoke.Value.PRNumber, "error", err)
-				http.Error(w, "Failed processing action", http.StatusInternalServerError)
-				return
-			}
-		}
-
-		card := teams.BuildResolutionCard(invoke.Value.Repo, invoke.Value.PRNumber, "request_changes", actor)
+		card := teams.BuildResolutionCard(invoke.Value.Repo, invoke.Value.PRNumber, actionName, actor)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(card)
 		return
@@ -283,4 +392,119 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func isExternalActorID(id string) bool {
+	return id != "" && containsUpperExt(id)
+}
+
+func containsUpperExt(v string) bool {
+	for i := 0; i+5 <= len(v); i++ {
+		if (v[i] == '#') && (v[i+1] == 'E' || v[i+1] == 'e') && (v[i+2] == 'X' || v[i+2] == 'x') && (v[i+3] == 'T' || v[i+3] == 't') && v[i+4] == '#' {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTeamsTenantID(invoke *teams.TeamsActionInvoke) string {
+	if invoke == nil || invoke.ChannelData == nil {
+		return ""
+	}
+	if tenantMap, ok := invoke.ChannelData["tenant"].(map[string]any); ok {
+		if id, ok := tenantMap["id"].(string); ok {
+			return id
+		}
+	}
+	return ""
+}
+
+func (c *BotActionsController) authorizeSlackAction(w http.ResponseWriter, ctx context.Context, teamID, slackUserID string, claimedWS uuid.UUID, requiresWrite bool) (uuid.UUID, bool) {
+	if c.authz == nil {
+		if c.actionRepo != nil || c.repo != nil {
+			if claimedWS == uuid.Nil {
+				http.Error(w, "Missing workspace_id", http.StatusBadRequest)
+				return uuid.Nil, false
+			}
+		}
+		return claimedWS, true
+	}
+
+	if teamID == "" {
+		http.Error(w, "Workspace binding required", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	boundWS, err := c.authz.ResolveWorkspaceBinding(ctx, chatops.ProviderSlack, teamID)
+	if err != nil || boundWS == uuid.Nil {
+		boundWS, err = c.authz.ResolveWorkspaceForSlackTeam(ctx, teamID)
+	}
+	if err != nil || boundWS == uuid.Nil {
+		http.Error(w, "Slack workspace is not linked to a ScanDrix tenant", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	if claimedWS != uuid.Nil && claimedWS != boundWS {
+		http.Error(w, "Workspace binding mismatch", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	if slackUserID == "" {
+		http.Error(w, "Linked ScanDrix user required", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	link, lErr := c.authz.ResolveSlackUserByExternalID(ctx, boundWS, teamID, slackUserID)
+	if lErr != nil || link == nil || link.UserID == uuid.Nil {
+		http.Error(w, "Slack user is not linked to this ScanDrix workspace", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	role, active, rErr := c.authz.GetWorkspaceMemberRole(ctx, boundWS, link.UserID)
+	if rErr != nil || !active {
+		http.Error(w, "Linked workspace user is inactive or removed", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	if requiresWrite {
+		pe := c.policyEngine
+		if pe == nil {
+			pe = rbac.NewPolicyEngine()
+		}
+		if !pe.Can(models.UserRole(role), rbac.ActionUpdate, rbac.ResourceReviews) {
+			http.Error(w, "Insufficient workspace permissions for bot action", http.StatusForbidden)
+			return uuid.Nil, false
+		}
+	}
+	return boundWS, true
+}
+
+func (c *BotActionsController) authorizeTeamsAction(w http.ResponseWriter, ctx context.Context, tenantID, channelID string, claimedWS uuid.UUID) (uuid.UUID, bool) {
+	if c.authz == nil {
+		if c.actionRepo != nil || c.repo != nil {
+			if claimedWS == uuid.Nil {
+				http.Error(w, "Missing workspace_id", http.StatusBadRequest)
+				return uuid.Nil, false
+			}
+		}
+		return claimedWS, true
+	}
+
+	if tenantID == "" {
+		http.Error(w, "Teams tenant binding required", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	boundWS, err := c.authz.ResolveWorkspaceBinding(ctx, chatops.ProviderTeams, tenantID)
+	if err != nil || boundWS == uuid.Nil {
+		http.Error(w, "Teams tenant is not linked to a ScanDrix workspace", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	if claimedWS != uuid.Nil && claimedWS != boundWS {
+		http.Error(w, "Workspace binding mismatch", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	if channelID == "" {
+		http.Error(w, "Approved Teams channel required for interactive actions", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	approved, cErr := c.authz.IsChannelApproved(ctx, boundWS, chatops.ProviderTeams, tenantID, channelID)
+	if cErr != nil || !approved {
+		http.Error(w, "Teams channel is not approved for interactive actions", http.StatusForbidden)
+		return uuid.Nil, false
+	}
+	return boundWS, true
 }

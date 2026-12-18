@@ -123,7 +123,7 @@ func TestMassive_EmbeddingInvariantsAndEdgeCases(t *testing.T) {
 		"你好世界！这是一个测试代码审核规则。",
 		"مرحبا بالعالم - اختبار الأمان السيبراني",
 		"Привет мир! Тестирование обнаружения уязвимостей",
-		strings.Repeat("var x = 1;\n", 1000),      // Large repetitive code
+		strings.Repeat("var x = 1;\n", 1000),              // Large repetitive code
 		strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 100), // Long token
 	}
 

@@ -165,6 +165,7 @@ func TestDeleteIntegrationRejectsAMissingOrUnknownConnection(t *testing.T) {
 			"an unknown connection must not fall through to deleting everything")
 	})
 }
+
 // errNoRows mirrors the driver sentinel the real repository returns for an
 // unknown connection id.
 var errNoRows = pgx.ErrNoRows

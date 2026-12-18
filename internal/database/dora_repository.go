@@ -50,17 +50,17 @@ type DORARollupRow struct {
 // DORAReport presents the 4 canonical DORA metrics with machine-readable absence reasons.
 // Adheres strictly to Master Rule 2.7: nil pointers when unmeasured, accompanied by unavailable flags.
 type DORAReport struct {
-	WorkspaceID         uuid.UUID  `json:"workspace_id"`
-	PeriodStart         time.Time  `json:"period_start"`
-	PeriodEnd           time.Time  `json:"period_end"`
-	DeploymentFrequency *float64   `json:"deployment_frequency"` // merges per day
-	LeadTimeSeconds     *float64   `json:"lead_time_seconds"`    // median turnaround time
-	LeadTimeP90Seconds  *float64   `json:"lead_time_p90_seconds"`
-	ChangeFailureRate   *float64   `json:"change_failure_rate"`  // ratio (0.0 to 1.0)
-	MTTRSeconds         *float64   `json:"mttr_seconds"`
-	TotalReviews        int        `json:"total_reviews"`
-	TotalFindings       int        `json:"total_findings"`
-	Unavailable         []string   `json:"unavailable,omitempty"` // reasons: "insufficient_data", "no_data_source"
+	WorkspaceID         uuid.UUID `json:"workspace_id"`
+	PeriodStart         time.Time `json:"period_start"`
+	PeriodEnd           time.Time `json:"period_end"`
+	DeploymentFrequency *float64  `json:"deployment_frequency"` // merges per day
+	LeadTimeSeconds     *float64  `json:"lead_time_seconds"`    // median turnaround time
+	LeadTimeP90Seconds  *float64  `json:"lead_time_p90_seconds"`
+	ChangeFailureRate   *float64  `json:"change_failure_rate"` // ratio (0.0 to 1.0)
+	MTTRSeconds         *float64  `json:"mttr_seconds"`
+	TotalReviews        int       `json:"total_reviews"`
+	TotalFindings       int       `json:"total_findings"`
+	Unavailable         []string  `json:"unavailable,omitempty"` // reasons: "insufficient_data", "no_data_source"
 }
 
 // InsertAnalyticsPREvent writes a PR lifecycle record into the partitioned warehouse table.

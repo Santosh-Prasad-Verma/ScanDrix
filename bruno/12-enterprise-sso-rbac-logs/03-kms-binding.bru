@@ -1,0 +1,21 @@
+meta {
+  name: 03 - Enterprise KMS CMEK Binding
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/enterprise/kms/binding
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK or 402/403 entitlement gate", function() {
+    expect([200, 402, 403]).to.include(res.getStatus());
+  });
+}

@@ -3,8 +3,8 @@ package systemcache_test
 import (
 	"testing"
 
-	"github.com/scandrix/backend/internal/llm/systemcache"
 	_ "github.com/scandrix/backend/internal/llm/providers/all"
+	"github.com/scandrix/backend/internal/llm/systemcache"
 )
 
 func TestSystemCacheControl_Anthropic(t *testing.T) {

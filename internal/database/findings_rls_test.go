@@ -112,10 +112,11 @@ func seedReview(t *testing.T, ctx context.Context, repo *Repository) (wsID, revi
 	if err := repo.CreateWorkspace(ctx, ws); err != nil {
 		t.Fatalf("seed workspace: %v", err)
 	}
-	if _, err := repo.TrackRepository(ctx, wsID, models.SCMProvider("github"), "rls/repo", "rls/repo", "main"); err != nil {
+	repoNS := "rls/repo-" + wsID.String()[:8]
+	if _, err := repo.TrackRepository(ctx, wsID, models.SCMProvider("github"), repoNS, repoNS, "main"); err != nil {
 		t.Fatalf("seed repository: %v", err)
 	}
-	tracked, err := repo.GetTrackedRepositoryByNamespace(ctx, models.SCMProvider("github"), "rls/repo")
+	tracked, err := repo.GetTrackedRepositoryByNamespace(ctx, models.SCMProvider("github"), repoNS)
 	if err != nil {
 		t.Fatalf("read back repository: %v", err)
 	}
@@ -134,7 +135,10 @@ func seedReview(t *testing.T, ctx context.Context, repo *Repository) (wsID, revi
 func cleanup(t *testing.T, ctx context.Context, client *Client, wsID, reviewID, repoID uuid.UUID) {
 	t.Helper()
 	// Deleting the workspace cascades to the review, findings and repository.
-	_, _ = client.Pool.Exec(ctx, "DELETE FROM workspaces WHERE id = $1", wsID)
+	_ = client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE id = $1", wsID)
+		return err
+	})
 	_ = reviewID
 	_ = repoID
 }

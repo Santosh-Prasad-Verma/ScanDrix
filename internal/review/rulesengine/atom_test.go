@@ -61,9 +61,30 @@ func TestRuleAtomCompiler_StructuralDecomposition(t *testing.T) {
 		},
 	}
 
-	atoms := compiler.DecomposeRule(rule, examples)
+	atoms := compiler.DecomposeRule(rule, nil)
 	require.NotNil(t, atoms)
 	assert.Len(t, atoms.Items, 3)
+
+	// Verify strict compile gate requires 100% recall across ALL incorrect examples:
+	// passing mixed bad examples (fmt.Println + db.Query) to atom 1 declines partial-recall detector.
+	mixedRes := compiler.EvaluateCompileGate(atoms.Items[0], `(?i)\bfmt\.Println\s*\(`, "")
+	// Attach mixed examples directly to prove partial recall is rejected.
+	atomsWithMixed := *atoms.Items[0]
+	atomsWithMixed.Examples = examples
+	mixedRes = compiler.EvaluateCompileGate(&atomsWithMixed, `(?i)\bfmt\.Println\s*\(`, "")
+	assert.False(t, mixedRes.Passed)
+	assert.Equal(t, "missed-incorrect-example", mixedRes.DeclineReason)
+
+	// Cosmetic/linter formatting rule MUST be declined explicitly.
+	cosmeticAtom := &rulesengine.DrixyRuleAtom{
+		ID:    "cosmetic-1",
+		Title: "Semicolon formatting",
+		Spec:  "Enforce trailing semicolon and indentation style",
+	}
+	cosmeticRes := compiler.EvaluateCompileGate(cosmeticAtom, `;`, "")
+	assert.False(t, cosmeticRes.Passed)
+	assert.Equal(t, "cosmetic-linter-rule", cosmeticRes.DeclineReason)
+	assert.Equal(t, rulesengine.ContextSymbolReferences, rulesengine.ClassifyContextNeed("Check all callers and unused references"))
 
 	// Invariant 1 (debug prints) should compile to mechanical T0 detector
 	atom1 := atoms.Items[0]
@@ -89,8 +110,8 @@ func TestRuleAtomCompiler_StructuralDecomposition(t *testing.T) {
 	assert.Len(t, atoms.SemanticAtoms(), 1)
 
 	// Verify freshness tracking
-	assert.True(t, atoms.IsFresh(rule.Description, examples))
-	assert.False(t, atoms.IsFresh("modified rule description", examples))
+	assert.True(t, atoms.IsFresh(rule.Description, nil))
+	assert.False(t, atoms.IsFresh("modified rule description", nil))
 }
 
 func TestRuleAtomCompiler_CompileGateReDoSAndPrecision(t *testing.T) {

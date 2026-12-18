@@ -58,7 +58,7 @@ func (c *WorkspaceController) Routes() chi.Router {
 func (c *WorkspaceController) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	var req dtos.CreateWorkspaceRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
-		http.Error(w, `{"error":"workspace name is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "workspace name is required", nil)
 		return
 	}
 
@@ -70,36 +70,36 @@ func (c *WorkspaceController) handleCreateWorkspace(w http.ResponseWriter, r *ht
 
 	profile, hasProfile := auth.AccountProfileFromContext(r.Context())
 	if !hasProfile || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authenticated user profile required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authenticated user profile required", nil)
 		return
 	}
 	if switcher, ok := c.repo.(WorkspaceSwitchCreator); ok {
-			if err := switcher.CreateAndSwitchWorkspaceForUser(r.Context(), &ws, profile.ID, profile.Email); err != nil {
-				slog.Error("Failed creating workspace for user", "name", req.Name, "user_id", profile.ID, "error", err)
-				http.Error(w, `{"error":"failed creating workspace"}`, http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(dtos.WorkspaceResponse{
-				ID:        ws.ID,
-				Name:      ws.Name,
-				Slug:      ws.Slug,
-				Status:    ws.Status,
-				CreatedAt: ws.CreatedAt,
-			})
+		if err := switcher.CreateAndSwitchWorkspaceForUser(r.Context(), &ws, profile.ID, profile.Email); err != nil {
+			slog.Error("Failed creating workspace for user", "name", req.Name, "user_id", profile.ID, "error", err)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating workspace", nil)
 			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(dtos.WorkspaceResponse{
+			ID:        ws.ID,
+			Name:      ws.Name,
+			Slug:      ws.Slug,
+			Status:    ws.Status,
+			CreatedAt: ws.CreatedAt,
+		})
+		return
+	}
 
 	// Never create an unowned workspace when the repository lacks owner binding support.
 	slog.Error("Workspace creation unavailable: repository lacks owner binding support", "name", req.Name, "user_id", profile.ID)
-	http.Error(w, `{"error":"workspace creation unavailable"}`, http.StatusServiceUnavailable)
+	writeJSONError(w, r, http.StatusServiceUnavailable, "workspace creation unavailable", nil)
 }
 
 func (c *WorkspaceController) handleGetCurrentWorkspace(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -118,13 +118,13 @@ func (c *WorkspaceController) handleGetCurrentWorkspace(w http.ResponseWriter, r
 		}
 	}
 
-	http.Error(w, `{"error":"workspace not found"}`, http.StatusNotFound)
+	writeJSONError(w, r, http.StatusNotFound, "workspace not found", nil)
 }
 
 func (c *WorkspaceController) handleGetCockpitMetrics(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -133,18 +133,18 @@ func (c *WorkspaceController) handleGetCockpitMetrics(w http.ResponseWriter, r *
 	// outage was reported to the customer as a flawless security posture
 	// (AUDIT_REMEDIATION.md F-07).
 	if c.repo == nil {
-		http.Error(w, `{"error":"cockpit metrics unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "cockpit metrics unavailable: no data source", nil)
 		return
 	}
 
 	metrics, err := c.repo.GetCockpitMetrics(r.Context(), wsID)
 	if err != nil {
 		slog.Error("cockpit.metrics.query_failed", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"cockpit metrics unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "cockpit metrics unavailable", nil)
 		return
 	}
 	if metrics == nil {
-		http.Error(w, `{"error":"cockpit metrics unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "cockpit metrics unavailable", nil)
 		return
 	}
 
@@ -164,7 +164,7 @@ func (c *WorkspaceController) handleGetCockpitMetrics(w http.ResponseWriter, r *
 func (c *WorkspaceController) handleGetAttestationPublicKey(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
@@ -176,7 +176,7 @@ func (c *WorkspaceController) handleGetAttestationPublicKey(w http.ResponseWrite
 
 	pemStr, err := intoto.ExportPublicKeyPEM(pubKey)
 	if err != nil {
-		http.Error(w, `{"error":"failed formatting public key"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed formatting public key", nil)
 		return
 	}
 
@@ -201,20 +201,20 @@ type checklistDismissWriter interface {
 func (c *WorkspaceController) HandleDismissChecklist(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	writer, ok := c.repo.(checklistDismissWriter)
 	if !ok || writer == nil {
-		http.Error(w, `{"error":"checklist dismissal unavailable: no persistence backend"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "checklist dismissal unavailable: no persistence backend", nil)
 		return
 	}
 
 	payload, _ := json.Marshal(map[string]bool{"dismissed": true})
 	if err := writer.SetOrganizationParameter(r.Context(), wsID, "checklist_dismissed", payload, "Onboarding checklist dismissed by workspace operator"); err != nil {
 		slog.Error("checklist dismiss persistence failed", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed saving checklist dismissal"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed saving checklist dismissal", nil)
 		return
 	}
 
@@ -226,7 +226,7 @@ func (c *WorkspaceController) HandleDismissChecklist(w http.ResponseWriter, r *h
 func (c *WorkspaceController) HandleGetChecklistStatus(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -234,7 +234,7 @@ func (c *WorkspaceController) HandleGetChecklistStatus(w http.ResponseWriter, r 
 		summary, err := reader.GetChecklistSummary(r.Context(), wsID)
 		if err != nil {
 			slog.Error("checklist status query failed", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed loading onboarding checklist"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed loading onboarding checklist", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

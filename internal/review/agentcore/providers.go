@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/scandrix/backend/internal/agentharness/contracts"
+	"github.com/scandrix/backend/internal/review/grouping"
 )
 
 // ReviewAgentCategory defines the specialized review focus.
@@ -93,6 +94,11 @@ func (p *BaseReviewAgentProvider) SystemPrompt(customRules []string) string {
 			b.WriteString(fmt.Sprintf("- %s\n", r))
 		}
 	}
+	b.WriteString("\nStrict review discipline:\n")
+	b.WriteString("- Review ONLY newly added or modified code inside <review_files>.\n")
+	b.WriteString("- NEVER comment on unchanged, deleted, or correct code, comments, metadata, or @Generated code.\n")
+	b.WriteString("- NEVER post findings on files outside <review_files>.\n")
+	b.WriteString("- Inspect every secondary and config file assigned to your bundle; do not skip them.\n")
 	return b.String()
 }
 
@@ -228,6 +234,8 @@ type MultiAgentReviewConfig struct {
 	EnableGeneralistAgent  bool
 	MaxConcurrentAgents    int
 	DedupSimilarityFloor   float64
+	MaxFilesPerBundle      int
+	BundleGroupingFn       grouping.BundleGroupingFunc
 }
 
 // DefaultMultiAgentReviewConfig loads settings from environment variables or production defaults.
@@ -240,6 +248,7 @@ func DefaultMultiAgentReviewConfig() MultiAgentReviewConfig {
 		EnableGeneralistAgent:  true,
 		MaxConcurrentAgents:    3,
 		DedupSimilarityFloor:   0.30,
+		MaxFilesPerBundle:      grouping.DefaultMaxFilesPerGroup,
 	}
 
 	if val := os.Getenv("SCANDRIX_ENABLE_BUG_AGENT"); val != "" {
@@ -357,6 +366,24 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 	}
 	sem := make(chan struct{}, concurrency)
 
+	maxFilesPerBundle := o.config.MaxFilesPerBundle
+	if maxFilesPerBundle <= 0 {
+		maxFilesPerBundle = grouping.DefaultMaxFilesPerGroup
+	}
+	bundles := buildReviewFileBundles(ctx, baseInput.ChangedFiles, maxFilesPerBundle, o.config.BundleGroupingFn)
+
+	type providerBundleTask struct {
+		provider SpecializedAgentProvider
+		bundle   []ChangedFile
+		label    string
+	}
+	tasks := make([]providerBundleTask, 0, len(o.providers)*len(bundles))
+	for _, p := range o.providers {
+		for _, b := range bundles {
+			tasks = append(tasks, providerBundleTask{provider: p, bundle: b.Files, label: b.Label})
+		}
+	}
+
 	var mu sync.Mutex
 	var aggregatedFindings []FinderSuggestion
 	var usageTotal contracts.TokenUsage
@@ -365,12 +392,12 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 	var anyLowCoverage bool
 	touchedSet := make(map[string]struct{})
 	pendingSet := make(map[string]struct{})
-	var maxTargets int
+	totalTargetsSet := make(map[string]struct{})
 	var wg sync.WaitGroup
 
-	for _, p := range o.providers {
+	for _, taskItem := range tasks {
 		wg.Add(1)
-		go func(prov SpecializedAgentProvider) {
+		go func(t providerBundleTask) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -384,7 +411,11 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 			}
 
 			input := baseInput
-			out, err := prov.Execute(ctx, runner, input, toolCtx)
+			input.ChangedFiles = t.bundle
+			if len(bundles) > 1 {
+				input.UserPrompt = buildBundleUserPrompt(baseInput.UserPrompt, t.label, t.bundle)
+			}
+			out, err := t.provider.Execute(ctx, runner, input, toolCtx)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -400,19 +431,18 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 			if len(out.VerifiedFindings) > 0 {
 				aggregatedFindings = append(aggregatedFindings, out.VerifiedFindings...)
 			}
-			if out.CoverageSummary.TotalTargets > maxTargets {
-				maxTargets = out.CoverageSummary.TotalTargets
-			}
 			for _, f := range out.CoverageSummary.TouchedFiles {
 				touchedSet[f] = struct{}{}
+				totalTargetsSet[f] = struct{}{}
 			}
 			for _, f := range out.CoverageSummary.PendingFiles {
 				pendingSet[f] = struct{}{}
+				totalTargetsSet[f] = struct{}{}
 			}
 			if out.LowCoverage {
 				anyLowCoverage = true
 			}
-		}(p)
+		}(taskItem)
 	}
 
 	wg.Wait()
@@ -435,8 +465,12 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 	for f := range pendingSet {
 		pendingFiles = append(pendingFiles, f)
 	}
+	totalTargets := len(totalTargetsSet)
+	if totalTargets < len(baseInput.ChangedFiles) {
+		totalTargets = len(baseInput.ChangedFiles)
+	}
 	combinedSummary := CoverageSummary{
-		TotalTargets:   maxTargets,
+		TotalTargets:   totalTargets,
 		TouchedTargets: len(touchedFiles),
 		PendingTargets: len(pendingFiles),
 		TouchedFiles:   touchedFiles,
@@ -456,4 +490,60 @@ func (o *MultiAgentReviewOrchestrator) ExecuteMultiAgentReviewWithTelemetry(
 		CoverageSummary:   combinedSummary,
 		LowCoverage:       lowCov,
 	}, nil
+}
+
+type agentCoreFileBundle struct {
+	Label string
+	Files []ChangedFile
+}
+
+func buildReviewFileBundles(ctx context.Context, files []ChangedFile, maxFiles int, fn grouping.BundleGroupingFunc) []agentCoreFileBundle {
+	if len(files) == 0 {
+		return nil
+	}
+	if len(files) <= grouping.SmallPRBypassThreshold {
+		return []agentCoreFileBundle{{Label: grouping.SmallChangeSetLabel, Files: files}}
+	}
+	byPath := make(map[string]ChangedFile, len(files))
+	items := make([]grouping.DiffItem, 0, len(files))
+	for _, cf := range files {
+		byPath[cf.Filename] = cf
+		items = append(items, grouping.DiffItem{
+			OldPath:   cf.Filename,
+			NewPath:   cf.Filename,
+			DiffText:  cf.Patch,
+			Additions: cf.Additions,
+			Deletions: cf.Deletions,
+		})
+	}
+	groups := grouping.GroupDiffItems(ctx, items, maxFiles, fn)
+	bundles := make([]agentCoreFileBundle, 0, len(groups))
+	for _, g := range groups {
+		sub := make([]ChangedFile, 0, len(g.Files))
+		for _, it := range g.Files {
+			if cf, ok := byPath[it.DisplayPath()]; ok {
+				sub = append(sub, cf)
+			}
+		}
+		if len(sub) > 0 {
+			bundles = append(bundles, agentCoreFileBundle{Label: g.Label, Files: sub})
+		}
+	}
+	if len(bundles) == 0 {
+		return []agentCoreFileBundle{{Label: grouping.SmallChangeSetLabel, Files: files}}
+	}
+	return bundles
+}
+
+func buildBundleUserPrompt(basePrompt, label string, files []ChangedFile) string {
+	var sb strings.Builder
+	sb.WriteString(strings.TrimSpace(basePrompt))
+	sb.WriteString("\n\n<review_files bundle=\"")
+	sb.WriteString(label)
+	sb.WriteString("\">\n")
+	for _, cf := range files {
+		fmt.Fprintf(&sb, "- %s (+%d/-%d)\n", cf.Filename, cf.Additions, cf.Deletions)
+	}
+	sb.WriteString("</review_files>\nReview ONLY the files listed inside <review_files>, including secondary and config files in this bundle.")
+	return sb.String()
 }

@@ -282,4 +282,19 @@ func TestSAMLACSMultiTenantVerificationReplayAndIsolation(t *testing.T) {
 	repo.ssoConfigs[orgA].Provider.IdPCert = certA5
 	recSmuggledEmail := postSAML("/sso/saml/callback/"+orgA.String(), samlSmuggledEmail)
 	assert.Equal(t, http.StatusUnauthorized, recSmuggledEmail.Code, "malformed SAML display-name email must be rejected")
+
+	// 9. Config missing expected IssuerID/Issuer must fail closed rather than skipping issuer check.
+	orgNoIssuer := uuid.New()
+	samlNoCfgIssuer, certNoCfgIssuer := signTestSAMLResponse(t, "_assert_no_cfg_issuer", "https://attacker.idp", "ada@orga.com", audience, now)
+	repo.ssoConfigs[orgNoIssuer] = &models.SSOConfig{
+		WorkspaceID: orgNoIssuer,
+		Protocol:    models.SSOProtocolSAML,
+		Active:      true,
+		Domains:     []string{"orga.com"},
+		Provider: models.SSOProviderConfig{
+			IdPCert: certNoCfgIssuer,
+		},
+	}
+	recNoCfgIssuer := postSAML("/sso/saml/callback/"+orgNoIssuer.String(), samlNoCfgIssuer)
+	assert.Equal(t, http.StatusUnauthorized, recNoCfgIssuer.Code, "SAML ACS must fail closed when configured Issuer/IssuerID is empty")
 }

@@ -150,3 +150,48 @@ func TestSSEHandlerStreamingOutput(t *testing.T) {
 		t.Fatal("expected to receive FINDING_DISCOVERED event over SSE connection")
 	}
 }
+
+func TestSSEHandler_SurvivesServerWriteTimeout(t *testing.T) {
+	broker := streaming.NewStreamBroker()
+	handler := streaming.NewSSEHandler(broker)
+
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.WriteTimeout = 80 * time.Millisecond
+	server.Start()
+	defer server.Close()
+
+	reviewID := uuid.New()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/stream?review_id=%s", server.URL, reviewID), nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Wait longer than server.Config.WriteTimeout before writing another SSE frame.
+	time.Sleep(220 * time.Millisecond)
+
+	broker.Broadcast(streaming.StreamEvent{
+		ReviewID: reviewID,
+		Type:     streaming.EventFindingDiscovered,
+		Payload:  map[string]string{"title": "Post-WriteTimeout Event"},
+	})
+
+	reader := bufio.NewReader(resp.Body)
+	for i := 0; i < 20; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("SSE stream broke after WriteTimeout at line %d: %v", i, err)
+		}
+		if strings.Contains(line, "Post-WriteTimeout Event") {
+			return
+		}
+	}
+	t.Fatal("expected event delivered after server WriteTimeout")
+}

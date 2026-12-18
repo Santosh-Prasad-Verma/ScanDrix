@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,8 @@ const (
 	ActionInstallationDeleted WebhookAction = "INSTALLATION_DELETED"
 	ActionReposAdded          WebhookAction = "REPOS_ADDED"
 	ActionReposRemoved        WebhookAction = "REPOS_REMOVED"
+	ActionPush                WebhookAction = "PUSH"
+	ActionIssueEvent          WebhookAction = "ISSUE_EVENT"
 	ActionFeedbackDismissed   WebhookAction = "FEEDBACK_DISMISSED"
 	ActionIgnored             WebhookAction = "IGNORED"
 )
@@ -39,6 +42,7 @@ type NormalizedWebhookEvent struct {
 	BaseSHA           string             `json:"base_sha"`
 	HeadBranch        string             `json:"head_branch,omitempty"`
 	BaseBranch        string             `json:"base_branch,omitempty"`
+	IsFork            bool               `json:"is_fork,omitempty"`
 	PRURL             string             `json:"pr_url,omitempty"`
 	Merged            bool               `json:"merged,omitempty"`
 	IsDraft           bool               `json:"is_draft,omitempty"`
@@ -57,6 +61,7 @@ type NormalizedWebhookEvent struct {
 	InstallationID    int64              `json:"installation_id,omitempty"`
 	Manual            bool               `json:"manual,omitempty"`
 	Repositories      []string           `json:"repositories,omitempty"`
+	PushedFiles       []string           `json:"pushed_files,omitempty"`
 	RawPayload        []byte             `json:"raw_payload"`
 	ReceivedAt        time.Time          `json:"received_at"`
 }
@@ -74,14 +79,32 @@ type SecretResolver interface {
 	ResolveSecret(provider models.SCMProvider, repoNamespace string) (string, error)
 }
 
+// RepoScopedSecretAwareResolver reports whether repo-specific webhook secrets exist beyond global provider secrets.
+type RepoScopedSecretAwareResolver interface {
+	HasRepoScopedSecrets() bool
+}
+
 // StaticSecretResolver provides a fixed secret map for testing and single-tenant setups.
 type StaticSecretResolver struct {
-	secrets map[string]string
+	secrets        map[string]string
+	hasRepoSecrets bool
 }
 
 // NewStaticSecretResolver initializes a fixed secret registry.
 func NewStaticSecretResolver(secrets map[string]string) *StaticSecretResolver {
-	return &StaticSecretResolver{secrets: secrets}
+	hasRepo := false
+	for k := range secrets {
+		if strings.Contains(k, ":") {
+			hasRepo = true
+			break
+		}
+	}
+	return &StaticSecretResolver{secrets: secrets, hasRepoSecrets: hasRepo}
+}
+
+// HasRepoScopedSecrets returns true if any entry in the static map is scoped as "provider:repo".
+func (r *StaticSecretResolver) HasRepoScopedSecrets() bool {
+	return r != nil && r.hasRepoSecrets
 }
 
 // ResolveSecret looks up the secret by provider:repo or provider default.

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,20 +30,22 @@ import (
 const maxDiffBytesForLLM = 250 * 1024
 
 type aiSynthesisOutcome struct {
-	failed          bool
-	errorMsg        string
-	summary         string
-	positives       []string
-	diffTruncated   bool
-	findings        []models.CodeFinding
-	behavior        *behavior.BehaviorAnalysis
-	semanticRan     bool
-	modelUsed       string
-	coverageChecked bool
-	lowCoverage     bool
-	totalTargets    int
-	touchedTargets  int
-	pendingFiles    []string
+	failed             bool
+	errorMsg           string
+	summary            string
+	positives          []string
+	diffTruncated      bool
+	findings           []models.CodeFinding
+	behavior           *behavior.BehaviorAnalysis
+	semanticRan        bool
+	modelUsed          string
+	coverageChecked    bool
+	lowCoverage        bool
+	sandboxUnavailable bool
+	sandboxVerified    bool
+	totalTargets       int
+	touchedTargets     int
+	pendingFiles       []string
 }
 
 func (o *Orchestrator) runAISynthesisStage(
@@ -128,6 +131,21 @@ func (o *Orchestrator) runAISynthesisStage(
 	}
 	o.populateBYOKCredentials(ctx, task.WorkspaceID, &llmReq)
 
+	// Run factual behavior & caller impact pass IN PARALLEL with AI review synthesis
+	// (OCR workflow/run.go pattern) so factual behavior tracking never blocks defect review.
+	var (
+		behaviorWG     sync.WaitGroup
+		behaviorResult *behavior.BehaviorAnalysis
+	)
+	if len(patches) > 0 && !isBehaviorSummaryDisabled() {
+		behaviorWG.Add(1)
+		reqSnapshot := llmReq
+		go func() {
+			defer behaviorWG.Done()
+			behaviorResult = o.runBehaviorAnalysisPass(ctx, task, patches, reqSnapshot, sandboxHandle, true)
+		}()
+	}
+
 	var aiResp *llm.ReviewResponse
 	var err error
 	flags := o.resolveReviewFeatureFlags(ctx, task.WorkspaceID)
@@ -153,6 +171,9 @@ func (o *Orchestrator) runAISynthesisStage(
 		aiResp, err = o.llmGateway.AnalyzeDiff(ctx, llmReq)
 	}
 
+	behaviorWG.Wait()
+	out.behavior = behaviorResult
+
 	if err != nil {
 		out.failed = true
 		classified := llm.ClassifyLLMError(err, 0)
@@ -160,9 +181,6 @@ func (o *Orchestrator) runAISynthesisStage(
 		slog.Error("AI review synthesis failed", "review_id", task.ReviewID, "error", err, "diagnostics", out.errorMsg)
 		if o.streamHub != nil {
 			o.streamHub.Broadcast(task.ReviewID, "stage_failed", "AI_SYNTHESIS", map[string]string{"error": out.errorMsg})
-		}
-		if len(patches) > 0 && !isBehaviorSummaryDisabled() {
-			out.behavior = o.runBehaviorAnalysisPass(ctx, task, patches, llmReq, sandboxHandle, false)
 		}
 		return out
 	}
@@ -184,10 +202,10 @@ func (o *Orchestrator) runAISynthesisStage(
 		}
 		o.recordSynthesisTokenUsage(ctx, task, aiResp)
 		out.findings = candidateFindingsToModels(task, aiResp.Findings)
+		if o.severityClassifierFn != nil && len(out.findings) > 0 {
+			out.findings = ReclassifyFindingsSeverity(ctx, out.findings, o.severityClassifierFn)
+		}
 		slog.Info("AI synthesis completed", "ai_findings", len(aiResp.Findings), "semantic_ran", out.semanticRan, "low_coverage", out.lowCoverage)
-	}
-	if len(patches) > 0 && !isBehaviorSummaryDisabled() {
-		out.behavior = o.runBehaviorAnalysisPass(ctx, task, patches, llmReq, sandboxHandle, true)
 	}
 	return out
 }
@@ -513,9 +531,17 @@ func attachExploitVerificationNote(ctx context.Context, ev *verifier.ExploitVeri
 	evReport, evErr := ev.VerifyExploitAndFix(ctx, sandboxHandle, exploitInput)
 	if evErr == nil && evReport != nil && evReport.PostFixNeutralized {
 		if evReport.ProofMethod == "dynamic_repro" && evReport.PreFixVulnerable {
-			f.Description += fmt.Sprintf("\n\n> 🎯 **ScanDrix Proof-of-Bug & Proof-of-Fix Verified:** Reproducer failed pre-fix and passed post-fix in sandbox (Confidence: %.0f%%). %s", evReport.ConfidenceScore*100, evReport.Summary)
+			if f.Evidence == nil {
+				f.Evidence = &models.FindingEvidence{}
+			}
+			f.Evidence.VerifierVerdict = "verified"
+			if evReport.ConfidenceScore != nil {
+				f.Description += fmt.Sprintf("\n\n> 🎯 **ScanDrix Proof-of-Bug & Proof-of-Fix Verified:** Reproducer failed pre-fix and passed post-fix in sandbox (Confidence: %.0f%%). %s", *evReport.ConfidenceScore*100, evReport.Summary)
+			} else {
+				f.Description += fmt.Sprintf("\n\n> 🎯 **ScanDrix Proof-of-Bug & Proof-of-Fix Verified:** Reproducer failed pre-fix and passed post-fix in sandbox. %s", evReport.Summary)
+			}
 		} else {
-			f.Description += fmt.Sprintf("\n\n> 🔎 **ScanDrix Sandbox Pattern & Compile Check Passed:** Static pattern neutralized & build passed (Confidence: %.0f%%; no dynamic reproducer provided). %s", evReport.ConfidenceScore*100, evReport.Summary)
+			f.Description += fmt.Sprintf("\n\n> 🔎 **ScanDrix Sandbox Pattern & Compile Check Passed:** Static pattern neutralized & build passed (no dynamic reproducer provided; confidence not scored). %s", evReport.Summary)
 		}
 	}
 }

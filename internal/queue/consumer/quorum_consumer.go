@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
+	"github.com/scandrix/backend/internal/cache/limiter"
 )
 
 var (
@@ -150,7 +151,10 @@ func (m *FencingLockManager) AcquireLease(
 	headSHA string,
 ) (*FencingLease, error) {
 	if m.rdb == nil {
-		// In-memory single node fallback if Redis is nil (for unit tests / mock mode)
+		if limiter.DistributedRequired() {
+			return nil, errors.New("distributed fencing lock unavailable: redis client is required in production/staging")
+		}
+		// Single-node fallback permitted strictly in development/unit tests.
 		return &FencingLease{
 			ResourceKey:  resourceKey,
 			WorkerID:     workerID,

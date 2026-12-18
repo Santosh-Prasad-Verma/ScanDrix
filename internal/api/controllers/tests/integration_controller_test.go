@@ -67,9 +67,9 @@ func TestIntegrationControllerPMAndSCMRoutes(t *testing.T) {
 }
 
 type mockPMRepo struct {
-	conns    map[models.SCMProvider]models.IntegrationConnection
-	params   map[string][]byte
-	autoCfg  *database.PMAutoTicketConfig
+	conns   map[models.SCMProvider]models.IntegrationConnection
+	params  map[string][]byte
+	autoCfg *database.PMAutoTicketConfig
 }
 
 func newMockPMRepo() *mockPMRepo {

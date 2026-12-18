@@ -2,9 +2,9 @@ package lease
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,14 +13,13 @@ import (
 	"github.com/scandrix/backend/internal/sandbox/contracts"
 	"github.com/scandrix/backend/internal/sandbox/local"
 	"github.com/scandrix/backend/internal/sandbox/null"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 const (
-	DefaultIdleTimeout = 5 * time.Minute      // 5 min default for interactive conversation flow
-	ReviewIdleTimeout  = 30 * time.Second     // 30s for automated review pipeline
-	DefaultLeaseTTL    = 30 * time.Minute     // 30 min default lease TTL before reaper cleans up
-	PollInterval       = 500 * time.Millisecond
-	MaxPollWait        = 30 * time.Second
+	DefaultIdleTimeout = 5 * time.Minute  // 5 min default for interactive conversation flow
+	ReviewIdleTimeout  = 30 * time.Second // 30s for automated review pipeline
+	DefaultLeaseTTL    = 30 * time.Minute // 30 min default lease TTL before reaper cleans up
 	CreateMaxAttempts  = 3
 )
 
@@ -37,18 +36,27 @@ func (l *LeaseBoundSandboxInstance) Cleanup(ctx context.Context) error {
 	return l.SandboxInstance.Cleanup(ctx)
 }
 
+// DestroyUnderlying tears down the underlying sandbox instance immediately without releasing the outer lease.
+func (l *LeaseBoundSandboxInstance) DestroyUnderlying(ctx context.Context) error {
+	if l == nil || l.SandboxInstance == nil {
+		return nil
+	}
+	return l.SandboxInstance.Cleanup(ctx)
+}
+
 func (l *LeaseBoundSandboxInstance) Destroy(ctx context.Context) error {
 	return l.Cleanup(ctx)
 }
 
-// SandboxLeaseManager coordinates shared sandbox microVMs and worktrees across reviews and chat flows.
+// SandboxLeaseManager coordinates isolated per-job microVMs/worktrees and Redis 1-slot concurrency leases.
 type SandboxLeaseManager struct {
-	provider          contracts.ISandboxProvider
-	repo              ISandboxLeaseRepository
-	cfg               *config.Config
-	mu                sync.RWMutex
-	leaseIDToPrKey    map[string]string
-	connectExistingFn func(ctx context.Context, sandboxID string) (contracts.SandboxInstance, error)
+	provider       contracts.ISandboxProvider
+	repo           ISandboxLeaseRepository
+	cfg            *config.Config
+	mu             sync.RWMutex
+	semaphore      *RedisSandboxSemaphore
+	leaseIDToPrKey map[string]string
+	leaseIDToSlot  map[string]*SlotLease
 }
 
 // NewSandboxLeaseManager initializes a new lease manager.
@@ -62,17 +70,38 @@ func NewSandboxLeaseManager(
 		repo:           repo,
 		cfg:            cfg,
 		leaseIDToPrKey: make(map[string]string),
+		leaseIDToSlot:  make(map[string]*SlotLease),
 	}
 }
 
-// SetConnectExistingHook configures an optional hook for connecting to existing remote sandboxes (used in tests and E2B reconnect).
-func (m *SandboxLeaseManager) SetConnectExistingHook(fn func(ctx context.Context, sandboxID string) (contracts.SandboxInstance, error)) {
+// SetSemaphore attaches the fail-closed Redis 1-slot concurrency semaphore.
+func (m *SandboxLeaseManager) SetSemaphore(sem *RedisSandboxSemaphore) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.connectExistingFn = fn
+	m.semaphore = sem
 }
 
-// Acquire acquires a lease for the given prKey, creating or reusing the sandbox.
+func (m *SandboxLeaseManager) getSemaphore() *RedisSandboxSemaphore {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.semaphore
+}
+
+func (m *SandboxLeaseManager) resolveSlotTTL(sem *RedisSandboxSemaphore, leaseTTL time.Duration) time.Duration {
+	if sem != nil && sem.DefaultSlotTTL() > 0 && leaseTTL <= 0 {
+		return sem.DefaultSlotTTL()
+	}
+	if leaseTTL >= time.Second {
+		return leaseTTL + DefaultSlotTTLMargin
+	}
+	if sem != nil && sem.DefaultSlotTTL() > 0 {
+		return sem.DefaultSlotTTL()
+	}
+	return DefaultSlotTTL
+}
+
+// Acquire acquires an isolated per-job sandbox lease and 1 Redis concurrency slot.
+// Existing or concurrent leases for the same prKey are NEVER shared across jobs (P0-06).
 func (m *SandboxLeaseManager) Acquire(
 	ctx context.Context,
 	prKey, consumer string,
@@ -82,73 +111,132 @@ func (m *SandboxLeaseManager) Acquire(
 	if err := contracts.AssertValidPrKey(prKey); err != nil {
 		return nil, err
 	}
+	dec, err := contracts.DecomposePrKey(prKey)
+	if err != nil {
+		return nil, err
+	}
+
+	if preDoc, findErr := m.repo.FindByPrKey(ctx, prKey); findErr == nil && preDoc != nil && preDoc.State == StateInvalidated {
+		slog.Info("SandboxLeaseManager: requested prKey already INVALIDATED", "pr_key", prKey)
+		return nil, &contracts.SandboxInvalidatedError{PrKey: prKey}
+	}
 
 	if leaseTTL <= 0 {
 		leaseTTL = DefaultLeaseTTL
 	}
 
-	slog.Info("SandboxLeaseManager: acquire requested", "pr_key", prKey, "consumer", consumer)
+	slog.Info("SandboxLeaseManager: isolated acquire requested", "pr_key", prKey, "consumer", consumer)
 
-	doc, err := m.repo.UpsertAcquire(ctx, prKey, leaseTTL, consumer)
-	if err != nil {
-		return nil, fmt.Errorf("lease acquisition failed: %w", err)
-	}
-
-	// 1. If cleanup is in progress, wait for it to complete (doc will be deleted), then retry
-	if doc.CleanupStatus == CleanupInProgress {
-		_, _ = m.repo.DecrementLease(ctx, prKey)
-		slog.Info("SandboxLeaseManager: cleanup in progress, waiting for completion", "pr_key", prKey)
-
-		deadline := time.Now().Add(MaxPollWait)
-		for time.Now().Before(deadline) {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(PollInterval):
+	var slot *SlotLease
+	sem := m.getSemaphore()
+	if m.provider != nil && m.provider.IsAvailable() {
+		if sem != nil {
+			acquiredSlot, semErr := sem.AcquireSlot(ctx, dec.OrganizationID, m.resolveSlotTTL(sem, leaseTTL))
+			if semErr != nil {
+				return nil, fmt.Errorf("sandbox slot acquisition failed closed: %w", semErr)
 			}
-
-			check, _ := m.repo.FindByPrKey(ctx, prKey)
-			if check == nil {
-				break // Cleanup finished and doc deleted
-			}
+			slot = acquiredSlot
+		} else if contracts.IsProductionLikeEnv() {
+			telemetry.GetMetrics().RecordRedisSemaphoreError("Acquire_no_semaphore", ErrSemaphoreUnavailable)
+			return nil, fmt.Errorf("%w: production/staging requires Redis sandbox semaphore (0 VMs permitted)", ErrSemaphoreUnavailable)
 		}
-		return m.Acquire(ctx, prKey, consumer, leaseTTL, cloneParams)
 	}
 
-	if doc.CleanupStatus == CleanupFailed {
-		_, _ = m.repo.DecrementLease(ctx, prKey)
-		return nil, fmt.Errorf("SandboxLeaseManager: local cleanup previously failed for prKey=%q", prKey)
-	}
-
-	// 2. Acquire-vs-invalidated race: undo increment and return typed error
-	if doc.State == StateInvalidated {
-		_, _ = m.repo.DecrementLease(ctx, prKey)
-		slog.Info("SandboxLeaseManager: acquired INVALIDATED lease, decremented count", "pr_key", prKey)
-		return nil, &contracts.SandboxInvalidatedError{PrKey: prKey}
+	releaseSlotOnErr := func() {
+		if slot != nil && sem != nil {
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = sem.ReleaseSlot(relCtx, slot)
+			slot = nil
+		}
 	}
 
 	leaseID := uuid.New().String()
-
-	// Atomically clear any scheduled idle-kill
-	_ = m.repo.ClearKillAt(ctx, prKey)
-
-	// Path A: Creator path (we inserted the doc)
-	if doc.State == StateCreating && doc.LeaseCount == 1 {
-		return m.handleCreatorPath(ctx, prKey, leaseID, consumer, cloneParams)
+	leasePrKey, doc, err := m.acquireNonSharedLeaseRow(ctx, prKey, dec, leaseID, leaseTTL, consumer)
+	if err != nil {
+		releaseSlotOnErr()
+		return nil, err
+	}
+	if doc.State == StateInvalidated {
+		_, _ = m.repo.DecrementLease(ctx, leasePrKey)
+		releaseSlotOnErr()
+		slog.Info("SandboxLeaseManager: acquired INVALIDATED lease, decremented count", "pr_key", leasePrKey)
+		return nil, &contracts.SandboxInvalidatedError{PrKey: leasePrKey}
 	}
 
-	// Path B: Joiner path (doc already exists or another process is creating)
-	result, err := m.handleJoinerPath(ctx, prKey, leaseID, consumer, doc.State, doc.SandboxID)
+	// Atomically clear any scheduled idle-kill on this lease
+	_ = m.repo.ClearKillAt(ctx, leasePrKey)
+
+	preparedParams := cloneParamsWithLeaseMetadata(cloneParams, leaseID)
+	res, err := m.handleCreatorPath(ctx, leasePrKey, leaseID, consumer, preparedParams)
 	if err != nil {
-		var staleErr *contracts.SandboxStaleConnectionError
-		if errors.As(err, &staleErr) {
-			slog.Warn("SandboxLeaseManager: stale sandbox connection detected, retrying cold start", "pr_key", prKey, "sandbox_id", doc.SandboxID)
-			return m.Acquire(ctx, prKey, consumer, leaseTTL, cloneParams)
-		}
+		releaseSlotOnErr()
 		return nil, err
 	}
 
-	return result, nil
+	if slot != nil {
+		m.mu.Lock()
+		m.leaseIDToSlot[leaseID] = slot
+		m.mu.Unlock()
+	}
+	return res, nil
+}
+
+func (m *SandboxLeaseManager) acquireNonSharedLeaseRow(
+	ctx context.Context,
+	requestedPrKey string,
+	dec *contracts.DecomposedPrKey,
+	leaseID string,
+	leaseTTL time.Duration,
+	consumer string,
+) (string, *SandboxLease, error) {
+	doc, err := m.repo.UpsertAcquire(ctx, requestedPrKey, leaseTTL, consumer)
+	if err != nil {
+		return "", nil, fmt.Errorf("lease acquisition failed: %w", err)
+	}
+	if doc.State == StateInvalidated {
+		return requestedPrKey, doc, nil
+	}
+	// Never share a prKey row across callers: if an active or cleaning row already
+	// existed on requestedPrKey, roll back our refcount bump and allocate a distinct job key.
+	if doc.State == StateCreating && doc.LeaseCount == 1 && doc.CleanupStatus != CleanupInProgress && doc.CleanupStatus != CleanupFailed {
+		return requestedPrKey, doc, nil
+	}
+
+	_, _ = m.repo.DecrementLease(ctx, requestedPrKey)
+	isolatedKey, err := contracts.BuildJobPrKey(dec.OrganizationID, dec.RepositoryID, sanitizePRSegment(dec.PRNumber), leaseID)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed building non-shared job key: %w", err)
+	}
+	isolatedDoc, err := m.repo.UpsertAcquire(ctx, isolatedKey, leaseTTL, consumer)
+	if err != nil {
+		return "", nil, fmt.Errorf("isolated lease acquisition failed: %w", err)
+	}
+	return isolatedKey, isolatedDoc, nil
+}
+
+func sanitizePRSegment(pr string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(pr), ":", "-")
+	if cleaned == "" {
+		return "0"
+	}
+	return cleaned
+}
+
+func cloneParamsWithLeaseMetadata(in *contracts.CreateSandboxParams, leaseID string) *contracts.CreateSandboxParams {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	meta := make(map[string]string, len(in.SandboxMetadata)+1)
+	for k, v := range in.SandboxMetadata {
+		meta[k] = v
+	}
+	if strings.TrimSpace(meta["lease_id"]) == "" {
+		meta["lease_id"] = leaseID
+	}
+	cp.SandboxMetadata = meta
+	return &cp
 }
 
 func (m *SandboxLeaseManager) handleCreatorPath(
@@ -162,13 +250,15 @@ func (m *SandboxLeaseManager) handleCreatorPath(
 	var sandboxID string
 
 	cleanupCreated := func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		if sandbox != nil {
-			_ = sandbox.Cleanup(ctx)
+			_ = sandbox.Cleanup(cleanCtx)
 		}
 		if sandboxID != "" && local.IsLocalSandboxPath(sandboxID) {
 			_ = local.DeleteLocalSandbox(sandboxID)
 		}
-		_ = m.repo.Delete(ctx, prKey)
+		_ = m.repo.Delete(cleanCtx, prKey)
 	}
 
 	var err error
@@ -270,108 +360,117 @@ func (m *SandboxLeaseManager) createWithRetry(
 	return nil, lastErr
 }
 
-func (m *SandboxLeaseManager) handleJoinerPath(
+// TransitionStage destroys previous (e.g. VM-A scandrix-static-vm) BEFORE creating a fresh
+// nextStage microVM (e.g. VM-B scandrix-test-vm) under the already-held single Redis concurrency slot.
+func (m *SandboxLeaseManager) TransitionStage(
 	ctx context.Context,
-	prKey, leaseID, consumer string,
-	state LeaseState,
-	sandboxID string,
-) (*contracts.AcquireResult, error) {
-	if state == StateInvalidated {
-		return nil, &contracts.SandboxInvalidatedError{PrKey: prKey}
-	}
-
-	if state == StateReady && sandboxID != "" {
-		return m.connectToExisting(ctx, prKey, leaseID, consumer, sandboxID)
-	}
-
-	// State is CREATING: poll until READY
-	slog.Info("SandboxLeaseManager: joiner path polling for READY state", "pr_key", prKey, "consumer", consumer)
-
-	deadline := time.Now().Add(MaxPollWait)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(PollInterval):
-		}
-
-		doc, err := m.repo.FindByPrKey(ctx, prKey)
-		if err != nil || doc == nil {
-			return nil, fmt.Errorf("SandboxLeaseManager: lease disappeared while polling for READY for prKey=%q", prKey)
-		}
-
-		if doc.State == StateInvalidated {
-			return nil, &contracts.SandboxInvalidatedError{PrKey: prKey}
-		}
-
-		if doc.State == StateReady && doc.SandboxID != "" {
-			return m.connectToExisting(ctx, prKey, leaseID, consumer, doc.SandboxID)
-		}
-	}
-
-	return nil, &contracts.SandboxCreateTimeoutError{PrKey: prKey}
-}
-
-func (m *SandboxLeaseManager) connectToExisting(
-	ctx context.Context,
-	prKey, leaseID, consumer, sandboxID string,
-) (*contracts.AcquireResult, error) {
-	slog.Info("SandboxLeaseManager: connecting to existing sandbox", "pr_key", prKey, "consumer", consumer, "sandbox_id", sandboxID)
-
-	var sandbox contracts.SandboxInstance
-	var err error
-
-	m.mu.RLock()
-	hook := m.connectExistingFn
-	m.mu.RUnlock()
-
-	if hook != nil {
-		sandbox, err = hook(ctx, sandboxID)
-	} else if local.IsLocalSandboxPath(sandboxID) {
-		// Existing local directory worktree
-		sandbox = local.NewLocalSandboxInstance(sandboxID, "main")
-	} else {
-		// Fallback to null sandbox for testing or when remote client not provided
-		sandbox = null.NewNullSandboxInstance()
-	}
-
-	if err != nil {
-		slog.Warn("SandboxLeaseManager: stale sandbox connection failed, cleaning stale lease", "pr_key", prKey, "sandbox_id", sandboxID, "error", err)
-		m.mu.Lock()
-		delete(m.leaseIDToPrKey, leaseID)
-		m.mu.Unlock()
-		_ = m.repo.Delete(ctx, prKey)
-		return nil, &contracts.SandboxStaleConnectionError{PrKey: prKey, SandboxID: sandboxID}
+	leaseID string,
+	previous contracts.SandboxInstance,
+	nextStage string,
+	nextParams *contracts.CreateSandboxParams,
+) (contracts.SandboxInstance, error) {
+	if leaseID == "" {
+		return nil, fmt.Errorf("TransitionStage requires non-empty leaseID")
 	}
 
 	m.mu.Lock()
-	m.leaseIDToPrKey[leaseID] = prKey
+	prKey, ok := m.leaseIDToPrKey[leaseID]
 	m.mu.Unlock()
+	if !ok || prKey == "" {
+		return nil, fmt.Errorf("TransitionStage: unknown or already-released lease %q", leaseID)
+	}
 
-	wrapped := &LeaseBoundSandboxInstance{
-		SandboxInstance: sandbox,
+	// 1. Destroy previous VM cleanly BEFORE booting next-stage VM so max 1 VM exists per PR slot,
+	// without calling LeaseBoundSandboxInstance.Cleanup (which would release the held lease & Redis slot).
+	if previous != nil {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if unwrapper, ok := previous.(interface{ DestroyUnderlying(context.Context) error }); ok {
+			_ = unwrapper.DestroyUnderlying(cleanCtx)
+		} else {
+			_ = previous.Cleanup(cleanCtx)
+		}
+		cancel()
+	}
+
+	if m.provider == nil || !m.provider.IsAvailable() || nextParams == nil {
+		return nil, nil
+	}
+
+	paramsWithMeta := cloneParamsWithLeaseMetadata(nextParams, leaseID)
+	if paramsWithMeta.SandboxMetadata == nil {
+		paramsWithMeta.SandboxMetadata = make(map[string]string, 2)
+	}
+	if cleanStage := strings.TrimSpace(nextStage); cleanStage != "" {
+		paramsWithMeta.SandboxMetadata["stage"] = cleanStage
+	}
+
+	nextVM, err := m.createWithRetry(ctx, *paramsWithMeta)
+	if err != nil {
+		return nil, fmt.Errorf("failed transitioning sandbox lease %q to stage %q: %w", leaseID, nextStage, err)
+	}
+
+	var providerName, externalID string
+	if ident, ok := nextVM.(contracts.RemoteSandboxIdentity); ok {
+		providerName = ident.ProviderName()
+		externalID = ident.ExternalSandboxID()
+	}
+	nextSandboxID := externalID
+	nextRepoDir := nextVM.GetRepoDir()
+	if local.IsLocalSandboxPath(nextRepoDir) {
+		nextSandboxID = nextRepoDir
+	} else if nextSandboxID == "" && nextRepoDir != "" {
+		nextSandboxID = nextRepoDir
+	} else if nextSandboxID == "" {
+		nextSandboxID = nextVM.GetID().String()
+	}
+	if err := m.repo.UpdateReadyWithProvider(ctx, prKey, nextSandboxID, providerName, externalID); err != nil {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = nextVM.Cleanup(cleanCtx)
+		cancel()
+		return nil, fmt.Errorf("failed updating lease %q for transitioned stage %q: %w", leaseID, nextStage, err)
+	}
+
+	wrappedNext := &LeaseBoundSandboxInstance{
+		SandboxInstance: nextVM,
 		onCleanup: func(cleanCtx context.Context) error {
 			return m.Release(cleanCtx, leaseID, nil)
 		},
 	}
 
-	slog.Info("SandboxLeaseManager: connected to existing sandbox (warm resume)", "pr_key", prKey, "lease_id", leaseID, "sandbox_id", sandboxID)
-	return &contracts.AcquireResult{
-		Sandbox:    wrapped,
-		LeaseID:    leaseID,
-		SandboxID:  sandboxID,
-		WasCreated: false,
-	}, nil
+	slog.Info("SandboxLeaseManager: transitioned stage VM cleanly",
+		"lease_id", leaseID,
+		"pr_key", prKey,
+		"stage", nextStage,
+		"sandbox_id", nextSandboxID,
+		"external_id", externalID,
+	)
+	return wrappedNext, nil
 }
 
-// Release releases a held lease. When lease_count reaches 0, schedules an idle-kill or cleans local worktree.
+// Release releases a held lease and its Redis concurrency slot.
+// When lease_count reaches 0, schedules an idle-kill or cleans local worktree.
 func (m *SandboxLeaseManager) Release(ctx context.Context, leaseID string, opts *contracts.ReleaseOptions) error {
 	m.mu.Lock()
 	prKey, ok := m.leaseIDToPrKey[leaseID]
 	if ok {
 		delete(m.leaseIDToPrKey, leaseID)
 	}
+	slot := m.leaseIDToSlot[leaseID]
+	delete(m.leaseIDToSlot, leaseID)
+	sem := m.semaphore
 	m.mu.Unlock()
+
+	if slot != nil && sem != nil {
+		defer func() {
+			relCtx := ctx
+			if relCtx == nil || relCtx.Err() != nil {
+				var cancel context.CancelFunc
+				relCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+			}
+			_ = sem.ReleaseSlot(relCtx, slot)
+		}()
+	}
 
 	if !ok {
 		slog.Warn("SandboxLeaseManager: release called with unknown leaseId", "lease_id", leaseID)
@@ -426,7 +525,14 @@ func (m *SandboxLeaseManager) Invalidate(ctx context.Context, prKey string) erro
 	_ = m.repo.ClearKillAt(ctx, prKey)
 
 	doc, err := m.repo.FindByPrKey(ctx, prKey)
-	if err != nil || doc == nil {
+	if err != nil {
+		return err
+	}
+	if doc == nil {
+		if strings.Count(prKey, ":") == 2 {
+			// Invalidate any isolated per-job leases scoped under "{org}:{repo}:{pr}:*".
+			return m.repo.MarkInvalidated(ctx, prKey)
+		}
 		slog.Info("SandboxLeaseManager: invalidate no-op (lease not found)", "pr_key", prKey)
 		return nil
 	}
@@ -436,7 +542,7 @@ func (m *SandboxLeaseManager) Invalidate(ctx context.Context, prKey string) erro
 		return m.repo.MarkInvalidated(ctx, prKey)
 	}
 
-	// READY or PAUSED state: cleanup
+	// READY or PAUSED state: cleanup local path or invalidate/delete remote lease
 	if local.IsLocalSandboxPath(doc.SandboxID) {
 		if doc.LeaseCount <= 0 {
 			claimed, err := m.repo.ClaimCleanup(ctx, prKey, doc.SandboxID, true)
@@ -448,6 +554,10 @@ func (m *SandboxLeaseManager) Invalidate(ctx context.Context, prKey string) erro
 			_ = m.repo.MarkInvalidated(ctx, prKey)
 		}
 		return nil
+	}
+
+	if strings.Count(prKey, ":") == 2 {
+		_ = m.repo.MarkInvalidated(ctx, prKey)
 	}
 
 	// E2B path: delete lease record

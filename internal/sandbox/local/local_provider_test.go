@@ -271,4 +271,3 @@ func TestLocalSandboxRejectsUnsafeCloneAndSymlinkEscape(t *testing.T) {
 		t.Fatal("expected symlink escape outside repoDir to be rejected")
 	}
 }
-

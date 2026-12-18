@@ -112,19 +112,19 @@ func (c *ReviewController) Routes() chi.Router {
 func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if ok && profile != nil && profile.Role == models.RoleViewer {
-		http.Error(w, `{"error":"forbidden: viewers cannot trigger code reviews"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: viewers cannot trigger code reviews", nil)
 		return
 	}
 
 	var req dtos.TriggerReviewRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request json"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request json", nil)
 		return
 	}
 
@@ -213,7 +213,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 			conn, connErr := connReader.GetIntegrationConnection(r.Context(), wsID, targetProvider)
 			if connErr != nil || conn == nil || !conn.IsConnected {
 				slog.Warn("SCM integration unavailable for manual PR review trigger", "workspace_id", wsID, "provider", targetProvider, "repo", repoNamespace, "pr", req.PullNumber, "error", connErr)
-				http.Error(w, `{"error":"SCM integration is not connected for this repository"}`, http.StatusUnprocessableEntity)
+				writeJSONError(w, r, http.StatusUnprocessableEntity, "SCM integration is not connected for this repository", nil)
 				return
 			}
 
@@ -238,7 +238,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 						minted, mintErr := c.tokenRotator.GetInstallationToken(r.Context(), conn.InstallationID)
 						if mintErr != nil {
 							slog.Error("Failed minting GitHub App installation token for PR diff enrichment", "installation_id", conn.InstallationID, "error", mintErr)
-							http.Error(w, `{"error":"failed to authenticate GitHub App installation"}`, http.StatusBadGateway)
+							writeJSONError(w, r, http.StatusBadGateway, "failed to authenticate GitHub App installation", nil)
 							return
 						}
 						token = minted
@@ -250,21 +250,21 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 				if token != "" {
 					if enrichErr := c.enrichGitHubPRDetails(r.Context(), token, repoNamespace, &req); enrichErr != nil {
 						slog.Warn("GitHub PR diff enrichment failed", "repo", repoNamespace, "pr", req.PullNumber, "error", enrichErr)
-						http.Error(w, `{"error":"failed to fetch pull request diff from GitHub"}`, http.StatusBadGateway)
+						writeJSONError(w, r, http.StatusBadGateway, "failed to fetch pull request diff from GitHub", nil)
 						return
 					}
 					if strings.TrimSpace(req.RawDiff) == "" {
-						http.Error(w, `{"error":"pull request diff is empty"}`, http.StatusUnprocessableEntity)
+						writeJSONError(w, r, http.StatusUnprocessableEntity, "pull request diff is empty", nil)
 						return
 					}
 				} else if conn.AuthType != "app" || conn.InstallationID <= 0 {
-					http.Error(w, `{"error":"GitHub integration token could not be decrypted or is missing"}`, http.StatusUnprocessableEntity)
+					writeJSONError(w, r, http.StatusUnprocessableEntity, "GitHub integration token could not be decrypted or is missing", nil)
 					return
 				}
 			} else if targetProvider == models.ProviderGitLab {
 				token := resolveDecryptedToken(models.ProviderGitLab, conn.AccessTokenEnc)
 				if token == "" {
-					http.Error(w, `{"error":"GitLab integration token could not be decrypted or is missing"}`, http.StatusUnprocessableEntity)
+					writeJSONError(w, r, http.StatusUnprocessableEntity, "GitLab integration token could not be decrypted or is missing", nil)
 					return
 				}
 				extID := req.RepositoryExternalID
@@ -273,7 +273,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 				}
 				if enrichErr := c.enrichGitLabMRDetails(r.Context(), token, extID, &req); enrichErr != nil {
 					slog.Warn("GitLab MR diff enrichment failed", "repo", repoNamespace, "mr", req.PullNumber, "error", enrichErr)
-					http.Error(w, `{"error":"failed to fetch merge request diff from GitLab"}`, http.StatusBadGateway)
+					writeJSONError(w, r, http.StatusBadGateway, "failed to fetch merge request diff from GitLab", nil)
 					return
 				}
 			}
@@ -331,7 +331,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 		}
 		taskPayload, marshalErr := json.Marshal(outboxTask)
 		if marshalErr != nil {
-			http.Error(w, `{"error":"failed to encode review outbox payload"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to encode review outbox payload", nil)
 			return
 		}
 		outboxRec := &models.OutboxRecord{
@@ -345,7 +345,7 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 
 		if err := c.repo.IngestWebhookEventTx(r.Context(), initialReview, outboxRec); err != nil {
 			slog.Error("Failed to atomically persist initial review and outbox record", "review_id", reviewID, "error", err)
-			http.Error(w, `{"error":"failed to initialize review record"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to initialize review record", nil)
 			return
 		}
 
@@ -529,13 +529,13 @@ func (c *ReviewController) handleGetReview(w http.ResponseWriter, r *http.Reques
 	idStr := chi.URLParam(r, "id")
 	reviewID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid review id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid review id", nil)
 		return
 	}
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
@@ -543,7 +543,7 @@ func (c *ReviewController) handleGetReview(w http.ResponseWriter, r *http.Reques
 		rev, err := c.repo.GetReview(r.Context(), wsID, reviewID)
 		if err != nil {
 			slog.Error("Failed to fetch review", "review_id", reviewID, "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to retrieve review"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to retrieve review", nil)
 			return
 		}
 		if rev != nil {
@@ -589,33 +589,33 @@ func (c *ReviewController) handleGetReview(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	http.Error(w, `{"error":"review not found"}`, http.StatusNotFound)
+	writeJSONError(w, r, http.StatusNotFound, "review not found", nil)
 }
 
 func (c *ReviewController) handleStreamReview(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	reviewID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid review id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid review id", nil)
 		return
 	}
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
 	if c.repo != nil {
 		rev, err := c.repo.GetReview(r.Context(), wsID, reviewID)
 		if err != nil || rev == nil {
-			http.Error(w, `{"error":"review not found or unauthorized"}`, http.StatusNotFound)
+			writeJSONError(w, r, http.StatusNotFound, "review not found or unauthorized", nil)
 			return
 		}
 	}
 
 	if c.streamHub == nil {
-		http.Error(w, `{"error":"streaming service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "streaming service unavailable", nil)
 		return
 	}
 
@@ -626,13 +626,13 @@ func (c *ReviewController) handleListFindings(w http.ResponseWriter, r *http.Req
 	idStr := chi.URLParam(r, "id")
 	reviewID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid review id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid review id", nil)
 		return
 	}
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
@@ -640,14 +640,14 @@ func (c *ReviewController) handleListFindings(w http.ResponseWriter, r *http.Req
 		// An empty findings list is indistinguishable from "this review is
 		// clean", so an unavailable source must not be rendered as a pass
 		// (AUDIT_REMEDIATION.md F-10).
-		http.Error(w, `{"error":"review findings unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "review findings unavailable: no data source", nil)
 		return
 	}
 
 	findings, err := c.repo.GetReviewFindings(r.Context(), reviewID, wsID)
 	if err != nil {
 		slog.Error("Failed to fetch review findings", "review_id", reviewID, "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed to retrieve review findings"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed to retrieve review findings", nil)
 		return
 	}
 
@@ -659,7 +659,7 @@ func (c *ReviewController) handleDismissFinding(w http.ResponseWriter, r *http.R
 	findingID := chi.URLParam(r, "findingId")
 	findingUUID, err := uuid.Parse(findingID)
 	if err != nil {
-		http.Error(w, `{"error":"invalid finding id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid finding id", nil)
 		return
 	}
 
@@ -668,13 +668,13 @@ func (c *ReviewController) handleDismissFinding(w http.ResponseWriter, r *http.R
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if ok && profile != nil && profile.Role == models.RoleViewer {
-		http.Error(w, `{"error":"forbidden: viewers cannot dismiss findings"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: viewers cannot dismiss findings", nil)
 		return
 	}
 
@@ -717,13 +717,13 @@ func (c *ReviewController) handleGetAttestation(w http.ResponseWriter, r *http.R
 	idStr := chi.URLParam(r, "id")
 	reviewID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid review id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid review id", nil)
 		return
 	}
 
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
@@ -732,7 +732,7 @@ func (c *ReviewController) handleGetAttestation(w http.ResponseWriter, r *http.R
 		records, err = c.repo.GetReviewAttestations(r.Context(), wsID, reviewID)
 		if err != nil {
 			slog.Error("Failed to fetch review attestations", "review_id", reviewID, "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to retrieve review attestations"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to retrieve review attestations", nil)
 			return
 		}
 	}
@@ -749,7 +749,7 @@ func (c *ReviewController) handleGetAttestation(w http.ResponseWriter, r *http.R
 func (c *ReviewController) handleVerifyAttestation(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: workspace context required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: workspace context required", nil)
 		return
 	}
 
@@ -757,7 +757,7 @@ func (c *ReviewController) handleVerifyAttestation(w http.ResponseWriter, r *htt
 		Envelope intoto.DSSEEnvelope `json:"envelope"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid dsse envelope json"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid dsse envelope json", nil)
 		return
 	}
 

@@ -2,7 +2,6 @@ package review
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -13,6 +12,10 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+// autoApproveCleanPRsKillSwitch hard-disables automatic PR approval across all
+// configuration and runtime paths until P0-07 adversarial verification ships (P0-00).
+const autoApproveCleanPRsKillSwitch = true
+
 // ReviewOutcomeEvidence captures verifiable execution metadata showing what models,
 // checks, and diff coverage backed a pull request review verdict.
 type ReviewOutcomeEvidence struct {
@@ -20,6 +23,8 @@ type ReviewOutcomeEvidence struct {
 	SemanticRan        bool
 	CoverageChecked    bool
 	LowCoverage        bool
+	SandboxUnavailable bool
+	SandboxVerified    bool
 	TotalTargets       int
 	TouchedTargets     int
 	PendingFiles       []string
@@ -50,52 +55,17 @@ type ReviewOutcomeDecision struct {
 }
 
 // ShouldAutoApproveCleanPRs resolves whether formal GitHub PR approval on zero-finding
-// reviews is explicitly opted in for a repository or its parent workspace.
-// Defaults strictly to false so clean AI reviews submit COMMENT without satisfying
-// branch-protection reviewer approvals unintentionally.
+// reviews is permitted. During P0-00 containment, clean-PR auto-approval is hard-disabled
+// regardless of repository or workspace opt-in flags.
 func ShouldAutoApproveCleanPRs(
-	ctx context.Context,
-	orgReader OrgParamReader,
-	wsID uuid.UUID,
-	settings models.RepositoryReviewSettings,
+	_ context.Context,
+	_ OrgParamReader,
+	_ uuid.UUID,
+	_ models.RepositoryReviewSettings,
 ) bool {
-	if settings.CodeReviewConfig != nil {
-		for _, key := range []string{
-			"pullRequestApprovalActive",
-			"autoApprove",
-			"autoApproveCleanPrs",
-			"auto_approve_clean_prs",
-		} {
-			if raw, ok := settings.CodeReviewConfig[key]; ok {
-				if val, isBool := raw.(bool); isBool {
-					return val
-				}
-			}
-		}
+	if autoApproveCleanPRsKillSwitch {
+		return false
 	}
-
-	if orgReader != nil && wsID != uuid.Nil {
-		param, err := orgReader.GetOrganizationParameter(ctx, wsID, "review_parameters")
-		if err == nil && param != nil && len(param.ConfigValue) > 0 {
-			var parsed struct {
-				AutoApproveCleanPRs *bool `json:"auto_approve_clean_prs"`
-				CamelAutoApprove    *bool `json:"autoApproveCleanPrs"`
-				PullReqApproval     *bool `json:"pullRequestApprovalActive"`
-			}
-			if json.Unmarshal(param.ConfigValue, &parsed) == nil {
-				if parsed.AutoApproveCleanPRs != nil {
-					return *parsed.AutoApproveCleanPRs
-				}
-				if parsed.CamelAutoApprove != nil {
-					return *parsed.CamelAutoApprove
-				}
-				if parsed.PullReqApproval != nil {
-					return *parsed.PullReqApproval
-				}
-			}
-		}
-	}
-
 	return false
 }
 
@@ -131,11 +101,15 @@ func ResolveReviewOutcomeDecision(
 		touchedTargets = len(patches)
 	}
 
+	effectiveAutoApprove := !autoApproveCleanPRsKillSwitch && autoApproveEnabled && !synth.sandboxUnavailable && synth.sandboxVerified
+
 	ev := ReviewOutcomeEvidence{
 		ModelUsed:          strings.TrimSpace(synth.modelUsed),
 		SemanticRan:        synth.semanticRan,
 		CoverageChecked:    synth.coverageChecked,
 		LowCoverage:        synth.lowCoverage,
+		SandboxUnavailable: synth.sandboxUnavailable,
+		SandboxVerified:    synth.sandboxVerified,
 		TotalTargets:       totalTargets,
 		TouchedTargets:     touchedTargets,
 		PendingFiles:       append([]string(nil), synth.pendingFiles...),
@@ -147,7 +121,7 @@ func ResolveReviewOutcomeDecision(
 		LowCount:           low,
 		InlineCount:        inlineCommentCount,
 		DiffTruncated:      synth.diffTruncated,
-		AutoApproveEnabled: autoApproveEnabled,
+		AutoApproveEnabled: effectiveAutoApprove,
 	}
 
 	hasBlocking := critical > 0 || high > 0
@@ -220,7 +194,20 @@ func ResolveReviewOutcomeDecision(
 			ProvenanceDecision:  intoto.DecisionCommentOnly,
 		}, ev
 
-	case autoApproveEnabled:
+	case synth.sandboxUnavailable:
+		return ReviewOutcomeDecision{
+			GitHubEvent:          "COMMENT",
+			VerdictLabel:         "Unverified (Sandbox Unavailable)",
+			NotificationVerdict:  "Unverified (Sandbox Unavailable)",
+			ReviewStatus:         "INCOMPLETE",
+			AlertKind:            "WARNING",
+			CheckConclusion:      platform.ConclusionNeutral,
+			CommitStatusState:    platform.StatusSuccess,
+			ProvenanceDecision:   intoto.DecisionIncomplete,
+			ApproveBlockedReason: "Sandbox verification was unavailable (unverified); formal PR approval is blocked.",
+		}, ev
+
+	case effectiveAutoApprove:
 		return ReviewOutcomeDecision{
 			GitHubEvent:         "APPROVE",
 			VerdictLabel:        "Approved",
@@ -233,6 +220,10 @@ func ResolveReviewOutcomeDecision(
 		}, ev
 
 	default:
+		blockedReason := "Clean PR auto-approval is disabled by policy (comment-only default)."
+		if autoApproveCleanPRsKillSwitch {
+			blockedReason = "Clean PR auto-approval is hard-disabled by security kill switch (P0-00)."
+		}
 		return ReviewOutcomeDecision{
 			GitHubEvent:          "COMMENT",
 			VerdictLabel:         "Comment-Only (Passed)",
@@ -242,7 +233,7 @@ func ResolveReviewOutcomeDecision(
 			CheckConclusion:      platform.ConclusionSuccess,
 			CommitStatusState:    platform.StatusSuccess,
 			ProvenanceDecision:   intoto.DecisionCommentOnly,
-			ApproveBlockedReason: "Clean PR auto-approval is disabled by policy (comment-only default).",
+			ApproveBlockedReason: blockedReason,
 		}, ev
 	}
 }
@@ -293,6 +284,14 @@ func FormatReviewEvidenceSection(decision ReviewOutcomeDecision, ev ReviewOutcom
 	sb.WriteString(fmt.Sprintf("| Diff Coverage | `%s` |\n", coverageLabel))
 	sb.WriteString(fmt.Sprintf("| Findings Surfaced | `%d` (`CRITICAL`: %d, `HIGH`: %d, `MEDIUM`: %d, `LOW/INFO`: %d) |\n",
 		ev.FindingsCount, ev.CriticalCount, ev.HighCount, ev.MediumCount, ev.LowCount))
+	sandboxStatus := "Not Executed"
+	switch {
+	case ev.SandboxVerified:
+		sandboxStatus = "Verified (Isolated Sandbox)"
+	case ev.SandboxUnavailable:
+		sandboxStatus = "Unverified (Sandbox Unavailable)"
+	}
+	sb.WriteString(fmt.Sprintf("| Sandbox Verification | `%s` |\n", sandboxStatus))
 	sb.WriteString(fmt.Sprintf("| Clean-PR Auto-Approve | `%t` |\n", ev.AutoApproveEnabled))
 	if decision.ApproveBlockedReason != "" {
 		sb.WriteString(fmt.Sprintf("| Approval Note | %s |\n", SanitizeMarkdownComment(decision.ApproveBlockedReason)))

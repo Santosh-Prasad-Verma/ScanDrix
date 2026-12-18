@@ -53,8 +53,8 @@ diff --git a/api/handler.go b/api/handler.go
 			ExecutiveSummary: "Updated `VerifyToken` signature to enforce explicit strict mode in login checks.",
 			RuntimeChanges: []BehaviorDelta{
 				{
-					Area:                  "auth",
-					Summary:               "Requires second strict boolean argument on `VerifyToken`.",
+					Area:                "auth",
+					Summary:             "Requires second strict boolean argument on `VerifyToken`.",
 					CitedObservationIDs: []string{groundedObsID, "obs-999999"},
 				},
 			},

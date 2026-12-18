@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/scandrix/backend/internal/database"
 	paramdomain "github.com/scandrix/backend/internal/organization/domain/parameters"
 	"github.com/scandrix/backend/internal/organization/infrastructure/repositories"
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,9 @@ func parametersRLSFixture(t *testing.T) (*repositories.PostgresParametersReposit
 	dsn := os.Getenv("SCANDRIX_ANALYTICS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SCANDRIX_ANALYTICS_TEST_DATABASE_URL is not configured")
+	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		t.Skip(err.Error())
 	}
 	ctx := context.Background()
 	admin, err := pgxpool.New(ctx, dsn)
@@ -69,6 +73,10 @@ func parametersRLSFixture(t *testing.T) (*repositories.PostgresParametersReposit
 	base, err := pgxpool.ParseConfig(dsn)
 	require.NoError(t, err)
 	base.ConnConfig.Database = dbName
+	if base.ConnConfig.RuntimeParams == nil {
+		base.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	base.ConnConfig.RuntimeParams["search_path"] = `"$user", public, extensions`
 	setup, err := pgxpool.NewWithConfig(ctx, base.Copy())
 	require.NoError(t, err)
 
@@ -83,6 +91,17 @@ func parametersRLSFixture(t *testing.T) (*repositories.PostgresParametersReposit
 	for _, path := range paths {
 		body, err := os.ReadFile(path)
 		require.NoError(t, err, "reading %s", path)
+		if strings.HasSuffix(path, ".notx.sql") {
+			for _, stmt := range strings.Split(string(body), ";") {
+				stmt = strings.TrimSpace(stmt)
+				if stmt == "" {
+					continue
+				}
+				_, err = setup.Exec(ctx, stmt)
+				require.NoError(t, err, "applying %s", filepath.Base(path))
+			}
+			continue
+		}
 		_, err = setup.Exec(ctx, string(body))
 		require.NoError(t, err, "applying %s", filepath.Base(path))
 	}

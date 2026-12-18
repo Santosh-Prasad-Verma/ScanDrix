@@ -2,11 +2,18 @@ package controllers
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,9 +261,12 @@ func TestOAuthNewSignupInitializesTrialAndUsesRealTokenExpiry(t *testing.T) {
 func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 	ctrl := NewAuthController(auth.NewAuthenticator("test-jwt-secret-key-minimum-32-chars!!"), nil)
 	ctrl.SetAppBaseURL("https://app.scandrix.dev")
+	r := chi.NewRouter()
+	r.Mount("/auth", ctrl.Routes())
 
 	wsID := uuid.New()
-	session, err := ctrl.testWorkbench.CreateSession(
+	// 1. Unconfigured OIDC session receiving bare ?code= MUST FAIL CLOSED (SEC-009)
+	unconfSess, err := ctrl.testWorkbench.CreateSession(
 		context.Background(),
 		wsID,
 		sso.ProviderTypeOIDC,
@@ -266,8 +276,68 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	r := chi.NewRouter()
-	r.Mount("/auth", ctrl.Routes())
+	reqFail := httptest.NewRequest(http.MethodGet, "/auth/sso/test-connection/callback?state="+url.QueryEscape(unconfSess.SessionID)+"&code=oidc_ok_123", nil)
+	reqFail.Header.Set("Accept", "text/html")
+	recFail := httptest.NewRecorder()
+	r.ServeHTTP(recFail, reqFail)
+	require.Equal(t, http.StatusFound, recFail.Code)
+	locFail, err := url.Parse(recFail.Header().Get("Location"))
+	require.NoError(t, err)
+	require.Equal(t, "failed", locFail.Query().Get("sso_test"))
+
+	// 2. Real OIDC token exchange + RS256 JWKS verification succeeds cleanly
+	oidcKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	var idpURL string
+	var signNonce string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		n := base64.RawURLEncoding.EncodeToString(oidcKey.N.Bytes())
+		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(oidcKey.E)).Bytes())
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256", "n": n, "e": e}},
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		hdrB, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+		clmB, _ := json.Marshal(map[string]any{
+			"iss":            idpURL,
+			"sub":            "oidc-u1",
+			"aud":            "cid-test",
+			"exp":            time.Now().UTC().Add(10 * time.Minute).Unix(),
+			"email":          "user@acme.dev",
+			"email_verified": true,
+			"nonce":          signNonce,
+		})
+		signingInput := base64.RawURLEncoding.EncodeToString(hdrB) + "." + base64.RawURLEncoding.EncodeToString(clmB)
+		sum := sha256.Sum256([]byte(signingInput))
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, oidcKey, crypto.SHA256, sum[:])
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at", "id_token": signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	idpURL = srv.URL
+	oidcHandler := sso.NewOIDCHandler()
+	oidcHandler.SetHTTPClient(srv.Client())
+	ctrl.testWorkbench.SetOIDCHandler(oidcHandler)
+
+	session, err := ctrl.testWorkbench.CreateSessionWithConfig(
+		context.Background(),
+		wsID,
+		sso.ProviderTypeOIDC,
+		idpURL+"/authorize",
+		[]string{"acme.dev"},
+		"admin@acme.dev",
+		sso.SSOTestConfig{
+			OIDCIssuer:  idpURL,
+			ClientID:    "cid-test",
+			TokenURL:    idpURL + "/token",
+			JWKSURI:     idpURL + "/jwks",
+			RedirectURI: "https://app.scandrix.dev/api/v1/auth/sso/test-connection/callback",
+		},
+	)
+	require.NoError(t, err)
+	signNonce = session.Nonce
 
 	req := httptest.NewRequest(http.MethodGet, "/auth/sso/test-connection/callback?state="+url.QueryEscape(session.SessionID)+"&code=oidc_ok_123", nil)
 	req.Header.Set("Accept", "text/html")
@@ -283,6 +353,33 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 	updated, err := ctrl.testWorkbench.GetSession(context.Background(), session.SessionID)
 	require.NoError(t, err)
 	require.Equal(t, sso.TestSessionStatusSuccess, updated.Status)
+	require.NotNil(t, updated.Attributes)
+	require.Equal(t, "user@acme.dev", updated.Attributes.Email)
+}
+
+func TestSEC007_SAMLAndSSOTestRejectsUnsafeURLs(t *testing.T) {
+	ctrl := NewAuthController(auth.NewAuthenticator("test-jwt-secret-key-minimum-32-chars!!"), nil)
+	ctrl.SetAppBaseURL("https://app.scandrix.dev")
+	r := chi.NewRouter()
+	r.Mount("/auth", ctrl.Routes())
+
+	for _, bad := range []string{"javascript:alert(1)", "http://127.0.0.1/sso", "http://169.254.169.254/latest", "http://idp.acme.dev/sso"} {
+		req := httptest.NewRequest(http.MethodGet, "/auth/saml/login?idp_url="+url.QueryEscape(bad), nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "HandleSAMLLogin must reject %q", bad)
+	}
+
+	ssoCtrl := NewSSOConfigController(ctrl, &fakeSSORepo{})
+	sr := ssoCtrl.Routes()
+	for _, bad := range []string{"javascript:alert(1)", "http://169.254.169.254/sso", "https://127.0.0.1/sso"} {
+		body := `{"protocol":"SAML","providerConfig":{"entryPoint":"` + bad + `"},"domains":["acme.dev"]}`
+		req := httptest.NewRequest(http.MethodPost, "/test-connection", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), auth.WorkspaceContextKey, uuid.New()))
+		rec := httptest.NewRecorder()
+		sr.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "handleStartTest must reject %q", bad)
+	}
 }
 
 type bytesReader struct {

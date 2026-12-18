@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -8,9 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
@@ -38,6 +42,8 @@ var (
 	ErrPasswordTooLong = errors.New("password exceeds maximum allowed length of 72 bytes")
 	// ErrInvalidHash indicates the stored password hash string is malformed or corrupted.
 	ErrInvalidHash = errors.New("invalid or malformed password hash format")
+	// ErrHashConcurrencySaturated indicates the Argon2id worker semaphore is full under load.
+	ErrHashConcurrencySaturated = errors.New("password hashing capacity saturated")
 
 	configuredBcryptCost atomic.Int32
 
@@ -48,6 +54,10 @@ var (
 	configuredArgon2KeyLength   atomic.Uint32
 
 	activeHashAlgo atomic.Pointer[string]
+
+	argon2SemMu     sync.Mutex
+	argon2Sem       chan struct{}
+	argon2WaitLimit = 250 * time.Millisecond
 
 	// Pre-computed dummy salt for constant-time anti-enumeration verification
 	dummyArgon2Salt = []byte("scandrix_dummy_s")
@@ -123,6 +133,67 @@ func init() {
 		algo = AlgoBcrypt
 	}
 	activeHashAlgo.Store(&algo)
+	initArgon2Limiter()
+}
+
+func initArgon2Limiter() {
+	slots := runtime.NumCPU()
+	if slots < 2 {
+		slots = 2
+	}
+	if raw := os.Getenv("ARGON2_MAX_CONCURRENT"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
+			slots = v
+		}
+	}
+	argon2SemMu.Lock()
+	argon2Sem = make(chan struct{}, slots)
+	argon2SemMu.Unlock()
+}
+
+// SetArgon2ConcurrencyForTest overrides the KDF concurrency cap and wait timeout during tests.
+func SetArgon2ConcurrencyForTest(slots int, wait time.Duration) func() {
+	argon2SemMu.Lock()
+	prevSem := argon2Sem
+	prevWait := argon2WaitLimit
+	if slots < 1 {
+		slots = 1
+	}
+	argon2Sem = make(chan struct{}, slots)
+	if wait > 0 {
+		argon2WaitLimit = wait
+	}
+	argon2SemMu.Unlock()
+	return func() {
+		argon2SemMu.Lock()
+		argon2Sem = prevSem
+		argon2WaitLimit = prevWait
+		argon2SemMu.Unlock()
+	}
+}
+
+func acquireArgon2Slot(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	argon2SemMu.Lock()
+	sem := argon2Sem
+	wait := argon2WaitLimit
+	argon2SemMu.Unlock()
+	if sem == nil {
+		return func() {}, nil
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ErrHashConcurrencySaturated
+	case <-timer.C:
+		return nil, ErrHashConcurrencySaturated
+	}
 }
 
 // GetHashAlgo returns the active password hashing algorithm name ("argon2id" or "bcrypt").
@@ -191,6 +262,11 @@ func SetBcryptCost(cost int) {
 // HashPassword computes a secure hash of the plaintext password using the active hashing algorithm.
 // Defaults to Argon2id with 64MB memory, 3 iterations, and 4 lanes (RFC 9106 / ASVS V2.4).
 func HashPassword(password string) (string, error) {
+	return HashPasswordWithContext(context.Background(), password)
+}
+
+// HashPasswordWithContext derives a password hash bounded by the Argon2id concurrency semaphore.
+func HashPasswordWithContext(ctx context.Context, password string) (string, error) {
 	if len(password) == 0 {
 		return "", errors.New("password cannot be empty")
 	}
@@ -208,6 +284,12 @@ func HashPassword(password string) (string, error) {
 		}
 		return string(hashBytes), nil
 	}
+
+	release, err := acquireArgon2Slot(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 
 	// Default: Argon2id
 	params := GetArgon2Params()
@@ -231,13 +313,24 @@ func HashPassword(password string) (string, error) {
 // VerifyPassword verifies the plaintext password against either an Argon2id or Bcrypt hash.
 // Automatically detects hash format, executes constant-time byte comparisons, and fails securely.
 func VerifyPassword(password, hash string) bool {
+	ok, _ := VerifyPasswordWithContext(context.Background(), password, hash)
+	return ok
+}
+
+// VerifyPasswordWithContext verifies the plaintext password while bounding concurrent Argon2id memory use.
+func VerifyPasswordWithContext(ctx context.Context, password, hash string) (bool, error) {
 	if len(password) == 0 || len(hash) == 0 {
-		return false
+		return false, nil
 	}
 
 	// 1. Argon2id PHC string verification ($argon2id$...)
 	if strings.HasPrefix(hash, "$argon2id$") {
-		return verifyArgon2id(password, hash)
+		release, err := acquireArgon2Slot(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer release()
+		return verifyArgon2id(password, hash), nil
 	}
 
 	// 2. Legacy Bcrypt verification ($2a$, $2b$, $2y$)
@@ -247,13 +340,13 @@ func VerifyPassword(password, hash string) bool {
 			if !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
 				slog.Error("Corrupted bcrypt password hash during verification", "error", err)
 			}
-			return false
+			return false, nil
 		}
-		return true
+		return true, nil
 	}
 
 	slog.Error("Unrecognized password hash format", "prefix", hash[:min(len(hash), 12)])
-	return false
+	return false, nil
 }
 
 func verifyArgon2id(password, hash string) bool {
@@ -350,13 +443,25 @@ func NeedsRehash(hash string) bool {
 // Used when an account is not found during authentication to maintain strict constant-time
 // latency parity, completely neutralizing timing side-channel attacks for account enumeration (CWE-208).
 func DummyVerify(password string) bool {
+	_, _ = DummyVerifyWithContext(context.Background(), password)
+	return false
+}
+
+// DummyVerifyWithContext executes DummyVerify bounded by the Argon2id concurrency semaphore.
+func DummyVerifyWithContext(ctx context.Context, password string) (bool, error) {
 	if GetHashAlgo() == AlgoBcrypt {
 		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
-		return false
+		return false, nil
 	}
+
+	release, err := acquireArgon2Slot(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 
 	params := GetArgon2Params()
 	derived := argon2.IDKey([]byte(password), dummyArgon2Salt, params.Iterations, params.Memory, params.Parallelism, 32)
 	_ = subtle.ConstantTimeCompare(derived, dummyArgon2Key)
-	return false
+	return false, nil
 }

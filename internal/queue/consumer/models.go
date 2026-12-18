@@ -19,20 +19,24 @@ type ReviewTaskPayload struct {
 	// RepositoryID is the tracked_repositories id. The worker resolves it from
 	// RepoNamespace when absent, because pull_request_reviews.repository_id is
 	// a foreign key and a review cannot persist without it.
-	RepositoryID      uuid.UUID `json:"repository_id,omitempty"`
-	PullRequestNumber int       `json:"pull_request_number"`
-	InstallationID    int64     `json:"installation_id,omitempty"`
-	HeadSHA           string    `json:"head_sha"`
-	BaseSHA           string    `json:"base_sha"`
-	Sender            string    `json:"sender"`
-	Title             string    `json:"title,omitempty"`
-	BaseBranch        string    `json:"base_branch,omitempty"`
-	RawDiff           string    `json:"raw_diff,omitempty"`
-	CustomRules       string    `json:"custom_rules,omitempty"`
-	CheckRunID        int64     `json:"check_run_id,omitempty"`
-	Manual            bool      `json:"manual,omitempty"`
-	AttemptCount      int       `json:"attempt_count"`
-	EnqueuedAt        time.Time `json:"enqueued_at"`
+	RepositoryID      uuid.UUID       `json:"repository_id,omitempty"`
+	PullRequestNumber int             `json:"pull_request_number"`
+	InstallationID    int64           `json:"installation_id,omitempty"`
+	HeadSHA           string          `json:"head_sha"`
+	BaseSHA           string          `json:"base_sha"`
+	Sender            string          `json:"sender"`
+	Title             string          `json:"title,omitempty"`
+	BaseBranch        string          `json:"base_branch,omitempty"`
+	SourceBranch      string          `json:"source_branch,omitempty"`
+	IsFork            bool            `json:"is_fork,omitempty"`
+	RawDiff           string          `json:"raw_diff,omitempty"`
+	CustomRules       string          `json:"custom_rules,omitempty"`
+	CheckRunID        int64           `json:"check_run_id,omitempty"`
+	Manual            bool            `json:"manual,omitempty"`
+	AttemptCount      int             `json:"attempt_count"`
+	EnqueuedAt        time.Time       `json:"enqueued_at"`
+	EventType         string          `json:"event_type,omitempty"`
+	IDEPayload        json.RawMessage `json:"ide_payload,omitempty"`
 
 	// RequiredFeature names a licensed capability this task depends on, if any.
 	// The worker passes it to the entitlement gate before doing any work, so a
@@ -145,6 +149,7 @@ func (p *ReviewTaskPayload) UnmarshalJSON(data []byte) error {
 // ConsumerConfig specifies queue connection and concurrency limits.
 type ConsumerConfig struct {
 	QueueName       string        `json:"queue_name"`
+	ConsumerGroupID string        `json:"consumer_group_id,omitempty"`
 	DeadLetterQueue string        `json:"dead_letter_queue"`
 	MaxRetries      int           `json:"max_retries"` // Default 5
 	Concurrency     int           `json:"concurrency"` // Number of parallel workers

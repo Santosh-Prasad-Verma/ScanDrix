@@ -75,7 +75,7 @@ func TestLineInterval_Operations(t *testing.T) {
 		} // total = 20 lines
 
 		sources := []priority.LineInterval{
-			{Start: 1, End: 10}, // covers all first target (10 lines)
+			{Start: 1, End: 10},  // covers all first target (10 lines)
 			{Start: 21, End: 25}, // covers half second target (5 lines)
 		} // total covered = 15 lines -> 75%
 

@@ -1,0 +1,29 @@
+meta {
+  name: 03 - Verify Readiness Status
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/verify/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Reports sandbox_configured, media_configured, target_url_ready, and environment_count", function() {
+    const data = res.getBody();
+    expect(data.sandbox_configured).to.be.a('boolean');
+    expect(data.media_configured).to.be.a('boolean');
+    expect(data.target_url_ready).to.be.a('boolean');
+    expect(data.environment_count).to.be.a('number');
+  });
+}

@@ -1,0 +1,28 @@
+meta {
+  name: 04 - ChatOps Provider Readiness Status
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/chatops/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Reports boolean readiness per chat platform", function() {
+    const data = res.getBody();
+    expect(data.slack_configured).to.be.a('boolean');
+    expect(data.teams_configured).to.be.a('boolean');
+    expect(data.discord_configured).to.be.a('boolean');
+  });
+}

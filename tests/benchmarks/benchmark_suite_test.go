@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/codeanalysis/ast"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
 	"github.com/scandrix/backend/pkg/models"
@@ -42,11 +43,17 @@ func (m *mockSecretResolver) ResolveSecret(provider models.SCMProvider, repoName
 	return m.secret, nil
 }
 
+type unlimitedBenchLimiter struct{}
+
+func (unlimitedBenchLimiter) Allow(context.Context, string, float64) (*limiter.RateLimitResult, error) {
+	return &limiter.RateLimitResult{Allowed: true, Remaining: 1e6}, nil
+}
+
 // 1. Webhook Burst: 2,500 req/sec -> p95 latency under 45ms, 0% error rate
 func TestBenchmark_WebhookBurst_ThroughputAndLatency(t *testing.T) {
 	secret := testenv.WebhookSecret()
 	resolver := &mockSecretResolver{secret: secret}
-	handler := ingestion.NewIngestionHandler(resolver, nil)
+	handler := ingestion.NewIngestionHandler(resolver, nil).WithRateLimiters(unlimitedBenchLimiter{}, unlimitedBenchLimiter{})
 
 	server := httptest.NewServer(handler)
 	defer server.Close()

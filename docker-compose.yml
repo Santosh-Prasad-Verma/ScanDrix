@@ -166,7 +166,7 @@ services:
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-      # Neon Object Storage Primary + Supabase Storage Fallback (dedicated to user profile avatars)
+      # Neon Object Storage (dedicated to user profile avatars)
       - NEON_STORAGE_BUCKET=${NEON_STORAGE_BUCKET:-uploads}
       - NEON_STORAGE_ENDPOINT=${NEON_STORAGE_ENDPOINT:-}
       - NEON_STORAGE_REGION=${NEON_STORAGE_REGION:-ap-southeast-1}
@@ -175,9 +175,7 @@ services:
       - NEON_STORAGE_USE_CASE=${NEON_STORAGE_USE_CASE:-avatar_and_media_only}
       - NEON_REALTIME_URL=${NEON_REALTIME_URL:-}
       - NEON_REALTIME_SECRET=${NEON_REALTIME_SECRET:-}
-      - SUPABASE_URL=${SUPABASE_URL:-}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
-      - SUPABASE_AVATAR_BUCKET=${SUPABASE_AVATAR_BUCKET:-user-avatars}
+      - AVATAR_BUCKET=${AVATAR_BUCKET:-user-avatars}
       - APP_BASE_URL=${APP_BASE_URL:-http://localhost:3001}
       - API_PUBLIC_URL=${API_PUBLIC_URL:-http://localhost:8080}
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be provided in .env}
@@ -269,7 +267,7 @@ services:
       - CLOUDFLARE_AI_BASE_URL=${CLOUDFLARE_AI_BASE_URL:-https://api.cloudflare.com/client/v4/accounts}
       - CLOUDFLARE_AI_MODEL=${CLOUDFLARE_AI_MODEL:-@cf/meta/llama-3.3-70b-instruct-fp8-fast}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
     depends_on:
       postgres:
@@ -319,7 +317,7 @@ services:
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-      # Neon Object Storage Primary + Supabase Storage Fallback (dedicated to user profile avatars)
+      # Neon Object Storage (dedicated to user profile avatars)
       - NEON_STORAGE_BUCKET=${NEON_STORAGE_BUCKET:-uploads}
       - NEON_STORAGE_ENDPOINT=${NEON_STORAGE_ENDPOINT:-}
       - NEON_STORAGE_REGION=${NEON_STORAGE_REGION:-ap-southeast-1}
@@ -328,9 +326,7 @@ services:
       - NEON_STORAGE_USE_CASE=${NEON_STORAGE_USE_CASE:-avatar_and_media_only}
       - NEON_REALTIME_URL=${NEON_REALTIME_URL:-}
       - NEON_REALTIME_SECRET=${NEON_REALTIME_SECRET:-}
-      - SUPABASE_URL=${SUPABASE_URL:-}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
-      - SUPABASE_AVATAR_BUCKET=${SUPABASE_AVATAR_BUCKET:-user-avatars}
+      - AVATAR_BUCKET=${AVATAR_BUCKET:-user-avatars}
       - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
       - GITLAB_WEBHOOK_SECRET=${GITLAB_WEBHOOK_SECRET:-}
       - BITBUCKET_WEBHOOK_SECRET=${BITBUCKET_WEBHOOK_SECRET:-}
@@ -355,7 +351,7 @@ services:
       - QSTASH_NEXT_SIGNING_KEY=${QSTASH_NEXT_SIGNING_KEY:-}
       - WORKER_QSTASH_DISPATCH_URL=${WORKER_QSTASH_DISPATCH_URL:-http://scandrix-worker:8082/webhooks/qstash}
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     # The shared root Dockerfile hardcodes a HEALTHCHECK against port 8080,
     # which is correct for the API. This service runs on PORT=8081, so that
     # probe always failed and the container sat UNHEALTHY indefinitely
@@ -422,7 +418,7 @@ services:
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-      # Neon Object Storage Primary + Supabase Storage Fallback (dedicated to user profile avatars)
+      # Neon Object Storage (dedicated to user profile avatars)
       - NEON_STORAGE_BUCKET=${NEON_STORAGE_BUCKET:-uploads}
       - NEON_STORAGE_ENDPOINT=${NEON_STORAGE_ENDPOINT:-}
       - NEON_STORAGE_REGION=${NEON_STORAGE_REGION:-ap-southeast-1}
@@ -431,9 +427,7 @@ services:
       - NEON_STORAGE_USE_CASE=${NEON_STORAGE_USE_CASE:-avatar_and_media_only}
       - NEON_REALTIME_URL=${NEON_REALTIME_URL:-}
       - NEON_REALTIME_SECRET=${NEON_REALTIME_SECRET:-}
-      - SUPABASE_URL=${SUPABASE_URL:-}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
-      - SUPABASE_AVATAR_BUCKET=${SUPABASE_AVATAR_BUCKET:-user-avatars}
+      - AVATAR_BUCKET=${AVATAR_BUCKET:-user-avatars}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - OPENROUTER_API_KEYS=${OPENROUTER_API_KEYS:-}
       - OPENROUTER_CHAT_MODEL=${OPENROUTER_CHAT_MODEL:-nvidia/nemotron-3-ultra-550b-a55b:free}

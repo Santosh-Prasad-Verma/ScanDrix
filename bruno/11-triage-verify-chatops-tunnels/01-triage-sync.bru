@@ -1,0 +1,26 @@
+meta {
+  name: 01 - Sync Platform PRs into Triage Queue
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/triage/sync
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Returns synced_count integer", function() {
+    const data = res.getBody();
+    expect(data.synced_count).to.be.a('number');
+  });
+}

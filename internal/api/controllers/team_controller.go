@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -155,25 +154,25 @@ func (c *TeamController) Routes() chi.Router {
 func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.CreateTeamRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
-		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "team name is required", nil)
 		return
 	}
 	cleanName, nameErr := auth.SanitizeHumanName(req.Name, 80)
 	if nameErr != nil {
-		http.Error(w, `{"error":"team name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "team name contains unsupported characters or exceeds allowed length", nil)
 		return
 	}
 	req.Name = cleanName
 	req.Description = auth.NormalizeHeaderSafeText(req.Description, 500)
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -182,15 +181,15 @@ func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			errMsg := err.Error()
 			if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(errMsg, "already exists") {
-				http.Error(w, fmt.Sprintf(`{"error":%q}`, errMsg), http.StatusConflict)
+				writeJSONError(w, r, http.StatusConflict, errMsg, nil)
 				return
 			}
 			if strings.Contains(errMsg, "required") {
-				http.Error(w, fmt.Sprintf(`{"error":%q}`, errMsg), http.StatusBadRequest)
+				writeJSONError(w, r, http.StatusBadRequest, errMsg, nil)
 				return
 			}
 			slog.Error("Failed creating team via usecase", "error", err, "workspace_id", wsID)
-			http.Error(w, `{"error":"failed creating team"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating team", nil)
 			return
 		}
 		c.invalidateTeamCache(r.Context(), wsID)
@@ -210,10 +209,10 @@ func (c *TeamController) handleCreateTeam(w http.ResponseWriter, r *http.Request
 	team, err := c.repo.CreateTeam(r.Context(), wsID, req.Name, req.Description)
 	if err != nil {
 		if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(err.Error(), "already exists") {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, database.ErrTeamAlreadyExists.Error()), http.StatusConflict)
+			writeJSONError(w, r, http.StatusConflict, database.ErrTeamAlreadyExists.Error(), nil)
 			return
 		}
-		http.Error(w, `{"error":"failed creating team"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed creating team", nil)
 		return
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
@@ -249,12 +248,12 @@ type teamMemberRoleUpdater interface {
 func (c *TeamController) handleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 	teamID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	var req dtos.CreateTeamRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
-		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "team name is required", nil)
 		return
 	}
 	c.applyTeamUpdate(w, r, teamID, req.Name, req.Description)
@@ -269,7 +268,7 @@ func (c *TeamController) handleUpdateTeamByBody(w http.ResponseWriter, r *http.R
 		Description string `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
-		http.Error(w, `{"error":"team name is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "team name is required", nil)
 		return
 	}
 	rawID := strings.TrimSpace(body.ID)
@@ -284,7 +283,7 @@ func (c *TeamController) handleUpdateTeamByBody(w http.ResponseWriter, r *http.R
 	}
 	teamID, err := uuid.Parse(rawID)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	c.applyTeamUpdate(w, r, teamID, body.Name, body.Description)
@@ -293,27 +292,27 @@ func (c *TeamController) handleUpdateTeamByBody(w http.ResponseWriter, r *http.R
 func (c *TeamController) applyTeamUpdate(w http.ResponseWriter, r *http.Request, teamID uuid.UUID, name, description string) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	updater, ok := c.repo.(teamUpdater)
 	if !ok || updater == nil {
-		http.Error(w, `{"error":"team update is unavailable on this repository"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "team update is unavailable on this repository", nil)
 		return
 	}
 	cleanName, nameErr := auth.SanitizeHumanName(name, 80)
 	if nameErr != nil {
-		http.Error(w, `{"error":"team name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "team name contains unsupported characters or exceeds allowed length", nil)
 		return
 	}
 	cleanDesc := auth.NormalizeHeaderSafeText(description, 500)
 	updated, err := updater.UpdateTeam(r.Context(), wsID, teamID, cleanName, cleanDesc)
 	if err != nil {
 		if errors.Is(err, database.ErrTeamAlreadyExists) || strings.Contains(err.Error(), "already exists") {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, database.ErrTeamAlreadyExists.Error()), http.StatusConflict)
+			writeJSONError(w, r, http.StatusConflict, database.ErrTeamAlreadyExists.Error(), nil)
 			return
 		}
-		http.Error(w, `{"error":"failed updating team"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating team", nil)
 		return
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
@@ -330,7 +329,7 @@ func (c *TeamController) applyTeamUpdate(w http.ResponseWriter, r *http.Request,
 func (c *TeamController) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 	teamID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	c.applyTeamDelete(w, r, teamID)
@@ -359,7 +358,7 @@ func (c *TeamController) handleDeleteTeamByQueryOrBody(w http.ResponseWriter, r 
 	}
 	teamID, err := uuid.Parse(rawID)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	c.applyTeamDelete(w, r, teamID)
@@ -368,16 +367,16 @@ func (c *TeamController) handleDeleteTeamByQueryOrBody(w http.ResponseWriter, r 
 func (c *TeamController) applyTeamDelete(w http.ResponseWriter, r *http.Request, teamID uuid.UUID) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	deleter, ok := c.repo.(teamDeleter)
 	if !ok || deleter == nil {
-		http.Error(w, `{"error":"team deletion is unavailable on this repository"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "team deletion is unavailable on this repository", nil)
 		return
 	}
 	if err := deleter.DeleteTeam(r.Context(), wsID, teamID); err != nil {
-		http.Error(w, `{"error":"failed deleting team"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "failed deleting team", nil)
 		return
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
@@ -452,7 +451,7 @@ func (c *TeamController) resolveWorkspaceTeamResponses(ctx context.Context, wsID
 func (c *TeamController) handleGetTeamByID(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
@@ -461,12 +460,12 @@ func (c *TeamController) handleGetTeamByID(w http.ResponseWriter, r *http.Reques
 	}
 	teamID, err := uuid.Parse(rawID)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	teams, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
 	if err != nil {
-		http.Error(w, `{"error":"failed loading teams"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading teams", nil)
 		return
 	}
 	for _, t := range teams {
@@ -476,22 +475,22 @@ func (c *TeamController) handleGetTeamByID(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	http.Error(w, `{"error":"team not found"}`, http.StatusNotFound)
+	writeJSONError(w, r, http.StatusNotFound, "team not found", nil)
 }
 
 func (c *TeamController) handleFirstCreatedTeam(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	teams, err := c.resolveWorkspaceTeamResponses(r.Context(), wsID)
 	if err != nil {
-		http.Error(w, `{"error":"failed loading teams"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading teams", nil)
 		return
 	}
 	if len(teams) == 0 {
-		http.Error(w, `{"error":"no teams found in workspace"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "no teams found in workspace", nil)
 		return
 	}
 	first := teams[0]
@@ -507,38 +506,38 @@ func (c *TeamController) handleFirstCreatedTeam(w http.ResponseWriter, r *http.R
 func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	teamID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 	userID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "userId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid user id", nil)
 		return
 	}
 	var req struct {
 		Role string `json:"role"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Role) == "" {
-		http.Error(w, `{"error":"role is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "role is required", nil)
 		return
 	}
 	normRole := strings.ToLower(strings.TrimSpace(req.Role))
 	if normRole != "owner" && normRole != "admin" && normRole != "member" && normRole != "viewer" {
-		http.Error(w, `{"error":"invalid role: must be owner, admin, member, or viewer"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid role: must be owner, admin, member, or viewer", nil)
 		return
 	}
 	updater, ok := c.repo.(teamMemberRoleUpdater)
 	if !ok || updater == nil {
-		http.Error(w, `{"error":"member role update is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "member role update is unavailable", nil)
 		return
 	}
 	if err := updater.UpdateTeamMemberRole(r.Context(), wsID, teamID, userID, normRole); err != nil {
-		http.Error(w, `{"error":"team member not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "team member not found", nil)
 		return
 	}
 	if c.mailer != nil {
@@ -583,14 +582,14 @@ func (c *TeamController) loadTeamsCached(ctx context.Context, wsID uuid.UUID) ([
 func (c *TeamController) handleListTeams(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	res, err := c.loadTeamsCached(r.Context(), wsID)
 	if err != nil {
 		slog.Error("Failed to list teams", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed listing teams"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing teams", nil)
 		return
 	}
 
@@ -601,7 +600,7 @@ func (c *TeamController) handleListTeams(w http.ResponseWriter, r *http.Request)
 func (c *TeamController) handleListWithIntegrations(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -609,7 +608,7 @@ func (c *TeamController) handleListWithIntegrations(w http.ResponseWriter, r *ht
 		teams, err := c.listTeamsWithIntegrationsUC.Execute(r.Context(), wsID)
 		if err != nil {
 			slog.Error("Failed to list teams with integrations", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to list teams with integrations"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to list teams with integrations", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -626,7 +625,7 @@ func (c *TeamController) handleListTeamMembers(w http.ResponseWriter, r *http.Re
 	idStr := chi.URLParam(r, "id")
 	teamID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 
@@ -634,7 +633,7 @@ func (c *TeamController) handleListTeamMembers(w http.ResponseWriter, r *http.Re
 		members, err := c.getMembersUC.Execute(r.Context(), wsID, teamID, false)
 		if err != nil {
 			slog.Error("Failed to list team members", "workspace_id", wsID, "team_id", teamID, "error", err)
-			http.Error(w, `{"error":"failed to list team members"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to list team members", nil)
 			return
 		}
 		res := make([]dtos.TeamMemberResponse, 0, len(members))
@@ -660,13 +659,13 @@ func (c *TeamController) handleListTeamMembers(w http.ResponseWriter, r *http.Re
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	members, err := c.repo.ListTeamMembers(r.Context(), wsID, teamID)
 	if err != nil {
-		http.Error(w, `{"error":"failed listing members"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing members", nil)
 		return
 	}
 
@@ -697,13 +696,13 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 	idStr := chi.URLParam(r, "id")
 	teamID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 
 	var req dtos.AddTeamMemberRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
-		http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "email is required", nil)
 		return
 	}
 
@@ -735,7 +734,7 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 		}, inviterEmail)
 		if err != nil {
 			slog.Error("CreateOrUpdateTeamMembers failed", "workspace_id", wsID, "team_id", teamID, "email_hash", hashEmailKey(req.Email), "error", err)
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
 		if results != nil && len(results.Results) > 0 {
@@ -743,10 +742,10 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 			switch res.Status {
 			case memberdomain.StatusError:
 				slog.Error("Team member persistence failed", "workspace_id", wsID, "team_id", teamID, "email_hash", hashEmailKey(res.Email), "error", res.Message)
-				http.Error(w, fmt.Sprintf(`{"error":%q}`, res.Message), http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, res.Message, nil)
 				return
 			case memberdomain.StatusUserAlreadyRegisteredInOtherOrg:
-				http.Error(w, fmt.Sprintf(`{"error":%q}`, res.Message), http.StatusConflict)
+				writeJSONError(w, r, http.StatusConflict, res.Message, nil)
 				return
 			}
 			memberID := uuid.New()
@@ -771,7 +770,7 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -795,10 +794,10 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 	}
 	if err != nil {
 		if errors.Is(err, database.ErrSeatQuotaExceeded) {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, err.Error(), nil)
 			return
 		}
-		http.Error(w, `{"error":"failed adding member"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed adding member", nil)
 		return
 	}
 	c.invalidateTeamCache(r.Context(), wsID)
@@ -821,14 +820,14 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 	idStr := chi.URLParam(r, "id")
 	teamID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid team id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid team id", nil)
 		return
 	}
 
 	userIDStr := chi.URLParam(r, "userId")
 	userID, err := uuid.Parse(userIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid user id", nil)
 		return
 	}
 
@@ -840,7 +839,7 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 	if c.deleteMemberUC != nil && wsID != uuid.Nil {
 		if err := c.deleteMemberUC.ExecuteByID(r.Context(), wsID, teamID, userID); err != nil {
 			slog.Error("Failed to delete team member", "workspace_id", wsID, "team_id", teamID, "user_id", userID, "error", err)
-			http.Error(w, `{"error":"failed to delete team member"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to delete team member", nil)
 			return
 		}
 		if c.mailer != nil && targetEmail != "" {
@@ -862,12 +861,12 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 		// This answered 204 No Content without removing anything, so a caller
 		// would believe a team member had been removed while the membership
 		// remained active (AUDIT_REMEDIATION.md F-10).
-		http.Error(w, `{"error":"cannot remove team member: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "cannot remove team member: no data source", nil)
 		return
 	}
 
 	if err := c.repo.RemoveTeamMember(r.Context(), wsID, teamID, userID); err != nil {
-		http.Error(w, `{"error":"failed removing team member"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed removing team member", nil)
 		return
 	}
 	if c.mailer != nil && targetEmail != "" {
@@ -914,7 +913,7 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 		} `json:"members"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
@@ -928,14 +927,14 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 			}
 		}
 		if teamID == uuid.Nil {
-			http.Error(w, `{"error":"teamId is required"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "teamId is required", nil)
 			return
 		}
 	} else {
 		var parseErr error
 		teamID, parseErr = uuid.Parse(req.TeamID)
 		if parseErr != nil {
-			http.Error(w, `{"error":"invalid team ID"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid team ID", nil)
 			return
 		}
 	}
@@ -962,7 +961,7 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 				var emailErr error
 				_, cleanEmail, emailErr = auth.ValidateEmailSyntax(cleanEmail)
 				if emailErr != nil {
-					http.Error(w, fmt.Sprintf(`{"error":%q}`, emailErr.Error()), http.StatusBadRequest)
+					writeJSONError(w, r, http.StatusBadRequest, emailErr.Error(), nil)
 					return
 				}
 			}
@@ -971,7 +970,7 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 				var nameErr error
 				cleanMemberName, nameErr = auth.SanitizeHumanName(m.Name, 80)
 				if nameErr != nil {
-					http.Error(w, `{"error":"member name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+					writeJSONError(w, r, http.StatusBadRequest, "member name contains unsupported characters or exceeds allowed length", nil)
 					return
 				}
 			}
@@ -1005,7 +1004,7 @@ func (c *TeamController) handleInviteTeamMembers(w http.ResponseWriter, r *http.
 				writeSeatError(w, err)
 				return
 			}
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
 
@@ -1035,7 +1034,7 @@ func (c *TeamController) handleListTeamMembersGeneric(w http.ResponseWriter, r *
 		formattedMembers, err := c.getMembersUC.ExecuteFormatted(r.Context(), wsID, teamID)
 		if err != nil {
 			slog.Error("Failed to get team members", "workspace_id", wsID, "team_id", teamID, "error", err)
-			http.Error(w, `{"error":"failed to get team members"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to get team members", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1056,7 +1055,7 @@ func (c *TeamController) handleDeleteTeamMemberGeneric(w http.ResponseWriter, r 
 	uuidStr := chi.URLParam(r, "uuid")
 	memberUUID, err := uuid.Parse(uuidStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid member uuid"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid member uuid", nil)
 		return
 	}
 
@@ -1074,7 +1073,7 @@ func (c *TeamController) handleDeleteTeamMemberGeneric(w http.ResponseWriter, r 
 		}
 		otherTeams, err := c.deleteMemberUC.Execute(r.Context(), wsID, memberUUID, actorUserID, removeAll)
 		if err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
 		if c.mailer != nil && targetEmail != "" {
@@ -1196,12 +1195,12 @@ func (c *TeamController) handleGetInvitation(w http.ResponseWriter, r *http.Requ
 	}
 	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid invitation id", nil)
 		return
 	}
 	store := c.resolveInvitationStore()
 	if store == nil {
-		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "invitations service unavailable", nil)
 		return
 	}
 	inv, err := store.GetTeamInvitation(r.Context(), invID)
@@ -1210,11 +1209,11 @@ func (c *TeamController) handleGetInvitation(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if inv == nil {
-		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "invitation not found", nil)
 		return
 	}
 	if auth.CanonicalizeEmail(profile.Email) != auth.CanonicalizeEmail(inv.Email) {
-		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "this invitation is addressed to a different email account", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1228,12 +1227,12 @@ func (c *TeamController) handleAcceptInvitation(w http.ResponseWriter, r *http.R
 	}
 	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid invitation id", nil)
 		return
 	}
 	store := c.resolveInvitationStore()
 	if store == nil {
-		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "invitations service unavailable", nil)
 		return
 	}
 	inv, err := store.GetTeamInvitation(r.Context(), invID)
@@ -1242,11 +1241,11 @@ func (c *TeamController) handleAcceptInvitation(w http.ResponseWriter, r *http.R
 		return
 	}
 	if inv == nil {
-		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "invitation not found", nil)
 		return
 	}
 	if auth.CanonicalizeEmail(profile.Email) != auth.CanonicalizeEmail(inv.Email) {
-		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "this invitation is addressed to a different email account", nil)
 		return
 	}
 
@@ -1291,12 +1290,12 @@ func (c *TeamController) handleDeclineInvitation(w http.ResponseWriter, r *http.
 	}
 	invID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "id")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid invitation id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid invitation id", nil)
 		return
 	}
 	store := c.resolveInvitationStore()
 	if store == nil {
-		http.Error(w, `{"error":"invitations service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "invitations service unavailable", nil)
 		return
 	}
 	inv, err := store.GetTeamInvitation(r.Context(), invID)
@@ -1305,11 +1304,11 @@ func (c *TeamController) handleDeclineInvitation(w http.ResponseWriter, r *http.
 		return
 	}
 	if inv == nil {
-		http.Error(w, `{"error":"invitation not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "invitation not found", nil)
 		return
 	}
 	if auth.CanonicalizeEmail(profile.Email) != auth.CanonicalizeEmail(inv.Email) {
-		http.Error(w, `{"error":"this invitation is addressed to a different email account"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "this invitation is addressed to a different email account", nil)
 		return
 	}
 

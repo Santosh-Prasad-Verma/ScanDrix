@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/billing/razorpay"
 	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/database"
@@ -124,10 +125,10 @@ func buildWorkerQueueHealthCheck(router *failover.Router) func() (bool, map[stri
 			}
 		}
 		return true, map[string]any{
-			"amqp_connected":       router.HasAnyAMQPConnected(),
-			"any_remote_healthy":   anyHealthy,
-			"postgres_outbox":      "ready",
-			"configured_tiers":     statuses,
+			"amqp_connected":     router.HasAnyAMQPConnected(),
+			"any_remote_healthy": anyHealthy,
+			"postgres_outbox":    "ready",
+			"configured_tiers":   statuses,
 		}
 	}
 }
@@ -202,6 +203,11 @@ func buildWorkerEnvelopeHandler(
 				return nil
 			}
 			return handleLifecycleEvent(ctx, repo, rotator, env.Payload)
+		}
+
+		// 5b. Issue open/edit/label & @scandrix plan non-PR webhook events
+		if topic == "scm.pull_request.issue_event" || strings.HasPrefix(topic, "scm.issue.") {
+			return handleIssueWebhookEvent(ctx, repo, rotator, env.Payload)
 		}
 
 		// 5. Code Review task (default fallback route for scandrix.reviews.v1 / review.* / scm.pull_request.*)
@@ -482,9 +488,19 @@ func dispatchOutboxEventInProcess(
 	budgetLimiter *llm.TokenBudgetLimiter,
 ) error {
 	switch {
+	case evt.EventType == "verify.run.requested":
+		return handleVerifyOutboxEvent(ctx, repo, getWorkerVerifyMediaStorage(), evt.Payload)
+
+	case evt.EventType == apiservices.EventTypeDeepScanRequested:
+		return handleDeepScanOutboxEvent(ctx, repo, evt.Payload)
+
+	case evt.EventType == "scm.pull_request.issue_event" || strings.HasPrefix(evt.EventType, "scm.issue."):
+		return handleIssueWebhookEvent(ctx, repo, rotator, evt.Payload)
+
 	case strings.HasPrefix(evt.EventType, "scm.pull_request.") ||
 		strings.HasPrefix(evt.EventType, "github.pull_request.") ||
 		evt.EventType == "review.triggered" ||
+		evt.EventType == "ide.review.requested" ||
 		evt.EventType == queue.ReviewTaskQueue:
 		var task consumer.ReviewTaskPayload
 		if err := json.Unmarshal(evt.Payload, &task); err != nil {

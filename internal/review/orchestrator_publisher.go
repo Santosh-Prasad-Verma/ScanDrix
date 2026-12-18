@@ -14,10 +14,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/integrations/github"
+	"github.com/scandrix/backend/internal/issues"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/platform"
 	"github.com/scandrix/backend/internal/provenance/intoto"
+	"github.com/scandrix/backend/internal/review/configengine"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/gates"
+	"github.com/scandrix/backend/internal/review/knowledge"
+	"github.com/scandrix/backend/internal/security/archreview"
+	"github.com/scandrix/backend/internal/triage"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -92,6 +98,8 @@ func (o *Orchestrator) publishReviewOutcomes(
 		summaryText = fmt.Sprintf("⚠️ **Incomplete Diff Coverage:** Only %d/%d diff target(s) were inspected; formal approval withheld.", ev.TouchedTargets, ev.TotalTargets)
 	case len(patches) > 0 && !ev.SemanticRan:
 		summaryText = fmt.Sprintf("ℹ️ **Static & AST Review Only:** Semantic AI analysis did not run across %d changed file(s); formal approval withheld.", len(patches))
+	case ev.SandboxUnavailable:
+		summaryText = "⚠️ **Unverified (Sandbox Unavailable):** Sandbox verification did not run; automated review results are unverified and formal PR approval is blocked."
 	case decision.GitHubEvent == "APPROVE":
 		summaryText = "ScanDrix automated security review approved with zero blocking findings."
 	}
@@ -115,6 +123,20 @@ func (o *Orchestrator) publishReviewOutcomes(
 	if settings.DryRunEnabled || task.RepoNamespace == "" || task.PullNumber <= 0 {
 		return
 	}
+	slopAssessment, customChecks, riskAssessment, approvalState, archReport := o.evaluateHarnessAssessments(
+		ctx, task, settings, patches, allFindings, synth, decision, ev, activeGitHubPub, adapter,
+	)
+	linkedAssessments := o.evaluateLinkedIssues(ctx, task, patches, adapter)
+	linkedIssuesMD := issues.RenderLinkedIssuesWalkthroughMarkdown(linkedAssessments)
+	if decision.GitHubEvent == "APPROVE" && (autoApproveCleanPRsKillSwitch || ev.SandboxUnavailable || !ev.SandboxVerified || (approvalState != nil && approvalState.Action != ActionApprove && approvalState.Action != ActionDismiss)) {
+		decision.GitHubEvent = "COMMENT"
+		decision.VerdictLabel = "Comment-Only (Automatic Approval Withheld)"
+		if approvalState != nil && approvalState.WithheldReason != "" {
+			decision.ApproveBlockedReason = approvalState.WithheldReason
+		} else {
+			decision.ApproveBlockedReason = "Clean PR auto-approval is hard-disabled by security kill switch (P0-00)."
+		}
+	}
 	allFindings = o.resolveFindingsForPublishing(ctx, task, patches, allFindings)
 	if o.streamHub != nil {
 		o.streamHub.Broadcast(task.ReviewID, "stage_started", "PUBLISHING_REVIEW", nil)
@@ -123,10 +145,404 @@ func (o *Orchestrator) publishReviewOutcomes(
 	isGitHubTask := task.Provider == "" || task.Provider == models.ProviderGitHub
 	parts := strings.Split(task.RepoNamespace, "/")
 	if isGitHubTask && activeGitHubPub != nil && len(parts) == 2 {
-		o.publishGitHubReviewAndChecks(ctx, parts[0], parts[1], task, patches, allFindings, synth, decision, ev, summaryText, summaryMarkdown, conclusion, initialCommentID, hasCriticalOrHigh, activeGitHubPub, stickyPub, checkRunCompleted)
+		o.publishGitHubReviewAndChecks(ctx, parts[0], parts[1], task, patches, allFindings, synth, decision, ev, summaryText, summaryMarkdown, conclusion, initialCommentID, hasCriticalOrHigh, activeGitHubPub, stickyPub, checkRunCompleted, slopAssessment, customChecks, riskAssessment, approvalState, archReport, linkedIssuesMD)
 	} else if adapter != nil {
+		if linkedIssuesMD != "" {
+			summaryMarkdown = strings.TrimSpace(summaryMarkdown) + "\n\n" + linkedIssuesMD
+		}
 		publishPlatformAdapterReview(ctx, adapter, task, allFindings, summaryMarkdown, summaryText, conclusion, commitStatusState)
 	}
+	o.syncTriageSignals(ctx, task, patches, allFindings, riskAssessment, archReport)
+}
+
+func (o *Orchestrator) syncTriageSignals(
+	ctx context.Context,
+	task ExecutionTask,
+	patches []*diff.FilePatch,
+	allFindings []models.CodeFinding,
+	riskAssessment *MergeRiskAssessment,
+	archReport *archreview.ArchReviewReport,
+) {
+	if o == nil || o.repo == nil || o.repo.Client() == nil || task.WorkspaceID == uuid.Nil || task.RepositoryID == uuid.Nil || task.PullNumber <= 0 {
+		return
+	}
+	tStore := triage.NewPostgresStore(o.repo.Client())
+	if tStore == nil {
+		return
+	}
+	maxSev := "none"
+	for _, f := range allFindings {
+		switch strings.ToLower(string(f.Severity)) {
+		case "critical":
+			maxSev = "critical"
+		case "high":
+			if maxSev != "critical" {
+				maxSev = "high"
+			}
+		case "medium":
+			if maxSev != "critical" && maxSev != "high" {
+				maxSev = "medium"
+			}
+		case "low":
+			if maxSev == "none" {
+				maxSev = "low"
+			}
+		}
+	}
+	var secRisk, mergeRisk, blast string
+	if riskAssessment != nil {
+		mergeRisk = strings.ToLower(string(riskAssessment.RiskLevel))
+		secRisk = strings.ToLower(string(riskAssessment.SecurityRisk))
+	}
+	if archReport != nil && archReport.MaxSecurityRisk != "" {
+		secRisk = strings.ToLower(string(archReport.MaxSecurityRisk))
+		if len(archReport.TrustBoundaries) > 0 {
+			blast = "wide"
+		}
+	}
+	changeType := "chore"
+	if len(patches) > 0 {
+		changeType = "feature"
+	}
+	_ = tStore.SyncReviewSignals(ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, task.HeadSHA, changeType, maxSev, blast, secRisk, mergeRisk, nil, collectPatchPaths(patches))
+}
+
+func (o *Orchestrator) evaluateHarnessAssessments(
+	ctx context.Context,
+	task ExecutionTask,
+	settings models.RepositoryReviewSettings,
+	patches []*diff.FilePatch,
+	allFindings []models.CodeFinding,
+	synth aiSynthesisOutcome,
+	decision ReviewOutcomeDecision,
+	ev ReviewOutcomeEvidence,
+	activeGitHubPub SCMPublisher,
+	adapter platform.SCMAdapter,
+) (*SlopAssessment, []gates.CustomCheckResult, *MergeRiskAssessment, *PRApprovalState, *archreview.ArchReviewReport) {
+	var labelMgr PRLabelManager
+	if lm, ok := activeGitHubPub.(PRLabelManager); ok {
+		labelMgr = lm
+	}
+	slopCfg := SlopDetectionConfig{
+		Enabled:         true,
+		Threshold:       0.65,
+		LabelName:       "needs-human-review",
+		EnableLabelSync: labelMgr != nil,
+	}
+	slopRes, err := EvaluateSlop(ctx, task, patches, slopCfg, o.slopStore, labelMgr, nil)
+	if err != nil {
+		slog.Debug("Slop assessment skipped or errored", "review_id", task.ReviewID, "error", err)
+	}
+
+	// Discover custom `.scandrix/pre-merge-checks/` ONLY from protected BaseBranch (never attacker PR HeadSHA, P0-07).
+	var checkDefs []gates.CustomCheckDefinition
+	changedFiles := collectPatchPaths(patches)
+	if adapter != nil && task.RepoNamespace != "" && strings.TrimSpace(task.BaseBranch) != "" {
+		rawCheckFiles := make(map[string][]byte)
+		for _, candidate := range []string{
+			".scandrix/pre-merge-checks/policy.yaml",
+			".scandrix/pre-merge-checks/policy.yml",
+			".scandrix/pre-merge-checks/checks.md",
+		} {
+			if body, fErr := adapter.GetFileContent(ctx, task.RepoNamespace, task.BaseBranch, candidate); fErr == nil && len(body) > 0 {
+				rawCheckFiles[candidate] = body
+			}
+		}
+		if len(rawCheckFiles) > 0 {
+			if parsed, pErr := gates.ParseCustomCheckFiles(rawCheckFiles); pErr == nil {
+				checkDefs = parsed
+			}
+		}
+	}
+	var customResults []gates.CustomCheckResult
+	if len(checkDefs) > 0 {
+		gEng := gates.NewEngine(nil, nil)
+		customResults, _ = gEng.EvaluateCustomChecks(ctx, checkDefs, gates.CustomCheckInput{
+			WorkspaceID:   task.WorkspaceID,
+			RepositoryID:  task.RepositoryID.String(),
+			RepoNamespace: task.RepoNamespace,
+			PullNumber:    task.PullNumber,
+			HeadSHA:       task.HeadSHA,
+			Provider:      task.Provider,
+			PRTitle:       task.Title,
+			ChangedFiles:  changedFiles,
+			Findings:      allFindings,
+		}, o.checkOverrideStore, nil, nil)
+	}
+
+	secInstructions := o.resolveSecurityRiskInstructions(ctx, task, patches)
+	symIdx, callGraph := o.buildBlastRadiusGraphIndex(ctx, task, patches)
+	var repoIDPtr *uuid.UUID
+	if task.RepositoryID != uuid.Nil {
+		rid := task.RepositoryID
+		repoIDPtr = &rid
+	}
+	var revIDPtr *uuid.UUID
+	if task.ReviewID != uuid.Nil {
+		revID := task.ReviewID
+		revIDPtr = &revID
+	}
+	archReport, blastGraph := archreview.Evaluate(archreview.AnalyzeInput{
+		WorkspaceID:              task.WorkspaceID,
+		ReviewID:                 revIDPtr,
+		RepositoryID:             repoIDPtr,
+		RepoNamespace:            task.RepoNamespace,
+		PullNumber:               task.PullNumber,
+		HeadSHA:                  task.HeadSHA,
+		Patches:                  patches,
+		Findings:                 allFindings,
+		SecurityRiskInstructions: secInstructions,
+		SymbolIndex:              symIdx,
+		CallGraph:                callGraph,
+	})
+	if o.secArchStore != nil && task.WorkspaceID != uuid.Nil {
+		if archReport != nil {
+			_, _ = o.secArchStore.SaveArchReview(ctx, *archReport)
+		}
+		if blastGraph != nil {
+			_, _ = o.secArchStore.SaveBlastRadius(ctx, *blastGraph)
+		}
+	}
+
+	autoApprovePolicy := ShouldAutoApproveCleanPRs(ctx, o.orgParamReader, task.WorkspaceID, settings)
+	mrPolicy := MergeRiskPolicyConfig{
+		Enabled:                  true,
+		SecurityRiskInstructions: secInstructions,
+		AutoApproveEnabled:       autoApprovePolicy,
+		MaxAutoApproveRisk:       RiskLow,
+	}
+	var blastScorePtr *float64
+	if blastGraph != nil {
+		blastScorePtr = blastGraph.RiskScore
+	}
+	var extSecRisk RiskLevel
+	if archReport != nil {
+		extSecRisk = RiskLevel(archReport.MaxSecurityRisk)
+	}
+	mrInput := MergeRiskInput{
+		WorkspaceID:              task.WorkspaceID,
+		ReviewID:                 task.ReviewID,
+		RepoNamespace:            task.RepoNamespace,
+		PullNumber:               task.PullNumber,
+		HeadSHA:                  task.HeadSHA,
+		Author:                   task.Author,
+		DryRun:                   settings.DryRunEnabled,
+		AISynthesisFailed:        synth.failed,
+		LowCoverage:              ev.LowCoverage,
+		Patches:                  patches,
+		ChangedFiles:             changedFiles,
+		Findings:                 allFindings,
+		CustomCheckResults:       customResults,
+		BlastRadiusScore:         blastScorePtr,
+		ExternalSecurityRisk:     extSecRisk,
+		SecurityRiskInstructions: secInstructions,
+		SandboxUnavailable:       ev.SandboxUnavailable || !ev.SandboxVerified,
+		SlopAssessment:           slopRes,
+	}
+	riskRes, rErr := EvaluateMergeRisk(ctx, mrInput, mrPolicy, nil, o.riskApprovalStore)
+	if rErr != nil {
+		slog.Debug("Merge risk assessment warning", "review_id", task.ReviewID, "error", rErr)
+		return slopRes, customResults, nil, nil, archReport
+	}
+	approvalRes, aErr := EvaluateAutoApproval5Gates(ctx, mrInput, mrPolicy, riskRes, o.riskApprovalStore)
+	if aErr != nil {
+		slog.Debug("5-gate auto approval evaluation warning", "review_id", task.ReviewID, "error", aErr)
+	}
+	_ = decision
+	return slopRes, customResults, riskRes, approvalRes, archReport
+}
+
+func (o *Orchestrator) evaluateLinkedIssues(
+	ctx context.Context,
+	task ExecutionTask,
+	patches []*diff.FilePatch,
+	adapter platform.SCMAdapter,
+) []issues.PRLinkedIssueAssessment {
+	if o == nil || o.issueIntelStore == nil || task.WorkspaceID == uuid.Nil || task.RepositoryID == uuid.Nil || task.PullNumber <= 0 {
+		return nil
+	}
+	sourceBranch := strings.TrimSpace(task.SourceBranch)
+	prBody := task.PRBody
+	if sourceBranch == "" && adapter != nil && task.RepoNamespace != "" {
+		if prDet, err := adapter.FetchPullRequest(ctx, task.RepoNamespace, task.PullNumber); err == nil && prDet != nil {
+			sourceBranch = strings.TrimSpace(prDet.SourceBranch)
+		}
+	}
+	provider := strings.ToLower(strings.TrimSpace(string(task.Provider)))
+	if provider == "" {
+		provider = "github"
+	}
+
+	connsList, _ := o.issueIntelStore.ListTrackerConnections(ctx, task.WorkspaceID)
+	conns := make(map[string]issues.IssueTrackerConnection, len(connsList))
+	var allowlist []string
+	for _, cn := range connsList {
+		conns[cn.Provider] = cn
+		allowlist = append(allowlist, cn.ProjectKeyAllowlist...)
+	}
+
+	links := issues.ExtractPRIssueLinks(provider, task.Title, sourceBranch, prBody, nil, allowlist)
+	if len(links) == 0 {
+		return nil
+	}
+
+	// Fail-closed: assume public repo unless explicitly marked private on the review task.
+	isPublicRepo := true
+	if task.IsPrivateRepo != nil && *task.IsPrivateRepo {
+		isPublicRepo = false
+	}
+	visibility := "public"
+	if !isPublicRepo {
+		visibility = "private"
+	}
+
+	changedFiles := collectPatchPaths(patches)
+	commitSHA := strings.TrimSpace(task.HeadSHA)
+	if commitSHA == "" {
+		commitSHA = "HEAD"
+	}
+
+	assessments := issues.AssessLinkedIssues(
+		ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, commitSHA, isPublicRepo, conns, links,
+		issues.DiffEvidence{
+			ChangedFiles: changedFiles,
+			CombinedDiff: task.RawDiff,
+		},
+		func(fCtx context.Context, link issues.ExtractedIssueLink) (*issues.ScopedIssuePayload, error) {
+			idx, fErr := o.issueIntelStore.FindIndexedIssueByKey(fCtx, task.WorkspaceID, visibility, link.Key)
+			if fErr != nil || idx == nil {
+				return &issues.ScopedIssuePayload{
+					Accessible:      false,
+					InaccessibleMsg: "Linked issue not found in indexed tracker cache — sync or verify tracker permissions.",
+				}, nil
+			}
+			return &issues.ScopedIssuePayload{
+				IndexedIssueID: &idx.ID,
+				Provider:       idx.Provider,
+				Key:            idx.ExternalIssueKey,
+				Title:          idx.Title,
+				BodyText:       idx.BodyText,
+				CustomFields:   idx.CustomFields,
+				Accessible:     true,
+			}, nil
+		},
+	)
+	if len(assessments) > 0 {
+		if sErr := o.issueIntelStore.SaveLinkedIssueAssessments(ctx, assessments); sErr != nil {
+			slog.Debug("Linked issue assessment persistence warning", "review_id", task.ReviewID, "error", sErr)
+		}
+	}
+	return assessments
+}
+
+func (o *Orchestrator) buildBlastRadiusGraphIndex(ctx context.Context, task ExecutionTask, patches []*diff.FilePatch) (*knowledge.SymbolIndex, *knowledge.CallGraph) {
+	if len(patches) == 0 {
+		return nil, nil
+	}
+	idx := knowledge.NewSymbolIndex()
+	indexedCount := 0
+	for _, p := range patches {
+		if p == nil || p.IsBinary || p.IsDeleted {
+			continue
+		}
+		path := strings.TrimSpace(p.NewPath)
+		if path == "" || path == "/dev/null" {
+			path = strings.TrimSpace(p.OldPath)
+		}
+		if path == "" {
+			continue
+		}
+		var content string
+		if task.SCMAdapter != nil && task.RepoNamespace != "" && task.HeadSHA != "" && indexedCount < 40 {
+			if raw, err := task.SCMAdapter.GetFileContent(ctx, task.RepoNamespace, task.HeadSHA, path); err == nil && len(raw) > 0 {
+				content = string(raw)
+			}
+		}
+		if content == "" {
+			var sb strings.Builder
+			for _, hk := range p.Hunks {
+				for _, ln := range hk.Lines {
+					if ln.Type != diff.LineDeletion {
+						sb.WriteString(ln.Content)
+						sb.WriteByte('\n')
+					}
+				}
+			}
+			content = sb.String()
+		}
+		if strings.TrimSpace(content) != "" {
+			idx.IndexFile(path, content)
+			indexedCount++
+		}
+	}
+	if indexedCount == 0 {
+		return nil, nil
+	}
+	return idx, knowledge.BuildFromIndex(idx)
+}
+
+func (o *Orchestrator) resolveSecurityRiskInstructions(ctx context.Context, task ExecutionTask, _ []*diff.FilePatch) string {
+	if o == nil {
+		return ""
+	}
+	parser := configengine.NewInRepoConfigParser()
+	adapter := o.platformAdapter
+	if adapter == nil {
+		adapter = task.SCMAdapter
+	}
+	// Security risk policy must load from BaseBranch ONLY so untrusted PRs cannot alter gating (P0-07).
+	if adapter != nil && task.RepoNamespace != "" && strings.TrimSpace(task.BaseBranch) != "" {
+		for _, cand := range []string{".scandrix.yaml", ".scandrix.yml", ".scandrix/config.yaml", ".scandrix/config.yml"} {
+			if raw, err := adapter.GetFileContent(ctx, task.RepoNamespace, task.BaseBranch, cand); err == nil && len(raw) > 0 {
+				if parsed, _, pErr := parser.ParseContent(cand, raw); pErr == nil && parsed != nil {
+					if s := strings.TrimSpace(parsed.SecurityRiskInstructions); s != "" {
+						return s
+					}
+					if parsed.Reviews != nil && strings.TrimSpace(parsed.Reviews.SecurityRiskInstructions) != "" {
+						return strings.TrimSpace(parsed.Reviews.SecurityRiskInstructions)
+					}
+				}
+				break
+			}
+		}
+	}
+	if o.orgParamReader == nil || task.WorkspaceID == uuid.Nil {
+		return ""
+	}
+	param, err := o.orgParamReader.GetOrganizationParameter(ctx, task.WorkspaceID, "security_risk_instructions")
+	if err != nil || param == nil || len(param.ConfigValue) == 0 {
+		return ""
+	}
+	var direct string
+	if json.Unmarshal(param.ConfigValue, &direct) == nil && strings.TrimSpace(direct) != "" {
+		return strings.TrimSpace(direct)
+	}
+	var obj struct {
+		Instructions             string `json:"instructions"`
+		SecurityRiskInstructions string `json:"security_risk_instructions"`
+	}
+	if json.Unmarshal(param.ConfigValue, &obj) == nil {
+		if strings.TrimSpace(obj.SecurityRiskInstructions) != "" {
+			return strings.TrimSpace(obj.SecurityRiskInstructions)
+		}
+		return strings.TrimSpace(obj.Instructions)
+	}
+	return ""
+}
+
+func collectPatchPaths(patches []*diff.FilePatch) []string {
+	var paths []string
+	for _, p := range patches {
+		if p == nil {
+			continue
+		}
+		if t := strings.TrimSpace(p.NewPath); t != "" && t != "/dev/null" {
+			paths = append(paths, t)
+		} else if t := strings.TrimSpace(p.OldPath); t != "" && t != "/dev/null" {
+			paths = append(paths, t)
+		}
+	}
+	return paths
 }
 
 const maxLLMRelocationsPerReview = 5
@@ -211,13 +627,43 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 	activeGitHubPub SCMPublisher,
 	stickyPub StickyCommentPublisher,
 	checkRunCompleted *bool,
+	slopAssessment *SlopAssessment,
+	customChecks []gates.CustomCheckResult,
+	riskAssessment *MergeRiskAssessment,
+	approvalState *PRApprovalState,
+	archReport *archreview.ArchReviewReport,
+	linkedIssuesMD string,
 ) {
 	if stickyPub != nil {
-		_ = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
+		if o.walkthroughMgr != nil {
+			bodyNoMarker := strings.TrimSpace(strings.TrimPrefix(summaryMarkdown, stickyProgressMarker))
+			secWalkthrough := ""
+			if archReport != nil && archReport.Stage1Triggered {
+				secWalkthrough = archReport.WalkthroughMarkdown
+			}
+			wtSections := WalkthroughSections{
+				SlopBanner:         renderNonBlockingSlopBanner(slopAssessment),
+				RiskBadge:          RenderRiskAndApprovalBadge(riskAssessment, approvalState),
+				SecurityArchReview: secWalkthrough,
+				LinkedIssues:       linkedIssuesMD,
+				PreMergeChecks:     gates.RenderCustomChecksMarkdown(customChecks),
+				BudgetMaxBytes:     GitHubCommentMaxBytes,
+			}
+			if _, _, _, wErr := o.walkthroughMgr.PublishLivingWalkthrough(
+				ctx, task, stickyPub, initialCommentID, stickyProgressMarker,
+				[]string{bodyNoMarker}, "", wtSections,
+			); wErr != nil {
+				slog.Warn("Living walkthrough publish warning, falling back to plain sticky upsert", "review_id", task.ReviewID, "error", wErr)
+				_ = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
+			}
+		} else {
+			_ = o.upsertStickyComment(ctx, stickyPub, owner, repoName, task.PullNumber, initialCommentID, summaryMarkdown)
+		}
 	}
 
 	inlineComments := filterInlineCommentsToDiff(patches, allFindings)
 	annotations := buildCheckRunAnnotations(allFindings)
+	safeSummaryText := SanitizeMarkdownComment(summaryText)
 
 	event := decision.GitHubEvent
 	if event == "" {
@@ -226,6 +672,9 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 	if hasCriticalOrHigh || synth.failed {
 		event = "REQUEST_CHANGES"
 	} else if len(inlineComments) > 0 || len(allFindings) > 0 {
+		event = "COMMENT"
+	}
+	if strings.EqualFold(strings.TrimSpace(event), "APPROVE") && (autoApproveCleanPRsKillSwitch || ev.SandboxUnavailable || !ev.SandboxVerified) {
 		event = "COMMENT"
 	}
 
@@ -282,7 +731,7 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 			CompletedAt: &now,
 			Output: &github.CheckRunOutput{
 				Title:       fmt.Sprintf("ScanDrix Review: %s", strings.ToUpper(string(conclusion))),
-				Summary:     summaryText,
+				Summary:     safeSummaryText,
 				Annotations: annotations,
 			},
 		}
@@ -311,8 +760,8 @@ func buildCheckRunAnnotations(allFindings []models.CodeFinding) []github.CheckRu
 			StartLine:       f.StartLine,
 			EndLine:         f.EndLine,
 			AnnotationLevel: level,
-			Title:           fmt.Sprintf("[%s] %s", f.Severity, f.Title),
-			Message:         f.Description,
+			Title:           llm.RedactSecrets(fmt.Sprintf("[%s] %s", f.Severity, f.Title)),
+			Message:         llm.RedactSecrets(f.Description),
 		})
 	}
 	return annotations
@@ -386,7 +835,8 @@ func (o *Orchestrator) attestReviewProvenance(ctx context.Context, task Executio
 		TotalFindings:         len(allFindings),
 		CriticalCount:         criticalCount,
 		HighCount:             highCount,
-		ConsensusScore:        1.0,
+		ConsensusScore:        nil,
+		Unavailable:           []string{"consensus_score:no_defined_formula"},
 		AttestedAt:            time.Now().UTC(),
 		ReviewerAgentIdentity: "scandrix-orchestrator-v1",
 	}
@@ -408,7 +858,7 @@ func (o *Orchestrator) attestReviewProvenance(ctx context.Context, task Executio
 
 func (o *Orchestrator) saveAttestation(ctx context.Context, task ExecutionTask, predType string, decision intoto.ReviewDecision, keyID string, env *intoto.DSSEEnvelope, artifactName string) {
 	if o.repo != nil {
-		_ = o.repo.InsertReviewAttestation(ctx, intoto.AttestationRecord{
+		if err := o.repo.InsertReviewAttestation(ctx, intoto.AttestationRecord{
 			WorkspaceID:   task.WorkspaceID,
 			ReviewID:      task.ReviewID,
 			PredicateType: predType,
@@ -416,11 +866,25 @@ func (o *Orchestrator) saveAttestation(ctx context.Context, task ExecutionTask, 
 			KeyID:         keyID,
 			Envelope:      *env,
 			CreatedAt:     time.Now().UTC(),
-		})
+		}); err != nil {
+			slog.Error("Failed persisting review provenance attestation",
+				"workspace_id", task.WorkspaceID,
+				"review_id", task.ReviewID,
+				"predicate_type", predType,
+				"error", err,
+			)
+		}
 	}
 	if o.artifactClient != nil {
-		if envJSON, err := json.Marshal(env); err == nil {
-			_, _ = o.artifactClient.UploadArtifact(ctx, "attestations", uuid.New().String(), artifactName, bytes.NewReader(envJSON))
+		envJSON, err := json.Marshal(env)
+		if err != nil {
+			slog.Error("Failed marshaling review provenance attestation artifact",
+				"review_id", task.ReviewID, "artifact", artifactName, "error", err)
+			return
+		}
+		if _, err := o.artifactClient.UploadArtifact(ctx, "attestations", uuid.New().String(), artifactName, bytes.NewReader(envJSON)); err != nil {
+			slog.Error("Failed uploading review provenance attestation artifact",
+				"review_id", task.ReviewID, "artifact", artifactName, "error", err)
 		}
 	}
 }
@@ -448,12 +912,33 @@ var (
 	dangerousURISchemeRe    = regexp.MustCompile(`(?is)(?:j[\s\x00-\x1f]*a[\s\x00-\x1f]*v[\s\x00-\x1f]*a[\s\x00-\x1f]*s[\s\x00-\x1f]*c[\s\x00-\x1f]*r[\s\x00-\x1f]*i[\s\x00-\x1f]*p[\s\x00-\x1f]*t|v[\s\x00-\x1f]*b[\s\x00-\x1f]*s[\s\x00-\x1f]*c[\s\x00-\x1f]*r[\s\x00-\x1f]*i[\s\x00-\x1f]*p[\s\x00-\x1f]*t|data\s*:\s*text/html)\s*:`)
 	mermaidDirectiveLineRe  = regexp.MustCompile(`(?im)^([ \t]*)(?:click|call)\b[^\n]*`)
 	mermaidKeywordRe        = regexp.MustCompile(`(?i)\b(?:click|call)\b`)
+	atMentionRe             = regexp.MustCompile(`(^|[^A-Za-z0-9_.\-` + "`" + `])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?)`)
+	closingIssueKeywordRe   = regexp.MustCompile(`(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*((?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#\d+|https?://[^\s)\]>]+/(?:issues|pull)/\d+)\b`)
+	bareURLRe               = regexp.MustCompile(`(?i)(https?://[^\s<>\[\]()"` + "'" + `]+|//[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s<>\[\]()"` + "'" + `]*)`)
+	htmlAnchorTagRe         = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	htmlHrefAttrRe          = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
 )
 
-// SanitizeMarkdownComment neutralizes dangerous HTML tags, event handlers, scripts,
-// and untrusted external image beacons in PR comments.
+// SanitizeMarkdownComment neutralizes secrets, dangerous HTML tags, event handlers, scripts,
+// untrusted external image beacons, unknown external links, bare @mentions, and issue-closing
+// keywords across PR comments while preserving ScanDrix branding and backtick code examples.
 func SanitizeMarkdownComment(input string) string {
-	sanitized := dangerousHTMLTagCloseRe.ReplaceAllString(input, "&lt;/$1&gt;")
+	return SanitizeMarkdownCommentWithAllowedMentions(input)
+}
+
+// SanitizeMarkdownCommentWithAllowedMentions neutralizes secrets, dangerous HTML, image beacons,
+// unknown external links, issue-closing keywords, and @mentions outside an explicit allowlist of
+// verified GitHub/GitLab handles (used for greeting the authenticated discussion commenter).
+func SanitizeMarkdownCommentWithAllowedMentions(input string, allowedMentions ...string) string {
+	allowedSet := make(map[string]struct{}, len(allowedMentions))
+	for _, h := range allowedMentions {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "@")
+		if clean != "" {
+			allowedSet[clean] = struct{}{}
+		}
+	}
+	sanitized := llm.RedactSecrets(input)
+	sanitized = dangerousHTMLTagCloseRe.ReplaceAllString(sanitized, "&lt;/$1&gt;")
 	sanitized = dangerousHTMLTagOpenRe.ReplaceAllString(sanitized, "&lt;$1$2")
 	sanitized = dangerousEventErrRe.ReplaceAllString(sanitized, "data-blocked-err=")
 	sanitized = dangerousEventLoadRe.ReplaceAllString(sanitized, "data-blocked-load=")
@@ -464,10 +949,246 @@ func SanitizeMarkdownComment(input string) string {
 	sanitized = dangerousURISchemeRe.ReplaceAllString(sanitized, "about:blank#blocked:")
 	sanitized = sanitizeMarkdownImages(sanitized)
 	sanitized = sanitizeHTMLImages(sanitized)
+	sanitized = sanitizeHTMLAnchors(sanitized)
+	sanitized = sanitizeProseOutsideCodeSpans(sanitized, allowedSet)
 	sanitized = mermaidDirectiveLineRe.ReplaceAllStringFunc(sanitized, func(line string) string {
 		return mermaidKeywordRe.ReplaceAllString(line, "noop")
 	})
 	return sanitized
+}
+
+func isAllowedCommentLinkURL(raw string) bool {
+	cleaned := strings.TrimSpace(raw)
+	if strings.HasPrefix(cleaned, "<") && strings.HasSuffix(cleaned, ">") && len(cleaned) >= 2 {
+		cleaned = strings.TrimSpace(cleaned[1 : len(cleaned)-1])
+	}
+	cleaned = strings.Trim(cleaned, `"'`)
+	if cleaned == "" || strings.ContainsRune(cleaned, '\\') {
+		return false
+	}
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] < 0x20 {
+			return false
+		}
+	}
+	if strings.HasPrefix(cleaned, "#") {
+		return true
+	}
+	if isAllowedCommentImageURL(cleaned) {
+		return true
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "app.scandrix.dev", "docs.scandrix.dev", "api.scandrix.dev", "cwe.mitre.org":
+		return true
+	}
+	for _, extra := range strings.Split(os.Getenv("SCANDRIX_ALLOWED_LINK_HOSTS"), ",") {
+		if h := strings.ToLower(strings.TrimSpace(extra)); h != "" && h == host {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeHTMLAnchors(input string) string {
+	return htmlAnchorTagRe.ReplaceAllStringFunc(input, func(full string) string {
+		m := htmlAnchorTagRe.FindStringSubmatch(full)
+		if len(m) != 3 {
+			return "[external link removed]"
+		}
+		attrs, inner := m[1], m[2]
+		hm := htmlHrefAttrRe.FindStringSubmatch(attrs)
+		if len(hm) == 0 {
+			return inner
+		}
+		href := hm[1]
+		if href == "" {
+			href = hm[2]
+		}
+		if href == "" {
+			href = hm[3]
+		}
+		if isAllowedCommentLinkURL(href) {
+			return full
+		}
+		cleanInner := strings.TrimSpace(inner)
+		if cleanInner == "" || strings.Contains(strings.ToLower(cleanInner), "http") {
+			return "[external link removed]"
+		}
+		return cleanInner + " [external link removed]"
+	})
+}
+
+func sanitizeProseOutsideCodeSpans(input string, allowedMentions map[string]struct{}) string {
+	var out strings.Builder
+	out.Grow(len(input))
+	i := 0
+	for i < len(input) {
+		// Preserve fenced ``` blocks verbatim (secrets already redacted upfront).
+		if strings.HasPrefix(input[i:], "```") {
+			if end := strings.Index(input[i+3:], "```"); end >= 0 {
+				blockEnd := i + 3 + end + 3
+				out.WriteString(input[i:blockEnd])
+				i = blockEnd
+				continue
+			}
+		}
+		// Preserve single-line inline `...` code spans verbatim so `` `@scandrix review` `` works cleanly.
+		if input[i] == '`' {
+			nl := strings.IndexByte(input[i+1:], '\n')
+			closeTick := strings.IndexByte(input[i+1:], '`')
+			if closeTick >= 0 && (nl < 0 || closeTick < nl) {
+				spanEnd := i + 1 + closeTick + 1
+				out.WriteString(input[i:spanEnd])
+				i = spanEnd
+				continue
+			}
+		}
+		// Collect chunk up to next backtick so regexes operate on prose only.
+		nextTick := strings.IndexByte(input[i:], '`')
+		chunkEnd := len(input)
+		if nextTick == 0 {
+			out.WriteByte('`')
+			i++
+			continue
+		}
+		if nextTick > 0 {
+			chunkEnd = i + nextTick
+		}
+		out.WriteString(sanitizeMarkdownProseChunk(input[i:chunkEnd], allowedMentions))
+		i = chunkEnd
+	}
+	return out.String()
+}
+
+func sanitizeMarkdownProseChunk(chunk string, allowedMentions map[string]struct{}) string {
+	s := sanitizeMarkdownLinks(chunk)
+	// Strip unknown bare URLs before keyword neutralization
+	s = bareURLRe.ReplaceAllStringFunc(s, func(u string) string {
+		trimmed := strings.TrimRight(u, ".,;:!?")
+		suffix := u[len(trimmed):]
+		if isAllowedCommentLinkURL(trimmed) {
+			return u
+		}
+		return "[external link removed]" + suffix
+	})
+	s = closingIssueKeywordRe.ReplaceAllString(s, "[issue-ref] $2")
+	s = atMentionRe.ReplaceAllStringFunc(s, func(match string) string {
+		sub := atMentionRe.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		if _, ok := allowedMentions[strings.ToLower(sub[2])]; ok {
+			return match
+		}
+		return sub[1] + "[at]" + sub[2]
+	})
+	return s
+}
+
+func sanitizeMarkdownLinks(input string) string {
+	if !strings.Contains(input, "[") {
+		return input
+	}
+	var out strings.Builder
+	out.Grow(len(input))
+	i := 0
+	for i < len(input) {
+		rel := strings.IndexByte(input[i:], '[')
+		if rel < 0 {
+			out.WriteString(input[i:])
+			break
+		}
+		start := i + rel
+		out.WriteString(input[i:start])
+		if start > 0 && input[start-1] == '!' {
+			out.WriteByte('[')
+			i = start + 1
+			continue
+		}
+
+		// Scan label up to ']'
+		j := start + 1
+		labelEnd := -1
+		for j < len(input) {
+			if input[j] == '\\' && j+1 < len(input) {
+				j += 2
+				continue
+			}
+			if input[j] == ']' {
+				labelEnd = j
+				break
+			}
+			if input[j] == '\n' {
+				break
+			}
+			j++
+		}
+		if labelEnd < 0 || labelEnd+1 >= len(input) {
+			out.WriteByte('[')
+			i = start + 1
+			continue
+		}
+		label := input[start+1 : labelEnd]
+		next := labelEnd + 1
+		if input[next] == '(' {
+			k := next + 1
+			depth := 1
+			inQuote := byte(0)
+			targetEnd := -1
+			for k < len(input) {
+				ch := input[k]
+				if ch == '\\' && k+1 < len(input) {
+					k += 2
+					continue
+				}
+				if inQuote != 0 {
+					if ch == inQuote {
+						inQuote = 0
+					}
+					k++
+					continue
+				}
+				switch ch {
+				case '"', '\'':
+					inQuote = ch
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 {
+						targetEnd = k
+					}
+				case '\n':
+					k = len(input)
+					continue
+				}
+				if targetEnd >= 0 {
+					break
+				}
+				k++
+			}
+			if targetEnd >= 0 {
+				linkURL := extractMarkdownImageURL(input[next+1 : targetEnd])
+				if isAllowedCommentLinkURL(linkURL) {
+					out.WriteString(input[start : targetEnd+1])
+				} else if strings.TrimSpace(label) == "" || strings.Contains(strings.ToLower(label), "http") {
+					out.WriteString("[external link removed]")
+				} else {
+					out.WriteString(strings.TrimSpace(label) + " [external link removed]")
+				}
+				i = targetEnd + 1
+				continue
+			}
+		}
+		out.WriteByte('[')
+		i = start + 1
+	}
+	return out.String()
 }
 
 func isAllowedCommentImageURL(raw string) bool {

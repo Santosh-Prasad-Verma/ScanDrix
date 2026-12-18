@@ -23,11 +23,11 @@ import (
 func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req dtos.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" || req.Password == "" {
-		http.Error(w, `{"error":"email, password, and workspace name are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "email, password, and workspace name are required", nil)
 		return
 	}
 	if strings.TrimSpace(req.WebsiteURL) != "" {
-		http.Error(w, `{"error":"registration request could not be processed"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "registration request could not be processed", nil)
 		return
 	}
 
@@ -36,39 +36,39 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		if errors.Is(err, auth.ErrPasswordTooShort) {
 			msg = fmt.Sprintf("password must be at least %d characters long", auth.MinPasswordLength)
 		}
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, msg), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, msg, nil)
 		return
 	}
 	if auth.GetHashAlgo() == auth.AlgoBcrypt && len(req.Password) > auth.MaxBcryptPasswordLength {
-		http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "password exceeds maximum allowed length of 72 bytes", nil)
 		return
 	}
 
 	canonicalEmail, err := auth.ValidateRegistrationEmail(req.Email, c.blockedEmailDomains)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
 	req.Email = canonicalEmail
 
 	if allowed, retryAfter, unavail := c.allowAccountAction(r.Context(), "register_email", hashEmailKey(req.Email)); unavail {
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "rate limiter unavailable, please retry shortly", nil)
 		return
 	} else if !allowed {
 		sec := max(int(retryAfter.Seconds()), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(sec))
-		http.Error(w, `{"error":"too many registration attempts for this email, please retry later"}`, http.StatusTooManyRequests)
+		writeJSONError(w, r, http.StatusTooManyRequests, "too many registration attempts for this email, please retry later", nil)
 		return
 	}
 
 	if c.turnstileSecretKey != "" {
 		if strings.TrimSpace(req.TurnstileToken) == "" {
-			http.Error(w, `{"error":"bot verification challenge is required"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "bot verification challenge is required", nil)
 			return
 		}
 		if err := verifyTurnstileToken(r.Context(), c.turnstileSecretKey, req.TurnstileToken, scandrixMiddleware.ExtractClientIP(r)); err != nil {
-			http.Error(w, `{"error":"bot verification challenge failed"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "bot verification challenge failed", nil)
 			return
 		}
 	}
@@ -85,7 +85,7 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 					"asn", assessment.ASN,
 					"reasons", assessment.RiskReasons,
 				)
-				http.Error(w, `{"error":"Registration from this network is not permitted. Please disable anonymizers or contact support."}`, http.StatusForbidden)
+				writeJSONError(w, r, http.StatusForbidden, "Registration from this network is not permitted. Please disable anonymizers or contact support.", nil)
 				return
 			}
 			slog.Debug("auth.register.ip_intelligence_ok",
@@ -98,13 +98,13 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	wsName, displayName, err := c.verificationService.NormalizeWorkspaceAndDisplayName(req.Email, req.DisplayName, req.WorkspaceName)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
 
@@ -119,13 +119,18 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		UpdatedAt: time.Now().UTC(),
 	}
 
-	pwHash, err := auth.HashPassword(req.Password)
+	pwHash, err := auth.HashPasswordWithContext(r.Context(), req.Password)
 	if err != nil {
-		if errors.Is(err, auth.ErrPasswordTooLong) {
-			http.Error(w, `{"error":"password exceeds maximum allowed length of 72 bytes"}`, http.StatusBadRequest)
+		if errors.Is(err, auth.ErrHashConcurrencySaturated) {
+			w.Header().Set("Retry-After", "2")
+			writeJSONError(w, r, http.StatusServiceUnavailable, "authentication service busy, please retry shortly", nil)
 			return
 		}
-		http.Error(w, `{"error":"failed processing credentials"}`, http.StatusInternalServerError)
+		if errors.Is(err, auth.ErrPasswordTooLong) {
+			writeJSONError(w, r, http.StatusBadRequest, "password exceeds maximum allowed length of 72 bytes", nil)
+			return
+		}
+		writeJSONError(w, r, http.StatusInternalServerError, "failed processing credentials", nil)
 		return
 	}
 
@@ -156,7 +161,7 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 			writePendingEmailVerificationResponse(w)
 			return
 		}
-		http.Error(w, `{"error":"Unable to complete registration. Please check your details or sign in."}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Unable to complete registration. Please check your details or sign in.", nil)
 		return
 	}
 	userID := user.UUID
@@ -181,11 +186,15 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 
 	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, req.Email)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating tokens"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating tokens", nil)
 		return
 	}
 	if c.repo != nil {
-		_ = c.repo.CreateRefreshToken(r.Context(), userID, refreshToken, time.Now().Add(30*24*time.Hour))
+		if err := c.persistRefreshToken(r.Context(), userID, refreshToken); err != nil {
+			slog.Error("auth.register.refresh_token_persist_failed", "user_id", userID, "error", err)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting authentication session", nil)
+			return
+		}
 	}
 	if c.mailer != nil {
 		dashURL := fmt.Sprintf("%s/dashboard", c.appBaseURL)
@@ -237,17 +246,17 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 		Token string `json:"token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Token == "" {
-		http.Error(w, `{"error":"verification token is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "verification token is required", nil)
 		return
 	}
 	if c.jwtSecret == "" {
-		http.Error(w, `{"error":"email verification service unavailable: security key not configured"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "email verification service unavailable: security key not configured", nil)
 		return
 	}
 
 	claims, err := auth.VerifyEmailConfirmationToken(req.Token, c.jwtSecret)
 	if err != nil {
-		http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired verification token", nil)
 		return
 	}
 
@@ -256,14 +265,14 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 		if vRepo, ok := c.repo.(verificationTokenRepo); ok {
 			verifiedUser, consumeErr := vRepo.ConsumeEmailVerificationTokenAndConfirm(r.Context(), req.Token)
 			if consumeErr != nil || verifiedUser == nil {
-				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired verification token", nil)
 				return
 			}
 			user = verifiedUser
 		} else {
 			u, getErr := c.repo.GetUserByEmail(r.Context(), claims.Email)
 			if getErr != nil || u == nil {
-				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired verification token", nil)
 				return
 			}
 			if u.Status == "active" {
@@ -272,11 +281,11 @@ func (c *AuthController) handleConfirmEmail(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			if u.Status != "pending_email" {
-				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired verification token", nil)
 				return
 			}
 			if confirmErr := c.repo.ConfirmUserEmail(r.Context(), u.UUID, u.Email); confirmErr != nil {
-				http.Error(w, `{"error":"invalid or expired verification token"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired verification token", nil)
 				return
 			}
 			user = u
@@ -306,7 +315,7 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 		Email string `json:"email"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Email) == "" {
-		http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "email is required", nil)
 		return
 	}
 
@@ -319,12 +328,12 @@ func (c *AuthController) handleResendEmail(w http.ResponseWriter, r *http.Reques
 
 	if allowed, retryAfter, unavail := c.allowAccountAction(r.Context(), "resend_email", hashEmailKey(cleanEmail)); unavail {
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, `{"error":"rate limiter unavailable, please retry shortly"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "rate limiter unavailable, please retry shortly", nil)
 		return
 	} else if !allowed {
 		sec := max(int(retryAfter.Seconds()), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(sec))
-		http.Error(w, `{"error":"too many verification email requests, please retry later"}`, http.StatusTooManyRequests)
+		writeJSONError(w, r, http.StatusTooManyRequests, "too many verification email requests, please retry later", nil)
 		return
 	}
 

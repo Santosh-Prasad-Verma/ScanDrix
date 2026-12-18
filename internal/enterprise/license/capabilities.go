@@ -64,10 +64,36 @@ type Capabilities struct {
 	// under internal/scandrix/* and multi-agent specialist review.
 	Experimental map[string]bool `json:"experimental,omitempty"`
 
+	// Providers exposes normalized capability flags for every supported SCM provider.
+	Providers map[string]ProviderCapabilities `json:"providers,omitempty"`
+
 	Quota QuotaCapabilities `json:"quota"`
 
 	// Models lists the managed model IDs the plan may call without BYOK.
 	Models []string `json:"models"`
+}
+
+// ProviderCapabilities describes the supported integration surface of a single SCM provider.
+type ProviderCapabilities struct {
+	Provider                    string `json:"provider"`
+	DisplayName                 string `json:"displayName"`
+	InlineComments              bool   `json:"inlineComments"`
+	MultiLineComments           bool   `json:"multiLineComments"`
+	InlineSuggestions           bool   `json:"inlineSuggestions"`
+	BatchReviews                bool   `json:"batchReviews"`
+	ThreadResolution            bool   `json:"threadResolution"`
+	CommitStatus                bool   `json:"commitStatus"`
+	CheckRuns                   bool   `json:"checkRuns"`
+	PullRequestApproval         bool   `json:"pullRequestApproval"`
+	PullRequestMerge            bool   `json:"pullRequestMerge"`
+	WebhookSignatureVerified    bool   `json:"webhookSignatureVerified"`
+	SelfHostedSupported         bool   `json:"selfHostedSupported"`
+	SupportsMergeQueue          bool   `json:"supportsMergeQueue"`
+	SupportsRefreshBranch       bool   `json:"supportsRefreshBranch"`
+	SupportsTeamFilter          bool   `json:"supportsTeamFilter"`
+	SupportsAutoClose           bool   `json:"supportsAutoClose"`
+	SupportsLabelAutomation     bool   `json:"supportsLabelAutomation"`
+	SupportsWalkthroughCheckbox bool   `json:"supportsWalkthroughCheckbox"`
 }
 
 // QuotaCapabilities carries the token and concurrency allowances a client needs

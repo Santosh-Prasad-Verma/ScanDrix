@@ -13,6 +13,13 @@ type ConnectSCMRequest struct {
 	BaseURL       string             `json:"base_url,omitempty"`
 	AccessToken   string             `json:"access_token"`
 	WebhookSecret string             `json:"webhook_secret"`
+	RepositoryID  *uuid.UUID         `json:"repository_id,omitempty"`
+}
+
+// UpsertRepoCloneTokenRequest supplies or rotates a single-repo read-only GL/BB clone credential.
+type UpsertRepoCloneTokenRequest struct {
+	AccessToken string `json:"access_token"`
+	BaseURL     string `json:"base_url,omitempty"`
 }
 
 // IntegrationStatusResponse reports connection status of external providers.

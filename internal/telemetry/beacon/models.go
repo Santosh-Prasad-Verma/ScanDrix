@@ -69,18 +69,18 @@ type ConfigSummary struct {
 
 // HeartbeatMetrics mirrors the self-hosted beacon v1 schema (excluding envelope fields).
 type HeartbeatMetrics struct {
-	ScanDrix ScanDrixInfo   `json:"scandrix"`
-	Runtime  RuntimeInfo    `json:"runtime"`
-	Usage7d  Usage7d        `json:"usage_7d"`
-	Config   ConfigSummary  `json:"config"`
+	ScanDrix ScanDrixInfo  `json:"scandrix"`
+	Runtime  RuntimeInfo   `json:"runtime"`
+	Usage7d  Usage7d       `json:"usage_7d"`
+	Config   ConfigSummary `json:"config"`
 }
 
 // TelemetryStateValue represents the persisted singleton heartbeat coordinator state.
 type TelemetryStateValue struct {
 	InstanceID        string  `json:"instance_id"`
-	FirstSeenAt       string  `json:"first_seen_at"` // ISO-8601 UTC
-	LastSentDay       *string `json:"last_sent_day"` // YYYY-MM-DD UTC
-	InFlightDay       *string `json:"in_flight_day"` // YYYY-MM-DD UTC
+	FirstSeenAt       string  `json:"first_seen_at"`        // ISO-8601 UTC
+	LastSentDay       *string `json:"last_sent_day"`        // YYYY-MM-DD UTC
+	InFlightDay       *string `json:"in_flight_day"`        // YYYY-MM-DD UTC
 	InFlightStartedAt *string `json:"in_flight_started_at"` // ISO-8601 UTC
 }
 

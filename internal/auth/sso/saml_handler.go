@@ -369,6 +369,9 @@ func (h *SAMLHandler) parseAssertionWithoutSignatureWithAudiences(xmlData []byte
 	if assertion.Subject.NameID == "" {
 		return nil, fmt.Errorf("SAML assertion missing NameID")
 	}
+	if strings.TrimSpace(assertion.Issuer) == "" {
+		return nil, fmt.Errorf("SAML assertion missing mandatory Issuer")
+	}
 
 	// 1. Validate Audience against strict allowlist
 	if len(allowedAudiences) > 0 {
@@ -397,16 +400,17 @@ func (h *SAMLHandler) parseAssertionWithoutSignatureWithAudiences(xmlData []byte
 		}
 	}
 	var notOnOrAfter time.Time
-	if strings.TrimSpace(assertion.Conditions.NotOnOrAfter) != "" {
-		noa, err := parseSAMLTimestamp(assertion.Conditions.NotOnOrAfter)
-		if err != nil {
-			return nil, fmt.Errorf("invalid SAML NotOnOrAfter timestamp '%s': %w", assertion.Conditions.NotOnOrAfter, err)
-		}
-		if now.Add(-clockSkew).After(noa) {
-			return nil, fmt.Errorf("assertion has expired (NotOnOrAfter: %s)", assertion.Conditions.NotOnOrAfter)
-		}
-		notOnOrAfter = noa
+	if strings.TrimSpace(assertion.Conditions.NotOnOrAfter) == "" {
+		return nil, fmt.Errorf("SAML assertion missing mandatory Conditions NotOnOrAfter")
 	}
+	noa, err := parseSAMLTimestamp(assertion.Conditions.NotOnOrAfter)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SAML NotOnOrAfter timestamp '%s': %w", assertion.Conditions.NotOnOrAfter, err)
+	}
+	if now.Add(-clockSkew).After(noa) {
+		return nil, fmt.Errorf("assertion has expired (NotOnOrAfter: %s)", assertion.Conditions.NotOnOrAfter)
+	}
+	notOnOrAfter = noa
 
 	// 3. Extract attributes
 	email, firstName, lastName, groups, attrs := extractEmailFromSAMLAssertion(assertion)
@@ -521,7 +525,13 @@ func ParseIdPMetadataXML(metadataXML []byte) (*IdPMetadata, error) {
 	return meta, nil
 }
 
-// GenerateAuthnRequest constructs an RFC compliant SAML 2.0 AuthnRequest XML.
+func xmlEscape(v string) string {
+	var buf strings.Builder
+	_ = xml.EscapeText(&buf, []byte(v))
+	return buf.String()
+}
+
+// GenerateAuthnRequest constructs an RFC compliant SAML 2.0 AuthnRequest XML with proper XML attribute/text escaping.
 func (h *SAMLHandler) GenerateAuthnRequest(spEntityID, acsURL, idpSSOURL string) (string, string) {
 	reqID := fmt.Sprintf("_%s", strings.ReplaceAll(time.Now().UTC().Format("20060102150405.000000"), ".", ""))
 	issueInstant := time.Now().UTC().Format(time.RFC3339)
@@ -537,7 +547,13 @@ func (h *SAMLHandler) GenerateAuthnRequest(spEntityID, acsURL, idpSSOURL string)
                     AssertionConsumerServiceURL="%s">
     <saml:Issuer>%s</saml:Issuer>
     <samlp:NameIDPolicy Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" AllowCreate="true"/>
-</samlp:AuthnRequest>`, reqID, issueInstant, idpSSOURL, acsURL, spEntityID)
+</samlp:AuthnRequest>`,
+		xmlEscape(reqID),
+		xmlEscape(issueInstant),
+		xmlEscape(idpSSOURL),
+		xmlEscape(acsURL),
+		xmlEscape(spEntityID),
+	)
 
 	return xmlStr, reqID
 }

@@ -1,0 +1,98 @@
+---
+title: "Settings, Safety Filtering & ScanDrix CLI"
+description: "Reference for all scandrix.* IDE settings, Workspace Trust restrictions, client-side secret redaction, and the standalone scandrix CLI."
+---
+
+## Extension Settings (`scandrix.*`)
+
+| Setting | Type | Default | Scope / Trust | Description |
+| --- | --- | --- | --- | --- |
+| `scandrix.accountRegion` | `"us" \| "eu"` | `"us"` | Application | Selects ScanDrix Cloud region (`api.scandrix.dev` vs `eu.api.scandrix.dev`). |
+| `scandrix.apiBaseUrl` | `string` | `""` | Application · **Trusted only** | Custom self-hosted API URL (`https://` or loopback `http://` only). |
+| `scandrix.webBaseUrl` | `string` | `""` | Application · **Trusted only** | Custom self-hosted dashboard URL for browser PKCE sign-in. |
+| `scandrix.respectGitIgnore` | `boolean` | `true` | Window | Excludes untracked files matched by `.gitignore` from local reviews. |
+| `scandrix.autoReviewMode` | `"prompt" \| "auto" \| "disabled"` | `"prompt"` | Window · **Trusted only** | Post-commit behavior (`auto` uses a 10s cancellable countdown). |
+| `scandrix.agentType` | `string` | `"native"` | Window · **Trusted only** | Target agent for **Fix with AI** (`native`, `claude-code`, `codex-cli`, `opencode`, `cline`, `roo`, `kilo-code`, `augment-code`, `clipboard`). |
+| `scandrix.autoStartTask` | `boolean` | `false` | Window · **Trusted only** | Auto-submit prompts to agents instead of prefilling for review. |
+| `scandrix.completionNotifications` | `boolean` | `true` | Application | Show desktop notifications when a review completes. |
+| `scandrix.reviewCompletionSound` | `boolean` | `false` | Application | Play an audio chime on completion (suppressed automatically on Remote SSH / WSL sessions where `vscode.env.remoteName` is set). |
+
+### Workspace Trust (Restricted Mode)
+
+When opening an untrusted repository in VS Code Restricted Mode (`capabilities.untrustedWorkspaces.supported: "limited"`):
+- Repository-level overrides for `scandrix.apiBaseUrl`, `scandrix.agentType`, `scandrix.autoStartTask`, and `scandrix.autoReviewMode` are ignored (`getExtensionSettings()` forces `autoReviewMode = "disabled"`, `agentType = "clipboard"`, `autoStartTask = false`, and drops custom workspace API URLs).
+- **Apply Suggestion** is hidden (`when: ... && isWorkspaceTrusted`) and **Fix with AI** copies prompts to the clipboard instead of spawning terminals or external agent commands.
+
+---
+
+## Client-Side Safety & Secret Redaction
+
+Before any diff leaves your machine, `safetyFilter.ts` and `diffCollector.ts` enforce strict payload and privacy guards:
+
+- **Symlink & Path Containment:** Verifies every file resolves inside the Git repository root (`fs.realpath` containment check) and rejects `..` or absolute paths.
+- **Credential Files Blocked Automatically:** `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `.npmrc`, and `.pypirc` are never uploaded.
+- **Lockfiles, Binaries & Minified Assets Skipped:** Skips lockfiles (`package-lock.json`, `go.sum`, `Cargo.lock`, etc.), `.min.js`/`.min.css`/`.bundle.js`, binary extensions, and NUL-byte buffers (while keeping shader sources such as `.glsl` and `.wgsl`).
+- **Payload Caps:** Max **2 MiB per file**, **3.5 MiB total upload cap** (headroom under the server's **4 MiB** `MaxBytesReader` cap), and **200 files per review** server-side.
+- **Automatic Value Redaction:** Scrubs private keys, AWS (`AKIA...`), GitHub (`ghp_...`, `github_pat_...`), GitLab (`glpat-...`), Stripe (`sk_live_...`), Anthropic (`sk-ant-...`), OpenAI (`sk-...`), Slack (`xox...`), JWTs, database connection URIs with embedded passwords, `private_key_id`, and generic secret assignments—replacing values with `[REDACTED:<pattern>]` and warning you in the UI when redactions occur.
+
+---
+
+## ScanDrix CLI (`scandrix`)
+
+For CI runners, pre-commit workflows, and terminal coding agents (Claude Code, Codex CLI, OpenCode), ScanDrix ships a standalone Go CLI (`cmd/scandrix`) backed by the exact same `/v1/ide/reviews` and Redis SSE streaming pipeline.
+
+### Build or Run Locally
+
+```bash
+go build -o bin/scandrix ./cmd/scandrix
+```
+
+### Usage & Flags
+
+```bash
+scandrix review [flags]
+```
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--scope` | — | `uncommitted` | Diff scope: `all`, `committed`, or `uncommitted` |
+| `--base` | — | `""` | Base branch/ref for `all` or `committed` comparisons (e.g. `origin/main`) |
+| `--agent` | — | `false` | Emit compact agent-ready Markdown/findings and **exit `2`** if any `CRITICAL` or `HIGH` finding is reported |
+| `--format` | — | `text` | Output format: `text`, `markdown`, or `json` |
+| `--api-url` | `SCANDRIX_API_URL` | `https://api.scandrix.dev` | ScanDrix API base URL |
+| `--token` | `SCANDRIX_TOKEN` | — *(required)* | Bearer JWT for an active ScanDrix IDE/user session |
+
+### Examples
+
+```bash
+# Review staged/unstaged/untracked changes in your terminal
+SCANDRIX_TOKEN="<jwt>" scandrix review --scope uncommitted
+
+# Gate an autonomous AI agent before committing (exits 2 on CRITICAL/HIGH)
+SCANDRIX_TOKEN="<jwt>" scandrix review --scope all --base origin/main --agent
+
+# Machine-readable JSON output for CI or scripts
+SCANDRIX_TOKEN="<jwt>" scandrix review --format json --api-url http://localhost:8080
+```
+
+### Authentication, MDM Policy & Skills CLI (`scandrix`)
+
+Alongside `scandrix review`, the standalone binary supports RFC 9700 PKCE loopback login, MDM policy enforcement, `verify`, raw idempotent API calls, verified skill syncing, and reverse tunnels:
+
+```bash
+scandrix auth login                 # 127.0.0.1:0 PKCE loopback -> 0600 flock credentials.json
+scandrix auth status                # Check active token expiry and API base URL
+scandrix auth logout                # Remove ~/.scandrix/credentials.json
+scandrix api POST /v1/ide/reviews --idempotency-key <key> --data '{...}'
+scandrix skills install <slug>      # Fetches SKILL.md and verifies SHA-256 checksum before writing
+scandrix verify --target-url http://localhost:3000
+scandrix tunnel connect --ws-url wss://api.scandrix.dev/v1/tunnel/connect --target-url https://git.corp.internal --token "$SCANDRIX_TUNNEL_TOKEN"
+```
+
+- **Auto-Refresh & `flock`:** Commands share `resolveAPIURLAndToken` (`cmd/scandrix/auth_and_tools.go`), which refreshes expired access tokens via `POST /v1/auth/ide/refresh` atomically under exclusive file locks (`flock`).
+- **IT/MDM Enforcement:** Optional `/etc/scandrix/policy.json` enforces `enforced_api_url`, `enforced_web_url`, `require_tls` (rejects non-HTTPS endpoints), and `disable_device_flow`.
+
+**Exit codes:**
+- `0` — Clean or only non-blocking findings (`MEDIUM`/`LOW`/`INFO`/nitpicks)
+- `1` — Configuration, Git, authentication, or network/stream error
+- `2` — `--agent` mode found at least one `CRITICAL` or `HIGH` issue (or skill SHA-256 verification failed)

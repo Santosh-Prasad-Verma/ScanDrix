@@ -1,0 +1,29 @@
+meta {
+  name: 06 - Settled Tax Invoices Only (No Unpaid Pending/Failed)
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/billing/invoices
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Every returned invoice is settled (paid)", function() {
+    const rows = res.getBody();
+    expect(rows).to.be.an('array');
+    for (const inv of rows) {
+      expect(inv.status).to.equal('paid');
+    }
+  });
+}

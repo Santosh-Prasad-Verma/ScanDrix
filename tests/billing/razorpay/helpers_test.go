@@ -20,7 +20,9 @@ import (
 func setupTestRepoAndClient(t *testing.T) (*database.Client, *database.Repository) {
 	t.Helper()
 	dbURL := testenv.DatabaseURL()
-	require.NotEmpty(t, dbURL, "Database connection URL must be available in .env")
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/scandrix/backend/internal/api"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/auth/oauth"
@@ -26,14 +27,12 @@ import (
 	"github.com/scandrix/backend/internal/enterprise/scim"
 	"github.com/scandrix/backend/internal/integrations/zoho"
 	"github.com/scandrix/backend/internal/llm"
-	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/notifications"
 	platformbitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	platformcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	platformgitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/scandrix/backend/internal/platform/ipintel"
-	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/realtime"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/docdiscovery"
@@ -70,16 +69,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := database.ValidateStartupEncryption(cfg.Environment == config.EnvDevelopment); err != nil {
-		slog.Error("Integration encryption configuration error", "error", err)
-		os.Exit(1)
-	}
-	if err := byok.ValidateEncryptionConfig(); err != nil {
-		slog.Error("BYOK encryption configuration error", "error", err)
-		os.Exit(1)
-	}
-	if err := intoto.ValidateDurableSigningConfig(string(cfg.Environment)); err != nil {
-		slog.Error("Provenance signing key configuration error", "error", err)
+	if err := apiservices.ValidateSecurityBootstrap(cfg); err != nil {
+		slog.Error("Startup security configuration error", "error", err)
 		os.Exit(1)
 	}
 
@@ -154,8 +145,6 @@ func main() {
 	}
 
 	avatarStorage := storage.BuildAvatarStorage(storage.AvatarStorageConfig{
-		SupabaseURL:                cfg.SupabaseURL,
-		SupabaseServiceKey:         cfg.SupabaseServiceKey,
 		NeonStorageBucket:          cfg.NeonStorageBucket,
 		NeonStorageEndpoint:        cfg.NeonStorageEndpoint,
 		NeonStorageRegion:          cfg.NeonStorageRegion,
@@ -168,105 +157,7 @@ func main() {
 		shutdownHooks = append(shutdownHooks, closer.Close)
 	}
 
-	aiGatewayOpts := make([]llm.GatewayOption, 0)
-	if cfg.OpenAIBaseURL != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithOpenAIBaseURL(cfg.OpenAIBaseURL))
-	}
-	aiGatewayOpts = append(aiGatewayOpts, llm.WithOpenAIModels(
-		cfg.AIModelDefault,
-		cfg.AIModelFallback,
-		cfg.AIModelSecurity,
-		cfg.AIModelLogic,
-		cfg.AIModelTriage,
-		cfg.AIModelThreatModel,
-		cfg.AIModelArbiter,
-		cfg.AIModelSynthesizer,
-	))
-
-	if len(cfg.OpenRouterAPIKeys) > 0 || cfg.OpenRouterAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts,
-			llm.WithOpenRouterKeys(append(append([]string{}, cfg.OpenRouterAPIKeys...), cfg.OpenRouterAPIKey)...),
-			llm.WithOpenRouterModels(
-				cfg.AIModelDefault,
-				cfg.AIModelFallback,
-				cfg.AIModelSecurity,
-				cfg.AIModelLogic,
-				cfg.AIModelTriage,
-				cfg.AIModelThreatModel,
-				cfg.AIModelArbiter,
-				cfg.AIModelSynthesizer,
-			),
-		)
-		slog.Info("AI primary & fallback multi-model chain attached to API",
-			"default", cfg.AIModelDefault,
-			"fallback", cfg.AIModelFallback,
-			"security", cfg.AIModelSecurity,
-			"logic", cfg.AIModelLogic,
-			"triage", cfg.AIModelTriage,
-		)
-	}
-
-	if cfg.NovitaAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithNovita(cfg.NovitaAPIKey))
-		slog.Info("Novita AI provider attached to API gateway")
-	}
-	if len(cfg.MistralAPIKeys) > 0 || cfg.MistralAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithMistralKeys(append(append([]string{}, cfg.MistralAPIKeys...), cfg.MistralAPIKey)...))
-		slog.Info("Mistral AI provider attached to API gateway", "key_count", len(cfg.MistralAPIKeys))
-	}
-	if len(cfg.GeminiAPIKeys) > 0 {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithGeminiKeys(cfg.GeminiAPIKeys...))
-		slog.Info("Gemini AI multi-key pool attached to API gateway", "key_count", len(cfg.GeminiAPIKeys))
-	}
-	if len(cfg.GroqAPIKeys) > 0 || cfg.GroqAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithGroqKeys(append(append([]string{}, cfg.GroqAPIKeys...), cfg.GroqAPIKey)...))
-		slog.Info("Groq Cloud provider attached to API gateway", "key_count", len(cfg.GroqAPIKeys))
-	}
-	if len(cfg.CohereAPIKeys) > 0 || cfg.CohereAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithCohereKeys(append(append([]string{}, cfg.CohereAPIKeys...), cfg.CohereAPIKey)...))
-		slog.Info("Cohere AI provider attached to API gateway")
-	}
-	if len(cfg.RequestyAPIKeys) > 0 || cfg.RequestyAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithRequestyKeys(append(append([]string{}, cfg.RequestyAPIKeys...), cfg.RequestyAPIKey)...))
-		slog.Info("Requesty AI router attached to API gateway")
-	}
-	if len(cfg.CloudflareAIAPITokens) > 0 || cfg.CloudflareAIAPIToken != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithCloudflareAI(cfg.CloudflareAIAccountID, append(append([]string{}, cfg.CloudflareAIAPITokens...), cfg.CloudflareAIAPIToken)...))
-		slog.Info("Cloudflare Workers AI attached to API gateway")
-	}
-	if cfg.XAIAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithXAI(cfg.XAIAPIKey))
-		slog.Info("xAI Grok provider attached to API gateway")
-	}
-	if cfg.MiniMaxAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithMiniMax(cfg.MiniMaxAPIKey))
-		slog.Info("MiniMax provider attached to API gateway")
-	}
-	if cfg.MoonshotAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithMoonshot(cfg.MoonshotAPIKey))
-		slog.Info("Moonshot Kimi provider attached to API gateway")
-	}
-	if cfg.AlibabaAPIKey != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithAlibaba(cfg.AlibabaAPIKey))
-		slog.Info("Alibaba Qwen provider attached to API gateway")
-	}
-	if cfg.VLLMEndpoint != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithVLLM(cfg.VLLMEndpoint))
-	}
-	if cfg.BedrockToken != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithBedrock(cfg.BedrockRegion, cfg.BedrockToken))
-		slog.Info("AWS Bedrock AI provider attached to API gateway", "region", cfg.BedrockRegion)
-	}
-	if cfg.VertexToken != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithVertex(cfg.VertexProject, cfg.VertexLocation, cfg.VertexToken))
-		slog.Info("Google Cloud Vertex AI provider attached to API gateway", "project", cfg.VertexProject, "location", cfg.VertexLocation)
-	}
-	if cfg.NeonAIGatewayBaseURL != "" && cfg.NeonAIGatewayToken != "" {
-		aiGatewayOpts = append(aiGatewayOpts, llm.WithNeonAIGateway(cfg.NeonAIGatewayBaseURL, cfg.NeonAIGatewayToken, cfg.NeonAIGatewayModel))
-		slog.Info("Neon AI Gateway overflow tier attached to API gateway", "model", cfg.NeonAIGatewayModel)
-	}
-
-	aiGateway := llm.NewGateway(cfg.AnthropicAPIKey, cfg.OpenAIAPIKey, cfg.GeminiAPIKey, cfg.LocalLLMEndpoint, aiGatewayOpts...)
+	aiGateway := apiservices.BuildLLMGatewayFromConfig(cfg)
 	evaluator, _ := rules.NewEvaluator(rules.DefaultCatalog())
 	orchestrator := review.NewOrchestrator(repo, aiGateway, artifactStorage, evaluator)
 	if cfSearchProv, cfErr := docdiscovery.NewCloudflareAISearchProvider(docdiscovery.CloudflareAISearchConfig{
@@ -457,7 +348,8 @@ func main() {
 		BudgetLimiter:            budgetLimiter,
 		CacheClient:              cacheClient,
 		AvatarStorage:            avatarStorage,
-		AvatarBucket:             cfg.SupabaseAvatarBucket,
+		AvatarBucket:             cfg.AvatarBucket,
+		MediaStorage:             artifactStorage,
 		AppBaseURL:               cfg.AppBaseURL,
 		Environment:              string(cfg.Environment),
 		JWTSecret:                cfg.JWTSecret,
@@ -479,9 +371,16 @@ func main() {
 		ForgejoWebhookSecret:     cfg.ForgejoWebhookSecret,
 		JiraWebhookSecret:        cfg.JiraWebhookSecret,
 		LinearWebhookSecret:      cfg.LinearWebhookSecret,
-		SlackSigningSecret:       cfg.SlackSigningSecret,
-		TeamsWebhookSecret:       cfg.TeamsWebhookSecret,
-		SCMProviders:             scmProviders,
+		SlackSigningSecret:               cfg.SlackSigningSecret,
+		TeamsWebhookSecret:               cfg.TeamsWebhookSecret,
+		CodeManagementSecret:             cfg.CodeManagementSecret,
+		CodeManagementWebhookToken:       cfg.CodeManagementWebhookToken,
+		CloudflareWorkflowCallbackSecret: cfg.CloudflareWorkflowCallbackSecret,
+		QStashCurrentSigningKey:          cfg.QStashCurrentSigningKey,
+		QStashNextSigningKey:             cfg.QStashNextSigningKey,
+		QStashCallbackURL:                cfg.QStashCallbackURL,
+		WorkerQStashDispatchURL:          cfg.WorkerQStashDispatchURL,
+		SCMProviders:                     scmProviders,
 		SandboxProvider:          sandboxProvider,
 		RegisterShutdown: func(hook func(context.Context) error) {
 			if hook != nil {

@@ -480,4 +480,3 @@ func (a *Adapter) Do(req *http.Request) (*http.Response, error) {
 	a.setHeaders(req)
 	return a.httpClient.Do(req)
 }
-

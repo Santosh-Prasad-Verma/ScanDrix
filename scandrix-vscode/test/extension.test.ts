@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import test from 'node:test';
+import { normalizeBaseUrl } from '../src/config/urlPolicy.ts';
+import {
+  extractTicketRefs,
+  isContainedInRoot,
+  looksBinaryContent,
+  scrubSecretsFromText,
+  shouldSkipCandidatePath,
+} from '../src/git/safetyFilter.ts';
+import {
+  buildSafeTerminalInvocation,
+  MAX_POSIX_INLINE_PROMPT_BYTES,
+  writeSecurePromptTempFile,
+} from '../src/handoff/safeTerminal.ts';
+import { dispatchSseBlock } from '../src/stream/sseClient.ts';
+import { findMatchingLineWindow, hashLineRange } from '../src/ui/lineAnchor.ts';
+
+test('safetyFilter keeps shader files and skips minified CSS, lockfiles, and .env files', () => {
+  assert.equal(shouldSkipCandidatePath('shaders/water.glsl').skip, false);
+  assert.equal(shouldSkipCandidatePath('shaders/compute.wgsl').skip, false);
+  assert.equal(shouldSkipCandidatePath('dist/app.min.css').skip, true);
+  assert.equal(shouldSkipCandidatePath('package-lock.json').skip, true);
+  assert.equal(shouldSkipCandidatePath('.env.local').skip, true);
+  assert.equal(shouldSkipCandidatePath('../outside.ts').skip, true);
+});
+
+test('safetyFilter scrubs real-looking secret patterns without leaving values intact', () => {
+  const sample = [
+    'const gh = "ghp_1234567890abcdefghijklmnop";',
+    'const apiKey = "super_secret_value_123456";',
+  ].join('\n');
+  const res = scrubSecretsFromText(sample);
+  assert.equal(res.redactedCount, 2);
+  assert.ok(!res.scrubbed.includes('ghp_1234567890abcdefghijklmnop'));
+  assert.ok(!res.scrubbed.includes('super_secret_value_123456'));
+});
+
+test('isContainedInRoot blocks symlinks escaping repository root', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scandrix-symlink-test-'));
+  const repoDir = path.join(tmpDir, 'repo');
+  const outsideFile = path.join(tmpDir, 'secret.txt');
+  await fs.mkdir(repoDir, { recursive: true });
+  await fs.writeFile(outsideFile, 'top-secret', 'utf8');
+  await fs.writeFile(path.join(repoDir, 'ok.ts'), 'export const ok = 1;', 'utf8');
+  await fs.symlink(outsideFile, path.join(repoDir, 'escape.txt'));
+
+  try {
+    assert.equal(await isContainedInRoot(repoDir, path.join(repoDir, 'ok.ts')), true);
+    assert.equal(await isContainedInRoot(repoDir, path.join(repoDir, 'escape.txt')), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('looksBinaryContent detects NUL bytes and extractTicketRefs parses Jira/Linear IDs', () => {
+  assert.equal(looksBinaryContent(new Uint8Array([65, 0, 66])), true);
+  assert.equal(looksBinaryContent(Buffer.from('hello world')), false);
+  assert.deepEqual(extractTicketRefs(['feat(PAY-412): handle CORE-99 retry']), ['PAY-412', 'CORE-99']);
+});
+
+test('buildSafeTerminalInvocation neutralizes POSIX and Windows PowerShell command injection', () => {
+  const posixCmd = buildSafeTerminalInvocation('claude', "/tmp/scandrix-fix-a'b.md", 'linux');
+  assert.ok(posixCmd.includes("'/tmp/scandrix-fix-a'\\''b.md'"));
+  assert.ok(!posixCmd.includes('$(rm'));
+
+  const winCmd = buildSafeTerminalInvocation('claude', "C:\\Temp\\fix-$(whoami).md", 'win32');
+  assert.ok(winCmd.includes("Get-Content -Raw -LiteralPath 'C:\\Temp\\fix-$(whoami).md'"));
+});
+
+test('dispatchSseBlock parses finding, progress, and complete events accurately', () => {
+  let lastId = '';
+  let gotFinding = false;
+  let completed = false;
+
+  const done1 = dispatchSseBlock(
+    'id: 100-0\nevent: finding\ndata: {"id":"f1","review_id":"r1","file_path":"a.ts","start_line":5,"end_line":7,"severity":"HIGH","category":"Security","is_nitpick":false,"title":"SQLi","body_markdown":"Use params","fix_prompt":"Fix SQLi"}',
+    (id) => {
+      lastId = id;
+    },
+    {
+      onProgress: () => undefined,
+      onFinding: (f) => {
+        gotFinding = f.id === 'f1' && f.severity === 'HIGH' && f.startLine === 5;
+      },
+      onWarning: () => undefined,
+      onComplete: () => {
+        completed = true;
+      },
+      onError: () => undefined,
+    },
+  );
+  assert.equal(done1, false);
+  assert.equal(lastId, '100-0');
+  assert.equal(gotFinding, true);
+
+  const done2 = dispatchSseBlock(
+    'id: 100-1\nevent: complete\ndata: {"review_id":"r1","status":"COMPLETED","findings_count":1,"nitpicks_count":0,"duration_ms":120}',
+    (id) => {
+      lastId = id;
+    },
+    {
+      onProgress: () => undefined,
+      onFinding: () => undefined,
+      onWarning: () => undefined,
+      onComplete: () => {
+        completed = true;
+      },
+      onError: () => undefined,
+    },
+  );
+  assert.equal(done2, true);
+  assert.equal(completed, true);
+});
+
+test('findMatchingLineWindow locates shifted code blocks within drift window', () => {
+  const original = ['const a = 1;', 'eval(userInput);', 'return a;'];
+  const targetHash = hashLineRange(original, 1, 1);
+
+  const shifted = ['// added header 1', '// added header 2', '// added header 3', ...original];
+  const found = findMatchingLineWindow(shifted, 2, 2, targetHash);
+  assert.deepEqual(found, { startZero: 4, endZero: 4 });
+
+  const modified = ['const a = 1;', 'safeExec(userInput);', 'return a;'];
+  assert.equal(findMatchingLineWindow(modified, 2, 2, targetHash), null);
+});
+
+test('normalizeBaseUrl enforces https for non-loopback hosts and allows loopback http', () => {
+  assert.equal(normalizeBaseUrl('https://api.scandrix.dev/'), 'https://api.scandrix.dev');
+  assert.equal(normalizeBaseUrl('http://localhost:8080/'), 'http://localhost:8080');
+  assert.equal(normalizeBaseUrl('http://127.0.0.1:8080'), 'http://127.0.0.1:8080');
+  assert.equal(normalizeBaseUrl('http://evil.example.com'), '');
+  assert.equal(normalizeBaseUrl('javascript:alert(1)'), '');
+});
+
+test('safetyFilter scrubs JWTs and DB connection URIs with embedded credentials', () => {
+  const sample = [
+    'const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456";',
+    'const dsn = "postgresql://admin:Sup3rSecretPass@db.internal:5432/prod";',
+  ].join('\n');
+  const res = scrubSecretsFromText(sample);
+  assert.equal(res.redactedCount, 2);
+  assert.ok(!res.scrubbed.includes('signature123456'));
+  assert.ok(!res.scrubbed.includes('Sup3rSecretPass'));
+});
+
+test('safeTerminal avoids POSIX argv E2BIG for large prompts and writes exclusive 0600 file', async () => {
+  const largeCmd = buildSafeTerminalInvocation(
+    'claude',
+    '/tmp/fix.md',
+    'linux',
+    MAX_POSIX_INLINE_PROMPT_BYTES + 1,
+  );
+  assert.ok(largeCmd.startsWith("cat '/tmp/fix.md' | claude"));
+
+  const tempPath = await writeSecurePromptTempFile('hello secure');
+  try {
+    const content = await fs.readFile(tempPath, 'utf8');
+    assert.equal(content, 'hello secure');
+  } finally {
+    await fs.rm(tempPath, { force: true });
+  }
+});

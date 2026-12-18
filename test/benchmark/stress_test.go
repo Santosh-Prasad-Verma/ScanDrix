@@ -22,13 +22,19 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+type unlimitedStressLimiter struct{}
+
+func (unlimitedStressLimiter) Allow(context.Context, string, float64) (*limiter.RateLimitResult, error) {
+	return &limiter.RateLimitResult{Allowed: true, Remaining: 1e6}, nil
+}
+
 func TestConcurrentWebhookIngestionStress(t *testing.T) {
 	outbox := relay.NewOutboxStore()
 	secret := "production_secret_webhook_key_stress"
 	resolver := ingestion.NewStaticSecretResolver(map[string]string{
 		"github": secret,
 	})
-	handler := ingestion.NewIngestionHandler(resolver, outbox)
+	handler := ingestion.NewIngestionHandler(resolver, outbox).WithRateLimiters(unlimitedStressLimiter{}, unlimitedStressLimiter{})
 
 	const totalRequests = 500
 	const concurrency = 20

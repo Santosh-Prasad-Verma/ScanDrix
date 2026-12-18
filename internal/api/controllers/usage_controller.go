@@ -166,7 +166,7 @@ func (c *UsageController) handleGetTokenSummary(w http.ResponseWriter, r *http.R
 	if c.summaryUseCase != nil {
 		report, err := c.summaryUseCase.Execute(r.Context(), q, overrides)
 		if err != nil {
-			http.Error(w, `{"error":"failed building usage summary"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed building usage summary", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -199,7 +199,7 @@ func (c *UsageController) handleGetTokenOverview(w http.ResponseWriter, r *http.
 	if c.summaryUseCase != nil {
 		report, err := c.summaryUseCase.ExecuteOverview(r.Context(), q, overrides)
 		if err != nil {
-			http.Error(w, `{"error":"failed building usage overview"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed building usage overview", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -221,7 +221,7 @@ func (c *UsageController) handleGetTokenEstimate(w http.ResponseWriter, r *http.
 	if c.estimateUseCase != nil {
 		est, err := c.estimateUseCase.Execute(r.Context(), q.OrganizationID)
 		if err != nil {
-			http.Error(w, `{"error":"failed building cost estimate"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed building cost estimate", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -250,7 +250,7 @@ func (c *UsageController) handleGetTokenDeveloper(w http.ResponseWriter, r *http
 		if daily {
 			res, err := c.developerUseCase.ExecuteDaily(r.Context(), q)
 			if err != nil {
-				http.Error(w, `{"error":"failed querying daily developer usage"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed querying daily developer usage", nil)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -260,7 +260,7 @@ func (c *UsageController) handleGetTokenDeveloper(w http.ResponseWriter, r *http
 
 		res, err := c.developerUseCase.ExecuteAggregated(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying developer usage"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying developer usage", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -296,7 +296,7 @@ func (c *UsageController) handleGetTokenDailyByDeveloper(w http.ResponseWriter, 
 	if c.developerUseCase != nil {
 		res, err := c.developerUseCase.ExecuteDaily(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying daily developer usage"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying daily developer usage", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -380,7 +380,7 @@ func (c *UsageController) handleGetTokenDaily(w http.ResponseWriter, r *http.Req
 	if c.tokenUsageService != nil {
 		res, err := c.tokenUsageService.GetDailyUsage(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying daily usage"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying daily usage", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -401,7 +401,7 @@ func (c *UsageController) handleGetTokenByPr(w http.ResponseWriter, r *http.Requ
 	if c.tokenUsageService != nil {
 		res, err := c.tokenUsageService.GetUsageByPr(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying usage by pr"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying usage by pr", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -422,7 +422,7 @@ func (c *UsageController) handleGetTokenByReview(w http.ResponseWriter, r *http.
 	if c.tokenUsageService != nil {
 		res, err := c.tokenUsageService.GetUsageByReview(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying usage by review"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying usage by review", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -443,7 +443,7 @@ func (c *UsageController) handleGetTokenByArea(w http.ResponseWriter, r *http.Re
 	if c.tokenUsageService != nil {
 		res, err := c.tokenUsageService.GetUsageByArea(r.Context(), q)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying usage by area"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying usage by area", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -457,7 +457,7 @@ func (c *UsageController) handleGetTokenByArea(w http.ResponseWriter, r *http.Re
 func (c *UsageController) handleGetUsage(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -471,7 +471,7 @@ func (c *UsageController) handleGetUsage(w http.ResponseWriter, r *http.Request)
 		var err error
 		promptTokens, completionTokens, costUSD, err = c.repo.GetWorkspaceUsage(r.Context(), wsID, startOfMonth)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying token usage"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying token usage", nil)
 			return
 		}
 	}
@@ -490,7 +490,7 @@ func (c *UsageController) handleGetUsage(w http.ResponseWriter, r *http.Request)
 func (c *UsageController) handleGetQuota(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -499,7 +499,7 @@ func (c *UsageController) handleGetQuota(w http.ResponseWriter, r *http.Request)
 		var err error
 		quota, err = c.repo.GetLiveTokenQuota(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed evaluating live token quota"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed evaluating live token quota", nil)
 			return
 		}
 	}
@@ -537,7 +537,7 @@ func (c *UsageController) handleGetQuota(w http.ResponseWriter, r *http.Request)
 func (c *UsageController) handleGetUsageHistory(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -553,7 +553,7 @@ func (c *UsageController) handleGetUsageHistory(w http.ResponseWriter, r *http.R
 		var err error
 		history, err = c.repo.GetWorkspaceDailyUsageHistory(r.Context(), wsID, days)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying usage history"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying usage history", nil)
 			return
 		}
 	}
@@ -585,19 +585,19 @@ func (c *UsageController) handleGetUsageHistory(w http.ResponseWriter, r *http.R
 func (c *UsageController) handleUpdateSpendLimit(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.UpdateSpendLimitRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MonthlySpendLimitUSD < 0 {
-		http.Error(w, `{"error":"invalid spend limit json"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid spend limit json", nil)
 		return
 	}
 
 	if c.repo != nil {
 		if err := c.repo.UpdateSpendLimit(r.Context(), wsID, req.MonthlySpendLimitUSD); err != nil {
-			http.Error(w, `{"error":"failed updating spend limit"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating spend limit", nil)
 			return
 		}
 	}

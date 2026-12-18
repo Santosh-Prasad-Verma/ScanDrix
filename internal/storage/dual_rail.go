@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/scandrix/backend/internal/netguard"
 )
@@ -20,6 +21,13 @@ type Driver interface {
 // ArtifactDeleter is optionally implemented by drivers supporting object deletion across storage rails.
 type ArtifactDeleter interface {
 	DeleteArtifact(ctx context.Context, bucketID, fileID string) error
+}
+
+// RawMediaStorage is optionally implemented by drivers supporting uncompressed
+// range-seekable media uploads (e.g. MP4/WebP) and short-lived pre-signed GET URLs.
+type RawMediaStorage interface {
+	PutRawObject(ctx context.Context, key, contentType string, body io.Reader, size int64, kmsKeyID string) error
+	PresignGetObject(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
 // DualRailStorage wraps the primary object storage driver (Backblaze B2 / S3-compatible with zstd
@@ -120,4 +128,69 @@ func (d *DualRailStorage) DeleteArtifact(ctx context.Context, bucketID, fileID s
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// PutRawObject delegates uncompressed media uploads to the primary driver (or fallback if primary
+// is absent or lacks RawMediaStorage). If both rails support RawMediaStorage and body is an io.Seeker,
+// primary failures seek back and retry on fallback without buffering large media into RAM.
+func (d *DualRailStorage) PutRawObject(ctx context.Context, key, contentType string, body io.Reader, size int64, kmsKeyID string) error {
+	if d == nil || (d.Primary == nil && d.Fallback == nil) {
+		return fmt.Errorf("no storage driver configured")
+	}
+	primaryRaw, primaryOK := d.Primary.(RawMediaStorage)
+	fallbackRaw, fallbackOK := d.Fallback.(RawMediaStorage)
+	if !primaryOK && !fallbackOK {
+		return errors.New("raw media storage unsupported by configured drivers")
+	}
+	if d.Primary == nil || !primaryOK {
+		return fallbackRaw.PutRawObject(ctx, key, contentType, body, size, kmsKeyID)
+	}
+	if d.Fallback == nil || !fallbackOK {
+		return primaryRaw.PutRawObject(ctx, key, contentType, body, size, kmsKeyID)
+	}
+
+	var startOffset int64
+	seeker, seekable := body.(io.Seeker)
+	if seekable {
+		pos, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			seekable = false
+		} else {
+			startOffset = pos
+		}
+	}
+
+	err := primaryRaw.PutRawObject(ctx, key, contentType, body, size, kmsKeyID)
+	if err == nil {
+		return nil
+	}
+	if seekable {
+		if _, seekErr := seeker.Seek(startOffset, io.SeekStart); seekErr == nil {
+			return fallbackRaw.PutRawObject(ctx, key, contentType, body, size, kmsKeyID)
+		}
+	}
+	return err
+}
+
+// PresignGetObject delegates short-lived pre-signed GET URL generation to primary, falling back if needed.
+func (d *DualRailStorage) PresignGetObject(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	if d == nil || (d.Primary == nil && d.Fallback == nil) {
+		return "", fmt.Errorf("no storage driver configured")
+	}
+	primaryRaw, primaryOK := d.Primary.(RawMediaStorage)
+	fallbackRaw, fallbackOK := d.Fallback.(RawMediaStorage)
+	if !primaryOK && !fallbackOK {
+		return "", errors.New("raw media presign unsupported by configured drivers")
+	}
+	if d.Primary == nil || !primaryOK {
+		return fallbackRaw.PresignGetObject(ctx, key, ttl)
+	}
+	signedURL, err := primaryRaw.PresignGetObject(ctx, key, ttl)
+	if err == nil {
+		return signedURL, nil
+	}
+	if fallbackOK && d.Fallback != nil {
+		return fallbackRaw.PresignGetObject(ctx, key, ttl)
+	}
+	return "", err
 }

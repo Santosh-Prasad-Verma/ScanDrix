@@ -1,0 +1,26 @@
+<idea-plugin>
+    <id>dev.scandrix.jetbrains</id>
+    <name>ScanDrix Code Review</name>
+    <vendor url="https://scandrix.dev">ScanDrix</vendor>
+    <description>Run real-time ScanDrix IDE security and code reviews inside JetBrains IDEs over PKCE and SSE streaming.</description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceImplementation="dev.scandrix.jetbrains.ScanDrixAuthService"/>
+        <projectService serviceImplementation="dev.scandrix.jetbrains.ScanDrixFindingsService"/>
+        <toolWindow id="ScanDrix Review" anchor="bottom" factoryClass="dev.scandrix.jetbrains.ScanDrixToolWindowFactory"/>
+        <notificationGroup id="ScanDrix Notifications" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <action id="ScanDrix.ReviewChanges"
+                class="dev.scandrix.jetbrains.ScanDrixReviewAction"
+                text="ScanDrix: Review Changes"
+                description="Analyze uncommitted or branch Git changes via ScanDrix IDE Review">
+            <add-to-group group-id="Vcs.MessageActionGroup" anchor="last"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

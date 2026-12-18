@@ -154,11 +154,11 @@ func TestParametersController_FormattedCodeReviewAndDefaultsContract(t *testing.
 		Data       struct {
 			ConfigKey   string `json:"configKey"`
 			ConfigValue struct {
-				ID           string                 `json:"id"`
-				Name         string                 `json:"name"`
-				IsSelected   bool                   `json:"isSelected"`
-				Configs      map[string]any         `json:"configs"`
-				Repositories []map[string]any       `json:"repositories"`
+				ID           string           `json:"id"`
+				Name         string           `json:"name"`
+				IsSelected   bool             `json:"isSelected"`
+				Configs      map[string]any   `json:"configs"`
+				Repositories []map[string]any `json:"repositories"`
 			} `json:"configValue"`
 		} `json:"data"`
 	}

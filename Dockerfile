@@ -1,9 +1,9 @@
 # Stage 1: Build Binaries
-# Pinned to the Go release go.mod requires (1.25.3). An unpinned
+# Pinned to the Go release go.mod requires (1.26.0). An unpinned
 # `golang:alpine` drifts with the tag, so builds either break or silently
 # download a toolchain at image-build time (AUDIT_REMEDIATION.md F-58).
 # `--platform=$BUILDPLATFORM` builds natively on the runner host without QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.25.3-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.0-alpine AS builder
 ENV GOTOOLCHAIN=auto
 
 RUN apk add --no-cache git ca-certificates tzdata
@@ -72,4 +72,4 @@ EXPOSE 8080 8081 9090
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/bin/sh", "-c", "wget -qO- \"http://localhost:${HEALTH_PROBE_PORT:-8080}/healthz\" || exit 1"]
 
-ENTRYPOINT ["/app/bin/scandrix-server"]
+ENTRYPOINT ["/app/bin/scandrix-api"]

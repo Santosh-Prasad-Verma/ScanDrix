@@ -27,12 +27,12 @@ type AstGraphUpdatePayload struct {
 
 // ImplementationCheckPayload defines verification job input.
 type ImplementationCheckPayload struct {
-	WorkspaceID    uuid.UUID `json:"workspaceId"`
-	RepositoryID   uuid.UUID `json:"repositoryId"`
-	PullNumber     int       `json:"pullNumber"`
-	HeadSHA        string    `json:"headSha"`
-	CorrelationID  string    `json:"correlationId"`
-	EnqueuedAt     time.Time `json:"enqueuedAt"`
+	WorkspaceID   uuid.UUID `json:"workspaceId"`
+	RepositoryID  uuid.UUID `json:"repositoryId"`
+	PullNumber    int       `json:"pullNumber"`
+	HeadSHA       string    `json:"headSha"`
+	CorrelationID string    `json:"correlationId"`
+	EnqueuedAt    time.Time `json:"enqueuedAt"`
 }
 
 // WorkflowUseCases coordinates background job scheduling for reviews.

@@ -29,8 +29,8 @@ resource "aws_elasticache_replication_group" "redis" {
   parameter_group_name       = aws_elasticache_parameter_group.redis.name
   subnet_group_name          = aws_elasticache_subnet_group.redis.name
   security_group_ids         = [aws_security_group.redis.id]
-  num_cache_clusters         = 1
-  automatic_failover_enabled = false
+  num_cache_clusters         = var.environment == "production" ? 2 : 1
+  automatic_failover_enabled = var.environment == "production"
   at_rest_encryption_enabled = true
   transit_encryption_enabled = true
   apply_immediately          = true

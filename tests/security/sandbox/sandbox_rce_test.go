@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/scandrix/backend/internal/agents"
 	agentcontracts "github.com/scandrix/backend/internal/agentharness/contracts"
+	"github.com/scandrix/backend/internal/agents"
 	"github.com/scandrix/backend/internal/agents/tools"
 	"github.com/scandrix/backend/internal/common/utils"
 	"github.com/scandrix/backend/internal/llm"
@@ -28,7 +28,6 @@ import (
 	"github.com/scandrix/backend/internal/sandbox"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
 	"github.com/scandrix/backend/internal/sandbox/e2b"
-	"github.com/scandrix/backend/internal/sandbox/failover"
 	"github.com/scandrix/backend/internal/sandbox/vercel"
 )
 
@@ -282,18 +281,18 @@ func TestSandbox_ProdFailClosedAndAdversarialDiffBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("ProviderAuto excludes unverified firewall-less providers in production", func(t *testing.T) {
+	t.Run("ProviderAuto excludes e2b-fallback and unverified providers in production even with override", func(t *testing.T) {
 		t.Setenv("APP_ENV", "production")
-		t.Setenv("ALLOW_UNVERIFIED_SANDBOX_FAILOVER", "")
+		t.Setenv("ALLOW_UNVERIFIED_SANDBOX_FAILOVER", "true")
 		p := sandbox.NewSandboxProvider(sandbox.FactoryConfig{
 			ProviderType: sandbox.ProviderAuto,
 			E2B:          e2b.Config{APIKey: "e2b-key-primary"},
 			E2BFallback:  e2b.Config{APIKey: "e2b-key-fallback"},
 			Vercel:       vercel.Config{Token: "vc-tok", Enabled: true, AccountSlug: "scandrix"},
 		})
-		fp, ok := p.(*failover.FailoverProvider)
-		require.True(t, ok)
-		assert.Equal(t, []string{"e2b-primary", "e2b-fallback"}, fp.SlotOrder())
+		ep, ok := p.(*e2b.E2BProvider)
+		require.True(t, ok, "expected primary E2BProvider only, got %T", p)
+		require.NotNil(t, ep)
 	})
 
 	t.Run("combines prompt-injection guard, secret DLP, and image-exfil sanitizer", func(t *testing.T) {

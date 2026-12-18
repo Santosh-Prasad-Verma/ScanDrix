@@ -21,10 +21,10 @@ type SearchProvider interface {
 
 // SearchServiceConfig holds tuning parameters for documentation search execution.
 type SearchServiceConfig struct {
-	MaxConcurrency   int           `json:"max_concurrency"`
-	RequestTimeout   time.Duration `json:"request_timeout"`
-	MaxSnippetsPerPkg int          `json:"max_snippets_per_pkg"`
-	TokenBudget      int           `json:"token_budget"`
+	MaxConcurrency    int           `json:"max_concurrency"`
+	RequestTimeout    time.Duration `json:"request_timeout"`
+	MaxSnippetsPerPkg int           `json:"max_snippets_per_pkg"`
+	TokenBudget       int           `json:"token_budget"`
 }
 
 // DefaultSearchServiceConfig returns safe production defaults.

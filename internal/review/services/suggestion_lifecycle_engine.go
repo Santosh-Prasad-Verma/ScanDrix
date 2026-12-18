@@ -65,22 +65,22 @@ type LifecycleTransitionRecord struct {
 
 // ManagedSuggestion encapsulates a domain code suggestion along with its lifecycle state and audit records.
 type ManagedSuggestion struct {
-	Suggestion         *domain.CodeSuggestion    `json:"suggestion"`
-	CurrentState       SuggestionLifecycleState  `json:"current_state"`
-	PriorityStatus     SuggestionPriorityStatus  `json:"priority_status"`
+	Suggestion         *domain.CodeSuggestion      `json:"suggestion"`
+	CurrentState       SuggestionLifecycleState    `json:"current_state"`
+	PriorityStatus     SuggestionPriorityStatus    `json:"priority_status"`
 	AuditHistory       []LifecycleTransitionRecord `json:"audit_history"`
-	RejectionReason    RejectionReason           `json:"rejection_reason,omitempty"`
-	ClusterID          string                    `json:"cluster_id,omitempty"`
-	IsParent           bool                      `json:"is_parent"`
-	ParentSuggestionID string                    `json:"parent_suggestion_id,omitempty"`
-	ChildCount         int                       `json:"child_count"`
-	TargetCommitSHA    string                    `json:"target_commit_sha"`
-	BaseCommitSHA      string                    `json:"base_commit_sha"`
-	PublishedCommentID string                    `json:"published_comment_id,omitempty"`
-	PublishedThreadID  string                    `json:"published_thread_id,omitempty"`
-	ResolvedInCommit   string                    `json:"resolved_in_commit,omitempty"`
-	CreatedAt          time.Time                 `json:"created_at"`
-	UpdatedAt          time.Time                 `json:"updated_at"`
+	RejectionReason    RejectionReason             `json:"rejection_reason,omitempty"`
+	ClusterID          string                      `json:"cluster_id,omitempty"`
+	IsParent           bool                        `json:"is_parent"`
+	ParentSuggestionID string                      `json:"parent_suggestion_id,omitempty"`
+	ChildCount         int                         `json:"child_count"`
+	TargetCommitSHA    string                      `json:"target_commit_sha"`
+	BaseCommitSHA      string                      `json:"base_commit_sha"`
+	PublishedCommentID string                      `json:"published_comment_id,omitempty"`
+	PublishedThreadID  string                      `json:"published_thread_id,omitempty"`
+	ResolvedInCommit   string                      `json:"resolved_in_commit,omitempty"`
+	CreatedAt          time.Time                   `json:"created_at"`
+	UpdatedAt          time.Time                   `json:"updated_at"`
 }
 
 // SuggestionLifecycleEvent is dispatched to outbox topics and webhooks.
@@ -121,10 +121,10 @@ type DiffHunkOffset struct {
 
 // SuggestionLifecycleEngine orchestrates transitions, DBSCAN clustering, and commit drift rebase.
 type SuggestionLifecycleEngine struct {
-	mu           sync.RWMutex
-	suggestions  map[string]*ManagedSuggestion
-	transitions  map[string][]LifecycleTransitionRecord
-	listeners    []OutboxEventListener
+	mu          sync.RWMutex
+	suggestions map[string]*ManagedSuggestion
+	transitions map[string][]LifecycleTransitionRecord
+	listeners   []OutboxEventListener
 }
 
 // NewSuggestionLifecycleEngine constructs an empty in-memory lifecycle engine.

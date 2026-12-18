@@ -84,6 +84,39 @@ func (s *Server) WithLiveBackends(code tools.CodeBackend, issues tools.IssuesBac
 	return s
 }
 
+// WithSecurityBackend attaches the durable multi-tenant security scan & findings backend.
+func (s *Server) WithSecurityBackend(sec tools.SecurityBackend) *Server {
+	if s != nil {
+		if s.backends == nil {
+			s.backends = &tools.LiveBackends{}
+		}
+		s.backends.SetSecurity(sec)
+	}
+	return s
+}
+
+// WithPlanningBackend attaches the durable multi-tenant Coding Plan backend (`list_coding_plans`, `get_coding_plan`).
+func (s *Server) WithPlanningBackend(pl tools.PlanningBackend) *Server {
+	if s != nil {
+		if s.backends == nil {
+			s.backends = &tools.LiveBackends{}
+		}
+		s.backends.SetPlanning(pl)
+	}
+	return s
+}
+
+// WithPlatformSuiteBackend attaches Triage, Explain, Verify, and Scheduled Report MCP tools.
+func (s *Server) WithPlatformSuiteBackend(ps tools.PlatformSuiteBackend) *Server {
+	if s != nil {
+		if s.backends == nil {
+			s.backends = &tools.LiveBackends{}
+		}
+		s.backends.SetPlatformSuite(ps)
+	}
+	return s
+}
+
 // NewServer initializes the MCP server with complete tool suites.
 func NewServer() *Server {
 	evaluator, _ := rules.NewEvaluator(rules.DefaultCatalog())
@@ -112,6 +145,21 @@ func NewServer() *Server {
 
 	// 3. Register Drixy Rules and Memories tools
 	for _, t := range tools.GetDrixyRulesToolsWithBackends(s.backends) {
+		s.registerTool(t)
+	}
+
+	// 3b. Register ScanDrix Secure v2 tools (/v1/security/* MCP surface)
+	for _, t := range tools.GetSecurityToolsWithBackends(s.backends) {
+		s.registerTool(t)
+	}
+
+	// 3c. Register CodeRabbit Plan tools (`list_coding_plans`, `get_coding_plan`)
+	for _, t := range tools.GetPlanningToolsWithBackends(s.backends) {
+		s.registerTool(t)
+	}
+
+	// 3d. Register Triage, Explain, Verify, and Reports MCP tools
+	for _, t := range tools.GetPlatformSuiteToolsWithBackends(s.backends) {
 		s.registerTool(t)
 	}
 

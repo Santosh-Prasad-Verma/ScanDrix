@@ -56,6 +56,21 @@ Tools implemented in `internal/mcp/server.go`, `internal/mcp/tools/` (`backends.
 - **Drixy Rules & Memory:** `get_drixy_rules`, `get_rules_repository`, `create_drixy_rule`, `update_drixy_rule`, `delete_drixy_rule`, `create_drixy_memory`, `find_drixy_memories`
 - **Tracked Issues (`POST /mcp` or `/mcp/issues`):** `list_scm_issues`, `get_scm_issue`, `create_issue`, `list_tracked_issues`, `get_issue_details`, `update_issue_status`, `update_issue_category`, `delete_issue`
 
+## 4. Hosted MCP OAuth 2.0 (RFC 7591 DCR + S256 PKCE) & Discovery
+
+For hosted remote MCP clients (Cursor, Claude, Windsurf, VS Code), `internal/mcp/oauth_server.go` provides:
+
+- **Discovery (`GET /.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`)**: Advertises authorization, token, and dynamic registration endpoints alongside `code_challenge_methods_supported: ["S256"]`.
+- **Dynamic Client Registration (`POST /mcp/oauth/register`)**: Requires HTTPS or loopback redirect URIs and defaults to fail-closed zero scopes unless allow-listed scopes are requested.
+- **Consent & Token Minting (`GET|POST /mcp/oauth/authorize`, `POST /mcp/oauth/token`)**: Verifies single-use SHA-256 hashed auth codes, PKCE `code_verifier`, workspace role lookup (`account_profiles`), and mints Ed25519 JWTs embedding granted `scp` claims.
+- **Strict Scope Enforcement (`internal/mcp/http_server.go`, `scopes.go`)**: Verified JWT `scp` claims bound every `tools/call` invocation; client `X-MCP-Scopes` headers can only narrow (never widen) granted JWT scopes.
+
+### Platform Suite Tools (`internal/mcp/tools/platform_suite_tools.go`)
+- **Triage:** `list_triage_prs` (`triage:read`), `get_triage_focus` (`triage:read`)
+- **Explain & Plans:** `get_pr_explain_snapshots` (`explain:read`), `list_coding_plans` / `get_coding_plan` (`plans:read`)
+- **Verify & Reports:** `list_verify_runs` (`verify:read`), `run_nl_report` (`reports:read`)
+- **Security:** `list_security_findings` / `list_security_scans` (`security:read`), `update_security_finding` / `start_security_scan` (`security:write`)
+
 ## Protocol Limits
 
 - HTTP transport supports `POST` JSON-RPC 2.0 requests only (stateless per request; no `Mcp-Session-Id`).

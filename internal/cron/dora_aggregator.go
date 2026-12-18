@@ -42,7 +42,7 @@ func (d *DORAAggregatorCron) Run(ctx context.Context) error {
 		slog.Error("DORA domain events rollup calculation failed", "error", err)
 	}
 
-	if err := d.repo.ComputeAndStoreDORARollups(ctx, time.Now()); err != nil {
+	if err := d.repo.ComputeAndStoreDORARollups(ctx, time.Now().UTC()); err != nil {
 		slog.Error("Materialized DORA daily rollups calculation failed", "error", err)
 		return err
 	}

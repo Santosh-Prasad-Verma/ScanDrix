@@ -34,20 +34,20 @@ type GitHubTeam struct {
 
 // GitHubDeployment represents a GitHub deployment event.
 type GitHubDeployment struct {
-	ID                    int64             `json:"id"`
-	SHA                   string            `json:"sha"`
-	Ref                   string            `json:"ref"`
-	Task                  string            `json:"task"`
-	Environment           string            `json:"environment"`
-	Description           string            `json:"description,omitempty"`
-	Creator               GitHubUser        `json:"creator"`
-	CreatedAt             time.Time         `json:"created_at"`
-	UpdatedAt             time.Time         `json:"updated_at"`
-	StatusesURL           string            `json:"statuses_url"`
-	RepositoryURL         string            `json:"repository_url"`
-	TransientEnvironment  bool              `json:"transient_environment"`
-	ProductionEnvironment bool              `json:"production_environment"`
-	Payload               map[string]any    `json:"payload,omitempty"`
+	ID                    int64          `json:"id"`
+	SHA                   string         `json:"sha"`
+	Ref                   string         `json:"ref"`
+	Task                  string         `json:"task"`
+	Environment           string         `json:"environment"`
+	Description           string         `json:"description,omitempty"`
+	Creator               GitHubUser     `json:"creator"`
+	CreatedAt             time.Time      `json:"created_at"`
+	UpdatedAt             time.Time      `json:"updated_at"`
+	StatusesURL           string         `json:"statuses_url"`
+	RepositoryURL         string         `json:"repository_url"`
+	TransientEnvironment  bool           `json:"transient_environment"`
+	ProductionEnvironment bool           `json:"production_environment"`
+	Payload               map[string]any `json:"payload,omitempty"`
 }
 
 // CreateDeploymentRequest contains fields to initiate a deployment.
@@ -65,40 +65,40 @@ type CreateDeploymentRequest struct {
 
 // GitHubDeploymentStatus represents status of a deployment.
 type GitHubDeploymentStatus struct {
-	ID             int64      `json:"id"`
-	State          string     `json:"state"` // "error", "failure", "inactive", "in_progress", "queued", "pending", "success"
-	Creator        GitHubUser `json:"creator"`
-	Description    string     `json:"description,omitempty"`
-	Environment    string     `json:"environment,omitempty"`
-	TargetURL      string     `json:"target_url,omitempty"`
-	LogURL         string     `json:"log_url,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	DeploymentURL  string     `json:"deployment_url"`
-	RepositoryURL  string     `json:"repository_url"`
+	ID            int64      `json:"id"`
+	State         string     `json:"state"` // "error", "failure", "inactive", "in_progress", "queued", "pending", "success"
+	Creator       GitHubUser `json:"creator"`
+	Description   string     `json:"description,omitempty"`
+	Environment   string     `json:"environment,omitempty"`
+	TargetURL     string     `json:"target_url,omitempty"`
+	LogURL        string     `json:"log_url,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	DeploymentURL string     `json:"deployment_url"`
+	RepositoryURL string     `json:"repository_url"`
 }
 
 // CreateDeploymentStatusRequest contains parameters to post a deployment status.
 type CreateDeploymentStatusRequest struct {
-	State          string `json:"state"`
-	TargetURL      string `json:"target_url,omitempty"`
-	LogURL         string `json:"log_url,omitempty"`
-	Description    string `json:"description,omitempty"`
-	Environment    string `json:"environment,omitempty"`
-	AutoInactive   *bool  `json:"auto_inactive,omitempty"`
+	State        string `json:"state"`
+	TargetURL    string `json:"target_url,omitempty"`
+	LogURL       string `json:"log_url,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Environment  string `json:"environment,omitempty"`
+	AutoInactive *bool  `json:"auto_inactive,omitempty"`
 }
 
 // GitHubBranchProtection represents branch protection rules.
 type GitHubBranchProtection struct {
-	URL                         string                         `json:"url"`
-	RequiredStatusChecks        *GitHubRequiredStatusChecks    `json:"required_status_checks,omitempty"`
-	EnforceAdmins               *GitHubEnforceAdmins           `json:"enforce_admins,omitempty"`
-	RequiredPullRequestReviews  *GitHubRequiredPRReviews       `json:"required_pull_request_reviews,omitempty"`
-	Restrictions                *GitHubBranchRestrictions      `json:"restrictions,omitempty"`
-	RequiredLinearHistory       *GitHubProtectionToggle        `json:"required_linear_history,omitempty"`
-	AllowForcePushes            *GitHubProtectionToggle        `json:"allow_force_pushes,omitempty"`
-	AllowDeletions              *GitHubProtectionToggle        `json:"allow_deletions,omitempty"`
-	BlockCreations              *GitHubProtectionToggle        `json:"block_creations,omitempty"`
+	URL                            string                      `json:"url"`
+	RequiredStatusChecks           *GitHubRequiredStatusChecks `json:"required_status_checks,omitempty"`
+	EnforceAdmins                  *GitHubEnforceAdmins        `json:"enforce_admins,omitempty"`
+	RequiredPullRequestReviews     *GitHubRequiredPRReviews    `json:"required_pull_request_reviews,omitempty"`
+	Restrictions                   *GitHubBranchRestrictions   `json:"restrictions,omitempty"`
+	RequiredLinearHistory          *GitHubProtectionToggle     `json:"required_linear_history,omitempty"`
+	AllowForcePushes               *GitHubProtectionToggle     `json:"allow_force_pushes,omitempty"`
+	AllowDeletions                 *GitHubProtectionToggle     `json:"allow_deletions,omitempty"`
+	BlockCreations                 *GitHubProtectionToggle     `json:"block_creations,omitempty"`
 	RequiredConversationResolution *GitHubProtectionToggle     `json:"required_conversation_resolution,omitempty"`
 }
 

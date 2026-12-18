@@ -14,17 +14,17 @@ import (
 
 // CodeChunkRecord models an indexed source code hunk or AST definition in pgvector storage.
 type CodeChunkRecord struct {
-	ID           uuid.UUID `json:"id"`
-	WorkspaceID  uuid.UUID `json:"workspace_id"`
-	RepoID       string    `json:"repo_id"`
-	FilePath     string    `json:"file_path"`
-	ChunkIndex   int       `json:"chunk_index"`
-	CommitSHA    string    `json:"commit_sha"`
-	SymbolName   string    `json:"symbol_name"`
-	CodeContent  string    `json:"code_content"`
-	Similarity   float64   `json:"similarity,omitempty"`
-	RRFScore     float64   `json:"rrf_score,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID          uuid.UUID `json:"id"`
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	RepoID      string    `json:"repo_id"`
+	FilePath    string    `json:"file_path"`
+	ChunkIndex  int       `json:"chunk_index"`
+	CommitSHA   string    `json:"commit_sha"`
+	SymbolName  string    `json:"symbol_name"`
+	CodeContent string    `json:"code_content"`
+	Similarity  float64   `json:"similarity,omitempty"`
+	RRFScore    float64   `json:"rrf_score,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // BatchUpsertCodeChunks deterministically sorts incoming chunks by unique constraint key
@@ -164,17 +164,27 @@ func (r *Repository) SearchCodeChunksHybridRRF(ctx context.Context, wsID uuid.UU
 	sanitizedQuery := strings.ReplaceAll(textQuery, "'", "")
 
 	query := `
-		WITH vector_candidates AS (
-			SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> $3::halfvec(1536) ASC) AS v_rank
+		WITH top_vec AS (
+			SELECT id
 			FROM code_chunks
-			WHERE workspace_id = $1 AND repo_id = $2
+			WHERE workspace_id = $1 AND repo_id = $2 AND embedding IS NOT NULL
+			ORDER BY embedding <=> $3::halfvec(1536) ASC
+			LIMIT 30
+		),
+		vector_candidates AS (
+			SELECT id, ROW_NUMBER() OVER () AS v_rank
+			FROM top_vec
+		),
+		top_text AS (
+			SELECT id, ts_rank_cd(tsv, plainto_tsquery('english', $4)) AS t_score
+			FROM code_chunks
+			WHERE workspace_id = $1 AND repo_id = $2 AND tsv @@ plainto_tsquery('english', $4)
+			ORDER BY t_score DESC
 			LIMIT 30
 		),
 		text_candidates AS (
-			SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(tsv, plainto_tsquery('english', $4)) DESC) AS t_rank
-			FROM code_chunks
-			WHERE workspace_id = $1 AND repo_id = $2 AND tsv @@ plainto_tsquery('english', $4)
-			LIMIT 30
+			SELECT id, ROW_NUMBER() OVER () AS t_rank
+			FROM top_text
 		),
 		rrf_scores AS (
 			SELECT COALESCE(v.id, t.id) AS id,

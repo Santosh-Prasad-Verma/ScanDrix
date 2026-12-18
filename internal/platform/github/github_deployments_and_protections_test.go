@@ -153,7 +153,7 @@ func TestGitHubBranchProtectionAndDispatch(t *testing.T) {
 				EnforceAdmins: &GitHubEnforceAdmins{
 					Enabled: req.EnforceAdmins,
 				},
-				RequiredStatusChecks: req.RequiredStatusChecks,
+				RequiredStatusChecks:       req.RequiredStatusChecks,
 				RequiredPullRequestReviews: req.RequiredPullRequestReviews,
 			}
 			_ = json.NewEncoder(w).Encode(bp)

@@ -1,0 +1,42 @@
+---
+title: "ChatOps (Slack, MS Teams, Discord) & SKILL.md Sync"
+description: "Configure Slack, Microsoft Teams, and Discord bots with fail-closed channel approvals, split spend caps, and SHA-256 verified workspace SKILL.md artifacts."
+---
+
+ScanDrix ChatOps (`internal/chatops`, `/organization/chatops`) normalizes mentions and slash commands from **Slack**, **Microsoft Teams**, and **Discord** into a single security-gated `ChatEnvelope` dispatcher.
+
+## Supported Commands
+
+Send via `@scandrix`, `@coderabbit`, `/scandrix`, or `/coderabbit`:
+
+- `focus` / `triage` — Display your **Focus Now** & **Up Next** Triage queues and remaining capacity units.
+- `review <#PR>` — Check latest review status and finding counts for a pull request.
+- `plan <prompt>` — Create a persisted ScanDrix Coding Plan linked to your ScanDrix user profile.
+- `skill list` / `skill get <slug>` / `skill add <slug> | <markdown>` / `skill delete <slug>` — Publish and inspect reusable workspace `SKILL.md` artifacts checksummed with SHA-256.
+- `ask <question>` — Query active repositories and open Triage PRs (synthesized via `llm.Gateway` when configured).
+- `status` — Report tracked repositories and open Triage PR count.
+
+## Platform Auth & Delivery
+
+| Platform | Webhook Path(s) | Signature & Delivery Guarantees |
+| --- | --- | --- |
+| **Slack** | `/webhooks/slack/events`, `/webhooks/slack/commands` | HMAC-SHA256 `X-Slack-Signature` (5-min skew guard), `<3s` HTTP 200 ACK + async `chat.postMessage` / `response_url` + App Home (`views.publish`). |
+| **Microsoft Teams** | `/webhooks/teams/messages` | Azure Bot Framework RS256 OIDC JWT verification (`MICROSOFT_APP_ID`) or Outgoing Webhook HMAC / Bearer secret, persisted `ConversationReference`, Adaptive Card v1.4 replies & proactive Bot Connector support. |
+| **Discord** | `/webhooks/discord/interactions` | Ed25519 signature verification (`X-Signature-Ed25519` / `X-Signature-Timestamp`), PING (`type: 1`), deferred type `5` ACK + 12-minute interaction webhook followups, embeds. |
+
+## Security Gates (Fail-Closed)
+
+1. **Workspace Binding (`chat_workspace_bindings`):** Bind Slack teams, Teams tenants, and Discord guilds at **Organization → ChatOps & Skills** (`/organization/chatops`) or `PUT /api/chatops/bindings`. Unbound chat tenants are denied (`workspace_unlinked`).
+2. **External Guest Block:** Slack Connect (`is_ext_shared_channel` / enterprise guest) and Microsoft Entra `#EXT#` guests are blocked (`external_guest_blocked`).
+3. **Public Channel Approval Gate:** Public channels deny commands unless explicitly approved by a workspace admin (`PUT /api/chatops/channels/approval` → `chat_channel_approvals`).
+4. **Split Daily Spend Caps:** `interactive` commands ($25/day default) and `automation` triggers ($15/day default) track separate daily spend in `chat_command_audit`.
+
+## Syncing Chat Skills Locally
+
+Any SHA-256 verified skill saved from Slack/Teams/Discord or `/organization/chatops` can be pulled directly into `.scandrix/skills/<slug>/SKILL.md`:
+
+```bash
+scandrix skills install safe-go-sql
+```
+
+The CLI checks slug format (`^[a-z0-9][a-z0-9_-]{1,63}$`) and aborts with exit code `2` if the downloaded Markdown does not match `sha256_digest`.

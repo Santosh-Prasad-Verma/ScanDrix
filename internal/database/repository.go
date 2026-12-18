@@ -5,17 +5,16 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/pkg/crypto"
@@ -29,20 +28,6 @@ var (
 	ephemeralIntegrationKeyOnce sync.Once
 	ephemeralIntegrationKey     [32]byte
 )
-
-func init() {
-	_ = godotenv.Load()
-	_ = godotenv.Load(".env")
-	_ = godotenv.Load("ScanDrix/.env")
-	_ = godotenv.Load("../ScanDrix/.env")
-	_ = godotenv.Load("../.env")
-	_ = godotenv.Load("../../.env")
-	_ = godotenv.Load("../../../.env")
-	if home, err := os.UserHomeDir(); err == nil {
-		_ = godotenv.Load(filepath.Join(home, ".config", "scandrix", ".env"))
-		_ = godotenv.Load(filepath.Join(home, ".scandrix", ".env"))
-	}
-}
 
 func detectDatabaseRuntimeEnv() string {
 	candidates := []string{
@@ -338,6 +323,38 @@ func (r *Repository) decryptStoredSecretStrict(ctx context.Context, wsID uuid.UU
 	return decryptStoredSecretStrictWithRouter(ctx, r.TenantKMSRouter(), wsID, purpose, cipherText)
 }
 
+func encryptRepoStoredSecretWithRouter(ctx context.Context, router *kms.TenantKMSRouter, wsID, repoID uuid.UUID, purpose, plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	if router == nil {
+		fallback := newPlatformFallbackKMS(true)
+		if fallback == nil {
+			return "", ErrEncryptionKeyNotConfigured
+		}
+		router = kms.NewTenantKMSRouter(nil, fallback, nil)
+	}
+	return kms.EncryptRepoSecretWithTenantKMS(ctx, router, wsID, repoID, purpose, plaintext)
+}
+
+func (r *Repository) encryptRepoStoredSecret(ctx context.Context, wsID, repoID uuid.UUID, purpose, plaintext string) (string, error) {
+	return encryptRepoStoredSecretWithRouter(ctx, r.TenantKMSRouter(), wsID, repoID, purpose, plaintext)
+}
+
+func decryptRepoStoredSecretStrictWithRouter(ctx context.Context, router *kms.TenantKMSRouter, wsID, repoID uuid.UUID, purpose, cipherText string) (string, error) {
+	if cipherText == "" {
+		return "", nil
+	}
+	if router == nil {
+		router = kms.NewTenantKMSRouter(nil, newPlatformFallbackKMS(true), nil)
+	}
+	return kms.DecryptRepoSecretWithTenantKMS(ctx, router, wsID, repoID, purpose, cipherText)
+}
+
+func (r *Repository) decryptRepoStoredSecretStrict(ctx context.Context, wsID, repoID uuid.UUID, purpose, cipherText string) (string, error) {
+	return decryptRepoStoredSecretStrictWithRouter(ctx, r.TenantKMSRouter(), wsID, repoID, purpose, cipherText)
+}
+
 func decryptStoredSecretForPurposeWithRouter(ctx context.Context, router *kms.TenantKMSRouter, wsID uuid.UUID, purpose, cipherText string) string {
 	if cipherText == "" {
 		return ""
@@ -346,9 +363,16 @@ func decryptStoredSecretForPurposeWithRouter(ctx context.Context, router *kms.Te
 	if err == nil {
 		return dec
 	}
-	// Never return encrypted envelope JSON/payload as plaintext on failure.
-	if kms.IsTenantKMSEnvelope(cipherText) || strings.HasPrefix(strings.TrimSpace(cipherText), "{") {
-		slog.WarnContext(ctx, "Tenant KMS envelope decryption failed; withholding ciphertext",
+	// Never return encrypted envelope JSON or legacy AES-GCM ciphertext as plaintext on failure.
+	trimmed := strings.TrimSpace(cipherText)
+	looksEncrypted := kms.IsTenantKMSEnvelope(cipherText) || strings.HasPrefix(trimmed, "{")
+	if !looksEncrypted {
+		if raw, bErr := base64.StdEncoding.DecodeString(trimmed); bErr == nil && len(raw) >= 28 {
+			looksEncrypted = true
+		}
+	}
+	if looksEncrypted {
+		slog.WarnContext(ctx, "Stored secret decryption failed; withholding ciphertext",
 			"workspace_id", wsID,
 			"purpose", purpose,
 			"error", err,

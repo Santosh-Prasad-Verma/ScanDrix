@@ -160,4 +160,3 @@ func TestRestSQSClient_ResolveTargetURL(t *testing.T) {
 		})
 	}
 }
-

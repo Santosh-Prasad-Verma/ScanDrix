@@ -76,14 +76,14 @@ type RepoFileCandidate struct {
 
 // CandidateSelectionPlan describes which files a Deep Scan run will inspect next and why.
 type CandidateSelectionPlan struct {
-	Selected            []RepoFileCandidate `json:"selected"`
-	TotalCodeFiles      int                 `json:"total_code_files"`
-	CoveredBefore       int                 `json:"covered_before"`
-	UncoveredBefore     int                 `json:"uncovered_before"`
-	FollowUpSelected    int                 `json:"follow_up_selected"`
-	StaleChangedSelected int                `json:"stale_changed_selected"`
-	UncoveredSelected   int                 `json:"uncovered_selected"`
-	PendingAfterLimit   int                 `json:"pending_after_limit"`
+	Selected             []RepoFileCandidate `json:"selected"`
+	TotalCodeFiles       int                 `json:"total_code_files"`
+	CoveredBefore        int                 `json:"covered_before"`
+	UncoveredBefore      int                 `json:"uncovered_before"`
+	FollowUpSelected     int                 `json:"follow_up_selected"`
+	StaleChangedSelected int                 `json:"stale_changed_selected"`
+	UncoveredSelected    int                 `json:"uncovered_selected"`
+	PendingAfterLimit    int                 `json:"pending_after_limit"`
 }
 
 // RepoCoverageLedger maintains persistent, evidence-backed security scan coverage per repository.

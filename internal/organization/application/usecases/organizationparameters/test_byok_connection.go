@@ -109,7 +109,7 @@ func (uc *TestBYOKConnectionUseCase) Execute(ctx context.Context, input ByokTest
 			Success:   false,
 			Code:      "network",
 			LatencyMs: latency,
-			Message:   fmt.Sprintf("Failed to connect to provider %s: %s", input.Provider, llm.RedactSecrets(err.Error())),
+			Message:   fmt.Sprintf("Failed to connect to provider %s: %s", input.Provider, scrubExactSecret(llm.RedactSecrets(err.Error()), apiKey)),
 		}
 	}
 	defer resp.Body.Close()
@@ -156,9 +156,9 @@ func (uc *TestBYOKConnectionUseCase) Execute(ctx context.Context, input ByokTest
 	providerMsg := ""
 	if bodyStr != "" {
 		if extracted := llm.ExtractProviderMessage(map[string]any{"responseBody": bodyStr}); extracted != "" {
-			providerMsg = extracted
+			providerMsg = scrubExactSecret(extracted, apiKey)
 		} else {
-			providerMsg = llm.RedactSecrets(bodyStr)
+			providerMsg = scrubExactSecret(llm.RedactSecrets(bodyStr), apiKey)
 		}
 	}
 
@@ -167,9 +167,17 @@ func (uc *TestBYOKConnectionUseCase) Execute(ctx context.Context, input ByokTest
 		Code:            code,
 		LatencyMs:       latency,
 		HTTPStatus:      resp.StatusCode,
-		Message:         message,
+		Message:         scrubExactSecret(message, apiKey),
 		ProviderMessage: providerMsg,
 	}
+}
+
+func scrubExactSecret(msg, secret string) string {
+	clean := strings.TrimSpace(secret)
+	if len(clean) >= 4 && strings.Contains(msg, clean) {
+		return strings.ReplaceAll(msg, clean, "[redacted]")
+	}
+	return msg
 }
 
 func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, provider, apiKey, baseURL, model string) (*http.Request, error) {
@@ -238,7 +246,7 @@ func (uc *TestBYOKConnectionUseCase) buildProbeRequest(ctx context.Context, prov
 			return nil, errors.New("azure provider requires a baseUrl endpoint")
 		}
 		if model != "" {
-			url := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=2024-02-01", baseURL, model)
+			url := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=2024-02-01", baseURL, url.PathEscape(model))
 			payload := map[string]any{
 				"max_tokens": 1,
 				"messages":   []map[string]string{{"role": "user", "content": "ping"}},

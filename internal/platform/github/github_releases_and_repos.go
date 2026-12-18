@@ -53,10 +53,10 @@ type CreateReleaseRequest struct {
 
 // CollaboratorUser represents a collaborator on a repository.
 type CollaboratorUser struct {
-	ID          int64             `json:"id"`
-	Login       string            `json:"login"`
-	RoleName    string            `json:"role_name"`
-	Permissions map[string]bool   `json:"permissions"`
+	ID          int64           `json:"id"`
+	Login       string          `json:"login"`
+	RoleName    string          `json:"role_name"`
+	Permissions map[string]bool `json:"permissions"`
 }
 
 // GitHubReleasesService provides repository releases and metadata operations.

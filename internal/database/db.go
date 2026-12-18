@@ -15,19 +15,13 @@ import (
 	"github.com/scandrix/backend/internal/telemetry"
 )
 
-func resolveDefaultMaxConns(dsn, host string, port uint16) int32 {
+func resolveDefaultMaxConns(_ string, _ string, _ uint16) int32 {
 	for _, key := range []string{"DATABASE_MAX_CONNS", "DB_MAX_CONNS"} {
 		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
 			if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed > 0 && parsed <= 1000 {
 				return int32(parsed)
 			}
 		}
-	}
-	lower := strings.ToLower(dsn + " " + host)
-	// Supabase Supavisor Session Mode (port 5432) caps concurrent clients at 15 across
-	// all services (api, webhooks, worker), so keep each service's default pool small.
-	if strings.Contains(lower, "pooler.supabase.com") && port == 5432 {
-		return 4
 	}
 	return 40
 }
@@ -56,12 +50,67 @@ type PoolOptions struct {
 	AcquireTimeout    time.Duration
 }
 
-// DefaultPoolOptions reads pool limits from the environment or falls back to enterprise defaults.
+func resolveRuntimeTimeoutMS(envKey, fallback string) string {
+	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			return strconv.Itoa(v)
+		}
+	}
+	return fallback
+}
+
+func configurePoolConfig(databaseURL string, opts PoolOptions) (*pgxpool.Config, error) {
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse database configuration: %w", err)
+	}
+
+	// CRITICAL for PgBouncer transaction poolers (Neon `-pooler.` and port 6543):
+	// Use QueryExecModeExec to eliminate prepared statement collisions (SQLSTATE 26000).
+	if config.ConnConfig.Port == 6543 || strings.Contains(strings.ToLower(config.ConnConfig.Host), "-pooler.") {
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	} else {
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	}
+
+	if opts.MaxConns > 0 {
+		config.MaxConns = opts.MaxConns
+	} else {
+		config.MaxConns = resolveDefaultMaxConns(databaseURL, config.ConnConfig.Host, config.ConnConfig.Port)
+	}
+	if opts.MinConns >= 0 {
+		config.MinConns = opts.MinConns
+	} else {
+		config.MinConns = 1
+	}
+	if opts.MaxConnLifetime > 0 {
+		config.MaxConnLifetime = opts.MaxConnLifetime
+	} else {
+		config.MaxConnLifetime = 1 * time.Hour
+	}
+	if opts.MaxConnIdleTime > 0 {
+		config.MaxConnIdleTime = opts.MaxConnIdleTime
+	} else {
+		config.MaxConnIdleTime = 15 * time.Minute
+	}
+	if opts.HealthCheckPeriod > 0 {
+		config.HealthCheckPeriod = opts.HealthCheckPeriod
+	} else {
+		config.HealthCheckPeriod = 1 * time.Minute
+	}
+	return config, nil
+}
+
+// DefaultPoolOptions reads pool limits from the environment or leaves MaxConns
+// unset (0) so configurePoolConfig delegates to resolveDefaultMaxConns.
 func DefaultPoolOptions() PoolOptions {
-	var maxConns int32 = 40
-	if val := os.Getenv("DATABASE_MAX_CONNS"); val != "" {
-		if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed > 0 && parsed <= 1000 {
-			maxConns = int32(parsed)
+	var maxConns int32
+	for _, key := range []string{"DATABASE_MAX_CONNS", "DB_MAX_CONNS"} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			if parsed, err := strconv.ParseInt(val, 10, 32); err == nil && parsed > 0 && parsed <= 1000 {
+				maxConns = int32(parsed)
+				break
+			}
 		}
 	}
 	var minConns int32 = 2
@@ -100,43 +149,9 @@ func NewClientWithPool(pool *pgxpool.Pool) *Client {
 
 // NewClientWithOptions initializes a connection pool with explicit programmatic pool options.
 func NewClientWithOptions(ctx context.Context, databaseURL string, opts PoolOptions) (*Client, error) {
-	config, err := pgxpool.ParseConfig(databaseURL)
+	config, err := configurePoolConfig(databaseURL, opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse database configuration: %w", err)
-	}
-
-	// CRITICAL for PgBouncer transaction poolers (Neon `-pooler.` and port 6543):
-	// Use QueryExecModeExec to eliminate prepared statement collisions (SQLSTATE 26000).
-	if config.ConnConfig.Port == 6543 || strings.Contains(strings.ToLower(config.ConnConfig.Host), "-pooler.") {
-		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
-	} else {
-		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	}
-
-	if opts.MaxConns > 0 {
-		config.MaxConns = opts.MaxConns
-	} else {
-		config.MaxConns = resolveDefaultMaxConns(databaseURL, config.ConnConfig.Host, config.ConnConfig.Port)
-	}
-	if opts.MinConns >= 0 {
-		config.MinConns = opts.MinConns
-	} else {
-		config.MinConns = 1
-	}
-	if opts.MaxConnLifetime > 0 {
-		config.MaxConnLifetime = opts.MaxConnLifetime
-	} else {
-		config.MaxConnLifetime = 1 * time.Hour
-	}
-	if opts.MaxConnIdleTime > 0 {
-		config.MaxConnIdleTime = opts.MaxConnIdleTime
-	} else {
-		config.MaxConnIdleTime = 15 * time.Minute
-	}
-	if opts.HealthCheckPeriod > 0 {
-		config.HealthCheckPeriod = opts.HealthCheckPeriod
-	} else {
-		config.HealthCheckPeriod = 1 * time.Minute
+		return nil, err
 	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -211,8 +226,8 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 			"db.tenant_tx",
 			observability.WithSpanKind(observability.SpanKindClient),
 			observability.WithAttributes(map[string]any{
-				"db.system":    "postgresql",
-				"tenant.id":    tenantID.String(),
+				"db.system": "postgresql",
+				"tenant.id": tenantID.String(),
 			}),
 		)
 		defer func() {
@@ -234,13 +249,18 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 		_ = tx.Rollback(rollbackCtx)
 	}()
 
-	// Set session tenant ID for RLS policies (Master Rule 4.4) and relaxed iterative HNSW scan for pgvector
+	// Set session tenant ID for RLS policies and bounded transaction timeouts (DB-005).
+	stmtTimeout := resolveRuntimeTimeoutMS("DATABASE_STATEMENT_TIMEOUT_MS", "15000")
+	idleTxTimeout := resolveRuntimeTimeoutMS("DATABASE_IDLE_TX_TIMEOUT_MS", "30000")
 	setTenantSQL := `SELECT set_config('app.current_tenant_id', $1, true), 
 	                        set_config('app.current_workspace_id', $1, true),
-	                        set_config('hnsw.iterative_scan', 'relaxed_order', true)`
-	if _, err := tx.Exec(ctx, setTenantSQL, tenantID.String()); err != nil {
+	                        set_config('statement_timeout', $2, true),
+	                        set_config('idle_in_transaction_session_timeout', $3, true)`
+	if _, err := tx.Exec(ctx, setTenantSQL, tenantID.String(), stmtTimeout, idleTxTimeout); err != nil {
 		return fmt.Errorf("failed to set tenant RLS context: %w", err)
 	}
+	// Enable hnsw.iterative_scan behind a pgvector >= 0.8 + SAVEPOINT guard so older pgvector installs never abort (DB-002).
+	EnableHNSWIterativeScanTx(ctx, c.Pool, tx)
 
 	if err := fn(tx); err != nil {
 		return err
@@ -292,8 +312,12 @@ func (c *Client) ExecAsSystem(ctx context.Context, fn func(tx pgx.Tx) error) (re
 		_ = tx.Rollback(rollbackCtx)
 	}()
 
-	setSystemSQL := `SELECT set_config('app.is_system_worker', 'true', true)`
-	if _, err := tx.Exec(ctx, setSystemSQL); err != nil {
+	sysStmtTimeout := resolveRuntimeTimeoutMS("DATABASE_SYSTEM_STATEMENT_TIMEOUT_MS", "60000")
+	idleTxTimeout := resolveRuntimeTimeoutMS("DATABASE_IDLE_TX_TIMEOUT_MS", "30000")
+	setSystemSQL := `SELECT set_config('app.is_system_worker', 'true', true),
+	                        set_config('statement_timeout', $1, true),
+	                        set_config('idle_in_transaction_session_timeout', $2, true)`
+	if _, err := tx.Exec(ctx, setSystemSQL, sysStmtTimeout, idleTxTimeout); err != nil {
 		return fmt.Errorf("failed to set system worker context: %w", err)
 	}
 

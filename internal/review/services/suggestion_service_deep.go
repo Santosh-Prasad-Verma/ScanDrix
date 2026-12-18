@@ -63,12 +63,12 @@ type LineDelta struct {
 
 // SuggestionCluster groups related findings across lines or files.
 type SuggestionCluster struct {
-	ClusterID   string                 `json:"cluster_id"`
-	PrimaryID   string                 `json:"primary_id"`
-	Category    domain.ReviewCategory  `json:"category"`
-	Severity    domain.ReviewSeverity  `json:"severity"`
+	ClusterID   string                  `json:"cluster_id"`
+	PrimaryID   string                  `json:"primary_id"`
+	Category    domain.ReviewCategory   `json:"category"`
+	Severity    domain.ReviewSeverity   `json:"severity"`
 	Suggestions []domain.CodeSuggestion `json:"suggestions"`
-	Summary     string                 `json:"summary"`
+	Summary     string                  `json:"summary"`
 }
 
 // DeepSuggestionService manages the complete lifecycle, filtering, clustering, and prioritization of code suggestions.
@@ -813,5 +813,3 @@ func (s *DeepSuggestionService) AnalyzeSuggestionsSeverity(suggestions []domain.
 	}
 	return tally
 }
-
-

@@ -68,12 +68,14 @@ type fakeSandboxInstance struct {
 	provider *fakeSandboxProvider
 }
 
-func (s *fakeSandboxInstance) GetID() uuid.UUID                              { return s.id }
-func (s *fakeSandboxInstance) GetTier() sandboxContracts.SandboxTier         { return sandboxContracts.TierMicroVM }
-func (s *fakeSandboxInstance) GetRepoDir() string                            { return "/workspace/repo" }
-func (s *fakeSandboxInstance) GetBaseBranch() string                         { return "main" }
+func (s *fakeSandboxInstance) GetID() uuid.UUID { return s.id }
+func (s *fakeSandboxInstance) GetTier() sandboxContracts.SandboxTier {
+	return sandboxContracts.TierMicroVM
+}
+func (s *fakeSandboxInstance) GetRepoDir() string                              { return "/workspace/repo" }
+func (s *fakeSandboxInstance) GetBaseBranch() string                           { return "main" }
 func (s *fakeSandboxInstance) RemoteCommands() sandboxContracts.RemoteCommands { return nil }
-func (s *fakeSandboxInstance) ReadFile(relPath string) ([]byte, error)       { return nil, nil }
+func (s *fakeSandboxInstance) ReadFile(relPath string) ([]byte, error)         { return nil, nil }
 func (s *fakeSandboxInstance) WriteFile(relPath string, data []byte) error {
 	s.provider.lastWritten[relPath] = data
 	return nil

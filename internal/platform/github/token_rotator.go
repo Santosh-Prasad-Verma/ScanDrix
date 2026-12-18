@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/x509"
@@ -167,4 +168,94 @@ func (r *AppTokenRotator) GetInstallationToken(ctx context.Context, installation
 
 	r.cachedTokens[installationID] = &tokenResp
 	return tokenResp.Token, nil
+}
+
+// MintScopedRepoReadToken mints an uncached single-repository read-only GitHub installation
+// token (permissions: {"contents": "read"}) for isolated clone enclave jobs and must be revoked
+// by the caller via RevokeInstallationToken inside defer (P0-05).
+func (r *AppTokenRotator) MintScopedRepoReadToken(ctx context.Context, installationID int64, repoNamespace string) (string, error) {
+	if r == nil || installationID <= 0 {
+		return "", errors.New("invalid GitHub App installation ID")
+	}
+	repoName := strings.Trim(strings.TrimSpace(repoNamespace), "/")
+	if idx := strings.LastIndex(repoName, "/"); idx >= 0 {
+		repoName = repoName[idx+1:]
+	}
+	repoName = strings.TrimSuffix(strings.TrimSpace(repoName), ".git")
+	if repoName == "" {
+		return "", fmt.Errorf("invalid repository namespace %q for scoped token", repoNamespace)
+	}
+
+	jwtStr, err := r.GenerateAppJWT()
+	if err != nil {
+		return "", fmt.Errorf("failed generating GitHub App JWT: %w", err)
+	}
+
+	reqBody, err := json.Marshal(struct {
+		Repositories []string          `json:"repositories"`
+		Permissions  map[string]string `json:"permissions"`
+	}{
+		Repositories: []string{repoName},
+		Permissions:  map[string]string{"contents": "read"},
+	})
+	if err != nil {
+		return "", err
+	}
+
+	reqURL := fmt.Sprintf("https://api.github.com/app/installations/%d/access_tokens", installationID)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+jwtStr)
+	httpReq.Header.Set("Accept", "application/vnd.github+json")
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "ScanDrix-Engine")
+
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("failed minting scoped installation token: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github api error (%d): %s", resp.StatusCode, netguard.ReadErrorSnippet(resp.Body, 4096))
+	}
+
+	var tokenResp AppInstallationToken
+	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+		return "", fmt.Errorf("failed parsing scoped installation token response: %w", err)
+	}
+	if strings.TrimSpace(tokenResp.Token) == "" {
+		return "", errors.New("github api returned empty installation token")
+	}
+	return tokenResp.Token, nil
+}
+
+// RevokeInstallationToken revokes a short-lived GitHub App installation access token via
+// DELETE https://api.github.com/installation/token after cloning completes or errors.
+func (r *AppTokenRotator) RevokeInstallationToken(ctx context.Context, token string) error {
+	cleanTok := strings.TrimSpace(token)
+	if r == nil || cleanTok == "" {
+		return nil
+	}
+	reqURL := "https://api.github.com/installation/token"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+cleanTok)
+	httpReq.Header.Set("Accept", "application/vnd.github+json")
+	httpReq.Header.Set("User-Agent", "ScanDrix-Engine")
+
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("failed revoking installation token: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusUnauthorized {
+		return nil
+	}
+	return fmt.Errorf("github revoke token failed (HTTP %d): %s", resp.StatusCode, netguard.ReadErrorSnippet(resp.Body, 1024))
 }

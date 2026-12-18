@@ -1,8 +1,6 @@
-// ═══════════════════════════════════════════════════════════════
-// ScanDrix AI - Enterprise Agent Harness Architecture
+// ScanDrix AI - Agent Harness Architecture
 // Copyright (c) 2026 ScanDrix AI.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
-// ═══════════════════════════════════════════════════════════════
 
 package verify
 
@@ -16,17 +14,21 @@ import (
 // VerifyDoneTool is the name of the result tool a verifier agent invokes to emit its verdict.
 const VerifyDoneTool = "submitVerdict"
 
-// VerdictSchema defines the JSON Schema for submitVerdict.
+// VerdictSchema defines the JSON Schema for submitVerdict (prove-to-post evidence gate).
 var VerdictSchema = contracts.JSONSchema{
 	Type: "object",
 	Properties: map[string]contracts.JSONSchema{
 		"keep": {
 			Type:        "boolean",
-			Description: "Set to false ONLY if you can definitively refute this finding with code evidence.",
+			Description: "Set to true ONLY when verified with verbatim code evidence, a concrete trigger->outcome path, and caller/guard verification.",
 		},
 		"rationale": {
 			Type:        "string",
-			Description: "Clear reasoning for the verdict based on code evidence.",
+			Description: "Proof confirming the bug (exact file:line, trigger->outcome, upstream guard check) or reason for dropping it.",
+		},
+		"evidence": {
+			Type:        "string",
+			Description: "Verbatim snippet(s) re-fetched from repository files supporting the verdict (never a summary).",
 		},
 		"confidence": {
 			Type: "string",
@@ -44,7 +46,7 @@ func (t *submitVerdictToolImpl) Name() string {
 }
 
 func (t *submitVerdictToolImpl) Description() string {
-	return "Submit your verdict for the candidate (keep=true unless you can REFUTE it)."
+	return "Submit your prove-to-post verdict (keep=true ONLY with verbatim code evidence, concrete trigger->outcome path, and caller/guard check)."
 }
 
 func (t *submitVerdictToolImpl) InputSchema() contracts.JSONSchema {
@@ -130,8 +132,8 @@ func CollectVerifierToolCalls(state *contracts.RunState) []contracts.VerifierToo
 }
 
 // ExtractVerdict extracts the structured Verdict from a verifier run's materialized artifacts.
-// Fail-Open Semantics: defaults to keep=true so that any parsing failure or incomplete run
-// never silently drops a candidate. Only an explicit keep:false drops a candidate.
+// Fail-Closed Semantics (prove-to-post): defaults to keep=false when verification produces no
+// parseable verdict, preventing unverified or timed-out LLM claims from polluting inline PR reviews.
 func ExtractVerdict(state *contracts.RunState) contracts.Verdict {
 	toolCalls := CollectVerifierToolCalls(state)
 
@@ -158,6 +160,9 @@ func ExtractVerdict(state *contracts.RunState) contracts.Verdict {
 			if payloadMap != nil {
 				if keepVal, ok := payloadMap["keep"].(bool); ok {
 					rationale, _ := payloadMap["rationale"].(string)
+					if ev, _ := payloadMap["evidence"].(string); ev != "" && rationale != "" {
+						rationale = rationale + "\nEvidence: " + ev
+					}
 					confidence, _ := payloadMap["confidence"].(string)
 
 					return contracts.Verdict{
@@ -171,10 +176,11 @@ func ExtractVerdict(state *contracts.RunState) contracts.Verdict {
 		}
 	}
 
-	// Fail-open default
+	// Fail-closed default: never post an unverified claim inline.
 	return contracts.Verdict{
-		Keep:      true,
-		Rationale: "no parseable verdict — kept by default",
-		ToolCalls: toolCalls,
+		Keep:       false,
+		Rationale:  "unverified: no parseable verdict submitted — withheld from inline posting",
+		Confidence: "unverified",
+		ToolCalls:  toolCalls,
 	}
 }

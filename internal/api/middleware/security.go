@@ -28,10 +28,11 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
+		w.Header().Set("X-XSS-Protection", "0")
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data: https:; connect-src 'self'")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 
 		next.ServeHTTP(w, r)
 	})
@@ -176,13 +177,10 @@ func isCSRFExemptCallbackOrWebhook(path string) bool {
 	return false
 }
 
-func isAllowedCSRFOrigin(origin string, r *http.Request, allowedMap map[string]bool) bool {
+func isAllowedCSRFOrigin(origin string, _ *http.Request, allowedMap map[string]bool) bool {
 	originNorm := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
 	if originNorm == "" {
 		return false
-	}
-	if r.Host != "" && (originNorm == "http://"+strings.ToLower(r.Host) || originNorm == "https://"+strings.ToLower(r.Host)) {
-		return true
 	}
 	if allowedMap[originNorm] {
 		return true
@@ -279,10 +277,10 @@ func CSRFProtection(allowedOrigins []string) func(http.Handler) http.Handler {
 }
 
 var (
-	trustedProxiesLock      sync.RWMutex
-	trustedProxyNets        []*net.IPNet
-	trustedProxiesOnce      sync.Once
-	trustedWildcardPrivate  bool
+	trustedProxiesLock     sync.RWMutex
+	trustedProxyNets       []*net.IPNet
+	trustedProxiesOnce     sync.Once
+	trustedWildcardPrivate bool
 )
 
 func initTrustedProxies() {
@@ -332,10 +330,7 @@ func initTrustedProxies() {
 		)
 	}
 
-	SetTrustedProxies(finalEntries)
-	trustedProxiesLock.Lock()
-	trustedWildcardPrivate = addPrivate
-	trustedProxiesLock.Unlock()
+	applyTrustedProxies(finalEntries, addPrivate)
 }
 
 // ResetTrustedProxies clears cached proxy CIDRs and forces re-evaluation on next request.
@@ -347,8 +342,14 @@ func ResetTrustedProxies() {
 	trustedWildcardPrivate = false
 }
 
-// SetTrustedProxies configures the list of trusted proxy CIDRs/IPs.
+// SetTrustedProxies configures the list of trusted proxy CIDRs/IPs explicitly without
+// allowing lazy env re-initialization to clobber caller-provided test/runtime rules.
 func SetTrustedProxies(entries []string) {
+	trustedProxiesOnce.Do(func() {})
+	applyTrustedProxies(entries, false)
+}
+
+func applyTrustedProxies(entries []string, wildcardPrivate bool) {
 	trustedProxiesLock.Lock()
 	defer trustedProxiesLock.Unlock()
 
@@ -375,7 +376,7 @@ func SetTrustedProxies(entries []string) {
 		}
 	}
 	trustedProxyNets = nets
-	trustedWildcardPrivate = false
+	trustedWildcardPrivate = wildcardPrivate
 }
 
 func resolveBFFProxySigningKey() []byte {
@@ -808,6 +809,51 @@ func MetricsAuth() func(http.Handler) http.Handler {
 				}
 			}
 			http.Error(w, `{"error":"metrics endpoint requires METRICS_SCRAPE_TOKEN"}`, http.StatusForbidden)
+		})
+	}
+}
+
+// LoadStepUpMaxAgeFromEnv reads AUTH_STEP_UP_MAX_AGE (e.g. "15m"); returns 0 when disabled.
+func LoadStepUpMaxAgeFromEnv() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("AUTH_STEP_UP_MAX_AGE"))
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// RequireStepUpAuth rejects mutating requests on sensitive admin endpoints (KMS/SSO/SCIM)
+// when maxAge > 0 and the caller's token was issued longer than maxAge ago.
+func RequireStepUpAuth(maxAge time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if maxAge <= 0 {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+				next.ServeHTTP(w, r)
+				return
+			}
+			claims, ok := auth.ClaimsFromContext(r.Context())
+			if !ok || claims == nil || claims.IssuedAt <= 0 {
+				http.Error(w, `{"error":"step_up_required","reason":"missing token issue timestamp"}`, http.StatusUnauthorized)
+				return
+			}
+			age := time.Since(time.Unix(claims.IssuedAt, 0))
+			if age > maxAge {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":           "step_up_required",
+					"max_age_seconds": int64(maxAge.Seconds()),
+				})
+				return
+			}
+			next.ServeHTTP(w, r)
 		})
 	}
 }

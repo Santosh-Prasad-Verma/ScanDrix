@@ -14,11 +14,11 @@ import (
 type VerificationStatus string
 
 const (
-	StatusPass                        VerificationStatus = "PASS"
-	StatusRepairedAndPassed           VerificationStatus = "REPAIRED_AND_PASSED"
-	StatusUnverifiedCompilationFailed VerificationStatus = "UNVERIFIED_COMPILATION_FAILED"
+	StatusPass                         VerificationStatus = "PASS"
+	StatusRepairedAndPassed            VerificationStatus = "REPAIRED_AND_PASSED"
+	StatusUnverifiedCompilationFailed  VerificationStatus = "UNVERIFIED_COMPILATION_FAILED"
 	StatusUnverifiedSandboxUnavailable VerificationStatus = "UNVERIFIED_SANDBOX_UNAVAILABLE"
-	StatusUnverifiedTimeout           VerificationStatus = "UNVERIFIED_TIMEOUT"
+	StatusUnverifiedTimeout            VerificationStatus = "UNVERIFIED_TIMEOUT"
 )
 
 // VerificationResult summarizes the execution and verification of a suggested code fix.

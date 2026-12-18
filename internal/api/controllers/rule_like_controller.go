@@ -72,20 +72,20 @@ func (c *RuleLikeController) resolveOrganizationID(r *http.Request) string {
 func (c *RuleLikeController) handleSetFeedback(w http.ResponseWriter, r *http.Request) {
 	ruleID := chi.URLParam(r, "ruleId")
 	if ruleID == "" {
-		http.Error(w, `{"error":"ruleId is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "ruleId is required", nil)
 		return
 	}
 
 	var dto dtos.SetRuleFeedbackDto
 	if err := json.NewDecoder(r.Body).Decode(&dto); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid request payload", nil)
 		return
 	}
 
 	userID := c.resolveUserID(r)
 	organizationID := c.resolveOrganizationID(r)
 	if userID == "" || organizationID == "" {
-		http.Error(w, `{"error":"User not authenticated"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "User not authenticated", nil)
 		return
 	}
 
@@ -103,14 +103,14 @@ func (c *RuleLikeController) handleSetFeedback(w http.ResponseWriter, r *http.Re
 func (c *RuleLikeController) handleRemoveFeedback(w http.ResponseWriter, r *http.Request) {
 	ruleID := chi.URLParam(r, "ruleId")
 	if ruleID == "" {
-		http.Error(w, `{"error":"ruleId is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "ruleId is required", nil)
 		return
 	}
 
 	userID := c.resolveUserID(r)
 	organizationID := c.resolveOrganizationID(r)
 	if userID == "" || organizationID == "" {
-		http.Error(w, `{"error":"User not authenticated"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "User not authenticated", nil)
 		return
 	}
 

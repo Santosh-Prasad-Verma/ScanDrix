@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	authsvc "github.com/scandrix/backend/internal/api/services/auth"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
@@ -24,6 +25,7 @@ import (
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
+	"github.com/scandrix/backend/internal/enterprise/rbac"
 	"github.com/scandrix/backend/internal/platform/ipintel"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -106,6 +108,9 @@ type AuthController struct {
 	ipInspector              SignupIPInspector
 	allowedOrigins           []string
 	entitlementResolver      *license.Resolver
+	policyEngine             *rbac.PolicyEngine
+	stepUpMaxAge             time.Duration
+	requireSSOFeatureGate    bool
 }
 
 func authRateLimitConfig() limiter.RateLimitConfig {
@@ -172,6 +177,8 @@ func NewAuthController(authService *auth.Authenticator, repo AuthRepository) *Au
 		testWorkbench:            sso.NewSSOTestSessionWorkbench(saml, nil),
 		appBaseURL:               defaultAppBaseURL(),
 		requireEmailVerification: isProductionEnv(),
+		policyEngine:             rbac.NewPolicyEngine(),
+		stepUpMaxAge:             scandrixMiddleware.LoadStepUpMaxAgeFromEnv(),
 	}
 	if ts, ok := any(repo).(AuthTrialStarter); ok && !isNilInterface(ts) {
 		ctrl.trialStarter = ts
@@ -214,12 +221,8 @@ func (c *AuthController) isSAMLRequired(ctx context.Context, email string, wsID 
 }
 
 func writeSAMLRequiredError(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusForbidden)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error": "SAML SSO is required for this organization. Please sign in through your enterprise identity provider.",
-		"code":  "SAML_REQUIRED",
-	})
+	writeJSONErrorWithCode(w, nil, http.StatusForbidden, "SAML_REQUIRED",
+		"SAML SSO is required for this organization. Please sign in through your enterprise identity provider.", nil)
 }
 
 func defaultAppBaseURL() string {
@@ -303,6 +306,35 @@ func (c *AuthController) SetSAMLHandler(handler *sso.SAMLHandler) { c.samlHandle
 // SetEntitlementResolver configures the authoritative license/seat resolver for SSO JIT provisioning.
 func (c *AuthController) SetEntitlementResolver(resolver *license.Resolver) {
 	c.entitlementResolver = resolver
+}
+
+// WithSSOGuards attaches Owner RBAC, step-up authentication max-age, and FeatureSSOSAML gating for SSO admin routes.
+func (c *AuthController) WithSSOGuards(pe *rbac.PolicyEngine, resolver *license.Resolver, stepUpMaxAge time.Duration) *AuthController {
+	if c == nil {
+		return nil
+	}
+	if pe != nil {
+		c.policyEngine = pe
+	}
+	c.entitlementResolver = resolver
+	c.stepUpMaxAge = stepUpMaxAge
+	c.requireSSOFeatureGate = true
+	return c
+}
+
+// SetDomainVerificationStore attaches PostgreSQL persistence to the SSO domain verifier.
+func (c *AuthController) SetDomainVerificationStore(store sso.DomainVerificationStore) {
+	if c != nil && c.domainVerifier != nil && !isNilInterface(store) {
+		c.domainVerifier.WithStore(store)
+	}
+}
+
+// WithRedis attaches shared Redis state to the SSO workbench across API replicas.
+func (c *AuthController) WithRedis(rdb *redis.Client) *AuthController {
+	if c != nil && c.testWorkbench != nil && rdb != nil {
+		c.testWorkbench.AttachRedis(rdb)
+	}
+	return c
 }
 
 // SetHelpdeskTokenService attaches the RS256 single sign-on token minter for helpdesk iframe.
@@ -460,12 +492,25 @@ func (c *AuthController) Routes() chi.Router {
 		pr.Get("/helpdesk-token", c.handleGenerateHelpdeskToken)
 		pr.Post("/helpdesk-token", c.handleGenerateHelpdeskToken)
 		pr.Post("/api/v1/auth/helpdesk-token", c.handleGenerateHelpdeskToken)
-		pr.Post("/sso/domains/request-verification", c.HandleRequestDomainVerification)
-		pr.Get("/sso/domains/status", c.HandleGetDomainStatus)
-		pr.Post("/sso/domains/verify-dns", c.HandleVerifyDomainDNS)
-		pr.Post("/sso/domains/confirm-token", c.HandleConfirmDomainToken)
-		pr.Post("/sso/test-connection/start", c.HandleStartSSOConnectionTest)
-		pr.Get("/sso/test-connection/result", c.HandleGetSSOConnectionTestResult)
+		pr.Group(func(ssoAdmin chi.Router) {
+			pe := c.policyEngine
+			if pe == nil {
+				pe = rbac.NewPolicyEngine()
+			}
+			// Security (SEC-001): SSO domain ownership and test workbench require workspace Owner
+			// authority (ActionManage on ResourceWorkspace), fresh step-up auth, and FeatureSSOSAML.
+			ssoAdmin.Use(rbac.RequirePolicy(pe, rbac.ActionManage, rbac.ResourceWorkspace))
+			ssoAdmin.Use(scandrixMiddleware.RequireStepUpAuth(c.stepUpMaxAge))
+			if c.requireSSOFeatureGate || c.entitlementResolver != nil {
+				ssoAdmin.Use(scandrixMiddleware.RequireFeature(c.entitlementResolver, license.FeatureSSOSAML))
+			}
+			ssoAdmin.Post("/sso/domains/request-verification", c.HandleRequestDomainVerification)
+			ssoAdmin.Get("/sso/domains/status", c.HandleGetDomainStatus)
+			ssoAdmin.Post("/sso/domains/verify-dns", c.HandleVerifyDomainDNS)
+			ssoAdmin.Post("/sso/domains/confirm-token", c.HandleConfirmDomainToken)
+			ssoAdmin.Post("/sso/test-connection/start", c.HandleStartSSOConnectionTest)
+			ssoAdmin.Get("/sso/test-connection/result", c.HandleGetSSOConnectionTestResult)
+		})
 	})
 
 	return r
@@ -474,12 +519,12 @@ func (c *AuthController) Routes() chi.Router {
 func (c *AuthController) handleMe(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil {
-		http.Error(w, `{"error":"missing user context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing user context", nil)
 		return
 	}
 
@@ -517,13 +562,13 @@ func (c *AuthController) accessTokenExpiresInSeconds() int64 {
 // handleGenerateHelpdeskToken mints a short-lived RS256 single sign-on token for the helpdesk iframe.
 func (c *AuthController) handleGenerateHelpdeskToken(w http.ResponseWriter, r *http.Request) {
 	if c.helpdeskSvc == nil {
-		http.Error(w, `{"error":"helpdesk SSO service not configured"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "helpdesk SSO service not configured", nil)
 		return
 	}
 
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil {
-		http.Error(w, `{"error":"authenticated user required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authenticated user required", nil)
 		return
 	}
 	if profile.Email == "" && c.repo != nil {
@@ -536,7 +581,7 @@ func (c *AuthController) handleGenerateHelpdeskToken(w http.ResponseWriter, r *h
 	token, err := c.helpdeskSvc.GenerateHelpdeskToken(profile)
 	if err != nil {
 		slog.Error("Failed generating helpdesk token", "error", err, "user_id", profile.ID)
-		http.Error(w, `{"error":"failed generating helpdesk SSO token"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating helpdesk SSO token", nil)
 		return
 	}
 

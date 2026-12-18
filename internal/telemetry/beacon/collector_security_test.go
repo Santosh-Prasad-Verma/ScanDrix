@@ -44,9 +44,9 @@ type fakeBeaconRows struct {
 	idx  int
 }
 
-func (r *fakeBeaconRows) Close()        {}
-func (r *fakeBeaconRows) Err() error    { return nil }
-func (r *fakeBeaconRows) Next() bool    { r.idx++; return r.idx < len(r.vals) }
+func (r *fakeBeaconRows) Close()     {}
+func (r *fakeBeaconRows) Err() error { return nil }
+func (r *fakeBeaconRows) Next() bool { r.idx++; return r.idx < len(r.vals) }
 func (r *fakeBeaconRows) Scan(dest ...any) error {
 	*dest[0].(*string) = r.vals[r.idx]
 	return nil

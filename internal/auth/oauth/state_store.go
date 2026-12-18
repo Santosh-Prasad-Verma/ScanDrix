@@ -77,14 +77,16 @@ type linkIntentEntry struct {
 // via a short-lived single-use server exchange code so access/refresh tokens
 // never appear in URLs or browser history.
 type OAuthHandoffSession struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	UserID       string `json:"user_id"`
-	WorkspaceID  string `json:"workspace_id"`
-	Email        string `json:"email"`
-	DisplayName  string `json:"display_name"`
-	Role         string `json:"role"`
-	RedirectPath string `json:"redirect_path,omitempty"`
+	AccessToken       string `json:"access_token,omitempty"`
+	RefreshToken      string `json:"refresh_token,omitempty"`
+	MFARequired       bool   `json:"mfa_required,omitempty"`
+	MFAChallengeToken string `json:"mfa_challenge_token,omitempty"`
+	UserID            string `json:"user_id"`
+	WorkspaceID       string `json:"workspace_id"`
+	Email             string `json:"email"`
+	DisplayName       string `json:"display_name"`
+	Role              string `json:"role"`
+	RedirectPath      string `json:"redirect_path,omitempty"`
 }
 
 type handoffEntry struct {

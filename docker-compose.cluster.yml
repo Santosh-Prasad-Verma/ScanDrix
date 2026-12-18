@@ -352,7 +352,7 @@ services:
       - scandrix-cluster-network
 
   # ============================================================================
-  # DATABASE & MIGRATIONS (pgAdmin Port 5433 Accessible or Supabase Compatible)
+  # DATABASE & MIGRATIONS (pgAdmin Port 5433 Accessible or Neon Compatible)
   # ============================================================================
   scandrix-postgres:
     image: pgvector/pgvector:pg16

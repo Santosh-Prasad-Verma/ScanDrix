@@ -3,8 +3,8 @@ package validation_test
 import (
 	"testing"
 
-	"github.com/scandrix/backend/internal/llm/validation"
 	_ "github.com/scandrix/backend/internal/llm/providers/all"
+	"github.com/scandrix/backend/internal/llm/validation"
 )
 
 func TestValidateModelTuning_AnthropicUnsupportedTemperature(t *testing.T) {

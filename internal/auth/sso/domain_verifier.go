@@ -6,6 +6,7 @@ package sso
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -57,14 +58,24 @@ func (r *DefaultDNSResolver) LookupTXT(ctx context.Context, name string) ([]stri
 	return r.resolver.LookupTXT(ctx, name)
 }
 
+// DomainVerificationStore persists domain ownership challenges and verified records across replicas.
+type DomainVerificationStore interface {
+	SaveSSODomainChallenge(ctx context.Context, wsID uuid.UUID, domain, verifiedByEmail, emailTokenHash, txtHost, txtExpected string, expiresAt time.Time) error
+	MarkSSODomainVerifiedByDNS(ctx context.Context, wsID uuid.UUID, domain string, verifiedAt, expiresAt time.Time) error
+	ConfirmSSODomainTokenHash(ctx context.Context, wsID uuid.UUID, tokenHash string, verifiedAt, expiresAt time.Time) (domain string, verifiedByEmail string, ok bool, err error)
+	GetSSODomainVerification(ctx context.Context, wsID uuid.UUID, domain string) (verified bool, verifiedByEmail string, verifiedAt *time.Time, txtHost, txtExpected string, expiresAt time.Time, found bool, err error)
+}
+
 // DomainVerificationRecord stores domain verification metadata and state.
+// Security: Token is never serialized in HTTP JSON responses (json:"-"); only out-of-band
+// channels (email verification links) carry it, while DNS TXT challenges use TXTRecordExpected.
 type DomainVerificationRecord struct {
 	Domain            string     `json:"domain"`
 	WorkspaceID       uuid.UUID  `json:"workspace_id"`
 	Verified          bool       `json:"verified"`
 	VerifiedByEmail   string     `json:"verified_by_email,omitempty"`
 	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
-	Token             string     `json:"token,omitempty"`
+	Token             string     `json:"-"`
 	TXTRecordExpected string     `json:"txt_record_expected"`
 	TXTRecordHost     string     `json:"txt_record_host"`
 	ExpiresAt         time.Time  `json:"expires_at"`
@@ -74,11 +85,25 @@ type DomainVerificationRecord struct {
 type DomainVerifierService struct {
 	mu          sync.RWMutex
 	dnsResolver DNSResolver
+	store       DomainVerificationStore
 	records     map[string]*DomainVerificationRecord // "wsID:domain" -> record
-	tokenIndex  map[string]string                    // token -> "wsID:domain"
+	tokenIndex  map[string]string                    // sha256(emailToken) -> "wsID:domain"
 	cloudMode   bool
 	tokenTTL    time.Duration
 	verifiedTTL time.Duration
+}
+
+// WithStore attaches durable PostgreSQL persistence for domain verification challenges.
+func (s *DomainVerifierService) WithStore(store DomainVerificationStore) *DomainVerifierService {
+	if s != nil {
+		s.store = store
+	}
+	return s
+}
+
+func hashDomainToken(token string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(token)))
+	return hex.EncodeToString(sum[:])
 }
 
 // NewDomainVerifierService initializes the domain verifier service.
@@ -149,11 +174,20 @@ func (s *DomainVerifierService) RequestVerification(
 		}
 	}
 
-	tokenBytes := make([]byte, 24)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		return nil, fmt.Errorf("failed generating verification token: %w", err)
+	// Generate two independent 24-byte secrets:
+	// - emailToken is delivered out-of-band via email confirmation links and never exposed in JSON.
+	// - txtToken is placed in the DNS TXT challenge response for VerifyDNS only.
+	emailBytes := make([]byte, 24)
+	if _, err := rand.Read(emailBytes); err != nil {
+		return nil, fmt.Errorf("failed generating verification email token: %w", err)
 	}
-	token := hex.EncodeToString(tokenBytes)
+	txtBytes := make([]byte, 24)
+	if _, err := rand.Read(txtBytes); err != nil {
+		return nil, fmt.Errorf("failed generating DNS TXT token: %w", err)
+	}
+	token := hex.EncodeToString(emailBytes)
+	txtToken := hex.EncodeToString(txtBytes)
+	tokenHash := hashDomainToken(token)
 
 	now := time.Now().UTC()
 	record := &DomainVerificationRecord{
@@ -162,27 +196,16 @@ func (s *DomainVerifierService) RequestVerification(
 		Verified:          false,
 		VerifiedByEmail:   email,
 		Token:             token,
-		TXTRecordExpected: TXTRecordPrefix + token,
+		TXTRecordExpected: TXTRecordPrefix + txtToken,
 		TXTRecordHost:     fmt.Sprintf("_scandrix-challenge.%s", domain),
 		ExpiresAt:         now.Add(s.tokenTTL),
 	}
 
-	// A domain is NEVER approved without proof of ownership.
-	//
-	// SECURITY (AUDIT_REMEDIATION.md F-11): this previously short-circuited
-	// whenever cloudMode was false, marking every domain Verified immediately
-	// with no DNS lookup, no TXT check, and no contact-email proof. Because
-	// cloudMode was hardcoded false at the single construction site, EVERY
-	// deployment had this bypass. Any workspace could claim any domain, and
-	// that claim feeds SSO domain routing and the ssoRequired enforcement flag.
-	//
-	// Ownership is now established only by VerifyDNS (a real TXT lookup) or
-	// ConfirmToken (proof that the challenge token was retrieved from the
-	// domain's DNS). Self-hosted deployments can do this for their own domain
-	// exactly as a cloud deployment can.
-	//
-	// cloudMode is retained only for the contact-email domain match below,
-	// which is an additional tightening applied in the hosted deployment.
+	if s.store != nil {
+		if err := s.store.SaveSSODomainChallenge(ctx, wsID, domain, email, tokenHash, record.TXTRecordHost, record.TXTRecordExpected, record.ExpiresAt); err != nil {
+			return nil, fmt.Errorf("failed persisting domain verification challenge: %w", err)
+		}
+	}
 
 	key := s.recordKey(wsID, domain)
 
@@ -191,7 +214,7 @@ func (s *DomainVerifierService) RequestVerification(
 
 	s.records[key] = record
 	if !record.Verified {
-		s.tokenIndex[token] = key
+		s.tokenIndex[tokenHash] = key
 	}
 
 	return record, nil
@@ -209,6 +232,23 @@ func (s *DomainVerifierService) VerifyDNS(
 	s.mu.RLock()
 	record, exists := s.records[key]
 	s.mu.RUnlock()
+
+	if (!exists || record == nil) && s.store != nil {
+		verified, byEmail, vAt, txtHost, txtExp, expAt, found, sErr := s.store.GetSSODomainVerification(ctx, wsID, domain)
+		if sErr == nil && found {
+			record = &DomainVerificationRecord{
+				Domain:            domain,
+				WorkspaceID:       wsID,
+				Verified:          verified,
+				VerifiedByEmail:   byEmail,
+				VerifiedAt:        vAt,
+				TXTRecordHost:     txtHost,
+				TXTRecordExpected: txtExp,
+				ExpiresAt:         expAt,
+			}
+			exists = true
+		}
+	}
 
 	if !exists || record == nil {
 		return nil, ErrTokenNotFoundOrExpired
@@ -252,13 +292,27 @@ func (s *DomainVerifierService) VerifyDNS(
 	}
 
 	now := time.Now().UTC()
+	expAt := now.Add(s.verifiedTTL)
+	if s.store != nil {
+		if err := s.store.MarkSSODomainVerifiedByDNS(ctx, wsID, domain, now, expAt); err != nil {
+			return nil, fmt.Errorf("failed saving DNS verification state: %w", err)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	oldHash := ""
+	if record.Token != "" {
+		oldHash = hashDomainToken(record.Token)
+	}
 	record.Verified = true
 	record.VerifiedAt = &now
-	record.ExpiresAt = now.Add(s.verifiedTTL)
-	delete(s.tokenIndex, record.Token)
+	record.ExpiresAt = expAt
+	if oldHash != "" {
+		delete(s.tokenIndex, oldHash)
+	}
+	s.records[key] = record
 
 	return record, nil
 }
@@ -293,47 +347,102 @@ func normalizeTXTValue(raw string) string {
 	return strings.TrimSpace(v)
 }
 
-// ConfirmToken verifies domain ownership via direct token presentation.
+// ConfirmToken verifies domain ownership via the out-of-band emailed confirmation token
+// scoped strictly to wsID. Presenting a DNS TXT challenge string will never match.
 func (s *DomainVerifierService) ConfirmToken(
-	_ context.Context,
+	ctx context.Context,
+	wsID uuid.UUID,
 	token string,
 ) (*DomainVerificationRecord, error) {
 	token = strings.TrimSpace(token)
-	if token == "" {
+	if wsID == uuid.Nil || token == "" {
 		return nil, ErrTokenNotFoundOrExpired
+	}
+	tokenHash := hashDomainToken(token)
+	now := time.Now().UTC()
+	expAt := now.Add(s.verifiedTTL)
+
+	if s.store != nil {
+		dom, byEmail, matched, err := s.store.ConfirmSSODomainTokenHash(ctx, wsID, tokenHash, now, expAt)
+		if err != nil {
+			return nil, fmt.Errorf("failed confirming domain verification token: %w", err)
+		}
+		if !matched {
+			return nil, ErrTokenNotFoundOrExpired
+		}
+		rec := &DomainVerificationRecord{
+			Domain:          dom,
+			WorkspaceID:     wsID,
+			Verified:        true,
+			VerifiedByEmail: byEmail,
+			VerifiedAt:      &now,
+			ExpiresAt:       expAt,
+		}
+		s.mu.Lock()
+		s.records[s.recordKey(wsID, dom)] = rec
+		delete(s.tokenIndex, tokenHash)
+		s.mu.Unlock()
+		return rec, nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key, exists := s.tokenIndex[token]
+	key, exists := s.tokenIndex[tokenHash]
 	if !exists {
 		return nil, ErrTokenNotFoundOrExpired
 	}
 
 	record, found := s.records[key]
-	if !found || record == nil || time.Now().UTC().After(record.ExpiresAt) {
-		delete(s.tokenIndex, token)
+	if !found || record == nil || record.WorkspaceID != wsID || now.After(record.ExpiresAt) {
+		if !found || record == nil || now.After(record.ExpiresAt) {
+			delete(s.tokenIndex, tokenHash)
+		}
 		return nil, ErrTokenNotFoundOrExpired
 	}
 
-	now := time.Now().UTC()
 	record.Verified = true
 	record.VerifiedAt = &now
-	record.ExpiresAt = now.Add(s.verifiedTTL)
-	delete(s.tokenIndex, token)
+	record.ExpiresAt = expAt
+	delete(s.tokenIndex, tokenHash)
 
 	return record, nil
 }
 
 // GetDomainStatus returns the verification record for a given workspace and domain.
 func (s *DomainVerifierService) GetDomainStatus(
-	_ context.Context,
+	ctx context.Context,
 	wsID uuid.UUID,
 	rawDomain string,
 ) (*DomainVerificationRecord, error) {
 	domain := NormalizeDomain(rawDomain)
+	if wsID == uuid.Nil || domain == "" {
+		return nil, nil
+	}
 	key := s.recordKey(wsID, domain)
+
+	if s.store != nil {
+		verified, byEmail, vAt, txtHost, txtExp, expAt, found, err := s.store.GetSSODomainVerification(ctx, wsID, domain)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, nil
+		}
+		if verified && time.Now().UTC().After(expAt) {
+			return nil, nil
+		}
+		return &DomainVerificationRecord{
+			Domain:            domain,
+			WorkspaceID:       wsID,
+			Verified:          verified,
+			VerifiedByEmail:   byEmail,
+			VerifiedAt:        vAt,
+			TXTRecordHost:     txtHost,
+			TXTRecordExpected: txtExp,
+			ExpiresAt:         expAt,
+		}, nil
+	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -14,6 +14,7 @@ import (
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 func setupTestRouter() (*chi.Mux, string, string, string) {
@@ -22,31 +23,27 @@ func setupTestRouter() (*chi.Mux, string, string, string) {
 	codePlainToken := "azure-webhook-plain-token"
 
 	resolver := ingestion.NewStaticSecretResolver(map[string]string{
-		"github:acme/repo":    secret,
-		"github":              secret,
-		"gitlab":              secret,
-		"bitbucket":           secret,
-		"azure":               secret,
-		"forgejo":             secret,
+		"github:acme/repo": secret,
+		"github":           secret,
+		"gitlab":           secret,
+		"bitbucket":        secret,
+		"azure":            secret,
+		"forgejo":          secret,
 	})
 	outbox := relay.NewOutboxStore()
-	enqueueSvc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
+	multi := ingestion.NewIngestionHandler(resolver, outbox).
+		WithAzureTokenConfig(codeSecret, codePlainToken)
 
 	r := chi.NewRouter()
 
-	ghCtrl := controllers.NewGitHubController(enqueueSvc)
-	glCtrl := controllers.NewGitLabController(enqueueSvc)
-	bbCtrl := controllers.NewBitbucketController(enqueueSvc)
-	azCtrl := controllers.NewAzureReposController(enqueueSvc, codeSecret, codePlainToken)
-	fjCtrl := controllers.NewForgejoController(enqueueSvc)
 	blCtrl := controllers.NewBillingController(nil, secret)
 	hlCtrl := controllers.NewHealthController(nil, nil)
 
-	r.Post("/github/webhook", ghCtrl.HandleWebhook)
-	r.Post("/gitlab/webhook", glCtrl.HandleWebhook)
-	r.Post("/bitbucket/webhook", bbCtrl.HandleWebhook)
-	r.Post("/azure-repos/webhook", azCtrl.HandleWebhook)
-	r.Post("/forgejo/webhook", fjCtrl.HandleWebhook)
+	r.Post("/github/webhook", multi.ServeProvider(models.ProviderGitHub))
+	r.Post("/gitlab/webhook", multi.ServeProvider(models.ProviderGitLab))
+	r.Post("/bitbucket/webhook", multi.ServeProvider(models.ProviderBitbucket))
+	r.Post("/azure-repos/webhook", multi.ServeProvider(models.ProviderAzure))
+	r.Post("/forgejo/webhook", multi.ServeProvider(models.ProviderForgejo))
 	r.Route("/billing/webhook", func(br chi.Router) {
 		blCtrl.RegisterRoutes(br)
 	})
@@ -55,6 +52,20 @@ func setupTestRouter() (*chi.Mux, string, string, string) {
 	})
 
 	return r, secret, codeSecret, codePlainToken
+}
+
+func assertWebhookStatus(t *testing.T, w *httptest.ResponseRecorder, expectedCode int, expectedStatus string) {
+	t.Helper()
+	if w.Code != expectedCode {
+		t.Fatalf("expected HTTP %d (%s), got %d: %s", expectedCode, expectedStatus, w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("expected JSON response, got %q (%v)", w.Body.String(), err)
+	}
+	if resp["status"] != expectedStatus {
+		t.Fatalf("expected status=%q, got %#v (%s)", expectedStatus, resp["status"], w.Body.String())
+	}
 }
 
 func TestGitHubController(t *testing.T) {
@@ -71,18 +82,23 @@ func TestGitHubController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature-256", validSig)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
-	// 2. Unsupported event -> 200 ignored
+	// 2. Unsupported event: unsigned rejected (401), signed ignored (200)
 	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(body))
 	req.Header.Set("X-GitHub-Event", "star")
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (event not supported)" {
-		t.Fatalf("expected ignored event, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned unsupported event, got %d: %s", w.Code, w.Body.String())
 	}
+
+	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(body))
+	req.Header.Set("X-GitHub-Event", "star")
+	req.Header.Set("X-Hub-Signature-256", validSig)
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assertWebhookStatus(t, w, http.StatusOK, "ignored")
 
 	// 3. Signed unsupported PR action (e.g. labeled) -> 200 ignored; unsigned -> 401
 	labeledBody := []byte(`{"action":"labeled","pull_request":{"number":1},"repository":{"full_name":"acme/repo"}}`)
@@ -102,9 +118,7 @@ func TestGitHubController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature-256", labeledSig)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (action not supported)" {
-		t.Fatalf("expected ignored action, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusOK, "ignored")
 
 	// 4. Invalid signature -> 401
 	req = httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(body))
@@ -125,9 +139,7 @@ func TestGitHubController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(readyMac.Sum(nil)))
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received for ready_for_review, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
 	// 6. @scandrix review comment on PR triggers review
 	triggerCommentBody := []byte(`{"action":"created","issue":{"number":16,"title":"Ready PR","pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/16"}},"comment":{"id":9001,"body":"@scandrix review","user":{"login":"santosh","type":"User"}},"repository":{"full_name":"acme/repo"}}`)
@@ -138,9 +150,7 @@ func TestGitHubController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(tcMac.Sum(nil)))
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received for @scandrix review, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
 	// 7. Bot sticky comment must be ignored (prevents self-trigger loop)
 	botCommentBody := []byte(`{"action":"created","issue":{"number":16,"pull_request":{"url":"https://api.github.com/repos/acme/repo/pulls/16"}},"comment":{"id":9002,"body":"<!-- scandrix-review -->\n@scandrix review","user":{"login":"scandrix-ai[bot]","type":"Bot"}},"repository":{"full_name":"acme/repo"}}`)
@@ -151,9 +161,7 @@ func TestGitHubController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(botMac.Sum(nil)))
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (action not supported)" {
-		t.Fatalf("expected ignored action for bot sticky comment, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusOK, "ignored")
 }
 
 func TestGitLabController(t *testing.T) {
@@ -167,17 +175,16 @@ func TestGitLabController(t *testing.T) {
 	req.Header.Set("X-Gitlab-Token", secret)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
-	// 2. Unsupported event
+	// 2. Unsupported event (signed -> 200 ignored; unsigned -> 401 fail-closed)
 	req = httptest.NewRequest(http.MethodPost, "/gitlab/webhook", bytes.NewReader(body))
 	req.Header.Set("X-Gitlab-Event", "Pipeline Hook")
+	req.Header.Set("X-Gitlab-Token", secret)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (event not supported)" {
-		t.Fatalf("expected ignored event, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 ignored, got %d: %s", w.Code, w.Body.String())
 	}
 
 	// 3. Invalid token
@@ -205,9 +212,7 @@ func TestBitbucketController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature", validSig)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
 	// 2. Data Center event with pullRequest uppercase normalization
 	dcBody := []byte(`{"repository":{"full_name":"acme/repo"},"actor":{"username":"dev"},"pullRequest":{"id":2,"title":"BB DC test","source":{"commit":{"hash":"abc"}},"destination":{"commit":{"hash":"def"}}}}`)
@@ -220,18 +225,15 @@ func TestBitbucketController(t *testing.T) {
 	req.Header.Set("X-Hub-Signature", validSig2)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received for Data Center, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
-	// 3. Unsupported event
+	// 3. Unsupported event (signed -> 200 ignored)
 	req = httptest.NewRequest(http.MethodPost, "/bitbucket/webhook", bytes.NewReader(body))
 	req.Header.Set("X-Event-Key", "repo:push")
+	req.Header.Set("X-Hub-Signature", validSig)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook ignored (event not supported)" {
-		t.Fatalf("expected ignored event, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusOK, "ignored")
 }
 
 func TestAzureReposController(t *testing.T) {
@@ -248,16 +250,14 @@ func TestAzureReposController(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/azure-repos/webhook?token="+encToken, bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-		t.Fatalf("expected 200 Webhook received, got %d: %s", w.Code, w.Body.String())
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 
-	// 2. Missing/invalid token -> 403
+	// 2. Missing/invalid token -> 401 Unauthorized (consistent fail-closed receiver contract)
 	req = httptest.NewRequest(http.MethodPost, "/azure-repos/webhook", bytes.NewReader(body))
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden, got %d", w.Code)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized, got %d", w.Code)
 	}
 
 	// 3. Header fallback
@@ -265,9 +265,7 @@ func TestAzureReposController(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer test-secret-key-123")
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 with header auth, got %d", w.Code)
-	}
+	assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 }
 
 func TestForgejoController(t *testing.T) {
@@ -285,9 +283,7 @@ func TestForgejoController(t *testing.T) {
 		req.Header.Set("X-Gitea-Signature", validSig)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusOK || w.Body.String() != "Webhook received" {
-			t.Fatalf("failed for header %s: got %d: %s", h, w.Code, w.Body.String())
-		}
+		assertWebhookStatus(t, w, http.StatusAccepted, "accepted")
 	}
 }
 

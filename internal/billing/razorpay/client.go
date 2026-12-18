@@ -3,7 +3,9 @@ package razorpay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +62,71 @@ type OrderResponse struct {
 	CreatedAt int64             `json:"created_at"`
 }
 
+func razorpayRetryDelay(attempt int) time.Duration {
+	base := 100 * time.Millisecond
+	backoff := base << attempt
+	var jb [4]byte
+	_, _ = rand.Read(jb[:])
+	jitter := time.Duration(binary.LittleEndian.Uint32(jb[:]) % uint32(50*time.Millisecond))
+	return backoff + jitter
+}
+
+func (c *RazorpayClient) doJSON(ctx context.Context, method, path string, bodyBytes []byte) (int, []byte, error) {
+	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
+	const maxAttempts = 3
+	var lastErr error
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var bodyReader io.Reader
+		if len(bodyBytes) > 0 {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed creating HTTP request: %w", err)
+		}
+		httpReq.Header.Set("Authorization", "Basic "+authStr)
+		if len(bodyBytes) > 0 {
+			httpReq.Header.Set("Content-Type", "application/json")
+		}
+
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			lastErr = err
+			if attempt+1 < maxAttempts && ctx.Err() == nil {
+				timer := time.NewTimer(razorpayRetryDelay(attempt))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return 0, nil, ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
+			return 0, nil, lastErr
+		}
+
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return resp.StatusCode, nil, fmt.Errorf("failed reading razorpay response: %w", readErr)
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError) && attempt+1 < maxAttempts && ctx.Err() == nil {
+			lastErr = fmt.Errorf("status %d: %s", resp.StatusCode, string(respBytes))
+			timer := time.NewTimer(razorpayRetryDelay(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return resp.StatusCode, respBytes, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		return resp.StatusCode, respBytes, nil
+	}
+	return 0, nil, lastErr
+}
+
 // CreateOrder registers a new order with Razorpay.
 func (c *RazorpayClient) CreateOrder(ctx context.Context, req OrderRequest) (*OrderResponse, error) {
 	if c.keyID == "" || c.keySecret == "" {
@@ -71,29 +138,12 @@ func (c *RazorpayClient) CreateOrder(ctx context.Context, req OrderRequest) (*Or
 		return nil, fmt.Errorf("failed marshaling order payload: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/orders", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed creating HTTP request: %w", err)
-	}
-
-	// Basic Auth credentials
-	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
-	httpReq.Header.Set("Authorization", "Basic "+authStr)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
+	status, respBytes, err := c.doJSON(ctx, http.MethodPost, "/orders", bodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("razorpay request failed: %w", err)
 	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed reading razorpay response: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("razorpay order creation failed (status %d): %s", resp.StatusCode, string(respBytes))
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("razorpay order creation failed (status %d): %s", status, string(respBytes))
 	}
 
 	var orderResp OrderResponse
@@ -286,26 +336,12 @@ func (c *RazorpayClient) CreatePaymentLink(ctx context.Context, req PaymentLinkR
 	if err != nil {
 		return nil, fmt.Errorf("failed marshaling payment link payload: %w", err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/payment_links", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed creating payment link request: %w", err)
-	}
-	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
-	httpReq.Header.Set("Authorization", "Basic "+authStr)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
+	status, respBytes, err := c.doJSON(ctx, http.MethodPost, "/payment_links", bodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("razorpay payment_links request failed: %w", err)
 	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed reading razorpay payment link response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("razorpay payment link creation failed (status %d): %s", resp.StatusCode, string(respBytes))
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("razorpay payment link creation failed (status %d): %s", status, string(respBytes))
 	}
 	var out PaymentLinkResponse
 	if err := json.Unmarshal(respBytes, &out); err != nil {
@@ -403,26 +439,12 @@ func (c *RazorpayClient) CreateSubscription(ctx context.Context, req CreateSubsc
 	if err != nil {
 		return nil, fmt.Errorf("failed marshaling create subscription request: %w", err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/subscriptions", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed creating subscription request: %w", err)
-	}
-	authStr := base64.StdEncoding.EncodeToString([]byte(c.keyID + ":" + c.keySecret))
-	httpReq.Header.Set("Authorization", "Basic "+authStr)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(httpReq)
+	status, respBytes, err := c.doJSON(ctx, http.MethodPost, "/subscriptions", bodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("razorpay create subscription request failed: %w", err)
 	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed reading razorpay subscription response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("razorpay create subscription failed (status %d): %s", resp.StatusCode, string(respBytes))
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("razorpay create subscription failed (status %d): %s", status, string(respBytes))
 	}
 
 	var out SubscriptionResponse

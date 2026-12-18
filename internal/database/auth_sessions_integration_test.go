@@ -27,6 +27,12 @@ func TestAuthSessionsPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("SCANDRIX_ANALYTICS_TEST_DATABASE_URL is not configured")
 	}
+	if err := ValidateSafeTestDSN(dsn); err != nil {
+		t.Skip(err.Error())
+	}
+	if IsPoolerDSN(dsn) {
+		t.Skipf("TestAuthSessionsPostgres requires a direct/local PostgreSQL DSN; pooler DSN %s cannot authenticate ephemeral test login roles without a direct session connection", DescribeDSNTarget(dsn))
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

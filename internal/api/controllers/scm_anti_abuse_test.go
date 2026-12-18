@@ -431,7 +431,7 @@ func (m *mockAuthOAuthRepo) CreateWorkspaceWithUser(_ context.Context, ws *model
 	m.users[userEmail] = u
 	return u, nil
 }
-func (m *mockAuthOAuthRepo) UpdateUserStatus(context.Context, uuid.UUID, string) error     { return nil }
+func (m *mockAuthOAuthRepo) UpdateUserStatus(context.Context, uuid.UUID, string) error { return nil }
 func (m *mockAuthOAuthRepo) ConfirmUserEmail(context.Context, uuid.UUID, string) error { return nil }
 func (m *mockAuthOAuthRepo) GetRefreshToken(context.Context, string) (*database.RefreshTokenRecord, error) {
 	return nil, nil

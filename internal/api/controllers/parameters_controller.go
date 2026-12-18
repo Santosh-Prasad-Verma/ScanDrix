@@ -273,7 +273,7 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 		} `json:"organizationAndTeamData"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid parameters payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid parameters payload", nil)
 		return
 	}
 
@@ -288,7 +288,7 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 		entity, err := c.createOrUpdateUC.Execute(r.Context(), wsID, teamUUID, paramdomain.ParameterKey(req.Key), req.ConfigValue, "")
 		if err != nil {
 			slog.Error("Failed persisting workspace parameter", "workspace_id", wsID, "key", req.Key, "error", err)
-			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to persist parameter configuration", nil)
 			return
 		}
 		if c.findByKeyUC != nil {
@@ -314,18 +314,18 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 	if req.Key == "code_review_config" && c.repo != nil && wsID != uuid.Nil {
 		bytes, err := json.Marshal(req.ConfigValue)
 		if err != nil {
-			http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid parameters configuration", nil)
 			return
 		}
 		if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
 			slog.Error("Failed persisting review parameters", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to persist parameter configuration", nil)
 			return
 		}
 		c.invalidateParamCache(r.Context(), wsID, teamUUID, req.Key)
 	} else if c.createOrUpdateUC == nil {
 		slog.Error("Parameters persistence unavailable", "workspace_id", wsID, "key", req.Key)
-		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "parameters persistence unavailable", nil)
 		return
 	}
 
@@ -357,7 +357,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		} `json:"expectedRevisions,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid parameters payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid parameters payload", nil)
 		return
 	}
 
@@ -372,7 +372,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 			curAgentsRev, curKnowledgeRev := findLevelRevisions(formatted, req.RepositoryID, req.DirectoryID)
 			if (req.ExpectedRevisions.CustomAgents != "" && curAgentsRev != "" && curAgentsRev != req.ExpectedRevisions.CustomAgents) ||
 				(req.ExpectedRevisions.Knowledge != "" && curKnowledgeRev != "" && curKnowledgeRev != req.ExpectedRevisions.Knowledge) {
-				http.Error(w, `{"error":"stale configuration revision; reload and try again"}`, http.StatusConflict)
+				writeJSONError(w, r, http.StatusConflict, "stale configuration revision; reload and try again", nil)
 				return
 			}
 		}
@@ -391,7 +391,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		if req.ConfigValue != nil {
 			encoded, err := json.Marshal(req.ConfigValue)
 			if err != nil {
-				http.Error(w, `{"error":"invalid parameters configuration"}`, http.StatusBadRequest)
+				writeJSONError(w, r, http.StatusBadRequest, "invalid parameters configuration", nil)
 				return
 			}
 			bytes = encoded
@@ -400,7 +400,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 			mergedRaw, err := patcher.PatchScopedCodeReviewConfig(r.Context(), wsID, req.RepositoryID, req.DirectoryID, req.DirectoryPaths, bytes, req.InheritFields)
 			if err != nil {
 				slog.Error("Failed patching scoped code review parameters", "workspace_id", wsID, "repository_id", req.RepositoryID, "directory_id", req.DirectoryID, "error", err)
-				http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed to persist parameter configuration", nil)
 				return
 			}
 			var decoded any
@@ -410,12 +410,12 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		} else if saver, ok := c.repo.(scopedConfigSaver); ok {
 			if err := saver.SaveScopedCodeReviewConfig(r.Context(), wsID, req.RepositoryID, req.DirectoryID, req.DirectoryPaths, bytes); err != nil {
 				slog.Error("Failed persisting scoped code review parameters", "workspace_id", wsID, "repository_id", req.RepositoryID, "directory_id", req.DirectoryID, "error", err)
-				http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed to persist parameter configuration", nil)
 				return
 			}
 		} else if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
 			slog.Error("Failed persisting code review parameters", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed to persist parameter configuration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to persist parameter configuration", nil)
 			return
 		}
 		if c.findByKeyUC != nil {
@@ -428,7 +428,7 @@ func (c *ParametersController) handleCreateOrUpdateCodeReview(w http.ResponseWri
 		c.invalidateParamCache(r.Context(), wsID, codeReviewTeamID, string(paramdomain.KeyCodeReviewConfig))
 	} else if c.repo == nil {
 		slog.Error("Code review parameters persistence unavailable", "workspace_id", wsID)
-		http.Error(w, `{"error":"parameters persistence unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "parameters persistence unavailable", nil)
 		return
 	}
 
@@ -537,7 +537,7 @@ func (c *ParametersController) handleGetCodeReviewParameter(w http.ResponseWrite
 func (c *ParametersController) handleCodeReviewScopes(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if repo, ok := c.repo.(interface {
@@ -638,7 +638,7 @@ func (c *ParametersController) handleDeleteRepoParameter(w http.ResponseWriter, 
 		DeleteScopedCodeReviewConfig(ctx context.Context, wsID uuid.UUID, repositoryID, directoryID string) error
 	}); ok && wsID != uuid.Nil && repositoryID != "" {
 		if err := deleter.DeleteScopedCodeReviewConfig(r.Context(), wsID, repositoryID, directoryID); err != nil {
-			http.Error(w, `{"error":"failed deleting repository configuration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed deleting repository configuration", nil)
 			return
 		}
 		c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyCodeReviewConfig))
@@ -951,7 +951,7 @@ func (c *ParametersController) handleCentralizedConfigDownload(w http.ResponseWr
 	if asZip {
 		rc, err := c.centralizedConfigSvc.DownloadConfigZip(r.Context(), wsID.String(), teamID)
 		if err != nil {
-			http.Error(w, `{"error":"failed creating config zip"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating config zip", nil)
 			return
 		}
 		defer rc.Close()
@@ -989,7 +989,7 @@ func (c *ParametersController) handleCentralizedConfigDownload(w http.ResponseWr
 func (c *ParametersController) handleGetReviewParameters(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -998,7 +998,7 @@ func (c *ParametersController) handleGetReviewParameters(w http.ResponseWriter, 
 		var err error
 		reviewBytes, _, err = c.repo.GetWorkspaceParameters(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed loading parameters"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed loading parameters", nil)
 			return
 		}
 	}
@@ -1029,29 +1029,29 @@ func (c *ParametersController) handleGetReviewParameters(w http.ResponseWriter, 
 func (c *ParametersController) handleUpdateReviewParameters(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	var req dtos.ReviewParametersDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid parameters payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid parameters payload", nil)
 		return
 	}
 
 	bytes, err := json.Marshal(req)
 	if err != nil {
-		http.Error(w, `{"error":"failed serializing parameters"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed serializing parameters", nil)
 		return
 	}
 
 	if err := c.repo.UpdateWorkspaceReviewParameters(r.Context(), wsID, bytes); err != nil {
-		http.Error(w, `{"error":"failed updating parameters"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating parameters", nil)
 		return
 	}
 	c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyCodeReviewConfig))
@@ -1063,7 +1063,7 @@ func (c *ParametersController) handleUpdateReviewParameters(w http.ResponseWrite
 func (c *ParametersController) handleGetOrgParameters(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -1072,7 +1072,7 @@ func (c *ParametersController) handleGetOrgParameters(w http.ResponseWriter, r *
 		var err error
 		_, orgBytes, err = c.repo.GetWorkspaceParameters(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed loading org parameters"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed loading org parameters", nil)
 			return
 		}
 	}
@@ -1096,29 +1096,29 @@ func (c *ParametersController) handleGetOrgParameters(w http.ResponseWriter, r *
 func (c *ParametersController) handleUpdateOrgParameters(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	var req dtos.OrgParametersDTO
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid org parameters payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid org parameters payload", nil)
 		return
 	}
 
 	bytes, err := json.Marshal(req)
 	if err != nil {
-		http.Error(w, `{"error":"failed serializing org parameters"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed serializing org parameters", nil)
 		return
 	}
 
 	if err := c.repo.UpdateWorkspaceOrgParameters(r.Context(), wsID, bytes); err != nil {
-		http.Error(w, `{"error":"failed updating org parameters"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating org parameters", nil)
 		return
 	}
 	c.invalidateParamCache(r.Context(), wsID, nil, string(paramdomain.KeyPlatformConfigs))

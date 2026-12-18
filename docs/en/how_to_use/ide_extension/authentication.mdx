@@ -1,0 +1,68 @@
+---
+title: "IDE Authentication (PKCE)"
+description: "Connect scandrix-vscode to ScanDrix Cloud or a self-hosted ScanDrix server using OAuth 2.0 PKCE (S256) and OS keychain SecretStorage."
+---
+
+`scandrix-vscode` authenticates using **OAuth 2.0 Proof Key for Code Exchange (PKCE, `S256`)** via the ScanDrix web dashboard (`/auth/ide`). Long-lived secrets are never stored in plain workspace files—all tokens live exclusively in your editor's encrypted `SecretStorage` (OS Keychain / libsecret / Windows Credential Manager).
+
+## Browser Sign-In Flow
+
+<Steps>
+  <Step title="Start Sign-In from the IDE">
+    Click **Sign in to ScanDrix** in the ScanDrix sidebar or run `ScanDrix: Sign In` (`scandrix.signIn`) from the Command Palette.
+
+    Locally, the extension generates:
+    - A cryptographic random `state` (24 bytes, base64url)
+    - A high-entropy `code_verifier` (48 bytes, base64url)
+    - `code_challenge = base64url(sha256(code_verifier))`
+    - An editor-specific redirect URI matching `${vscode.env.uriScheme}://scandrix.scandrix-vscode/auth`
+  </Step>
+
+  <Step title="Approve Workspace Access in the Browser">
+    Your browser opens `${webBaseUrl}/auth/ide`. If your dashboard access cookie has expired, the page silently attempts a session refresh via `/api/auth/refresh` before redirecting to `/sign-in`.
+
+    If you belong to multiple ScanDrix organizations, use the **Workspace switcher** (`GET /v1/auth/ide/workspaces`) to choose which workspace this IDE session binds to, then click **Authorize IDE**.
+
+    The backend (`POST /v1/auth/ide/authorize`) validates your `code_challenge` and `redirect_uri` against an explicit allowlist, verifies your membership in the chosen workspace, and mints a single-use, 5-minute authorization code hashed with SHA-256 in `ide_oauth_codes`.
+  </Step>
+
+  <Step title="Automatic URI Callback & Token Exchange">
+    The browser redirects back to your editor's custom URI scheme (for example `antigravity://scandrix.scandrix-vscode/auth?code=...&state=...`).
+
+    `ScanDrixUriHandler` validates the `state` against the pending PKCE session and calls `POST /v1/auth/ide/exchange` with `{ code, code_verifier, redirect_uri }`. After constant-time SHA-256 PKCE verification, the server issues:
+    - A short-lived **Ed25519 (EdDSA) access JWT** (`15m` default TTL)
+    - A **30-day rotating refresh token**
+    - Workspace metadata and hourly IDE rate-limit usage
+  </Step>
+</Steps>
+
+## Manual Code Fallback (Headless / Remote SSH / Containers)
+
+If your browser runs on a different machine from a remote SSH, WSL, or Dev Container session and OS custom URI deep-linking does not route back to your editor:
+
+1. Start **ScanDrix: Sign In** so the extension initializes its local `code_verifier` and opens `/auth/ide` (or copy the URL printed/opened).
+2. On `/auth/ide`, copy the displayed one-time authorization code (`issuedCode`) instead of relying on the protocol redirect.
+3. In the editor Command Palette, run **`ScanDrix: Paste Sign-In Code from Browser`** (`scandrix.signInManualCode`) and paste the code into the masked prompt.
+
+<Warning>
+  Run **ScanDrix: Sign In** first before pasting a manual code—without an active local PKCE `code_verifier`, the exchange cannot complete.
+</Warning>
+
+## Data Residency & Self-Hosted Servers
+
+- **ScanDrix Cloud US (default):** `https://api.scandrix.dev` / `https://app.scandrix.dev` (`scandrix.accountRegion: "us"`).
+- **ScanDrix Cloud EU:** `https://eu.api.scandrix.dev` / `https://eu.app.scandrix.dev` (`scandrix.accountRegion: "eu"`).
+- **Self-Hosted Instances:** Run **`ScanDrix: Configure Self-Hosted URL & Sign In`** (`scandrix.signInSelfHosted`) or set `scandrix.apiBaseUrl` and `scandrix.webBaseUrl`.
+
+<Note>
+  To prevent token exfiltration, `urlPolicy.ts` rejects any custom URL that uses plain `http://` unless the host is loopback (`localhost`, `127.0.0.1`, `::1`, `[::1]`). Custom URLs are also blocked in **Restricted Mode** (untrusted workspaces).
+</Note>
+
+## Token Lifecycle & Revocation
+
+| Behavior | How it works |
+| --- | --- |
+| **Proactive & 401 Refresh** | `AuthManager` refreshes automatically within 60 seconds of expiry—and retries once on HTTP `401` both for REST calls and mid-stream SSE reconnects. |
+| **Single-Flight Lock** | Concurrent requests hitting an expired token share a single `refreshInFlight` promise so rotating refresh tokens never trigger reuse detection. |
+| **Reuse Detection** | Refreshing rotates the 30-day token via `POST /v1/auth/ide/refresh`. Replaying a previously rotated token returns `401 token_reuse_detected` and revokes the session family. |
+| **Sign Out** | Running **`ScanDrix: Sign Out`** (`scandrix.signOut`) calls `POST /v1/auth/ide/logout` to revoke the refresh token and active access tokens server-side, then clears all `SecretStorage` keys locally. |

@@ -22,37 +22,37 @@ const (
 type ReviewWarningKind string
 
 const (
-	WarningContextTruncation ReviewWarningKind = "context_truncation"
-	WarningTimeout           ReviewWarningKind = "timeout"
-	WarningMaxStepsExceeded  ReviewWarningKind = "max_steps_exceeded"
-	WarningBatchChunked      ReviewWarningKind = "batch_chunked"
-	WarningModelFallback     ReviewWarningKind = "model_fallback"
+	WarningContextTruncation  ReviewWarningKind = "context_truncation"
+	WarningTimeout            ReviewWarningKind = "timeout"
+	WarningMaxStepsExceeded   ReviewWarningKind = "max_steps_exceeded"
+	WarningBatchChunked       ReviewWarningKind = "batch_chunked"
+	WarningModelFallback      ReviewWarningKind = "model_fallback"
 	WarningRateLimitThrottled ReviewWarningKind = "rate_limit_throttled"
-	WarningCrossRepoGated    ReviewWarningKind = "cross_repo_gated"
+	WarningCrossRepoGated     ReviewWarningKind = "cross_repo_gated"
 )
 
 // ReviewWarning captures actionable telemetry about review fidelity.
 type ReviewWarning struct {
-	Kind                 ReviewWarningKind `json:"kind"`
-	Message              string            `json:"message"`
-	AgentName            string            `json:"agent_name,omitempty"`
-	ModelName            string            `json:"model_name,omitempty"`
-	ContextWindowTokens  int               `json:"context_window_tokens,omitempty"`
-	Timestamp            time.Time         `json:"timestamp"`
+	Kind                ReviewWarningKind `json:"kind"`
+	Message             string            `json:"message"`
+	AgentName           string            `json:"agent_name,omitempty"`
+	ModelName           string            `json:"model_name,omitempty"`
+	ContextWindowTokens int               `json:"context_window_tokens,omitempty"`
+	Timestamp           time.Time         `json:"timestamp"`
 }
 
 // ReviewOptions specifies category enablement, mode, and thresholds.
 type ReviewOptions struct {
-	Bug           bool                   `json:"bug"`
-	Security      bool                   `json:"security"`
-	Performance   bool                   `json:"performance"`
-	Architecture  bool                   `json:"architecture"`
-	DrixyRules    bool                   `json:"drixy_rules"`
-	BusinessLogic bool                   `json:"business_logic"`
-	ReviewMode    ReviewMode             `json:"review_mode"`
-	MaxTokens     int                    `json:"max_tokens"`
-	MaxSteps      int                    `json:"max_steps"`
-	FastBudget    int                    `json:"fast_budget"`
+	Bug            bool                   `json:"bug"`
+	Security       bool                   `json:"security"`
+	Performance    bool                   `json:"performance"`
+	Architecture   bool                   `json:"architecture"`
+	DrixyRules     bool                   `json:"drixy_rules"`
+	BusinessLogic  bool                   `json:"business_logic"`
+	ReviewMode     ReviewMode             `json:"review_mode"`
+	MaxTokens      int                    `json:"max_tokens"`
+	MaxSteps       int                    `json:"max_steps"`
+	FastBudget     int                    `json:"fast_budget"`
 	FailOnSeverity models.FindingSeverity `json:"fail_on_severity,omitempty"`
 }
 
@@ -125,20 +125,20 @@ type DrixyRule struct {
 
 // ReviewAgentInput provides context supplied to each specialist agent.
 type ReviewAgentInput struct {
-	PRNumber        int             `json:"pr_number"`
-	Title           string          `json:"title"`
-	Description     string          `json:"description"`
-	RepositoryName  string          `json:"repository_name"`
-	BaseSHA         string          `json:"base_sha"`
-	HeadSHA         string          `json:"head_sha"`
-	BaseBranch      string          `json:"base_branch"`
-	HeadBranch      string          `json:"head_branch"`
-	AuthorUsername  string          `json:"author_username"`
-	ChangedFiles    []ChangedFile   `json:"changed_files"`
-	ReviewOptions   ReviewOptions   `json:"review_options"`
-	DrixyRules      []DrixyRule     `json:"drixy_rules,omitempty"`
-	WorkspaceID     uuid.UUID       `json:"workspace_id"`
-	RepositoryID    uuid.UUID       `json:"repository_id"`
+	PRNumber          int             `json:"pr_number"`
+	Title             string          `json:"title"`
+	Description       string          `json:"description"`
+	RepositoryName    string          `json:"repository_name"`
+	BaseSHA           string          `json:"base_sha"`
+	HeadSHA           string          `json:"head_sha"`
+	BaseBranch        string          `json:"base_branch"`
+	HeadBranch        string          `json:"head_branch"`
+	AuthorUsername    string          `json:"author_username"`
+	ChangedFiles      []ChangedFile   `json:"changed_files"`
+	ReviewOptions     ReviewOptions   `json:"review_options"`
+	DrixyRules        []DrixyRule     `json:"drixy_rules,omitempty"`
+	WorkspaceID       uuid.UUID       `json:"workspace_id"`
+	RepositoryID      uuid.UUID       `json:"repository_id"`
 	ExternalContext   string          `json:"external_context,omitempty"`
 	PriorBatchContext string          `json:"prior_batch_context,omitempty"`
 	ParentWarnings    []ReviewWarning `json:"parent_warnings,omitempty"`
@@ -146,27 +146,31 @@ type ReviewAgentInput struct {
 
 // AgentFinding represents a code issue detected by a specialist reviewer.
 type AgentFinding struct {
-	ID                 uuid.UUID              `json:"id"`
-	RuleID             *uuid.UUID             `json:"rule_id,omitempty"`
-	AgentName          string                 `json:"agent_name"`
-	FilePath           string                 `json:"file_path"`
-	StartLine          int                    `json:"start_line"`
-	EndLine            int                    `json:"end_line"`
-	Severity           models.FindingSeverity `json:"severity"`
-	Confidence         string                 `json:"confidence"` // "HIGH", "MEDIUM", "LOW"
-	Category           string                 `json:"category"`
-	Title              string                 `json:"title"`
-	Description        string                 `json:"description"`
-	Remediation        string                 `json:"remediation"`
-	SuggestedDiff      string                 `json:"suggested_diff,omitempty"`
-	ExistingCode       string                 `json:"existing_code,omitempty"`
-	ImprovedCode       string                 `json:"improved_code,omitempty"`
-	OneSentenceSummary string                 `json:"one_sentence_summary,omitempty"`
-	Blocking           bool                   `json:"blocking"`
-	Fingerprint        string                 `json:"fingerprint"`
-	DisputeStatus      string                 `json:"dispute_status,omitempty"`  // "NONE", "PARTIAL", "RESOLVED"
-	ArbiterVerdict     string                 `json:"arbiter_verdict,omitempty"` // "CONFIRMED", "DOWNGRADED", "ENHANCED", "DISPUTED"
-	ContributingAgents []string               `json:"contributing_agents,omitempty"`
+	ID                      uuid.UUID              `json:"id"`
+	RuleID                  *uuid.UUID             `json:"rule_id,omitempty"`
+	AgentName               string                 `json:"agent_name"`
+	FilePath                string                 `json:"file_path"`
+	StartLine               int                    `json:"start_line"`
+	EndLine                 int                    `json:"end_line"`
+	Severity                models.FindingSeverity `json:"severity"`
+	Confidence              string                 `json:"confidence"` // "HIGH", "MEDIUM", "LOW"
+	Category                string                 `json:"category"`
+	Title                   string                 `json:"title"`
+	Description             string                 `json:"description"`
+	Remediation             string                 `json:"remediation"`
+	SuggestedDiff           string                 `json:"suggested_diff,omitempty"`
+	ExistingCode            string                 `json:"existing_code,omitempty"`
+	ImprovedCode            string                 `json:"improved_code,omitempty"`
+	OneSentenceSummary      string                 `json:"one_sentence_summary,omitempty"`
+	Blocking                bool                   `json:"blocking"`
+	Fingerprint             string                 `json:"fingerprint"`
+	DisputeStatus           string                 `json:"dispute_status,omitempty"`  // "NONE", "PARTIAL", "RESOLVED"
+	ArbiterVerdict          string                 `json:"arbiter_verdict,omitempty"` // "CONFIRMED", "DOWNGRADED", "ENHANCED", "DISPUTED"
+	ContributingAgents      []string               `json:"contributing_agents,omitempty"`
+	ClaimKind               string                 `json:"claim_kind,omitempty"` // "unused" | "missing" | "duplicate" | "none"
+	ClaimSymbol             string                 `json:"claim_symbol,omitempty"`
+	ClaimPath               string                 `json:"claim_path,omitempty"`
+	NeedsRepositoryEvidence bool                   `json:"needs_repository_evidence,omitempty"`
 }
 
 // ReviewAgentOutput aggregates the findings and telemetry of a single agent execution.

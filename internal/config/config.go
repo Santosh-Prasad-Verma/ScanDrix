@@ -38,10 +38,9 @@ type Config struct {
 	APIPort      int
 	WebhooksPort int
 
-	// Database & Supabase Dual-Rail Connection Strings
+	// Database (Neon PostgreSQL)
 	DatabaseURL       string
-	SupabasePoolerURL string
-	SupabaseDirectURL string
+	DatabaseDirectURL string
 
 	// Message Queue & Ordered Multi-Provider Failover Chain
 	// Order: Primary RabbitMQ (CloudAMQP) -> Self-hosted RabbitMQ -> AWS SQS FIFO -> Cloudflare Queues -> Upstash QStash -> Postgres In-Process Outbox
@@ -77,11 +76,8 @@ type Config struct {
 	S3SecretAccessKey string
 	S3ForcePathStyle  bool
 
-	// Dedicated Avatar Storage: Neon Object Storage Primary + Supabase Storage Fallback
-	SupabaseURL           string
-	SupabaseServiceKey    string
-	SupabaseStorageBucket string
-	SupabaseAvatarBucket  string
+	// Dedicated Avatar Storage: Neon Object Storage
+	AvatarBucket string
 
 	NeonStorageBucket          string
 	NeonStorageEndpoint        string
@@ -91,13 +87,13 @@ type Config struct {
 	NeonStorageUseCase         string
 
 	// Security & Auth Secrets
-	JWTSecret                string
-	JWTPrivateKey            string
-	JWTPublicKeys            string
-	JWTKeyID                 string
-	JWTAllowLegacyHS256      bool
-	Experimental             ExperimentalFlags
-	KMSMasterKey             string
+	JWTSecret                    string
+	JWTPrivateKey                string
+	JWTPublicKeys                string
+	JWTKeyID                     string
+	JWTAllowLegacyHS256          bool
+	Experimental                 ExperimentalFlags
+	KMSMasterKey                 string
 	SCIMBearerToken              string
 	HelpdeskJWTPrivateKeyPEM     string
 	GDPRPseudonymSecret          string
@@ -276,28 +272,65 @@ type Config struct {
 	RulesLLMMinConfidence        float64
 
 	// Ephemeral Sandbox Execution & Ordered Multi-Provider Failover
-	SandboxProvider            string
-	E2BAPIKey                  string
-	E2BAPIKeys                 []string
-	E2BDomain                  string
-	E2BEndpoint                string
-	E2BTemplateID              string
-	E2BTemplateGraphID         string
-	E2BProxyHost               string
-	E2BProxyPort               string
-	E2BProxyPassword           string
-	E2BProxyMethod             string
-	E2BFallbackAPIKey          string
-	E2BFallbackProjectID       string
-	E2BFallbackLegacyProjectID string
-	E2BFallbackRegion          string
-	E2BFallbackEndpoint        string
-	VercelToken                string
-	VercelAccountSlug          string
-	VercelProjectID            string
-	VercelTeamID               string
-	VercelSandboxEnabled       bool
-	ProofOfFixSandboxEnabled   bool
+	SandboxProvider              string
+	SandboxProdFallbackProviders []string
+	E2BAPIKey                    string
+	E2BAPIKeys                   []string
+	E2BPlan                      string
+	SandboxMaxConcurrentSlots    int
+	SandboxMaxWorkspaceSlots     int
+	SandboxSlotTTLSec            int
+	E2BDomain                    string
+	E2BEndpoint                  string
+	E2BTemplateID                string
+	E2BTemplateStaticID          string
+	E2BTemplateTestID            string
+	E2BTemplateGraphID           string
+	E2BProxyHost                 string
+	E2BProxyPort                 string
+	E2BProxyPassword             string
+	E2BProxyMethod               string
+	E2BFallbackAPIKey            string
+	E2BFallbackProjectID         string
+	E2BFallbackLegacyProjectID   string
+	E2BFallbackRegion            string
+	E2BFallbackEndpoint          string
+	E2BFallbackTemplateID        string
+	E2BFallbackTemplateStaticID  string
+	E2BFallbackTemplateTestID    string
+	E2BFallbackTemplateGraphID   string
+	CloneEnclaveURL              string
+	CloneEnclaveSharedSecret     string
+	VercelToken                  string
+	VercelAccountSlug            string
+	VercelProjectID              string
+	VercelTeamID                 string
+	VercelSandboxEnabled         bool
+	VercelSnapshotID             string
+	VercelSnapshotStaticID       string
+	VercelSnapshotTestID         string
+	VercelSnapshotGraphID        string
+	VercelSandboxVCPUs           int
+	InstaboxAPIKey               string
+	InstaboxAPIURL               string
+	InstaboxTemplateID           string
+	InstaboxTemplateStaticID     string
+	InstaboxTemplateTestID       string
+	InstaboxTemplateGraphID      string
+	InstaboxGuestUser            string
+	InstaboxVCPUs                int
+	InstaboxMemMiB               int
+	SandscaleAPIKey              string
+	SandscaleAPIURL              string
+	SandscaleTemplateID          string
+	SandscaleTemplateStaticID    string
+	SandscaleTemplateTestID      string
+	SandscaleTemplateGraphID     string
+	SandscaleCPUCount            int
+	SandscaleMemMB               int
+	SandscaleDiskMB              int
+	SandscaleEnvironmentID       string
+	ProofOfFixSandboxEnabled     bool
 
 	// Multi-Model Configuration
 	AIModelTriage      string
@@ -331,7 +364,12 @@ type Config struct {
 // ═══════════════════════════════════════════════════════════════
 
 // LoadEnvFiles loads .env.local and .env cascade cleanly before early logger/tracer initialization.
+// If SCANDRIX_ENV_FILE is set, only that explicit file is loaded.
 func LoadEnvFiles() {
+	if envFile := strings.TrimSpace(os.Getenv("SCANDRIX_ENV_FILE")); envFile != "" {
+		_ = godotenv.Load(envFile)
+		return
+	}
 	// Cascade: .env.local (per-dev overrides) wins, .env provides team baseline defaults.
 	_ = godotenv.Load(".env.local")
 	_ = godotenv.Load(".env")
@@ -339,10 +377,10 @@ func LoadEnvFiles() {
 	_ = godotenv.Load("../.env")
 }
 
-// Load reads and validates configuration from environment variables and local .env files.
+// Load reads and validates configuration from environment variables.
+// Callers in cmd/*/main.go should call LoadEnvFiles() explicitly before Load().
 // In accordance with Master Rule 1.6, it fails fast if critical variables are missing.
 func Load() (*Config, error) {
-	LoadEnvFiles()
 
 	envStr := resolveEffectiveEnvString()
 	var appEnv AppEnvironment
@@ -419,10 +457,8 @@ func Load() (*Config, error) {
 		workerConcurrency = 8
 	}
 
-	supabasePoolerURL := os.Getenv("SUPABASE_POOLER_URL")
-	supabaseDirectURL := firstNonEmptyEnv("MIGRATION_DATABASE_URL", "DIRECT_URL", "DATABASE_URL_UNPOOLED", "SUPABASE_DIRECT_URL")
-
-	dbURL := firstNonEmptyEnv("DATABASE_URL", "NEON_DATABASE_URL", "SUPABASE_POOLER_URL", "SUPABASE_DATABASE_URL")
+	dbDirectURL := firstNonEmptyEnv("MIGRATION_DATABASE_URL", "DIRECT_URL", "DATABASE_URL_UNPOOLED")
+	dbURL := firstNonEmptyEnv("DATABASE_URL", "NEON_DATABASE_URL")
 
 	rmqURL := os.Getenv("RABBITMQ_URL")
 	if rmqURL == "" {
@@ -460,76 +496,72 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Environment:                      appEnv,
-		APIPort:                          apiPort,
-		WebhooksPort:                     webhooksPort,
-		DatabaseURL:                      dbURL,
-		SupabasePoolerURL:                supabasePoolerURL,
-		SupabaseDirectURL:                supabaseDirectURL,
-		RabbitMQURL:                      rmqURL,
-		RabbitMQFallbackURL:              rmqFallbackURL,
-		SQSFIFOQueueURL:                  strings.TrimSpace(os.Getenv("SQS_FIFO_QUEUE_URL")),
-		SQSFallbackQueueURL:              strings.TrimSpace(os.Getenv("SQS_FALLBACK_QUEUE_URL")),
-		SQSEndpoint:                      firstNonEmptyEnv("SQS_ENDPOINT", "AWS_ENDPOINT_URL"),
-		SQSFallbackEndpoint:              strings.TrimSpace(os.Getenv("SQS_FALLBACK_ENDPOINT")),
-		SQSRegion:                        firstNonEmptyEnv("SQS_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"),
-		SQSAccessKeyID:                   firstNonEmptyEnv("SQS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
-		SQSSecretAccessKey:               firstNonEmptyEnv("SQS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
-		CloudflareAccountID:              strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")),
-		CloudflareQueueID:                strings.TrimSpace(os.Getenv("CLOUDFLARE_QUEUE_ID")),
-		CloudflareQueuesToken:            firstNonEmptyEnv("CLOUDFLARE_QUEUES_API_TOKEN", "CLOUDFLARE_API_TOKEN"),
-		CloudflareQueuesBaseURL:          getEnvOrDefault("CLOUDFLARE_QUEUES_BASE_URL", "https://api.cloudflare.com/client/v4"),
-		CloudflareQueuesPollIntervalSec:  cfPollSec,
-		QStashURL:                        getEnvOrDefault("QSTASH_URL", "https://qstash.upstash.io"),
-		QStashToken:                      strings.TrimSpace(os.Getenv("QSTASH_TOKEN")),
-		QStashCallbackURL:                qstashCallback,
-		QStashCurrentSigningKey:          strings.TrimSpace(os.Getenv("QSTASH_CURRENT_SIGNING_KEY")),
-		QStashNextSigningKey:             strings.TrimSpace(os.Getenv("QSTASH_NEXT_SIGNING_KEY")),
-		WorkerQStashDispatchURL:          strings.TrimSpace(os.Getenv("WORKER_QSTASH_DISPATCH_URL")),
-		RedisURL:                         getEnvOrDefault("REDIS_URL", "redis://localhost:6379"),
-		S3Endpoint:                       getEnvOrDefault("S3_ENDPOINT", os.Getenv("AWS_S3_ENDPOINT")),
-		S3Region:                         getEnvOrDefault("S3_REGION", getEnvOrDefault("AWS_REGION", "ap-south-1")),
-		S3Bucket:                         getEnvOrDefault("S3_BUCKET", getEnvOrDefault("AWS_S3_BUCKET", "scandrix-artifacts")),
-		S3AccessKeyID:                    firstNonEmptyEnv("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
-		S3SecretAccessKey:                firstNonEmptyEnv("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
-		S3ForcePathStyle:                 getEnvBoolOrDefault("S3_FORCE_PATH_STYLE", os.Getenv("S3_ENDPOINT") != ""),
-		SupabaseURL:                      os.Getenv("SUPABASE_URL"),
-		SupabaseServiceKey:               firstNonEmptyEnv("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY"),
-		SupabaseStorageBucket:            getEnvOrDefault("SUPABASE_STORAGE_BUCKET", "scandrix-artifacts"),
-		SupabaseAvatarBucket:             getEnvOrDefault("SUPABASE_AVATAR_BUCKET", "user-avatars"),
-		NeonStorageBucket:                getEnvOrDefault("NEON_STORAGE_BUCKET", "uploads"),
-		NeonStorageEndpoint:              strings.TrimSpace(os.Getenv("NEON_STORAGE_ENDPOINT")),
-		NeonStorageRegion:                getEnvOrDefault("NEON_STORAGE_REGION", "us-east-1"),
-		NeonStorageAccessKeyID:           strings.TrimSpace(os.Getenv("NEON_STORAGE_ACCESS_KEY_ID")),
-		NeonStorageSecretAccessKey:       strings.TrimSpace(os.Getenv("NEON_STORAGE_SECRET_ACCESS_KEY")),
-		NeonStorageUseCase:               getEnvOrDefault("NEON_STORAGE_USE_CASE", "avatar_and_media_only"),
-		GitHubToken:                      os.Getenv("GITHUB_TOKEN"),
-		GitLabToken:                      os.Getenv("GITLAB_TOKEN"),
-		GitHubWebhookSecret:              os.Getenv("GITHUB_WEBHOOK_SECRET"),
-		GitLabWebhookSecret:              os.Getenv("GITLAB_WEBHOOK_SECRET"),
-		BitbucketUsername:                os.Getenv("BITBUCKET_USERNAME"),
-		BitbucketPassword:                os.Getenv("BITBUCKET_PASSWORD"),
-		BitbucketWebhookSecret:           os.Getenv("BITBUCKET_WEBHOOK_SECRET"),
-		AzureDevOpsPAT:                   os.Getenv("AZURE_DEVOPS_PAT"),
-		AzureDevOpsWebhookSecret:         os.Getenv("AZURE_DEVOPS_WEBHOOK_SECRET"),
-		ForgejoToken:                     os.Getenv("FORGEJO_TOKEN"),
-		ForgejoWebhookSecret:             os.Getenv("FORGEJO_WEBHOOK_SECRET"),
-		ForgejoBaseURL:                   getEnvOrDefault("FORGEJO_BASE_URL", "https://codeberg.org"),
-		JWTSecret:                        os.Getenv("JWT_SECRET"),
-		JWTPrivateKey:                    LoadPEMFromEnvOrFile("JWT_PRIVATE_KEY", "JWT_PRIVATE_KEY_PATH"),
-		JWTPublicKeys:                    strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS")),
-		JWTKeyID:                         strings.TrimSpace(os.Getenv("JWT_KEY_ID")),
-		JWTAllowLegacyHS256:              getEnvBoolOrDefault("JWT_ALLOW_LEGACY_HS256", false),
-		Experimental:                     LoadExperimentalFlags(),
-		KMSMasterKey:                     os.Getenv("KMS_MASTER_KEY"),
-		SCIMBearerToken:                  os.Getenv("SCIM_BEARER_TOKEN"),
-		HelpdeskJWTPrivateKeyPEM:         os.Getenv("HELPDESK_JWT_PRIVATE_KEY_PEM"),
-		GDPRPseudonymSecret:              strings.TrimSpace(os.Getenv("GDPR_PSEUDONYM_SECRET")),
-		PrivacyGrievanceOfficerName:      getEnvOrDefault("PRIVACY_GRIEVANCE_OFFICER_NAME", "Grievance & Data Protection Officer"),
-		PrivacyGrievanceOfficerEmail:     getEnvOrDefault("PRIVACY_GRIEVANCE_OFFICER_EMAIL", "privacy@scandrix.dev"),
-		PrivacyNoticeVersion:             getEnvOrDefault("PRIVACY_NOTICE_VERSION", "2026-12"),
-		AirGapped:                        os.Getenv("AIR_GAPPED") == "true",
-		AirGapAllowedHosts:               parseCommaSeparated(getEnvOrDefault("AIRGAP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1")),
+		Environment:                     appEnv,
+		APIPort:                         apiPort,
+		WebhooksPort:                    webhooksPort,
+		DatabaseURL:                     dbURL,
+		DatabaseDirectURL:               dbDirectURL,
+		RabbitMQURL:                     rmqURL,
+		RabbitMQFallbackURL:             rmqFallbackURL,
+		SQSFIFOQueueURL:                 strings.TrimSpace(os.Getenv("SQS_FIFO_QUEUE_URL")),
+		SQSFallbackQueueURL:             strings.TrimSpace(os.Getenv("SQS_FALLBACK_QUEUE_URL")),
+		SQSEndpoint:                     firstNonEmptyEnv("SQS_ENDPOINT", "AWS_ENDPOINT_URL"),
+		SQSFallbackEndpoint:             strings.TrimSpace(os.Getenv("SQS_FALLBACK_ENDPOINT")),
+		SQSRegion:                       firstNonEmptyEnv("SQS_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"),
+		SQSAccessKeyID:                  firstNonEmptyEnv("SQS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
+		SQSSecretAccessKey:              firstNonEmptyEnv("SQS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+		CloudflareAccountID:             strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID")),
+		CloudflareQueueID:               strings.TrimSpace(os.Getenv("CLOUDFLARE_QUEUE_ID")),
+		CloudflareQueuesToken:           firstNonEmptyEnv("CLOUDFLARE_QUEUES_API_TOKEN", "CLOUDFLARE_API_TOKEN"),
+		CloudflareQueuesBaseURL:         getEnvOrDefault("CLOUDFLARE_QUEUES_BASE_URL", "https://api.cloudflare.com/client/v4"),
+		CloudflareQueuesPollIntervalSec: cfPollSec,
+		QStashURL:                       getEnvOrDefault("QSTASH_URL", "https://qstash.upstash.io"),
+		QStashToken:                     strings.TrimSpace(os.Getenv("QSTASH_TOKEN")),
+		QStashCallbackURL:               qstashCallback,
+		QStashCurrentSigningKey:         strings.TrimSpace(os.Getenv("QSTASH_CURRENT_SIGNING_KEY")),
+		QStashNextSigningKey:            strings.TrimSpace(os.Getenv("QSTASH_NEXT_SIGNING_KEY")),
+		WorkerQStashDispatchURL:         strings.TrimSpace(os.Getenv("WORKER_QSTASH_DISPATCH_URL")),
+		RedisURL:                        getEnvOrDefault("REDIS_URL", "redis://localhost:6379"),
+		S3Endpoint:                      getEnvOrDefault("S3_ENDPOINT", os.Getenv("AWS_S3_ENDPOINT")),
+		S3Region:                        getEnvOrDefault("S3_REGION", getEnvOrDefault("AWS_REGION", "ap-south-1")),
+		S3Bucket:                        getEnvOrDefault("S3_BUCKET", getEnvOrDefault("AWS_S3_BUCKET", "scandrix-artifacts")),
+		S3AccessKeyID:                   firstNonEmptyEnv("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
+		S3SecretAccessKey:               firstNonEmptyEnv("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+		S3ForcePathStyle:                getEnvBoolOrDefault("S3_FORCE_PATH_STYLE", os.Getenv("S3_ENDPOINT") != ""),
+		AvatarBucket:                    getEnvOrDefault("AVATAR_BUCKET", "user-avatars"),
+		NeonStorageBucket:               getEnvOrDefault("NEON_STORAGE_BUCKET", "uploads"),
+		NeonStorageEndpoint:             strings.TrimSpace(os.Getenv("NEON_STORAGE_ENDPOINT")),
+		NeonStorageRegion:               getEnvOrDefault("NEON_STORAGE_REGION", "us-east-1"),
+		NeonStorageAccessKeyID:          strings.TrimSpace(os.Getenv("NEON_STORAGE_ACCESS_KEY_ID")),
+		NeonStorageSecretAccessKey:      strings.TrimSpace(os.Getenv("NEON_STORAGE_SECRET_ACCESS_KEY")),
+		NeonStorageUseCase:              getEnvOrDefault("NEON_STORAGE_USE_CASE", "avatar_and_media_only"),
+		GitHubToken:                     os.Getenv("GITHUB_TOKEN"),
+		GitLabToken:                     os.Getenv("GITLAB_TOKEN"),
+		GitHubWebhookSecret:             os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		GitLabWebhookSecret:             os.Getenv("GITLAB_WEBHOOK_SECRET"),
+		BitbucketUsername:               os.Getenv("BITBUCKET_USERNAME"),
+		BitbucketPassword:               os.Getenv("BITBUCKET_PASSWORD"),
+		BitbucketWebhookSecret:          os.Getenv("BITBUCKET_WEBHOOK_SECRET"),
+		AzureDevOpsPAT:                  os.Getenv("AZURE_DEVOPS_PAT"),
+		AzureDevOpsWebhookSecret:        os.Getenv("AZURE_DEVOPS_WEBHOOK_SECRET"),
+		ForgejoToken:                    os.Getenv("FORGEJO_TOKEN"),
+		ForgejoWebhookSecret:            os.Getenv("FORGEJO_WEBHOOK_SECRET"),
+		ForgejoBaseURL:                  getEnvOrDefault("FORGEJO_BASE_URL", "https://codeberg.org"),
+		JWTSecret:                       os.Getenv("JWT_SECRET"),
+		JWTPrivateKey:                   LoadPEMFromEnvOrFile("JWT_PRIVATE_KEY", "JWT_PRIVATE_KEY_PATH"),
+		JWTPublicKeys:                   strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS")),
+		JWTKeyID:                        strings.TrimSpace(os.Getenv("JWT_KEY_ID")),
+		JWTAllowLegacyHS256:             getEnvBoolOrDefault("JWT_ALLOW_LEGACY_HS256", false),
+		Experimental:                    LoadExperimentalFlags(),
+		KMSMasterKey:                    os.Getenv("KMS_MASTER_KEY"),
+		SCIMBearerToken:                 os.Getenv("SCIM_BEARER_TOKEN"),
+		HelpdeskJWTPrivateKeyPEM:        os.Getenv("HELPDESK_JWT_PRIVATE_KEY_PEM"),
+		GDPRPseudonymSecret:             strings.TrimSpace(os.Getenv("GDPR_PSEUDONYM_SECRET")),
+		PrivacyGrievanceOfficerName:     getEnvOrDefault("PRIVACY_GRIEVANCE_OFFICER_NAME", "Grievance & Data Protection Officer"),
+		PrivacyGrievanceOfficerEmail:    getEnvOrDefault("PRIVACY_GRIEVANCE_OFFICER_EMAIL", "privacy@scandrix.dev"),
+		PrivacyNoticeVersion:            getEnvOrDefault("PRIVACY_NOTICE_VERSION", "2026-12"),
+		AirGapped:                       os.Getenv("AIR_GAPPED") == "true",
+		AirGapAllowedHosts:              parseCommaSeparated(getEnvOrDefault("AIRGAP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1")),
 		AppBaseURL: func() string {
 			v := strings.TrimSpace(os.Getenv("APP_BASE_URL"))
 			if v == "" && appEnv != EnvProduction && appEnv != EnvStaging {
@@ -537,86 +569,86 @@ func Load() (*Config, error) {
 			}
 			return v
 		}(),
-		APIPublicURL:                     firstNonEmptyEnv("API_PUBLIC_URL", "API_URL"),
-		GitHubAppID:                      strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
-		GitHubAppSlug:                    strings.TrimSpace(os.Getenv("GITHUB_APP_SLUG")),
-		GitHubAppClientID:                strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_ID")),
-		GitHubAppClientSecret:            strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_SECRET")),
-		GitHubAppPrivateKey:              LoadPEMFromEnvOrFile("GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH"),
-		WebhookPublicURL:                 resolveWebhookPublicURL(),
-		GitHubOAuthClientID:              os.Getenv("GITHUB_OAUTH_CLIENT_ID"),
-		GitHubOAuthClientSecret:          os.Getenv("GITHUB_OAUTH_CLIENT_SECRET"),
-		GitLabOAuthClientID:              os.Getenv("GITLAB_OAUTH_CLIENT_ID"),
-		GitLabOAuthClientSecret:          os.Getenv("GITLAB_OAUTH_CLIENT_SECRET"),
-		BitbucketOAuthClientID:           os.Getenv("BITBUCKET_OAUTH_CLIENT_ID"),
-		BitbucketOAuthClientSecret:       os.Getenv("BITBUCKET_OAUTH_CLIENT_SECRET"),
-		GoogleOAuthClientID:              firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_ID", "API_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
-		GoogleOAuthClientSecret:          firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_SECRET", "API_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
-		GitHubOAuthRedirectURI:           os.Getenv("GITHUB_OAUTH_REDIRECT_URI"),
-		GitLabOAuthRedirectURI:           getEnvOrDefault("GITLAB_OAUTH_REDIRECT_URI", os.Getenv("GLOBAL_GITLAB_REDIRECT_URL")),
-		BitbucketOAuthRedirectURI:        os.Getenv("BITBUCKET_OAUTH_REDIRECT_URI"),
-		GoogleOAuthRedirectURI:           firstNonEmptyEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"),
-		NotificationEmailProvider:        notificationEmailProvider,
-		ResendAPIKey:                     resendKey,
-		ResendTestEmail:                  resendTestEmail,
-		SMTPHost:                         smtpHost,
-		SMTPPort:                         smtpPort,
-		SMTPUsername:                     smtpUser,
-		SMTPPassword:                     smtpPass,
-		SMTPFrom:                         getEnvOrDefault("SMTP_FROM", "no-reply@scandrix.dev"),
-		DefaultEmailFrom:                 firstNonEmptyEnv("EMAIL_FROM", "DEFAULT_EMAIL_FROM", "SMTP_FROM"),
-		MailerSendAPIKey:                 strings.TrimSpace(os.Getenv("MAILERSEND_API_KEY")),
-		MailerSendFrom:                   strings.TrimSpace(os.Getenv("MAILERSEND_FROM")),
-		SenderAPIKey:                     strings.TrimSpace(os.Getenv("SENDER_API_KEY")),
-		SenderFrom:                       strings.TrimSpace(os.Getenv("SENDER_FROM")),
-		SendPulseClientID:                strings.TrimSpace(os.Getenv("SENDPULSE_CLIENT_ID")),
-		SendPulseClientSecret:            strings.TrimSpace(os.Getenv("SENDPULSE_CLIENT_SECRET")),
-		SendPulseFrom:                    strings.TrimSpace(os.Getenv("SENDPULSE_FROM")),
-		EmailLabsAppKey:                  strings.TrimSpace(os.Getenv("EMAILLABS_APP_KEY")),
-		EmailLabsSecretKey:               strings.TrimSpace(os.Getenv("EMAILLABS_SECRET_KEY")),
-		EmailLabsSMTPAccount:             strings.TrimSpace(os.Getenv("EMAILLABS_SMTP_ACCOUNT")),
-		EmailLabsFrom:                    strings.TrimSpace(os.Getenv("EMAILLABS_FROM")),
-		MailtrapAPIToken:                 strings.TrimSpace(os.Getenv("MAILTRAP_API_TOKEN")),
-		MailtrapFrom:                     strings.TrimSpace(os.Getenv("MAILTRAP_FROM")),
-		MailtrapCategory:                 strings.TrimSpace(os.Getenv("MAILTRAP_CATEGORY")),
-		MailgunAPIKey:                    strings.TrimSpace(os.Getenv("MAILGUN_API_KEY")),
-		MailgunDomain:                    strings.TrimSpace(os.Getenv("MAILGUN_DOMAIN")),
-		MailgunRegion:                    getEnvOrDefault("MAILGUN_REGION", "us"),
-		MailgunFrom:                      strings.TrimSpace(os.Getenv("MAILGUN_FROM")),
-		BrevoAPIKey:                      brevoKey,
-		BrevoSMTPHost:                    brevoHost,
-		BrevoSMTPPort:                    brevoPort,
-		BrevoSMTPUsername:                brevoUser,
-		BrevoSMTPPassword:                brevoPass,
-		BrevoSMTPFrom:                    brevoFrom,
-		RequireEmailVerification:         requireEmailVerification,
-		BlockedEmailDomains:              parseCommaSeparated(os.Getenv("BLOCKED_EMAIL_DOMAINS")),
-		TurnstileSecretKey:               os.Getenv("TURNSTILE_SECRET_KEY"),
-		BigDataCloudAPIKey:               strings.TrimSpace(os.Getenv("BIGDATACLOUD_API_KEY")),
-		BigDataCloudAPIURL:               getEnvOrDefault("BIGDATACLOUD_API_URL", "https://api-bdc.net/data"),
-		BigDataCloudBlockTor:             parseBoolOrDefault(os.Getenv("BIGDATACLOUD_BLOCK_TOR"), true),
-		BigDataCloudBlockHosting:         parseBoolOrDefault(os.Getenv("BIGDATACLOUD_BLOCK_HOSTING"), false),
-		ZohoDeskOrgID:                    strings.TrimSpace(os.Getenv("ZOHO_DESK_ORG_ID")),
-		ZohoDeskDepartmentID:             strings.TrimSpace(os.Getenv("ZOHO_DESK_DEPARTMENT_ID")),
-		ZohoDeskClientID:                 strings.TrimSpace(os.Getenv("ZOHO_DESK_CLIENT_ID")),
-		ZohoDeskClientSecret:             strings.TrimSpace(os.Getenv("ZOHO_DESK_CLIENT_SECRET")),
-		ZohoDeskRefreshToken:             strings.TrimSpace(os.Getenv("ZOHO_DESK_REFRESH_TOKEN")),
-		ZohoDeskAccountsURL:              firstNonEmptyEnv("ZOHO_DESK_ACCOUNTS_URL", "ZOHO_ACCOUNTS_URL"),
-		ZohoDeskAPIDomain:                getEnvOrDefault("ZOHO_DESK_API_DOMAIN", "https://desk.zoho.in"),
-		AnthropicAPIKey:                  getEnvOrDefault("ANTHROPIC_API_KEY", os.Getenv("API_ANTHROPIC_API_KEY")),
-		OpenAIAPIKey:                     getEnvOrDefault("OPENAI_API_KEY", os.Getenv("API_OPEN_AI_API_KEY")),
-		OpenAIBaseURL:                    getEnvOrDefault("OPENAI_BASE_URL", getEnvOrDefault("API_OPENAI_FORCE_BASE_URL", "https://api.openai.com/v1")),
-		GeminiAPIKey:                     getEnvOrDefault("GEMINI_API_KEY", os.Getenv("API_GOOGLE_AI_API_KEY")),
-		GeminiAPIKeys:                    mergeEnvKeyLists(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY"), os.Getenv("API_GOOGLE_AI_API_KEY")),
-		DeepSeekAPIKey:                   getEnvOrDefault("DEEPSEEK_API_KEY", os.Getenv("API_DEEPSEEK_API_KEY")),
-		OpenRouterAPIKey:                 getEnvOrDefault("OPENROUTER_API_KEY", os.Getenv("API_OPEN_ROUTER_API_KEY")),
-		OpenRouterAPIKeys:                mergeEnvKeyLists(os.Getenv("OPENROUTER_API_KEYS"), os.Getenv("OPENROUTER_API_KEY"), os.Getenv("API_OPEN_ROUTER_API_KEY")),
-		OpenRouterChatModel:              getEnvOrDefault("OPENROUTER_CHAT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free"),
-		BedrockToken:                     os.Getenv("BEDROCK_BEARER_TOKEN"),
-		BedrockRegion:                    getEnvOrDefault("BEDROCK_REGION", "us-east-1"),
-		VertexToken:                      os.Getenv("VERTEX_ACCESS_TOKEN"),
-		VertexProject:                    os.Getenv("VERTEX_PROJECT_ID"),
-		VertexLocation:                   getEnvOrDefault("VERTEX_LOCATION", "us-central1"),
+		APIPublicURL:               firstNonEmptyEnv("API_PUBLIC_URL", "API_URL"),
+		GitHubAppID:                strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
+		GitHubAppSlug:              strings.TrimSpace(os.Getenv("GITHUB_APP_SLUG")),
+		GitHubAppClientID:          strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_ID")),
+		GitHubAppClientSecret:      strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_SECRET")),
+		GitHubAppPrivateKey:        LoadPEMFromEnvOrFile("GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_PATH"),
+		WebhookPublicURL:           resolveWebhookPublicURL(),
+		GitHubOAuthClientID:        os.Getenv("GITHUB_OAUTH_CLIENT_ID"),
+		GitHubOAuthClientSecret:    os.Getenv("GITHUB_OAUTH_CLIENT_SECRET"),
+		GitLabOAuthClientID:        os.Getenv("GITLAB_OAUTH_CLIENT_ID"),
+		GitLabOAuthClientSecret:    os.Getenv("GITLAB_OAUTH_CLIENT_SECRET"),
+		BitbucketOAuthClientID:     os.Getenv("BITBUCKET_OAUTH_CLIENT_ID"),
+		BitbucketOAuthClientSecret: os.Getenv("BITBUCKET_OAUTH_CLIENT_SECRET"),
+		GoogleOAuthClientID:        firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_ID", "API_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
+		GoogleOAuthClientSecret:    firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_SECRET", "API_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
+		GitHubOAuthRedirectURI:     os.Getenv("GITHUB_OAUTH_REDIRECT_URI"),
+		GitLabOAuthRedirectURI:     getEnvOrDefault("GITLAB_OAUTH_REDIRECT_URI", os.Getenv("GLOBAL_GITLAB_REDIRECT_URL")),
+		BitbucketOAuthRedirectURI:  os.Getenv("BITBUCKET_OAUTH_REDIRECT_URI"),
+		GoogleOAuthRedirectURI:     firstNonEmptyEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"),
+		NotificationEmailProvider:  notificationEmailProvider,
+		ResendAPIKey:               resendKey,
+		ResendTestEmail:            resendTestEmail,
+		SMTPHost:                   smtpHost,
+		SMTPPort:                   smtpPort,
+		SMTPUsername:               smtpUser,
+		SMTPPassword:               smtpPass,
+		SMTPFrom:                   getEnvOrDefault("SMTP_FROM", "no-reply@scandrix.dev"),
+		DefaultEmailFrom:           firstNonEmptyEnv("EMAIL_FROM", "DEFAULT_EMAIL_FROM", "SMTP_FROM"),
+		MailerSendAPIKey:           strings.TrimSpace(os.Getenv("MAILERSEND_API_KEY")),
+		MailerSendFrom:             strings.TrimSpace(os.Getenv("MAILERSEND_FROM")),
+		SenderAPIKey:               strings.TrimSpace(os.Getenv("SENDER_API_KEY")),
+		SenderFrom:                 strings.TrimSpace(os.Getenv("SENDER_FROM")),
+		SendPulseClientID:          strings.TrimSpace(os.Getenv("SENDPULSE_CLIENT_ID")),
+		SendPulseClientSecret:      strings.TrimSpace(os.Getenv("SENDPULSE_CLIENT_SECRET")),
+		SendPulseFrom:              strings.TrimSpace(os.Getenv("SENDPULSE_FROM")),
+		EmailLabsAppKey:            strings.TrimSpace(os.Getenv("EMAILLABS_APP_KEY")),
+		EmailLabsSecretKey:         strings.TrimSpace(os.Getenv("EMAILLABS_SECRET_KEY")),
+		EmailLabsSMTPAccount:       strings.TrimSpace(os.Getenv("EMAILLABS_SMTP_ACCOUNT")),
+		EmailLabsFrom:              strings.TrimSpace(os.Getenv("EMAILLABS_FROM")),
+		MailtrapAPIToken:           strings.TrimSpace(os.Getenv("MAILTRAP_API_TOKEN")),
+		MailtrapFrom:               strings.TrimSpace(os.Getenv("MAILTRAP_FROM")),
+		MailtrapCategory:           strings.TrimSpace(os.Getenv("MAILTRAP_CATEGORY")),
+		MailgunAPIKey:              strings.TrimSpace(os.Getenv("MAILGUN_API_KEY")),
+		MailgunDomain:              strings.TrimSpace(os.Getenv("MAILGUN_DOMAIN")),
+		MailgunRegion:              getEnvOrDefault("MAILGUN_REGION", "us"),
+		MailgunFrom:                strings.TrimSpace(os.Getenv("MAILGUN_FROM")),
+		BrevoAPIKey:                brevoKey,
+		BrevoSMTPHost:              brevoHost,
+		BrevoSMTPPort:              brevoPort,
+		BrevoSMTPUsername:          brevoUser,
+		BrevoSMTPPassword:          brevoPass,
+		BrevoSMTPFrom:              brevoFrom,
+		RequireEmailVerification:   requireEmailVerification,
+		BlockedEmailDomains:        parseCommaSeparated(os.Getenv("BLOCKED_EMAIL_DOMAINS")),
+		TurnstileSecretKey:         os.Getenv("TURNSTILE_SECRET_KEY"),
+		BigDataCloudAPIKey:         strings.TrimSpace(os.Getenv("BIGDATACLOUD_API_KEY")),
+		BigDataCloudAPIURL:         getEnvOrDefault("BIGDATACLOUD_API_URL", "https://api-bdc.net/data"),
+		BigDataCloudBlockTor:       parseBoolOrDefault(os.Getenv("BIGDATACLOUD_BLOCK_TOR"), true),
+		BigDataCloudBlockHosting:   parseBoolOrDefault(os.Getenv("BIGDATACLOUD_BLOCK_HOSTING"), false),
+		ZohoDeskOrgID:              strings.TrimSpace(os.Getenv("ZOHO_DESK_ORG_ID")),
+		ZohoDeskDepartmentID:       strings.TrimSpace(os.Getenv("ZOHO_DESK_DEPARTMENT_ID")),
+		ZohoDeskClientID:           strings.TrimSpace(os.Getenv("ZOHO_DESK_CLIENT_ID")),
+		ZohoDeskClientSecret:       strings.TrimSpace(os.Getenv("ZOHO_DESK_CLIENT_SECRET")),
+		ZohoDeskRefreshToken:       strings.TrimSpace(os.Getenv("ZOHO_DESK_REFRESH_TOKEN")),
+		ZohoDeskAccountsURL:        firstNonEmptyEnv("ZOHO_DESK_ACCOUNTS_URL", "ZOHO_ACCOUNTS_URL"),
+		ZohoDeskAPIDomain:          getEnvOrDefault("ZOHO_DESK_API_DOMAIN", "https://desk.zoho.in"),
+		AnthropicAPIKey:            getEnvOrDefault("ANTHROPIC_API_KEY", os.Getenv("API_ANTHROPIC_API_KEY")),
+		OpenAIAPIKey:               getEnvOrDefault("OPENAI_API_KEY", os.Getenv("API_OPEN_AI_API_KEY")),
+		OpenAIBaseURL:              getEnvOrDefault("OPENAI_BASE_URL", getEnvOrDefault("API_OPENAI_FORCE_BASE_URL", "https://api.openai.com/v1")),
+		GeminiAPIKey:               getEnvOrDefault("GEMINI_API_KEY", os.Getenv("API_GOOGLE_AI_API_KEY")),
+		GeminiAPIKeys:              mergeEnvKeyLists(os.Getenv("GEMINI_API_KEYS"), os.Getenv("GEMINI_API_KEY"), os.Getenv("API_GOOGLE_AI_API_KEY")),
+		DeepSeekAPIKey:             getEnvOrDefault("DEEPSEEK_API_KEY", os.Getenv("API_DEEPSEEK_API_KEY")),
+		OpenRouterAPIKey:           getEnvOrDefault("OPENROUTER_API_KEY", os.Getenv("API_OPEN_ROUTER_API_KEY")),
+		OpenRouterAPIKeys:          mergeEnvKeyLists(os.Getenv("OPENROUTER_API_KEYS"), os.Getenv("OPENROUTER_API_KEY"), os.Getenv("API_OPEN_ROUTER_API_KEY")),
+		OpenRouterChatModel:        getEnvOrDefault("OPENROUTER_CHAT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+		BedrockToken:               os.Getenv("BEDROCK_BEARER_TOKEN"),
+		BedrockRegion:              getEnvOrDefault("BEDROCK_REGION", "us-east-1"),
+		VertexToken:                os.Getenv("VERTEX_ACCESS_TOKEN"),
+		VertexProject:              os.Getenv("VERTEX_PROJECT_ID"),
+		VertexLocation:             getEnvOrDefault("VERTEX_LOCATION", "us-central1"),
 		VLLMEndpoint: func() string {
 			v := strings.TrimSpace(os.Getenv("VLLM_ENDPOINT"))
 			if v == "" && appEnv != EnvProduction && appEnv != EnvStaging {
@@ -657,19 +689,26 @@ func Load() (*Config, error) {
 		NeonAIGatewayBaseURL:             strings.TrimSpace(os.Getenv("NEON_AI_GATEWAY_BASE_URL")),
 		NeonAIGatewayToken:               strings.TrimSpace(os.Getenv("NEON_AI_GATEWAY_TOKEN")),
 		NeonAIGatewayModel:               getEnvOrDefault("NEON_AI_GATEWAY_MODEL", "gpt-5-mini"),
-		CommandsEnabled:              parseBoolOrDefault(os.Getenv("SCANDRIX_COMMANDS_ENABLED"), true),
-		CommandRegistryShadow:        parseBoolOrDefault(os.Getenv("SCANDRIX_COMMAND_REGISTRY_SHADOW"), true),
-		CommandsRateLimitPerUser:     parseIntOrDefault(os.Getenv("SCANDRIX_COMMANDS_RATE_LIMIT_PER_USER"), 30),
-		CommandsRememberRequireAdmin: parseBoolOrDefault(os.Getenv("SCANDRIX_COMMANDS_REMEMBER_REQUIRE_ADMIN"), false),
-		RulesAutoDiscover:            parseBoolOrDefault(os.Getenv("SCANDRIX_RULES_AUTO_DISCOVER"), true),
-		RulesMaxPerFile:              parseIntOrDefault(os.Getenv("SCANDRIX_RULES_MAX_PER_FILE"), 25),
-		RulesLLMMinConfidence:        parseFloatOrDefault(os.Getenv("SCANDRIX_RULES_LLM_MIN_CONFIDENCE"), 0.75),
+		CommandsEnabled:                  parseBoolOrDefault(os.Getenv("SCANDRIX_COMMANDS_ENABLED"), true),
+		CommandRegistryShadow:            parseBoolOrDefault(os.Getenv("SCANDRIX_COMMAND_REGISTRY_SHADOW"), true),
+		CommandsRateLimitPerUser:         parseIntOrDefault(os.Getenv("SCANDRIX_COMMANDS_RATE_LIMIT_PER_USER"), 30),
+		CommandsRememberRequireAdmin:     parseBoolOrDefault(os.Getenv("SCANDRIX_COMMANDS_REMEMBER_REQUIRE_ADMIN"), false),
+		RulesAutoDiscover:                parseBoolOrDefault(os.Getenv("SCANDRIX_RULES_AUTO_DISCOVER"), true),
+		RulesMaxPerFile:                  parseIntOrDefault(os.Getenv("SCANDRIX_RULES_MAX_PER_FILE"), 25),
+		RulesLLMMinConfidence:            parseFloatOrDefault(os.Getenv("SCANDRIX_RULES_LLM_MIN_CONFIDENCE"), 0.75),
 		SandboxProvider:                  getEnvOrDefault("SANDBOX_PROVIDER", "auto"),
+		SandboxProdFallbackProviders:     normalizeLowerList(mergeEnvKeyLists(os.Getenv("SANDBOX_PROD_FALLBACK_PROVIDERS"))),
 		E2BAPIKey:                        getEnvOrDefault("E2B_API_KEY", os.Getenv("API_E2B_KEY")),
 		E2BAPIKeys:                       mergeEnvKeyLists(os.Getenv("E2B_API_KEYS"), firstNonEmptyEnv("E2B_API_KEY", "API_E2B_KEY"), os.Getenv("E2B_FALLBACK_API_KEY")),
+		E2BPlan:                          strings.ToLower(getEnvOrDefault("E2B_PLAN", "hobby")),
+		SandboxMaxConcurrentSlots:        parseIntOrDefault(os.Getenv("SANDBOX_MAX_CONCURRENT_SLOTS"), 0),
+		SandboxMaxWorkspaceSlots:         parseIntOrDefault(os.Getenv("SANDBOX_MAX_WORKSPACE_SLOTS"), 5),
+		SandboxSlotTTLSec:                parseIntOrDefault(os.Getenv("SANDBOX_SLOT_TTL_SEC"), 1890),
 		E2BDomain:                        getEnvOrDefault("E2B_DOMAIN", "e2b.dev"),
 		E2BEndpoint:                      getEnvOrDefault("E2B_ENDPOINT", os.Getenv("E2B_API_URL")),
 		E2BTemplateID:                    getEnvOrDefault("E2B_TEMPLATE_ID", os.Getenv("API_E2B_TEMPLATE_ID")),
+		E2BTemplateStaticID:              getEnvOrDefault("E2B_TEMPLATE_STATIC_ID", getEnvOrDefault("E2B_TEMPLATE_ID", os.Getenv("API_E2B_TEMPLATE_ID"))),
+		E2BTemplateTestID:                getEnvOrDefault("E2B_TEMPLATE_TEST_ID", getEnvOrDefault("E2B_TEMPLATE_ID", os.Getenv("API_E2B_TEMPLATE_ID"))),
 		E2BTemplateGraphID:               getEnvOrDefault("E2B_TEMPLATE_GRAPH_ID", os.Getenv("API_E2B_TEMPLATE_GRAPH_ID")),
 		E2BProxyHost:                     os.Getenv("E2B_PROXY_HOST"),
 		E2BProxyPort:                     getEnvOrDefault("E2B_PROXY_PORT", "8388"),
@@ -680,11 +719,41 @@ func Load() (*Config, error) {
 		E2BFallbackLegacyProjectID:       strings.TrimSpace(os.Getenv("E2B_FALLBACK_LEGACY_PROJECT_ID")),
 		E2BFallbackRegion:                getEnvOrDefault("E2B_FALLBACK_REGION", "us-east-1"),
 		E2BFallbackEndpoint:              strings.TrimSpace(os.Getenv("E2B_FALLBACK_ENDPOINT")),
+		E2BFallbackTemplateID:            strings.TrimSpace(os.Getenv("E2B_FALLBACK_TEMPLATE_ID")),
+		E2BFallbackTemplateStaticID:      strings.TrimSpace(os.Getenv("E2B_FALLBACK_TEMPLATE_STATIC_ID")),
+		E2BFallbackTemplateTestID:        strings.TrimSpace(os.Getenv("E2B_FALLBACK_TEMPLATE_TEST_ID")),
+		E2BFallbackTemplateGraphID:       strings.TrimSpace(os.Getenv("E2B_FALLBACK_TEMPLATE_GRAPH_ID")),
+		CloneEnclaveURL:                  strings.TrimSpace(os.Getenv("CLONE_ENCLAVE_URL")),
+		CloneEnclaveSharedSecret:         strings.TrimSpace(os.Getenv("CLONE_ENCLAVE_SHARED_SECRET")),
 		VercelToken:                      strings.TrimSpace(os.Getenv("VERCEL_TOKEN")),
 		VercelAccountSlug:                strings.TrimSpace(os.Getenv("VERCEL_ACCOUNT_SLUG")),
 		VercelProjectID:                  strings.TrimSpace(os.Getenv("VERCEL_PROJECT_ID")),
 		VercelTeamID:                     strings.TrimSpace(os.Getenv("VERCEL_TEAM_ID")),
 		VercelSandboxEnabled:             getEnvBoolOrDefault("VERCEL_SANDBOX_ENABLED", false),
+		VercelSnapshotID:                 strings.TrimSpace(os.Getenv("VERCEL_SANDBOX_SNAPSHOT_ID")),
+		VercelSnapshotStaticID:           strings.TrimSpace(os.Getenv("VERCEL_SANDBOX_SNAPSHOT_STATIC_ID")),
+		VercelSnapshotTestID:             strings.TrimSpace(os.Getenv("VERCEL_SANDBOX_SNAPSHOT_TEST_ID")),
+		VercelSnapshotGraphID:            strings.TrimSpace(os.Getenv("VERCEL_SANDBOX_SNAPSHOT_GRAPH_ID")),
+		VercelSandboxVCPUs:               parseIntOrDefault(os.Getenv("VERCEL_SANDBOX_VCPUS"), 0),
+		InstaboxAPIKey:                   strings.TrimSpace(os.Getenv("INSTABOX_API_KEY")),
+		InstaboxAPIURL:                   strings.TrimSpace(os.Getenv("INSTABOX_API_URL")),
+		InstaboxTemplateID:               strings.TrimSpace(os.Getenv("INSTABOX_TEMPLATE_ID")),
+		InstaboxTemplateStaticID:         strings.TrimSpace(os.Getenv("INSTABOX_TEMPLATE_STATIC_ID")),
+		InstaboxTemplateTestID:           strings.TrimSpace(os.Getenv("INSTABOX_TEMPLATE_TEST_ID")),
+		InstaboxTemplateGraphID:          strings.TrimSpace(os.Getenv("INSTABOX_TEMPLATE_GRAPH_ID")),
+		InstaboxGuestUser:                strings.TrimSpace(os.Getenv("INSTABOX_GUEST_USER")),
+		InstaboxVCPUs:                    parseIntOrDefault(os.Getenv("INSTABOX_VCPUS"), 0),
+		InstaboxMemMiB:                   parseIntOrDefault(os.Getenv("INSTABOX_MEM_MIB"), 0),
+		SandscaleAPIKey:                  strings.TrimSpace(os.Getenv("SANDSCALE_API_KEY")),
+		SandscaleAPIURL:                  strings.TrimSpace(os.Getenv("SANDSCALE_API_URL")),
+		SandscaleTemplateID:              strings.TrimSpace(os.Getenv("SANDSCALE_TEMPLATE_ID")),
+		SandscaleTemplateStaticID:        strings.TrimSpace(os.Getenv("SANDSCALE_TEMPLATE_STATIC_ID")),
+		SandscaleTemplateTestID:          strings.TrimSpace(os.Getenv("SANDSCALE_TEMPLATE_TEST_ID")),
+		SandscaleTemplateGraphID:         strings.TrimSpace(os.Getenv("SANDSCALE_TEMPLATE_GRAPH_ID")),
+		SandscaleCPUCount:                parseIntOrDefault(os.Getenv("SANDSCALE_CPU_COUNT"), 0),
+		SandscaleMemMB:                   parseIntOrDefault(os.Getenv("SANDSCALE_MEM_MB"), 0),
+		SandscaleDiskMB:                  parseIntOrDefault(os.Getenv("SANDSCALE_DISK_MB"), 0),
+		SandscaleEnvironmentID:           strings.TrimSpace(os.Getenv("SANDSCALE_ENVIRONMENT_ID")),
 		AIModelTriage:                    os.Getenv("AI_MODEL_TRIAGE"),
 		AIModelLogic:                     os.Getenv("AI_MODEL_LOGIC"),
 		AIModelSecurity:                  os.Getenv("AI_MODEL_SECURITY"),
@@ -743,9 +812,8 @@ func Load() (*Config, error) {
 		}
 		// Artifact storage is deliberately NOT a startup requirement (F-63).
 		//
-		// Primary storage is AWS S3 / Cloudflare R2 (with zstd compression),
-		// with dual-rail fallback support to Supabase. Every call site degrades
-		// gracefully: NewS3StorageDriver/NewDualRailStorage guards on nil,
+		// Primary storage is AWS S3 / Backblaze B2 / Cloudflare R2 (with zstd compression).
+		// Every call site degrades gracefully: NewS3StorageDriver/NewDualRailStorage guards on nil,
 		// and upload failures are logged as warnings without crash-looping the API.
 		if appEnv == EnvProduction && strings.TrimSpace(cfg.S3Bucket) == "" {
 			slog.Warn("Primary S3 artifact storage is not configured: review diff and audit-report " +
@@ -897,6 +965,26 @@ func parseCommaSeparated(val string) []string {
 		}
 	}
 	return res
+}
+
+func normalizeLowerList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
 }
 
 func mergeEnvKeyLists(values ...string) []string {

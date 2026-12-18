@@ -77,14 +77,14 @@ const (
 
 // BlastRadiusReport summarizes the upstream and downstream blast radius of a pull request diff.
 type BlastRadiusReport struct {
-	DirectlyModifiedFiles   []string            `json:"directly_modified_files"`
-	DirectlyModifiedSymbols []string            `json:"directly_modified_symbols"`
-	Tier1ImpactedFiles      []string            `json:"tier1_impacted_files"`
-	Tier1ImpactedSymbols    []string            `json:"tier1_impacted_symbols"`
-	Tier2ImpactedFiles      []string            `json:"tier2_impacted_files"`
-	TotalImpactedFiles      int                 `json:"total_impacted_files"`
-	ImpactScore             float64             `json:"impact_score"` // 0.0 to 1.0
-	RiskRating              RiskRating          `json:"risk_rating"`
-	CallPaths               [][]string          `json:"call_paths,omitempty"` // Traces from changed code to entry points
-	GeneratedAt             time.Time           `json:"generated_at"`
+	DirectlyModifiedFiles   []string   `json:"directly_modified_files"`
+	DirectlyModifiedSymbols []string   `json:"directly_modified_symbols"`
+	Tier1ImpactedFiles      []string   `json:"tier1_impacted_files"`
+	Tier1ImpactedSymbols    []string   `json:"tier1_impacted_symbols"`
+	Tier2ImpactedFiles      []string   `json:"tier2_impacted_files"`
+	TotalImpactedFiles      int        `json:"total_impacted_files"`
+	ImpactScore             float64    `json:"impact_score"` // 0.0 to 1.0
+	RiskRating              RiskRating `json:"risk_rating"`
+	CallPaths               [][]string `json:"call_paths,omitempty"` // Traces from changed code to entry points
+	GeneratedAt             time.Time  `json:"generated_at"`
 }

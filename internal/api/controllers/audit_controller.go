@@ -70,34 +70,29 @@ func (c *AuditController) handleListAuditLogs(w http.ResponseWriter, r *http.Req
 	wsIDStr := chi.URLParam(r, "workspaceId")
 	wsID, err := uuid.Parse(wsIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 
-	limit := 100
-	if lStr := r.URL.Query().Get("limit"); lStr != "" {
-		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 500 {
-			limit = parsed
-		}
-	}
+	limit := ParsePagination(r, PaginationOptions{DefaultLimit: 100, MaxLimit: 500}).Limit
 
 	if c.repo == nil {
 		// An empty list is indistinguishable from "no audit events", so an
 		// unavailable source must not be rendered as an empty result.
-		http.Error(w, `{"error":"audit logs unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "audit logs unavailable: no data source", nil)
 		return
 	}
 
 	logs, err := c.repo.ListAuditLogs(r.Context(), wsID, limit)
 	if err != nil {
 		slog.Error("Failed querying audit logs", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying audit logs"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying audit logs", nil)
 		return
 	}
 
@@ -109,13 +104,13 @@ func (c *AuditController) handleExportSIEM(w http.ResponseWriter, r *http.Reques
 	wsIDStr := chi.URLParam(r, "workspaceId")
 	wsID, err := uuid.Parse(wsIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 
@@ -137,14 +132,14 @@ func (c *AuditController) handleExportSIEM(w http.ResponseWriter, r *http.Reques
 		// possible failure mode for an audit trail, so an unavailable source
 		// must be an error (AUDIT_REMEDIATION.md F-10).
 		slog.Error("audit.export.no_data_source", "workspace_id", wsID)
-		http.Error(w, `{"error":"audit export unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "audit export unavailable: no data source", nil)
 		return
 	}
 
 	logs, err := c.repo.ListAuditLogs(r.Context(), wsID, limit)
 	if err != nil {
 		slog.Error("Failed querying audit logs for export", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying audit logs for export"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying audit logs for export", nil)
 		return
 	}
 
@@ -185,19 +180,19 @@ func (c *AuditController) handleExportSIEM(w http.ResponseWriter, r *http.Reques
 
 func (c *AuditController) handleListPentestReports(w http.ResponseWriter, r *http.Request) {
 	if !requireAuditAdminOrOwner(r) {
-		http.Error(w, `{"error":"forbidden: admin or owner role required for pentest reports"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: admin or owner role required for pentest reports", nil)
 		return
 	}
 	wsIDStr := chi.URLParam(r, "workspaceId")
 	wsID, err := uuid.Parse(wsIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 
@@ -216,14 +211,14 @@ func (c *AuditController) handleListPentestReports(w http.ResponseWriter, r *htt
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pentest reports unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pentest reports unavailable: no data source", nil)
 		return
 	}
 
 	reports, err := c.repo.ListPentestAuditReports(r.Context(), wsID, limit, offset)
 	if err != nil {
 		slog.Error("Failed querying pentest audit reports", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying pentest audit reports"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying pentest audit reports", nil)
 		return
 	}
 
@@ -237,38 +232,38 @@ func (c *AuditController) handleListPentestReports(w http.ResponseWriter, r *htt
 
 func (c *AuditController) handleGetPentestReport(w http.ResponseWriter, r *http.Request) {
 	if !requireAuditAdminOrOwner(r) {
-		http.Error(w, `{"error":"forbidden: admin or owner role required for pentest reports"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: admin or owner role required for pentest reports", nil)
 		return
 	}
 	wsIDStr := chi.URLParam(r, "workspaceId")
 	wsID, err := uuid.Parse(wsIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 
 	repIDStr := chi.URLParam(r, "reportId")
 	repID, err := uuid.Parse(repIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid report id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid report id", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pentest reports unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pentest reports unavailable: no data source", nil)
 		return
 	}
 
 	rep, err := c.repo.GetPentestAuditReport(r.Context(), wsID, repID)
 	if err != nil {
 		slog.Error("Failed retrieving pentest audit report", "workspace_id", wsID, "report_id", repID, "error", err)
-		http.Error(w, `{"error":"report not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "report not found", nil)
 		return
 	}
 
@@ -278,30 +273,30 @@ func (c *AuditController) handleGetPentestReport(w http.ResponseWriter, r *http.
 
 func (c *AuditController) handleCreatePentestReport(w http.ResponseWriter, r *http.Request) {
 	if !requireAuditAdminOrOwner(r) {
-		http.Error(w, `{"error":"forbidden: admin or owner role required to record pentest reports"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: admin or owner role required to record pentest reports", nil)
 		return
 	}
 	wsIDStr := chi.URLParam(r, "workspaceId")
 	wsID, err := uuid.Parse(wsIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pentest reports unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pentest reports unavailable: no data source", nil)
 		return
 	}
 
 	var req models.PentestAuditReportRecord
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
@@ -309,7 +304,7 @@ func (c *AuditController) handleCreatePentestReport(w http.ResponseWriter, r *ht
 	req.WorkspaceID = wsID
 	if err := c.repo.CreatePentestAuditReport(r.Context(), &req); err != nil {
 		slog.Error("Failed creating pentest audit report", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed persisting pentest report"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed persisting pentest report", nil)
 		return
 	}
 
@@ -320,32 +315,32 @@ func (c *AuditController) handleCreatePentestReport(w http.ResponseWriter, r *ht
 
 func (c *AuditController) handleExportEvidencePack(w http.ResponseWriter, r *http.Request) {
 	if !requireAuditAdminOrOwner(r) {
-		http.Error(w, `{"error":"forbidden: admin or owner role required for compliance evidence packs"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: admin or owner role required for compliance evidence packs", nil)
 		return
 	}
 	wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid workspace id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid workspace id", nil)
 		return
 	}
 	ctxWsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || ctxWsID != wsID {
-		http.Error(w, `{"error":"forbidden: workspace access denied"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: workspace access denied", nil)
 		return
 	}
 	if c.repo == nil {
-		http.Error(w, `{"error":"evidence pack unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "evidence pack unavailable: no data source", nil)
 		return
 	}
 
 	logs, err := c.repo.ListAuditLogs(r.Context(), wsID, 500)
 	if err != nil {
-		http.Error(w, `{"error":"failed querying audit logs for evidence pack"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying audit logs for evidence pack", nil)
 		return
 	}
 	reports, err := c.repo.ListPentestAuditReports(r.Context(), wsID, 50, 0)
 	if err != nil {
-		http.Error(w, `{"error":"failed querying pentest reports for evidence pack"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying pentest reports for evidence pack", nil)
 		return
 	}
 
@@ -410,4 +405,3 @@ func (c *AuditController) handleExportEvidencePack(w http.ResponseWriter, r *htt
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(pack)
 }
-

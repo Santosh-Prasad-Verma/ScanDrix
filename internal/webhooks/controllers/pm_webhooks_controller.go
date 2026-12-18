@@ -26,10 +26,18 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+// PMWebhookStore abstracts PostgreSQL operations for PM webhooks.
+type PMWebhookStore interface {
+	ResolveFindingByTicketKey(ctx context.Context, wsID uuid.UUID, platform, ticketKey, targetStatus, dismissalReason string) (int, error)
+	GetWorkspacePMWebhookConfig(ctx context.Context, wsID uuid.UUID, platform string) (configured bool, webhookSecret string, err error)
+	InsertOutboxEvent(ctx context.Context, event *models.OutboxRecord) error
+}
+
 // PMWebhooksController processes inbound lifecycle events from Jira and Linear,
 // automatically synchronizing vulnerability finding resolution states.
 type PMWebhooksController struct {
 	repo         *database.Repository
+	store        PMWebhookStore
 	jiraSecret   string
 	linearSecret string
 }
@@ -39,11 +47,22 @@ func NewPMWebhooksController(
 	repo *database.Repository,
 	jiraSecret, linearSecret string,
 ) *PMWebhooksController {
+	var store PMWebhookStore
+	if repo != nil && repo.Client() != nil {
+		store = repo
+	}
 	return &PMWebhooksController{
 		repo:         repo,
+		store:        store,
 		jiraSecret:   jiraSecret,
 		linearSecret: linearSecret,
 	}
+}
+
+// WithStore overrides the backing store for unit tests.
+func (c *PMWebhooksController) WithStore(s PMWebhookStore) *PMWebhooksController {
+	c.store = s
+	return c
 }
 
 // RegisterRoutes binds Jira and Linear webhook endpoints onto a Chi router.
@@ -58,19 +77,97 @@ func (c *PMWebhooksController) RegisterRoutes(r chi.Router) {
 	r.Post("/{workspaceId}/linear/webhook", c.HandleLinearWebhook)
 }
 
-func resolvePMWebhookWorkspaceID(r *http.Request) (uuid.UUID, bool) {
+// resolvePMWebhookWorkspaceID reads only the explicit path param {workspaceId}.
+// Security (SEC-005): Header-based X-ScanDrix-Workspace-Id overrides are rejected fail-closed.
+func resolvePMWebhookWorkspaceID(r *http.Request) (wsID uuid.UUID, rejectReason string) {
+	if strings.TrimSpace(r.Header.Get("X-ScanDrix-Workspace-Id")) != "" {
+		return uuid.Nil, "X-ScanDrix-Workspace-Id header is not trusted; use a bound /{workspaceId} webhook URL"
+	}
 	raw := strings.TrimSpace(chi.URLParam(r, "workspaceId"))
 	if raw == "" {
-		raw = strings.TrimSpace(r.Header.Get("X-ScanDrix-Workspace-Id"))
+		return uuid.Nil, ""
 	}
-	if raw == "" {
+	parsed, err := uuid.Parse(raw)
+	if err != nil || parsed == uuid.Nil {
+		return uuid.Nil, "invalid workspaceId path parameter"
+	}
+	return parsed, ""
+}
+
+func verifyJiraToken(r *http.Request, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" && subtle.ConstantTimeCompare([]byte(headerSec), []byte(expected)) == 1 {
+		return true
+	}
+	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
+		token := strings.TrimPrefix(authHeader, "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyLinearHMAC(r *http.Request, rawBody []byte, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	sigHeader := r.Header.Get("Linear-Signature")
+	if sigHeader == "" {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(expected))
+	mac.Write(rawBody)
+	expectedMAC := hex.EncodeToString(mac.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(sigHeader), []byte(expectedMAC)) == 1
+}
+
+// authorizePMWebhook validates workspace scope + per-workspace/global secret and returns the scoped wsID and effective store.
+func (c *PMWebhooksController) authorizePMWebhook(
+	w http.ResponseWriter,
+	r *http.Request,
+	platform string,
+	globalSecret string,
+	rawBody []byte,
+	verifyFn func(secret string) bool,
+) (uuid.UUID, bool) {
+	wsID, rejectMsg := resolvePMWebhookWorkspaceID(r)
+	if rejectMsg != "" {
+		http.Error(w, rejectMsg, http.StatusBadRequest)
 		return uuid.Nil, false
 	}
-	wsID, err := uuid.Parse(raw)
-	if err != nil || wsID == uuid.Nil {
-		return uuid.Nil, true
+
+	// Enforce per-workspace secret and active PM integration when DB/store is bound (SEC-005).
+	if wsID != uuid.Nil && c.store != nil {
+		configured, wsSecret, err := c.store.GetWorkspacePMWebhookConfig(r.Context(), wsID, platform)
+		if err != nil {
+			slog.Error("PM webhook config lookup failed", "workspace_id", wsID, "platform", platform, "error", err)
+			http.Error(w, "webhook authorization check failed", http.StatusInternalServerError)
+			return uuid.Nil, false
+		}
+		if !configured {
+			http.Error(w, "PM integration is not active for this workspace", http.StatusForbidden)
+			return uuid.Nil, false
+		}
+		// If workspace has its own secret, NEVER allow globalSecret fallback.
+		secretToCheck := globalSecret
+		if wsSecret != "" {
+			secretToCheck = wsSecret
+		}
+		if !verifyFn(secretToCheck) {
+			http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
+			return uuid.Nil, false
+		}
+		return wsID, true
 	}
-	return wsID, false
+
+	if !verifyFn(globalSecret) {
+		http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
+		return uuid.Nil, false
+	}
+	return wsID, true
 }
 
 // JiraWebhookPayload models Jira's issue_updated webhook payload.
@@ -123,26 +220,11 @@ func (c *PMWebhooksController) HandleJiraWebhook(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Signature / Secret Verification (fail-closed; query-string secrets rejected)
-	if c.jiraSecret == "" {
-		slog.Error("Jira webhook secret is not configured — refusing webhook")
-		http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
-		return
-	}
-
-	verified := false
-	if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" && subtle.ConstantTimeCompare([]byte(headerSec), []byte(c.jiraSecret)) == 1 {
-		verified = true
-	} else if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
-		token := strings.TrimPrefix(authHeader, "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(token), []byte(c.jiraSecret)) == 1 {
-			verified = true
-		}
-	}
-
-	if !verified {
-		slog.Warn("Jira webhook signature or secret mismatch")
-		http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
+	// Fail-closed secret verification (query-string secrets rejected; per-workspace secret cannot be bypassed)
+	wsID, ok := c.authorizePMWebhook(w, r, "jira", c.jiraSecret, rawBody, func(secret string) bool {
+		return verifyJiraToken(r, secret)
+	})
+	if !ok {
 		return
 	}
 
@@ -188,30 +270,40 @@ func (c *PMWebhooksController) HandleJiraWebhook(w http.ResponseWriter, r *http.
 	}
 
 	updatedCount := 0
-	if targetStatus != "" && c.repo != nil {
-		wsID, badWS := resolvePMWebhookWorkspaceID(r)
-		if badWS || wsID == uuid.Nil {
-			http.Error(w, "workspace scope required for PM ticket resolution (use /{workspaceId}/jira or X-ScanDrix-Workspace-Id)", http.StatusBadRequest)
+	if targetStatus != "" && (c.store != nil || c.repo != nil) {
+		if wsID == uuid.Nil {
+			http.Error(w, "workspace scope required for PM ticket resolution (use /{workspaceId}/jira)", http.StatusBadRequest)
 			return
 		}
-		count, err := c.repo.ResolveFindingByTicketKey(r.Context(), wsID, "jira", issueKey, targetStatus, reason)
-		if err != nil {
-			slog.Error("Failed resolving findings for Jira ticket", "workspace_id", wsID, "ticket_key", issueKey, "error", err)
+		var (
+			count int
+			rErr  error
+		)
+		if c.store != nil {
+			count, rErr = c.store.ResolveFindingByTicketKey(r.Context(), wsID, "jira", issueKey, targetStatus, reason)
+		} else {
+			count, rErr = c.repo.ResolveFindingByTicketKey(r.Context(), wsID, "jira", issueKey, targetStatus, reason)
+		}
+		if rErr != nil {
+			slog.Error("Failed resolving findings for Jira ticket", "workspace_id", wsID, "ticket_key", issueKey, "error", rErr)
 			http.Error(w, "database update error", http.StatusInternalServerError)
 			return
 		}
 		updatedCount = count
 		slog.Info("Processed Jira issue status sync", "workspace_id", wsID, "ticket_key", issueKey, "target_status", targetStatus, "findings_updated", count)
 
-		// Record outbox event for downstream pub/sub
-		c.recordOutbox(r.Context(), wsID, "pm.jira_issue_resolved", map[string]any{
+		if err := c.recordOutbox(r.Context(), wsID, "pm.jira_issue_resolved", map[string]any{
 			"workspace_id":     wsID.String(),
 			"platform":         "jira",
 			"ticket_key":       issueKey,
 			"status":           targetStatus,
 			"reason":           reason,
 			"findings_updated": updatedCount,
-		})
+		}); err != nil {
+			slog.Error("Failed persisting Jira outbox event", "workspace_id", wsID, "ticket_key", issueKey, "error", err)
+			http.Error(w, "database update error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -233,26 +325,11 @@ func (c *PMWebhooksController) HandleLinearWebhook(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Cryptographic HMAC-SHA256 signature verification (fail-closed)
-	if c.linearSecret == "" {
-		slog.Error("Linear webhook secret is not configured — refusing webhook")
-		http.Error(w, "unauthorized linear webhook", http.StatusUnauthorized)
-		return
-	}
-
-	sigHeader := r.Header.Get("Linear-Signature")
-	if sigHeader == "" {
-		http.Error(w, "missing Linear-Signature header", http.StatusUnauthorized)
-		return
-	}
-
-	mac := hmac.New(sha256.New, []byte(c.linearSecret))
-	mac.Write(rawBody)
-	expectedMAC := hex.EncodeToString(mac.Sum(nil))
-
-	if subtle.ConstantTimeCompare([]byte(sigHeader), []byte(expectedMAC)) != 1 {
-		slog.Warn("Linear webhook signature verification failed")
-		http.Error(w, "invalid linear webhook signature", http.StatusUnauthorized)
+	// Fail-closed HMAC-SHA256 verification (per-workspace secret cannot be bypassed)
+	wsID, ok := c.authorizePMWebhook(w, r, "linear", c.linearSecret, rawBody, func(secret string) bool {
+		return verifyLinearHMAC(r, rawBody, secret)
+	})
+	if !ok {
 		return
 	}
 
@@ -292,30 +369,40 @@ func (c *PMWebhooksController) HandleLinearWebhook(w http.ResponseWriter, r *htt
 	}
 
 	updatedCount := 0
-	if targetStatus != "" && c.repo != nil {
-		wsID, badWS := resolvePMWebhookWorkspaceID(r)
-		if badWS || wsID == uuid.Nil {
-			http.Error(w, "workspace scope required for PM ticket resolution (use /{workspaceId}/linear or X-ScanDrix-Workspace-Id)", http.StatusBadRequest)
+	if targetStatus != "" && (c.store != nil || c.repo != nil) {
+		if wsID == uuid.Nil {
+			http.Error(w, "workspace scope required for PM ticket resolution (use /{workspaceId}/linear)", http.StatusBadRequest)
 			return
 		}
-		count, err := c.repo.ResolveFindingByTicketKey(r.Context(), wsID, "linear", identifier, targetStatus, reason)
-		if err != nil {
-			slog.Error("Failed resolving findings for Linear issue", "workspace_id", wsID, "identifier", identifier, "error", err)
+		var (
+			count int
+			rErr  error
+		)
+		if c.store != nil {
+			count, rErr = c.store.ResolveFindingByTicketKey(r.Context(), wsID, "linear", identifier, targetStatus, reason)
+		} else {
+			count, rErr = c.repo.ResolveFindingByTicketKey(r.Context(), wsID, "linear", identifier, targetStatus, reason)
+		}
+		if rErr != nil {
+			slog.Error("Failed resolving findings for Linear issue", "workspace_id", wsID, "identifier", identifier, "error", rErr)
 			http.Error(w, "database update error", http.StatusInternalServerError)
 			return
 		}
 		updatedCount = count
 		slog.Info("Processed Linear issue status sync", "workspace_id", wsID, "identifier", identifier, "target_status", targetStatus, "findings_updated", count)
 
-		// Record outbox event for downstream pub/sub
-		c.recordOutbox(r.Context(), wsID, "pm.linear_issue_resolved", map[string]any{
+		if err := c.recordOutbox(r.Context(), wsID, "pm.linear_issue_resolved", map[string]any{
 			"workspace_id":     wsID.String(),
 			"platform":         "linear",
 			"ticket_key":       identifier,
 			"status":           targetStatus,
 			"reason":           reason,
 			"findings_updated": updatedCount,
-		})
+		}); err != nil {
+			slog.Error("Failed persisting Linear outbox event", "workspace_id", wsID, "identifier", identifier, "error", err)
+			http.Error(w, "database update error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -329,13 +416,13 @@ func (c *PMWebhooksController) HandleLinearWebhook(w http.ResponseWriter, r *htt
 	})
 }
 
-func (c *PMWebhooksController) recordOutbox(ctx context.Context, wsID uuid.UUID, eventType string, payload any) {
-	if c.repo == nil || wsID == uuid.Nil {
-		return
+func (c *PMWebhooksController) recordOutbox(ctx context.Context, wsID uuid.UUID, eventType string, payload any) error {
+	if (c.store == nil && c.repo == nil) || wsID == uuid.Nil {
+		return nil
 	}
 	bytes, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return err
 	}
 
 	outboxRec := &models.OutboxRecord{
@@ -346,5 +433,8 @@ func (c *PMWebhooksController) recordOutbox(ctx context.Context, wsID uuid.UUID,
 		Status:      models.OutboxPending,
 		CreatedAt:   time.Now().UTC(),
 	}
-	_ = c.repo.InsertOutboxEvent(ctx, outboxRec)
+	if c.store != nil {
+		return c.store.InsertOutboxEvent(ctx, outboxRec)
+	}
+	return c.repo.InsertOutboxEvent(ctx, outboxRec)
 }

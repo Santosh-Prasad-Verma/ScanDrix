@@ -1,0 +1,97 @@
+# P0-09: ScanDrix Sandbox Security & Production Reliability Alert Rules
+# Matches thresholds defined in docs/architecture/sandbox-security-design.md Section 3.1.
+
+groups:
+  - name: scandrix-sandbox-p0-security
+    rules:
+      - alert: SandboxPreflightClusterPause
+        expr: increase(scandrix_sandbox_preflight_retries_total{outcome="tripped_global_paused"}[10m]) > 0 or scandrix_sandbox_global_paused == 1
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-1: Sandbox pre-flight failures tripped global_paused kill switch"
+          runbook: "docs/architecture/sandbox-security-design.md#32-kill-switches--incident-runbook"
+
+      - alert: SandboxPreflightSingleHostRetry
+        expr: increase(scandrix_sandbox_preflight_retries_total{outcome="recovered"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          ticket: P0-09
+        annotations:
+          summary: "Single E2B host failed pre-flight egress check and recovered on retry"
+
+      - alert: SandboxCanaryLeakOrMMDSDrift
+        expr: increase(scandrix_sandbox_canary_probes_total{status!="pass"}[20m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-1: Multi-template sandbox canary detected MMDS drift, egress leak, or 403 bypass"
+
+      - alert: SandboxHTTPGuardOrBypassBlocked
+        expr: increase(scandrix_sandbox_http_guard_blocked_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-1: E2B HTTP PolicyGuardTransport blocked a disallowed host/route/network mutation"
+
+      - alert: KMSTokenDecryptAnomaly
+        expr: increase(scandrix_kms_decrypt_anomalies_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-2: Tenant KMS envelope decrypt rate exceeded >20/min or failed AAD/CMK check"
+
+      - alert: GitTokenRevocationFailed
+        expr: increase(scandrix_git_token_revoke_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-2: GitHub single-repo clone token DELETE /installation/token failed"
+
+      - alert: E2BHobbyCreditThreshold
+        expr: scandrix_sandbox_e2b_credit_used_ratio >= 0.75
+        for: 0m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-1/2: E2B account credit consumption >= 75% (critical at 90%)"
+
+      - alert: SandboxRedisOrE2BOutage
+        expr: increase(scandrix_sandbox_redis_semaphore_errors_total[1m]) > 0 or (sum(rate(scandrix_sandbox_e2b_api_requests_total{status_class=~"5xx|err"}[5m])) / clamp_min(sum(rate(scandrix_sandbox_e2b_api_requests_total[5m])), 0.001)) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+          ticket: P0-09
+        annotations:
+          summary: "SEV-2: Fail-closed Redis semaphore errors or E2B API >5% error rate"
+
+      - alert: WebhookHMACOrFloodSpike
+        expr: rate(scandrix_webhook_hmac_invalid_total[1m]) > 20 or sum by (provider) (increase(scandrix_webhook_rate_limited_total[1m])) > 30
+        for: 1m
+        labels:
+          severity: warning
+          ticket: P0-09
+        annotations:
+          summary: "SEV-2/WAF: Inbound webhook HMAC failures >20/s or rate-limit surge >30/min"
+
+      - alert: SandboxCapacityOrTimeouts
+        expr: (scandrix_sandbox_slots_in_use / clamp_min(scandrix_sandbox_slots_max, 1)) > 0.75 or increase(scandrix_sandbox_e2b_api_requests_total{status_class="429"}[5m]) > 5
+        for: 10m
+        labels:
+          severity: warning
+          ticket: P0-09
+        annotations:
+          summary: "Sandbox slot utilization >75% for 10m or E2B 429 burst >5/5m"
+

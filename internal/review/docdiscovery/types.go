@@ -40,11 +40,11 @@ const (
 type DependencyChangeKind string
 
 const (
-	ChangeAdded       DependencyChangeKind = "added"
-	ChangeUpgraded    DependencyChangeKind = "upgraded"
-	ChangeDowngraded  DependencyChangeKind = "downgraded"
-	ChangeRemoved     DependencyChangeKind = "removed"
-	ChangeUnchanged   DependencyChangeKind = "unchanged"
+	ChangeAdded      DependencyChangeKind = "added"
+	ChangeUpgraded   DependencyChangeKind = "upgraded"
+	ChangeDowngraded DependencyChangeKind = "downgraded"
+	ChangeRemoved    DependencyChangeKind = "removed"
+	ChangeUnchanged  DependencyChangeKind = "unchanged"
 )
 
 // PackageDependency describes a single library or framework package requirement.

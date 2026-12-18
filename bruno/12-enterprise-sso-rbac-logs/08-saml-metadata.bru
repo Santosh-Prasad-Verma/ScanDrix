@@ -1,0 +1,19 @@
+meta {
+  name: 08 - SAML 2.0 Service Provider Metadata XML
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/auth/saml/metadata
+  body: none
+  auth: none
+}
+
+tests {
+  test("Returns 200 OK with SAML SP EntityDescriptor XML", function() {
+    expect(res.getStatus()).to.equal(200);
+    const body = typeof res.getBody() === 'string' ? res.getBody() : JSON.stringify(res.getBody());
+    expect(body).to.include('EntityDescriptor');
+  });
+}

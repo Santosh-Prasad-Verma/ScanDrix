@@ -16,6 +16,7 @@ import (
 	"github.com/scandrix/backend/internal/queue/consumer"
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 func TestWebhookIngestionAndSignatureVerification(t *testing.T) {
@@ -442,5 +443,92 @@ func TestWebhookIngestion_ReviewTriggerAndReadyForReview(t *testing.T) {
 	}
 }
 
+func TestWebhookIngestion_GitHubPushParserAndDriftHook(t *testing.T) {
+	parser := ingestion.NewWebhookParser()
+	pushPayload := []byte(`{
+		"ref": "refs/heads/main",
+		"before": "000111222",
+		"after": "abc999def",
+		"repository": {"full_name": "acme/core"},
+		"sender": {"login": "alice"},
+		"installation": {"id": 4242},
+		"commits": [
+			{
+				"id": "c1",
+				"added": ["internal/api/new_handler.go"],
+				"modified": ["internal/api/auth.go"],
+				"removed": []
+			},
+			{
+				"id": "c2",
+				"added": [],
+				"modified": ["internal/api/auth.go", "go.mod"],
+				"removed": ["legacy/old.go"]
+			}
+		]
+	}`)
 
+	ev, err := parser.Parse("github", "push", pushPayload)
+	if err != nil {
+		t.Fatalf("parse github push: %v", err)
+	}
+	if ev.Action != ingestion.ActionPush || ev.HeadSHA != "abc999def" || ev.BaseSHA != "000111222" {
+		t.Fatalf("unexpected push event metadata: %+v", ev)
+	}
+	if len(ev.PushedFiles) != 4 {
+		t.Fatalf("expected 4 deduplicated pushed files, got %v", ev.PushedFiles)
+	}
+}
 
+func TestWebhookParser_ProviderParityExtensions(t *testing.T) {
+	parser := ingestion.NewWebhookParser()
+
+	// Bitbucket Data Center camelCase pullRequest + pr:opened
+	dcBody := []byte(`{"repository":{"project":{"key":"ENG"},"slug":"core"},"actor":{"slug":"alice"},"pullRequest":{"id":88,"title":"DC PR","fromRef":{"displayId":"feat/dc","latestCommit":"sha-from"},"toRef":{"displayId":"main","latestCommit":"sha-to"}}}`)
+	dcEv, err := parser.Parse(models.ProviderBitbucket, "pr:opened", dcBody)
+	if err != nil {
+		t.Fatalf("parse bitbucket DC: %v", err)
+	}
+	if dcEv.Action != ingestion.ActionOpened || dcEv.RepoNamespace != "ENG/core" || dcEv.PullRequestNumber != 88 || dcEv.HeadSHA != "sha-from" {
+		t.Fatalf("unexpected bitbucket DC parsed event: %+v", dcEv)
+	}
+
+	// GitLab Note Hook with @scandrix review trigger & Push Hook
+	noteBody := []byte(`{"object_kind":"note","project":{"path_with_namespace":"grp/svc"},"user":{"username":"bob"},"merge_request":{"iid":14,"title":"GL MR","last_commit":{"id":"glsha1"}},"object_attributes":{"id":501,"noteable_type":"MergeRequest","note":"@scandrix review"}}`)
+	noteEv, err := parser.Parse(models.ProviderGitLab, "Note Hook", noteBody)
+	if err != nil {
+		t.Fatalf("parse gitlab note: %v", err)
+	}
+	if noteEv.Action != ingestion.ActionCommentCreated || noteEv.PullRequestNumber != 14 {
+		t.Fatalf("expected ActionCommentCreated for GitLab Note Hook, got %+v", noteEv)
+	}
+
+	glPushBody := []byte(`{"object_kind":"push","ref":"refs/heads/main","after":"gl-after","project":{"path_with_namespace":"grp/svc"},"user_username":"bob","commits":[{"added":["a.go"],"modified":["b.go"]}]}`)
+	glPushEv, err := parser.Parse(models.ProviderGitLab, "Push Hook", glPushBody)
+	if err != nil {
+		t.Fatalf("parse gitlab push: %v", err)
+	}
+	if glPushEv.Action != ingestion.ActionPush || len(glPushEv.PushedFiles) != 2 || glPushEv.HeadBranch != "main" {
+		t.Fatalf("unexpected gitlab push event: %+v", glPushEv)
+	}
+
+	// Forgejo synchronized action sets ProviderForgejo
+	fjBody := []byte(`{"action":"synchronized","pull_request":{"number":5,"title":"FJ sync","head":{"sha":"fjsha"}},"repository":{"full_name":"acme/fj"}}`)
+	fjEv, err := parser.Parse(models.ProviderForgejo, "pull_request", fjBody)
+	if err != nil {
+		t.Fatalf("parse forgejo synchronized: %v", err)
+	}
+	if fjEv.Provider != models.ProviderForgejo || fjEv.Action != ingestion.ActionSynchronize {
+		t.Fatalf("unexpected forgejo event: %+v", fjEv)
+	}
+
+	// Azure merge.attempted -> ActionSynchronize
+	azBody := []byte(`{"eventType":"git.pullrequest.merge.attempted","resource":{"pullRequestId":9,"title":"AZ merge","repository":{"name":"api","project":{"name":"proj"}},"lastMergeSourceCommit":{"commitId":"azsha"}}}`)
+	azEv, err := parser.Parse(models.ProviderAzure, "", azBody)
+	if err != nil {
+		t.Fatalf("parse azure merge.attempted: %v", err)
+	}
+	if azEv.Action != ingestion.ActionSynchronize || azEv.RepoNamespace != "proj/api" {
+		t.Fatalf("unexpected azure event: %+v", azEv)
+	}
+}

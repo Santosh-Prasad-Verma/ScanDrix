@@ -30,11 +30,11 @@ func DefaultCoordinatorConfig() MultiAgentCoordinatorConfig {
 
 // MultiAgentCoordinator coordinates parallel specialist reviews and consensus synthesis.
 type MultiAgentCoordinator struct {
-	config       MultiAgentCoordinatorConfig
-	specialists  map[string]IReviewSpecialist
-	callGraph    *CallGraphHelper
-	batchRunner  *BatchRunner
-	synthesizer  *DeliberationSynthesizer
+	config      MultiAgentCoordinatorConfig
+	specialists map[string]IReviewSpecialist
+	callGraph   *CallGraphHelper
+	batchRunner *BatchRunner
+	synthesizer *DeliberationSynthesizer
 }
 
 // NewMultiAgentCoordinator constructs a review coordinator.

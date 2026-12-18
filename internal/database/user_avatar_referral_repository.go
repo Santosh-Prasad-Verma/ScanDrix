@@ -46,7 +46,7 @@ func (r *Repository) setUserAvatarMetadata(ctx context.Context, userID uuid.UUID
 }
 
 // SaveUserAvatarURL updates users.avatar_url and removes any legacy Postgres BYTEA
-// avatar row so Supabase Storage owns avatar bytes exclusively.
+// avatar row so Neon Object Storage owns avatar bytes exclusively.
 func (r *Repository) SaveUserAvatarURL(ctx context.Context, userID uuid.UUID, avatarURL string) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return errors.New("database repository unavailable")

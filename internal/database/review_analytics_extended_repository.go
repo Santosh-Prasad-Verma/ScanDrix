@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -33,7 +34,13 @@ func (r *PostgresAnalyticsRepository) resolveRepositoryID(ctx context.Context, t
 		LIMIT 1
 	`, wsID, strings.TrimSpace(w.Repository)).Scan(&id)
 	if err != nil {
-		return nil, nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Return non-nil uuid.Nil so callers filtering `($2::uuid IS NULL OR repository_id = $2)`
+			// match zero rows instead of silently broadening to all workspace repositories.
+			noMatch := uuid.Nil
+			return &noMatch, nil
+		}
+		return nil, err
 	}
 	return &id, nil
 }
@@ -62,7 +69,10 @@ func (r *PostgresAnalyticsRepository) GetImplementationRateByCategory(ctx contex
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				cf.category,
@@ -86,9 +96,10 @@ func (r *PostgresAnalyticsRepository) GetImplementationRateByCategory(ctx contex
 			if err := rows.Scan(&cat, &sent, &impl); err != nil {
 				return err
 			}
-			rate := 0.0
+			var rate *float64
 			if sent > 0 {
-				rate = (float64(impl) / float64(sent)) * 100.0
+				v := (float64(impl) / float64(sent)) * 100.0
+				rate = &v
 			}
 			out = append(out, map[string]any{
 				"category":    cat,
@@ -109,7 +120,10 @@ func (r *PostgresAnalyticsRepository) GetImplementationRateBySeverity(ctx contex
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				LOWER(cf.severity) AS sev,
@@ -133,9 +147,10 @@ func (r *PostgresAnalyticsRepository) GetImplementationRateBySeverity(ctx contex
 			if err := rows.Scan(&sev, &sent, &impl); err != nil {
 				return err
 			}
-			rate := 0.0
+			var rate *float64
 			if sent > 0 {
-				rate = (float64(impl) / float64(sent)) * 100.0
+				v := (float64(impl) / float64(sent)) * 100.0
+				rate = &v
 			}
 			out = append(out, map[string]any{
 				"severity":          sev,
@@ -159,7 +174,10 @@ func (r *PostgresAnalyticsRepository) GetImplementationRateWeekly(ctx context.Co
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				to_char(date_trunc('week', cf.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
@@ -208,7 +226,10 @@ func (r *PostgresAnalyticsRepository) GetIgnoredCriticals(ctx context.Context, w
 	}
 	items := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				cf.id::text,
@@ -276,7 +297,10 @@ func (r *PostgresAnalyticsRepository) GetRepositoriesHealth(ctx context.Context,
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				tr.namespace_path,
@@ -307,9 +331,10 @@ func (r *PostgresAnalyticsRepository) GetRepositoriesHealth(ctx context.Context,
 			if err := rows.Scan(&repo, &prs, &sent, &impl, &up, &down); err != nil {
 				return err
 			}
-			rate := 0.0
+			var rate *float64
 			if sent > 0 {
-				rate = (float64(impl) / float64(sent)) * 100.0
+				v := (float64(impl) / float64(sent)) * 100.0
+				rate = &v
 			}
 			out = append(out, map[string]any{
 				"repository":             repo,
@@ -423,7 +448,10 @@ func (r *PostgresAnalyticsRepository) GetNegativeFeedbackByCategory(ctx context.
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				cf.category,
@@ -466,7 +494,10 @@ func (r *PostgresAnalyticsRepository) GetNegativeFeedbackWeekly(ctx context.Cont
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				to_char(date_trunc('week', ff.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
@@ -513,7 +544,10 @@ func (r *PostgresAnalyticsRepository) GetNegativeVoteRate(ctx context.Context, w
 
 	var curUp, curDown, prevUp, prevDown int
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		if err := tx.QueryRow(ctx, `
 			SELECT
 				COUNT(*) FILTER (WHERE LOWER(ff.sentiment) IN ('positive', 'thumbs_up', 'helpful', 'up'))::int,
@@ -566,7 +600,10 @@ func (r *PostgresAnalyticsRepository) GetReviewOperationalMetrics(ctx context.Co
 	}
 	var cur, prev opPeriod
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		q := `
 			SELECT
 				COUNT(DISTINCT CASE WHEN created_at >= $3 AND created_at < $4 THEN (repository_id::text || ':' || pull_number::text) END)::int,
@@ -616,11 +653,11 @@ func (r *PostgresAnalyticsRepository) GetReviewOperationalMetrics(ctx context.Co
 		"currentPeriod":  curM,
 		"previousPeriod": prevM,
 		"comparison": map[string]any{
-			"processedPRs":      map[string]any{"percentageChange": prCh, "trend": prTrend},
-			"processedReviews":  map[string]any{"percentageChange": revCh, "trend": revTrend},
-			"successRate":       map[string]any{"percentageChange": succCh, "percentagePointChange": curM["successRate"].(float64) - prevM["successRate"].(float64), "trend": succTrend},
-			"errorRate":         map[string]any{"percentageChange": errCh, "percentagePointChange": curM["errorRate"].(float64) - prevM["errorRate"].(float64), "trend": errTrend},
-			"skippedRate":       map[string]any{"percentageChange": skipCh, "percentagePointChange": curM["skippedRate"].(float64) - prevM["skippedRate"].(float64), "trend": skipTrend},
+			"processedPRs":     map[string]any{"percentageChange": prCh, "trend": prTrend},
+			"processedReviews": map[string]any{"percentageChange": revCh, "trend": revTrend},
+			"successRate":      map[string]any{"percentageChange": succCh, "percentagePointChange": curM["successRate"].(float64) - prevM["successRate"].(float64), "trend": succTrend},
+			"errorRate":        map[string]any{"percentageChange": errCh, "percentagePointChange": curM["errorRate"].(float64) - prevM["errorRate"].(float64), "trend": errTrend},
+			"skippedRate":      map[string]any{"percentageChange": skipCh, "percentagePointChange": curM["skippedRate"].(float64) - prevM["skippedRate"].(float64), "trend": skipTrend},
 		},
 	}, nil
 }
@@ -632,7 +669,10 @@ func (r *PostgresAnalyticsRepository) GetReviewOperationalWeekly(ctx context.Con
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				to_char(date_trunc('week', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
@@ -679,7 +719,10 @@ func (r *PostgresAnalyticsRepository) GetCodeHealthSuggestionsByCategory(ctx con
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT cf.category, COUNT(*)::int
 			FROM code_findings cf
@@ -712,7 +755,10 @@ func (r *PostgresAnalyticsRepository) GetCodeHealthSuggestionsByRepository(ctx c
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT tr.namespace_path, COUNT(*)::int
 			FROM code_findings cf
@@ -749,7 +795,10 @@ func (r *PostgresAnalyticsRepository) GetCodeHealthBugRatio(ctx context.Context,
 	prevEnd := w.Start
 	var curBugs, curTotal, prevBugs, prevTotal int
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		q := `
 			SELECT
 				COUNT(*) FILTER (WHERE LOWER(category) IN ('bug', 'bug_fix', 'bugs', 'potential_issues'))::int,
@@ -813,7 +862,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityDeployFrequency(ctx context
 
 	var curCount, prevCount int
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		repoStr := ""
 		if repoID != nil {
 			repoStr = repoID.String()
@@ -852,7 +904,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityLeadTimeHighlight(ctx conte
 	prevEnd := w.Start
 	var curMin, prevMin *float64
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		repoStr := ""
 		if repoID != nil {
 			repoStr = repoID.String()
@@ -889,7 +944,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityLeadTimeWeekly(ctx context.
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		repoStr := ""
 		if repoID != nil {
 			repoStr = repoID.String()
@@ -932,7 +990,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityLeadTimeBreakdown(ctx conte
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				to_char(date_trunc('week', r.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
@@ -983,7 +1044,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityPRSize(ctx context.Context,
 	var curAvg, prevAvg *float64
 	var curTot, prevTot int
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		repoStr := ""
 		if repoID != nil {
 			repoStr = repoID.String()
@@ -1020,7 +1084,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityPRsByDeveloper(ctx context.
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				author_username,
@@ -1055,7 +1122,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityPRsOpenedVsClosed(ctx conte
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		repoStr := ""
 		if repoID != nil {
 			repoStr = repoID.String()
@@ -1103,7 +1173,10 @@ func (r *PostgresAnalyticsRepository) GetProductivityDeveloperActivity(ctx conte
 	}
 	out := make([]map[string]any, 0)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		repoID, _ := r.resolveRepositoryID(ctx, tx, wsID, w)
+		repoID, repoErr := r.resolveRepositoryID(ctx, tx, wsID, w)
+		if repoErr != nil {
+			return repoErr
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT
 				author_username,

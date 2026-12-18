@@ -194,7 +194,6 @@ func (r *Repository) RotateRefreshTokenSession(ctx context.Context, oldToken, ne
 	return &user, nil
 }
 
-
 func revokeUserSessions(ctx context.Context, tx pgx.Tx, userID uuid.UUID, cutoff int64) error {
 	if _, err := tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now() WHERE "userUuid"=$1`, userID); err != nil {
 		return err

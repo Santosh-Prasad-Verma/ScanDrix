@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/oauth"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/require"
@@ -21,8 +22,16 @@ import (
 
 type spyMFAAuthRepo struct {
 	*enumTestAuthRepo
-	mu  sync.Mutex
-	mfa map[uuid.UUID]*database.UserMFAState
+	mu            sync.Mutex
+	mfa           map[uuid.UUID]*database.UserMFAState
+	refreshTokens []string
+}
+
+func (s *spyMFAAuthRepo) CreateRefreshToken(_ context.Context, _ uuid.UUID, token string, _ time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refreshTokens = append(s.refreshTokens, token)
+	return nil
 }
 
 func newSpyMFAAuthRepo() *spyMFAAuthRepo {
@@ -348,4 +357,143 @@ func TestAuthController_TOTP_MFA_FullLifecycleAndAntiBypass(t *testing.T) {
 	require.NoError(t, json.Unmarshal(recPostDisableLogin.Body.Bytes(), &postDisableResp))
 	require.False(t, postDisableResp.MFARequired)
 	require.NotEmpty(t, postDisableResp.AccessToken)
+}
+
+// TestOAuthCallback_EnforcesMFAChallengeBeforeIssuingSessionTokens verifies SEC-002:
+// OAuth login for an MFA-enabled user must issue an MFA challenge and NEVER set session/refresh
+// tokens or cookies until the second factor is verified.
+func TestOAuthCallback_EnforcesMFAChallengeBeforeIssuingSessionTokens(t *testing.T) {
+	const oauthSecret = "test-oauth-mfa-secret-key-1234567890"
+	authenticator := auth.NewAuthenticator(oauthSecret)
+	repo := newSpyMFAAuthRepo()
+
+	wsID := uuid.New()
+	userID := uuid.New()
+	email := "mfa-oauth@acme.dev"
+	passHash, err := auth.HashPassword("StrongOAuthPass!99")
+	require.NoError(t, err)
+	u := &database.UserRecord{
+		UUID:           userID,
+		Email:          email,
+		Password:       passHash,
+		OrganizationID: &wsID,
+		Role:           string(models.RoleOwner),
+		Status:         "active",
+	}
+	repo.usersByEmail[email] = u
+	repo.usersByID[userID] = u
+
+	// Enable MFA for this account
+	mfaSecret, err := auth.GenerateTOTPSecret()
+	require.NoError(t, err)
+	require.NoError(t, repo.SetPendingMFASetup(context.Background(), userID, mfaSecret, nil))
+	require.NoError(t, repo.EnableUserMFA(context.Background(), userID))
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			_, _ = w.Write([]byte(`{"access_token":"gh-access-tok","token_type":"bearer"}`))
+		case "/user":
+			_, _ = w.Write([]byte(`{"id":777,"login":"mfa-oauth","name":"MFA User","email":"` + email + `"}`))
+		case "/user/emails":
+			_, _ = w.Write([]byte(`[{"email":"` + email + `","verified":true,"primary":true}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghServer.Close()
+
+	stateStore := oauth.NewStateStore(5 * time.Minute)
+	oauthSvc := oauth.NewOAuthService(
+		oauth.ProviderConfig{
+			ClientID:     "gh-id",
+			ClientSecret: "gh-sec",
+			AuthURL:      ghServer.URL + "/login/oauth/authorize",
+			TokenURL:     ghServer.URL + "/login/oauth/access_token",
+			UserURL:      ghServer.URL + "/user",
+			EmailURL:     ghServer.URL + "/user/emails",
+		},
+		oauth.ProviderConfig{},
+	)
+	oauthSvc.SetHTTPClient(ghServer.Client())
+	ctrl := controllers.NewAuthController(authenticator, repo)
+	attachTestCacheForSuite(ctrl)
+	ctrl.SetJWTSecret(oauthSecret)
+	ctrl.SetOAuthStateStore(stateStore)
+	ctrl.SetOAuthService(oauthSvc)
+	ctrl.SetAppBaseURL("https://app.scandrix.test")
+
+	r := chi.NewRouter()
+	r.Mount("/auth", ctrl.Routes())
+
+	// Case 1: POST /auth/oauth/github/callback returns mfaRequired + mfaChallengeToken with NO session tokens/cookies
+	state1, _, _, err := stateStore.GeneratePKCEWithRedirect(oauth.ProviderGitHub, "https://app.scandrix.test", "/dashboard")
+	require.NoError(t, err)
+	reqPost := httptest.NewRequest(http.MethodPost, "/auth/oauth/github/callback", strings.NewReader(`{"code":"oauth-code-1","state":"`+state1+`"}`))
+	reqPost.Header.Set("Content-Type", "application/json")
+	reqPost.AddCookie(&http.Cookie{Name: "scandrix_oauth_state", Value: stateStore.Bind(state1)})
+	recPost := httptest.NewRecorder()
+	r.ServeHTTP(recPost, reqPost)
+	require.Equal(t, http.StatusOK, recPost.Code, recPost.Body.String())
+	require.Empty(t, recPost.Result().Cookies(), "OAuth login before MFA must not set scandrix_token cookie")
+
+	var postResp struct {
+		MFARequired       bool   `json:"mfaRequired"`
+		MFAChallengeToken string `json:"mfaChallengeToken"`
+		AccessToken       string `json:"accessToken"`
+		RefreshToken      string `json:"refreshToken"`
+	}
+	require.NoError(t, json.Unmarshal(recPost.Body.Bytes(), &postResp))
+	require.True(t, postResp.MFARequired)
+	require.NotEmpty(t, postResp.MFAChallengeToken)
+	require.Empty(t, postResp.AccessToken)
+	require.Empty(t, postResp.RefreshToken)
+	require.Empty(t, repo.refreshTokens, "must not persist refresh token before MFA verification")
+
+	// Case 2: GET browser redirect flow produces a one-time handoff that exchanges into MFA challenge (never access tokens)
+	state2, _, _, err := stateStore.GeneratePKCEWithRedirect(oauth.ProviderGitHub, "https://app.scandrix.test", "/dashboard")
+	require.NoError(t, err)
+	reqGet := httptest.NewRequest(http.MethodGet, "/auth/oauth/github/callback?code=oauth-code-2&state="+state2, nil)
+	reqGet.AddCookie(&http.Cookie{Name: "scandrix_oauth_state", Value: stateStore.Bind(state2)})
+	recGet := httptest.NewRecorder()
+	r.ServeHTTP(recGet, reqGet)
+	require.Equal(t, http.StatusFound, recGet.Code)
+	require.Empty(t, recGet.Result().Cookies(), "GET OAuth redirect before MFA must not set scandrix_token cookie")
+	loc := recGet.Header().Get("Location")
+	require.Contains(t, loc, "/api/auth/oauth/complete?code=")
+	handoffCode := strings.Split(loc, "code=")[1]
+
+	recEx := httptest.NewRecorder()
+	reqEx := httptest.NewRequest(http.MethodPost, "/auth/oauth/session", strings.NewReader(`{"code":"`+handoffCode+`"}`))
+	reqEx.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(recEx, reqEx)
+	require.Equal(t, http.StatusOK, recEx.Code, recEx.Body.String())
+	var exResp struct {
+		MFARequired       bool   `json:"mfaRequired"`
+		MFAChallengeToken string `json:"mfaChallengeToken"`
+		AccessToken       string `json:"accessToken"`
+		RefreshToken      string `json:"refreshToken"`
+	}
+	require.NoError(t, json.Unmarshal(recEx.Body.Bytes(), &exResp))
+	require.True(t, exResp.MFARequired)
+	require.NotEmpty(t, exResp.MFAChallengeToken)
+	require.Empty(t, exResp.AccessToken)
+	require.Empty(t, exResp.RefreshToken)
+
+	// Completing MFA challenge with valid TOTP grants session tokens
+	code, err := auth.GenerateTOTPCode(mfaSecret, time.Now().UTC())
+	require.NoError(t, err)
+	recChal := httptest.NewRecorder()
+	reqChal := httptest.NewRequest(http.MethodPost, "/auth/mfa/challenge", strings.NewReader(`{"mfaChallengeToken":"`+exResp.MFAChallengeToken+`","code":"`+code+`"}`))
+	reqChal.RemoteAddr = "198.51.100.55:12345"
+	r.ServeHTTP(recChal, reqChal)
+	require.Equal(t, http.StatusOK, recChal.Code, recChal.Body.String())
+	var chalResp struct {
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+	}
+	require.NoError(t, json.Unmarshal(recChal.Body.Bytes(), &chalResp))
+	require.NotEmpty(t, chalResp.AccessToken)
+	require.NotEmpty(t, chalResp.RefreshToken)
 }

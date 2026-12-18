@@ -50,10 +50,10 @@ func (r *Repository) ListCodeReviewScopes(ctx context.Context, wsID uuid.UUID) (
 
 		for rows.Next() {
 			var (
-				id                             uuid.UUID
-				nsPath                         string
-				isActive, isTracked            bool
-				cfgRaw, dirScopesRaw           []byte
+				id                   uuid.UUID
+				nsPath               string
+				isActive, isTracked  bool
+				cfgRaw, dirScopesRaw []byte
 			)
 			if err := rows.Scan(&id, &nsPath, &isActive, &isTracked, &cfgRaw, &dirScopesRaw); err != nil {
 				return err
@@ -133,10 +133,10 @@ func (r *Repository) GetAreaRiskMap(ctx context.Context, wsID uuid.UUID, repoID 
 
 // CustomAgentRunHealthSummary summarizes recent custom agent execution reliability.
 type CustomAgentRunHealthSummary struct {
-	Runs               int                    `json:"runs"`
-	FailedPullRequests int                    `json:"failedPullRequests"`
-	Last               map[string]any         `json:"last"`
-	Streak             int                    `json:"streak"`
+	Runs               int            `json:"runs"`
+	FailedPullRequests int            `json:"failedPullRequests"`
+	Last               map[string]any `json:"last"`
+	Streak             int            `json:"streak"`
 }
 
 // CustomAgentStatusItem captures per-agent metrics for the code review settings UI.
@@ -277,14 +277,14 @@ func (r *Repository) GetBusinessLogicStatus(ctx context.Context, wsID uuid.UUID,
 		return nil, fmt.Errorf("database client unavailable")
 	}
 	var (
-		totalChecked       int
-		metCount           int
-		agreedCount        int
-		agreedTotal        int
-		couldntRead        int
-		lastTaskID         string
-		lastTracker        string
-		lastAt             *time.Time
+		totalChecked int
+		metCount     int
+		agreedCount  int
+		agreedTotal  int
+		couldntRead  int
+		lastTaskID   string
+		lastTracker  string
+		lastAt       *time.Time
 	)
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
@@ -347,12 +347,12 @@ func (r *Repository) GetIntentCockpit(ctx context.Context, wsID uuid.UUID, start
 		return nil, fmt.Errorf("database client unavailable")
 	}
 	var (
-		total        int
-		compliant    int
-		agreed       int
-		agreedDenom  int
-		outOfScope   int
-		noTask       int
+		total       int
+		compliant   int
+		agreed      int
+		agreedDenom int
+		outOfScope  int
+		noTask      int
 	)
 	byAuthor := make([]map[string]any, 0)
 	byTeam := make([]map[string]any, 0)
@@ -612,12 +612,12 @@ func (r *Repository) GetWorkspaceCreditBalanceUSD(ctx context.Context, wsID uuid
 		balanceUsd = 0
 	}
 	return map[string]any{
-		"balanceUsd":   balanceUsd,
-		"grantedUsd":   grantedUsd,
-		"usedUsd":      usedUsd,
-		"low":          grantedCredits > 0 && balanceUsd < 2.0,
-		"exhausted":    grantedCredits > 0 && balanceUsd <= 0,
-		"hasLedger":    grantedCredits > 0,
+		"balanceUsd": balanceUsd,
+		"grantedUsd": grantedUsd,
+		"usedUsd":    usedUsd,
+		"low":        grantedCredits > 0 && balanceUsd < 2.0,
+		"exhausted":  grantedCredits > 0 && balanceUsd <= 0,
+		"hasLedger":  grantedCredits > 0,
 	}, nil
 }
 

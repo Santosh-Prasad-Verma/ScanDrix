@@ -25,14 +25,14 @@ const (
 
 // ContractSignature represents an exported programmatic interface or schema contract.
 type ContractSignature struct {
-	Name        string   `json:"name"`
-	Package     string   `json:"package"`
-	Kind        string   `json:"kind"` // "STRUCT", "INTERFACE", "FUNCTION", "ENDPOINT"
-	Fields      []string `json:"fields,omitempty"`
-	Params      []string `json:"params,omitempty"`
-	Returns     []string `json:"returns,omitempty"`
-	IsExported  bool     `json:"is_exported"`
-	Deprecate   bool     `json:"deprecate"`
+	Name       string   `json:"name"`
+	Package    string   `json:"package"`
+	Kind       string   `json:"kind"` // "STRUCT", "INTERFACE", "FUNCTION", "ENDPOINT"
+	Fields     []string `json:"fields,omitempty"`
+	Params     []string `json:"params,omitempty"`
+	Returns    []string `json:"returns,omitempty"`
+	IsExported bool     `json:"is_exported"`
+	Deprecate  bool     `json:"deprecate"`
 }
 
 // PackageNode models a module or package in a monorepo or linked repo.
@@ -48,10 +48,10 @@ type PackageNode struct {
 type BreakingChangeKind string
 
 const (
-	BreakingDeletedSymbol    BreakingChangeKind = "DELETED_SYMBOL"
-	BreakingFieldRemoval     BreakingChangeKind = "FIELD_REMOVAL"
-	BreakingParamMismatch    BreakingChangeKind = "PARAM_MISMATCH"
-	BreakingReturnMismatch   BreakingChangeKind = "RETURN_MISMATCH"
+	BreakingDeletedSymbol  BreakingChangeKind = "DELETED_SYMBOL"
+	BreakingFieldRemoval   BreakingChangeKind = "FIELD_REMOVAL"
+	BreakingParamMismatch  BreakingChangeKind = "PARAM_MISMATCH"
+	BreakingReturnMismatch BreakingChangeKind = "RETURN_MISMATCH"
 )
 
 // CrossRepoBreakingChange details an incompatibility introduced between modules.
@@ -68,24 +68,24 @@ type CrossRepoBreakingChange struct {
 
 // CrossRepoBlastRadiusReport summarizes the upstream/downstream impact across repositories.
 type CrossRepoBlastRadiusReport struct {
-	ChangedRepo            string                    `json:"changed_repo"`
-	ChangedPackages        []string                  `json:"changed_packages"`
-	DirectDependents       []string                  `json:"direct_dependents"`
-	TransitiveDependents   []string                  `json:"transitive_dependents"`
-	BreakingChanges        []CrossRepoBreakingChange `json:"breaking_changes"`
-	TopologicalOrder       []string                  `json:"topological_order"`
-	HasCyclicDependency   bool                      `json:"has_cyclic_dependency"`
-	CycleTrace             []string                  `json:"cycle_trace,omitempty"`
-	CrossRepoRiskScore     float64                   `json:"cross_repo_risk_score"` // 0.0 to 1.0
-	GeneratedAt            time.Time                 `json:"generated_at"`
+	ChangedRepo          string                    `json:"changed_repo"`
+	ChangedPackages      []string                  `json:"changed_packages"`
+	DirectDependents     []string                  `json:"direct_dependents"`
+	TransitiveDependents []string                  `json:"transitive_dependents"`
+	BreakingChanges      []CrossRepoBreakingChange `json:"breaking_changes"`
+	TopologicalOrder     []string                  `json:"topological_order"`
+	HasCyclicDependency  bool                      `json:"has_cyclic_dependency"`
+	CycleTrace           []string                  `json:"cycle_trace,omitempty"`
+	CrossRepoRiskScore   float64                   `json:"cross_repo_risk_score"` // 0.0 to 1.0
+	GeneratedAt          time.Time                 `json:"generated_at"`
 }
 
 // LinkedRepoGraphEngine manages multi-repository package dependency DAGs, contract validations,
 // and cross-repository blast-radius calculations.
 type LinkedRepoGraphEngine struct {
-	mu           sync.RWMutex
-	packages     map[string]*PackageNode // packageID -> PackageNode
-	dependents   map[string][]string     // packageID -> []dependentPackageIDs
+	mu         sync.RWMutex
+	packages   map[string]*PackageNode // packageID -> PackageNode
+	dependents map[string][]string     // packageID -> []dependentPackageIDs
 }
 
 // NewLinkedRepoGraphEngine constructs a new graph engine.

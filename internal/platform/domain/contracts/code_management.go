@@ -2,10 +2,14 @@ package contracts
 
 import (
 	"context"
+	"errors"
 
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+// ErrCapabilityUnsupported is returned when an SCM provider does not support a requested operation.
+var ErrCapabilityUnsupported = errors.New("scm capability unsupported")
 
 // ICodeManagementService specifies the comprehensive interface for all Git hosting providers.
 type ICodeManagementService interface {
@@ -102,5 +106,15 @@ type ICodeManagementService interface {
 	// Webhook MR author resolution & repository comments sampling
 	ResolveMrAuthorFromWebhookPayload(ctx context.Context, orgData types.OrganizationAndTeamData, payload any) (*types.PullRequestUser, error)
 	GetRecentRepositoryComments(ctx context.Context, orgData types.OrganizationAndTeamData, repo types.RepositoryDescriptor, limit int) ([]*types.PullRequestReviewComment, error)
+
+	// Wave 6 Triage & Verify SCM extensions
+	ClosePullRequest(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, tokenOverride string) error
+	AddLabels(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, labels []string, tokenOverride string) error
+	RemoveLabels(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, labels []string, tokenOverride string) error
+	ListCheckRuns(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, headSHA string, tokenOverride string) (types.CheckRollupResult, error)
+	EnqueueMergeQueue(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, prNumber int, headSHA string, tokenOverride string) (types.MergeQueueResult, error)
+	CompareCommits(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, baseRef, headSHA string, checkPaths []string, tokenOverride string) (types.CommitCompareResult, error)
+	GetFileCommitHistory(ctx context.Context, orgData types.OrganizationAndTeamData, repo *types.RepositoryDescriptor, branch string, paths []string, limit int, tokenOverride string) ([]types.FileCommitAuthor, error)
+	ListAccessibleRepositories(ctx context.Context, userOAuthToken string) ([]string, error)
 }
 

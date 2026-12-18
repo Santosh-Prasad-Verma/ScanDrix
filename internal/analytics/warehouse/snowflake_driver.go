@@ -398,8 +398,6 @@ func (d *SnowflakeDriver) ExportBatch(ctx context.Context, cfg *WarehouseConfig,
 	}
 
 	res.PayloadBytes = int64(len(sqlPayload))
-	res.RecordsWritten = batch.TotalRecords()
-
 	res.ExecutionLog = append(res.ExecutionLog, fmt.Sprintf("Generated %d bytes of idempotent Snowflake SQL statements", res.PayloadBytes))
 	res.ExecutionLog = append(res.ExecutionLog, fmt.Sprintf("Batch contains: %d PRs, %d Findings, %d DORA rows, %d Token usage rows",
 		len(batch.PRs), len(batch.Findings), len(batch.DORAMetrics), len(batch.TokenUsage)))
@@ -425,7 +423,10 @@ func (d *SnowflakeDriver) ExportBatch(ctx context.Context, cfg *WarehouseConfig,
 			"schema":    cfg.SnowflakeSchema,
 			"role":      cfg.SnowflakeRole,
 		}
-		payloadBytes, _ := json.Marshal(bodyMap)
+		payloadBytes, mErr := json.Marshal(bodyMap)
+		if mErr != nil {
+			return res, fmt.Errorf("failed marshaling Snowflake request payload: %w", mErr)
+		}
 
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(payloadBytes))
 		if reqErr != nil {
@@ -446,12 +447,17 @@ func (d *SnowflakeDriver) ExportBatch(ctx context.Context, cfg *WarehouseConfig,
 			bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			return res, fmt.Errorf("snowflake API returned error status %d: %s", resp.StatusCode, string(bodySnippet))
 		}
-	} else {
-		res.ExecutionLog = append(res.ExecutionLog, "Export staged and verified via SQL dry-run generator")
+		res.RecordsWritten = batch.TotalRecords()
+		res.Success = true
+		res.ExecutionDuration = time.Since(start)
+		res.ExecutionLog = append(res.ExecutionLog, fmt.Sprintf("Ingestion completed successfully in %s", res.ExecutionDuration))
+		return res, nil
 	}
 
-	res.Success = true
+	res.DryRun = true
+	res.Success = false
+	res.RecordsWritten = 0
 	res.ExecutionDuration = time.Since(start)
-	res.ExecutionLog = append(res.ExecutionLog, fmt.Sprintf("Ingestion completed successfully in %s", res.ExecutionDuration))
+	res.ExecutionLog = append(res.ExecutionLog, "Dry-run only: Snowflake credentials missing; SQL payload generated but not transmitted")
 	return res, nil
 }

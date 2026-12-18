@@ -67,15 +67,15 @@ type CheckRunOutput struct {
 
 // CreateCheckRunParams carries parameters to initiate a check run.
 type CreateCheckRunParams struct {
-	Owner       string         `json:"owner"`
-	Repo        string         `json:"repo"`
-	Name        string         `json:"name"`
-	HeadSHA     string         `json:"head_sha"`
-	Status      CheckStatus    `json:"status"`
-	StartedAt   time.Time      `json:"started_at"`
-	DetailsURL  string         `json:"details_url,omitempty"`
-	ExternalID  string         `json:"external_id,omitempty"`
-	Output      *CheckRunOutput `json:"output,omitempty"`
+	Owner      string          `json:"owner"`
+	Repo       string          `json:"repo"`
+	Name       string          `json:"name"`
+	HeadSHA    string          `json:"head_sha"`
+	Status     CheckStatus     `json:"status"`
+	StartedAt  time.Time       `json:"started_at"`
+	DetailsURL string          `json:"details_url,omitempty"`
+	ExternalID string          `json:"external_id,omitempty"`
+	Output     *CheckRunOutput `json:"output,omitempty"`
 }
 
 // UpdateCheckRunParams carries parameters to conclude or update a check run.
@@ -91,14 +91,14 @@ type UpdateCheckRunParams struct {
 
 // CheckRunResponse represents GitHub check run response payload.
 type CheckRunResponse struct {
-	ID          int64            `json:"id"`
-	HeadSHA     string           `json:"head_sha"`
-	Name        string           `json:"name"`
-	Status      CheckStatus      `json:"status"`
-	Conclusion  *CheckConclusion `json:"conclusion"`
-	HTMLURL     string           `json:"html_url"`
-	DetailsURL  string           `json:"details_url"`
-	ExternalID  string           `json:"external_id"`
+	ID         int64            `json:"id"`
+	HeadSHA    string           `json:"head_sha"`
+	Name       string           `json:"name"`
+	Status     CheckStatus      `json:"status"`
+	Conclusion *CheckConclusion `json:"conclusion"`
+	HTMLURL    string           `json:"html_url"`
+	DetailsURL string           `json:"details_url"`
+	ExternalID string           `json:"external_id"`
 }
 
 // IChecksService defines the checks API contract for automated reviews.
@@ -121,13 +121,13 @@ func NewGithubChecksService(client *Client, logger *slog.Logger) *GithubChecksSe
 		logger = slog.Default()
 	}
 	return &GithubChecksService{
-		client:     client,
+		client: client,
 		httpClient: netguard.NewClient(30, netguard.Options{
 			AllowedHosts:         []string{"api.github.com"},
 			BlockPrivateNetworks: true,
 			MaxResponseBytes:     netguard.DefaultMaxResponseBytes,
 		}),
-		logger:     logger,
+		logger: logger,
 	}
 }
 

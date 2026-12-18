@@ -186,11 +186,11 @@ func TestContextFitPlanner_AggressiveFilter(t *testing.T) {
 
 func TestContextFitPlanner_ChunkFilesByTokenBudget(t *testing.T) {
 	files := []ChangedFileReviewItem{
-		{Filename: "file1.go", Patch: strings.Repeat("x", 400)}, // ~100 tokens
-		{Filename: "file2.go", Patch: strings.Repeat("y", 800)}, // ~200 tokens
-		{Filename: "file3.go", Patch: strings.Repeat("z", 600)}, // ~150 tokens
+		{Filename: "file1.go", Patch: strings.Repeat("x", 400)},  // ~100 tokens
+		{Filename: "file2.go", Patch: strings.Repeat("y", 800)},  // ~200 tokens
+		{Filename: "file3.go", Patch: strings.Repeat("z", 600)},  // ~150 tokens
 		{Filename: "file4.go", Patch: strings.Repeat("w", 2000)}, // ~500 tokens (oversized)
-		{Filename: "file5.go", Patch: strings.Repeat("a", 400)}, // ~100 tokens
+		{Filename: "file5.go", Patch: strings.Repeat("a", 400)},  // ~100 tokens
 	}
 
 	// Budget of 350 tokens per chunk

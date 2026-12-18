@@ -20,6 +20,13 @@ type MasterKeyProvider interface {
 	GetActiveVersion(ctx context.Context, keyID string) (int, error)
 }
 
+// ContextualMasterKeyProvider is optionally implemented by cloud KMS providers (e.g. AWS KMS)
+// that support cryptographic EncryptionContext on DEK wrapping/unwrapping calls.
+type ContextualMasterKeyProvider interface {
+	EncryptWithContext(ctx context.Context, keyID string, plaintext []byte, encCtx map[string]string) ([]byte, int, error)
+	DecryptWithContext(ctx context.Context, keyID string, version int, ciphertext []byte, encCtx map[string]string) ([]byte, error)
+}
+
 // LocalMemoryKMS is a software KMS with versioned key rotation and CSPRNG generation.
 type LocalMemoryKMS struct {
 	mu   sync.RWMutex

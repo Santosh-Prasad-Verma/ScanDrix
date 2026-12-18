@@ -10,6 +10,7 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -95,6 +96,26 @@ func (r *Repository) UpsertSSOConfig(ctx context.Context, cfg models.SSOConfig) 
 
 	normalizedDomains := models.NormalizeSSODomains(cfg.Domains)
 
+	// Security (SEC-001): activating SSO for any domain requires verified ownership
+	// in sso_domain_verifications AND uniqueness across other active workspaces.
+	if cfg.Active && len(normalizedDomains) > 0 {
+		var conflictWS uuid.UUID
+		conflictErr := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT workspace_id
+				FROM sso_configs
+				WHERE active = true AND workspace_id <> $1 AND domains && $2
+				LIMIT 1;
+			`, cfg.WorkspaceID, normalizedDomains).Scan(&conflictWS)
+		})
+		if conflictErr == nil && conflictWS != uuid.Nil {
+			return stored, true, fmt.Errorf("one or more SSO domains are already registered to another active workspace")
+		}
+		if conflictErr != nil && !errors.Is(conflictErr, pgx.ErrNoRows) {
+			return stored, false, fmt.Errorf("failed checking domain uniqueness: %w", conflictErr)
+		}
+	}
+
 	sealed, err := sealSSOProviderConfigWithRouter(ctx, r.TenantKMSRouter(), cfg.WorkspaceID, cfg.Provider)
 	if err != nil {
 		return stored, false, err
@@ -118,7 +139,26 @@ func (r *Repository) UpsertSSOConfig(ctx context.Context, cfg models.SSOConfig) 
 		          verified_at, created_at, updated_at;
 	`
 
+	var domainBlocked bool
 	err = r.client.ExecWithTenant(ctx, cfg.WorkspaceID, func(tx pgx.Tx) error {
+		if cfg.Active && len(normalizedDomains) > 0 {
+			for _, dom := range normalizedDomains {
+				var okDom bool
+				vErr := tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM public.sso_domain_verifications
+						WHERE workspace_id = $1 AND domain = $2 AND verified = true AND expires_at > now()
+					)
+				`, cfg.WorkspaceID, dom).Scan(&okDom)
+				if vErr != nil {
+					return vErr
+				}
+				if !okDom {
+					domainBlocked = true
+					return fmt.Errorf("domain %q must complete ownership verification before activating SSO", dom)
+				}
+			}
+		}
 		return tx.QueryRow(
 			ctx, query,
 			cfg.WorkspaceID, cfg.WorkspaceID, cfg.Protocol, string(sealed),
@@ -130,6 +170,9 @@ func (r *Repository) UpsertSSOConfig(ctx context.Context, cfg models.SSOConfig) 
 		)
 	})
 	if err != nil {
+		if domainBlocked {
+			return stored, true, err
+		}
 		return stored, false, fmt.Errorf("failed writing sso config: %w", err)
 	}
 
@@ -326,4 +369,122 @@ func (r *Repository) GetSSOConfigForProtocolLookup(ctx context.Context, wsID uui
 		return "", err
 	}
 	return protocol, nil
+}
+
+// SaveSSODomainChallenge persists an unverified domain challenge under strict workspace RLS.
+func (r *Repository) SaveSSODomainChallenge(ctx context.Context, wsID uuid.UUID, domain, verifiedByEmail, emailTokenHash, txtHost, txtExpected string, expiresAt time.Time) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.sso_domain_verifications (
+				workspace_id, domain, verified, verified_by_email, verified_at,
+				email_token_hash, txt_record_host, txt_record_expected, expires_at, updated_at
+			) VALUES ($1, $2, false, $3, NULL, $4, $5, $6, $7, now())
+			ON CONFLICT (workspace_id, domain) DO UPDATE SET
+				verified            = false,
+				verified_by_email   = EXCLUDED.verified_by_email,
+				verified_at         = NULL,
+				email_token_hash    = EXCLUDED.email_token_hash,
+				txt_record_host     = EXCLUDED.txt_record_host,
+				txt_record_expected = EXCLUDED.txt_record_expected,
+				expires_at          = EXCLUDED.expires_at,
+				updated_at          = now();
+		`, wsID, domain, verifiedByEmail, emailTokenHash, txtHost, txtExpected, expiresAt)
+		return err
+	})
+}
+
+// MarkSSODomainVerifiedByDNS promotes a challenged domain to verified after authoritative DNS TXT validation.
+func (r *Repository) MarkSSODomainVerifiedByDNS(ctx context.Context, wsID uuid.UUID, domain string, verifiedAt, expiresAt time.Time) error {
+	if r == nil || r.client == nil {
+		return fmt.Errorf("database unavailable")
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE public.sso_domain_verifications
+			SET verified = true,
+			    verified_at = $3,
+			    expires_at = $4,
+			    email_token_hash = '',
+			    updated_at = now()
+			WHERE workspace_id = $1 AND domain = $2;
+		`, wsID, domain, verifiedAt, expiresAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return nil
+	})
+}
+
+// ConfirmSSODomainTokenHash atomically consumes an out-of-band confirmation token hash within wsID.
+func (r *Repository) ConfirmSSODomainTokenHash(ctx context.Context, wsID uuid.UUID, tokenHash string, verifiedAt, expiresAt time.Time) (string, string, bool, error) {
+	if r == nil || r.client == nil {
+		return "", "", false, fmt.Errorf("database unavailable")
+	}
+	var domain, byEmail string
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			UPDATE public.sso_domain_verifications
+			SET verified = true,
+			    verified_at = $3,
+			    expires_at = $4,
+			    email_token_hash = '',
+			    updated_at = now()
+			WHERE workspace_id = $1 AND email_token_hash = $2 AND verified = false AND expires_at > now()
+			RETURNING domain, verified_by_email;
+		`, wsID, tokenHash, verifiedAt, expiresAt).Scan(&domain, &byEmail)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	return domain, byEmail, true, nil
+}
+
+// GetSSODomainVerification reads the persisted domain verification state for wsID + domain.
+func (r *Repository) GetSSODomainVerification(ctx context.Context, wsID uuid.UUID, domain string) (verified bool, verifiedByEmail string, verifiedAt *time.Time, txtHost, txtExpected string, expiresAt time.Time, found bool, err error) {
+	if r == nil || r.client == nil {
+		return false, "", nil, "", "", time.Time{}, false, fmt.Errorf("database unavailable")
+	}
+	err = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT verified, verified_by_email, verified_at, txt_record_host, txt_record_expected, expires_at
+			FROM public.sso_domain_verifications
+			WHERE workspace_id = $1 AND domain = $2;
+		`, wsID, domain).Scan(&verified, &verifiedByEmail, &verifiedAt, &txtHost, &txtExpected, &expiresAt)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, "", nil, "", "", time.Time{}, false, nil
+		}
+		return false, "", nil, "", "", time.Time{}, false, err
+	}
+	return verified, verifiedByEmail, verifiedAt, txtHost, txtExpected, expiresAt, true, nil
+}
+
+// CleanupExpiredSSODomainVerifications prunes expired unverified challenges from sso_domain_verifications.
+func (r *Repository) CleanupExpiredSSODomainVerifications(ctx context.Context) (int64, error) {
+	if r == nil || r.client == nil {
+		return 0, nil
+	}
+	var deleted int64
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM public.sso_domain_verifications
+			WHERE verified = false AND expires_at < now();
+		`)
+		if err != nil {
+			return err
+		}
+		deleted = tag.RowsAffected()
+		return nil
+	})
+	return deleted, err
 }

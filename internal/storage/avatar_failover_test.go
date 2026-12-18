@@ -59,7 +59,7 @@ func (m *memoryAvatarStore) DownloadArtifact(ctx context.Context, bucketID, file
 	}
 	data, ok := m.objects[m.key(bucketID, fileID)]
 	if !ok {
-		return nil, errors.New("supabase download error (status 404): not found")
+		return nil, errors.New("primary download error (status 404): not found")
 	}
 	return append([]byte(nil), data...), nil
 }
@@ -73,13 +73,13 @@ func (m *memoryAvatarStore) DeleteArtifact(ctx context.Context, bucketID, fileID
 	}
 	k := m.key(bucketID, fileID)
 	if _, ok := m.objects[k]; !ok {
-		return errors.New("supabase delete error (status 404): not found")
+		return errors.New("primary delete error (status 404): not found")
 	}
 	delete(m.objects, k)
 	return nil
 }
 
-func TestFailoverAvatarStore_SupabaseQuotaFullFallsBackToNeonSmoothly(t *testing.T) {
+func TestFailoverAvatarStore_PrimaryQuotaFullFallsBackSmoothly(t *testing.T) {
 	primary := newMemoryAvatarStore()
 	fallback := newMemoryAvatarStore()
 
@@ -89,9 +89,9 @@ func TestFailoverAvatarStore_SupabaseQuotaFullFallsBackToNeonSmoothly(t *testing
 		t.Fatalf("seed primary v1 failed: %v", err)
 	}
 
-	// Simulate Supabase storage full.
+	// Simulate primary storage full.
 	primary.mu.Lock()
-	primary.uploadErr = errors.New("supabase upload failed (status 507): storage quota exceeded")
+	primary.uploadErr = errors.New("primary upload failed (status 507): storage quota exceeded")
 	primary.mu.Unlock()
 
 	store := NewFailoverAvatarStore(primary, fallback)
@@ -114,7 +114,7 @@ func TestFailoverAvatarStore_SupabaseQuotaFullFallsBackToNeonSmoothly(t *testing
 		t.Fatalf("expected v2 PNG bytes %x, got %x", v2PNG, got)
 	}
 
-	// Subsequent upload while Supabase is in write cooldown skips primary completely.
+	// Subsequent upload while primary is in write cooldown skips primary completely.
 	primaryUploadsBefore := primary.uploadCalls.Load()
 	_, err = store.UploadArtifact(context.Background(), "user-avatars", "u2.png", "avatar.png", bytes.NewReader(v2PNG))
 	if err != nil {
@@ -143,8 +143,8 @@ func TestFailoverAvatarStore_ConcurrentHeavyLoad(t *testing.T) {
 	primary := newMemoryAvatarStore()
 	fallback := newMemoryAvatarStore()
 
-	primary.uploadErr = errors.New("supabase upload error (status 503): service unavailable")
-	primary.downloadErr = errors.New("supabase download error (status 503): connection refused")
+	primary.uploadErr = errors.New("primary upload error (status 503): service unavailable")
+	primary.downloadErr = errors.New("primary download error (status 503): connection refused")
 
 	store := NewFailoverAvatarStore(primary, fallback)
 	const workers = 40
@@ -260,8 +260,6 @@ func TestRawS3ObjectStore_RawBytesPreservedNoZstd(t *testing.T) {
 	}
 
 	avatarOnly := BuildAvatarStorage(AvatarStorageConfig{
-		SupabaseURL:                "https://example.supabase.co",
-		SupabaseServiceKey:         "test-supabase-key",
 		NeonStorageBucket:          "uploads",
 		NeonStorageEndpoint:        "https://storage.ap-southeast-1.neon.tech",
 		NeonStorageRegion:          "ap-southeast-1",
@@ -269,20 +267,11 @@ func TestRawS3ObjectStore_RawBytesPreservedNoZstd(t *testing.T) {
 		NeonStorageSecretAccessKey: "neon-sk",
 		NeonStorageUseCase:         "avatar_and_media_only",
 	})
-	fsStore, ok := avatarOnly.(*FailoverAvatarStore)
-	if !ok {
-		t.Fatalf("expected *FailoverAvatarStore for avatar_and_media_only, got %T", avatarOnly)
-	}
-	if _, ok := fsStore.primary.(*RawS3ObjectStore); !ok {
-		t.Fatalf("expected Neon *RawS3ObjectStore as primary avatar store, got %T", fsStore.primary)
-	}
-	if _, ok := fsStore.fallback.(*SupabaseStorageDriver); !ok {
-		t.Fatalf("expected *SupabaseStorageDriver as fallback avatar store, got %T", fsStore.fallback)
+	if _, ok := avatarOnly.(*RawS3ObjectStore); !ok {
+		t.Fatalf("expected Neon *RawS3ObjectStore for avatar_and_media_only, got %T", avatarOnly)
 	}
 
 	blocked := BuildAvatarStorage(AvatarStorageConfig{
-		SupabaseURL:                "https://example.supabase.co",
-		SupabaseServiceKey:         "test-supabase-key",
 		NeonStorageBucket:          "uploads",
 		NeonStorageEndpoint:        "https://storage.ap-southeast-1.neon.tech",
 		NeonStorageRegion:          "ap-southeast-1",
@@ -290,8 +279,8 @@ func TestRawS3ObjectStore_RawBytesPreservedNoZstd(t *testing.T) {
 		NeonStorageSecretAccessKey: "neon-sk",
 		NeonStorageUseCase:         "artifacts_only",
 	})
-	if _, ok := blocked.(*SupabaseStorageDriver); !ok {
-		t.Fatalf("expected fallback disabled when NeonStorageUseCase != avatar_and_media_only, got %T", blocked)
+	if blocked != nil {
+		t.Fatalf("expected nil when NeonStorageUseCase != avatar_and_media_only, got %T", blocked)
 	}
 }
 

@@ -20,8 +20,13 @@ body:json {
   }
 }
 
+script:pre-request {
+  // Ensure chained collection runs (after 02-login) do not attach a leftover session Cookie without Origin.
+  req.setHeader("Cookie", "");
+}
+
 tests {
-  test("Unauthenticated order creation returns 401", function() {
-    expect(res.getStatus()).to.equal(401);
+  test("Unauthenticated order creation is rejected (401 or CSRF 403)", function() {
+    expect([401, 403]).to.include(res.getStatus());
   });
 }

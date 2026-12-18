@@ -46,13 +46,11 @@ func readSCMErrorBody(r io.Reader) []byte {
 	return data
 }
 
-
-
 // RateLimitInfo tracks provider rate-limiting headers.
 type RateLimitInfo struct {
-	Remaining int
-	Limit     int
-	ResetAt   time.Time
+	Remaining  int
+	Limit      int
+	ResetAt    time.Time
 	RetryAfter time.Duration
 }
 
@@ -409,7 +407,7 @@ func (p *SCMThreadPublisher) postGitLabDiscussion(
 	var parsed struct {
 		ID    string `json:"id"`
 		Notes []struct {
-			ID   int64 `json:"id"`
+			ID   int64  `json:"id"`
 			Note string `json:"body"`
 		} `json:"notes"`
 	}
@@ -711,7 +709,7 @@ func (p *SCMThreadPublisher) MinimizeComment(ctx context.Context, commentNodeID 
 
 	vars := map[string]any{
 		"input": map[string]any{
-			"subjectId": commentNodeID,
+			"subjectId":  commentNodeID,
 			"classifier": string(reason),
 		},
 	}

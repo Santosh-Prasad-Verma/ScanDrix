@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/integrations/pm"
 	"github.com/scandrix/backend/internal/netguard"
+	"github.com/scandrix/backend/internal/sandbox/e2b"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -44,11 +46,20 @@ type IntegrationRepository interface {
 	ListTrackedRepositories(ctx context.Context, wsID uuid.UUID) ([]models.TrackedRepository, error)
 }
 
+type repoCloneTokenStore interface {
+	ListRepoCloneTokenStatuses(ctx context.Context, wsID uuid.UUID) ([]database.RepoCloneTokenStatus, error)
+	UpsertRepoReadOnlyCloneToken(ctx context.Context, wsID, repoID uuid.UUID, provider models.SCMProvider, scopes, tokenPlain string) error
+	RevokeRepoReadOnlyCloneToken(ctx context.Context, wsID, repoID uuid.UUID) error
+	RevokeAllGLBBRepoCloneTokens(ctx context.Context, wsID uuid.UUID) (int64, error)
+}
+
 // IntegrationController handles connecting external VCS and PM tools.
 type IntegrationController struct {
-	repo         IntegrationRepository
-	pmDispatcher *pm.PMDispatcher
-	cache        *cache.Client
+	repo           IntegrationRepository
+	pmDispatcher   *pm.PMDispatcher
+	cache          *cache.Client
+	tokenValidator *SCMCloneTokenValidator
+	killSwitch     *e2b.KillSwitchController
 }
 
 // NewIntegrationController initializes the integration controller with repository persistence.
@@ -57,8 +68,23 @@ func NewIntegrationController(repo IntegrationRepository) *IntegrationController
 		repo = nil
 	}
 	return &IntegrationController{
-		repo:         repo,
-		pmDispatcher: pm.NewPMDispatcher(),
+		repo:           repo,
+		pmDispatcher:   pm.NewPMDispatcher(),
+		tokenValidator: NewDefaultSCMCloneTokenValidator(),
+	}
+}
+
+// SetTokenValidator overrides the GL/BB read-only scope validator (primarily for tests).
+func (c *IntegrationController) SetTokenValidator(v *SCMCloneTokenValidator) {
+	if c != nil && v != nil {
+		c.tokenValidator = v
+	}
+}
+
+// SetKillSwitchController attaches the Redis workspace sandbox kill switch for P0-08/P0-04.
+func (c *IntegrationController) SetKillSwitchController(ks *e2b.KillSwitchController) {
+	if c != nil {
+		c.killSwitch = ks
 	}
 }
 
@@ -96,6 +122,13 @@ func (c *IntegrationController) Routes() chi.Router {
 	r.Post("/connect", c.handleConnectSCM)
 	r.Post("/test", c.handleTestConnection)
 
+	// P0-08 per-repository read-only GL/BB clone credential & emergency kill switch routes
+	r.Get("/repo-clone-tokens", c.handleListRepoCloneTokens)
+	r.Put("/repo-clone-tokens/{repositoryId}", c.handleUpsertRepoCloneToken)
+	r.Post("/repo-clone-tokens/{repositoryId}/rotate", c.handleUpsertRepoCloneToken)
+	r.Delete("/repo-clone-tokens/{repositoryId}", c.handleRevokeRepoCloneToken)
+	r.Post("/gl-bb-kill-switch", c.handleGLBBKillSwitch)
+
 	// PM routes (Jira, Linear, Azure Boards)
 	r.Get("/pm/connections", c.handleListPMConnections)
 	r.Post("/pm/connect", c.handleConnectPM)
@@ -118,7 +151,7 @@ func (c *IntegrationController) ConfigRoutes() chi.Router {
 func (c *IntegrationController) handleListIntegrations(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -126,7 +159,7 @@ func (c *IntegrationController) handleListIntegrations(w http.ResponseWriter, r 
 	if c.repo != nil {
 		conns, err = c.repo.ListIntegrationConnections(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed listing integrations"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed listing integrations", nil)
 			return
 		}
 	}
@@ -149,26 +182,106 @@ func (c *IntegrationController) handleListIntegrations(w http.ResponseWriter, r 
 func (c *IntegrationController) handleConnectSCM(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.ConnectSCMRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AccessToken == "" {
-		http.Error(w, `{"error":"access_token and provider are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "access_token and provider are required", nil)
 		return
 	}
+
+	req.Provider = models.SCMProvider(strings.ToLower(strings.TrimSpace(string(req.Provider))))
 
 	accountName := ""
 	externalAccountID := ""
 	repoCount := 0
-	if req.Provider == models.ProviderGitHub {
+	verifiedScopes := ""
+
+	if req.Provider == models.ProviderGitLab || req.Provider == models.ProviderBitbucket {
+		expectedNamespace := ""
+		if req.RepositoryID != nil && *req.RepositoryID != uuid.Nil && c.repo != nil {
+			repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
+			if listErr != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, "failed verifying repository ownership", nil)
+				return
+			}
+			found := false
+			for _, tr := range repos {
+				if tr.ID == *req.RepositoryID {
+					if !strings.EqualFold(string(tr.Provider), string(req.Provider)) {
+						writeJSONError(w, r, http.StatusBadRequest, "repository provider mismatch", nil)
+						return
+					}
+					expectedNamespace = tr.NamespacePath
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+				return
+			}
+		}
+
+		validator := c.tokenValidator
+		if validator == nil {
+			validator = NewDefaultSCMCloneTokenValidator()
+		}
+		res, valErr := validator.ValidateReadOnlyToken(r.Context(), req.Provider, req.BaseURL, req.AccessToken, expectedNamespace)
+		if valErr != nil {
+			code := "UNSAFE_TOKEN_SCOPE"
+			if errors.Is(valErr, ErrDisallowedSCMHost) {
+				code = "DISALLOWED_SCM_HOST"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": valErr.Error(),
+				"code":  code,
+			})
+			return
+		}
+		accountName = res.AccountName
+		externalAccountID = res.ExternalAccountID
+		repoCount = res.RepoCount
+		verifiedScopes = strings.Join(res.Scopes, ",")
+	} else if req.Provider == models.ProviderGitHub {
 		accountName, externalAccountID, repoCount = c.resolveGitHubIdentity(r.Context(), req.AccessToken)
-	} else if req.Provider == models.ProviderGitLab {
-		accountName, externalAccountID, repoCount = c.resolveGitLabIdentity(r.Context(), req.AccessToken)
 	}
 	if accountName == "" {
 		accountName = "Connected Account"
+	}
+
+	if req.RepositoryID != nil && *req.RepositoryID != uuid.Nil {
+		store, ok := c.repo.(repoCloneTokenStore)
+		if !ok || store == nil {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "per-repo read-only token store unavailable", nil)
+			return
+		}
+		if err := store.UpsertRepoReadOnlyCloneToken(r.Context(), wsID, *req.RepositoryID, req.Provider, verifiedScopes, req.AccessToken); err != nil {
+			if errors.Is(err, database.ErrTrackedRepositoryNotFound) {
+				writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+				return
+			}
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting per-repo read-only clone credential", nil)
+			return
+		}
+		c.auditGLBBTokenAction(r, wsID, "integration.repo_clone_token.saved", req.RepositoryID.String(), map[string]any{
+			"provider": req.Provider,
+			"scopes":   verifiedScopes,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"provider":      req.Provider,
+			"status":        "CONNECTED",
+			"account":       accountName,
+			"repository_id": req.RepositoryID.String(),
+			"scopes":        verifiedScopes,
+		})
+		return
 	}
 
 	if c.repo != nil {
@@ -190,7 +303,7 @@ func (c *IntegrationController) handleConnectSCM(w http.ResponseWriter, r *http.
 				})
 				return
 			}
-			http.Error(w, `{"error":"failed recording integration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed recording integration", nil)
 			return
 		}
 		if externalAccountID != "" {
@@ -253,7 +366,7 @@ func (c *IntegrationController) savePMMetadata(ctx context.Context, wsID uuid.UU
 func (c *IntegrationController) handleListPMConnections(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -303,12 +416,12 @@ func (c *IntegrationController) handleListPMConnections(w http.ResponseWriter, r
 func (c *IntegrationController) handleDisconnectPM(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	platform := pm.NormalizePlatform(chi.URLParam(r, "platform"))
 	if !pm.IsSupportedPlatform(platform) {
-		http.Error(w, `{"error":"unsupported PM platform"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported PM platform", nil)
 		return
 	}
 
@@ -334,37 +447,37 @@ func (c *IntegrationController) handleDisconnectPM(w http.ResponseWriter, r *htt
 func (c *IntegrationController) handleConnectPM(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.ConnectPMRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil || strings.TrimSpace(req.APIToken) == "" || strings.TrimSpace(req.Platform) == "" {
-		http.Error(w, `{"error":"platform and api_token are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "platform and api_token are required", nil)
 		return
 	}
 
 	normalizedPlatform := pm.NormalizePlatform(req.Platform)
 	if !pm.IsSupportedPlatform(normalizedPlatform) {
-		http.Error(w, `{"error":"unsupported PM platform: use jira, notion, linear, or azureboards"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported PM platform: use jira, notion, linear, or azureboards", nil)
 		return
 	}
 
 	cleanBaseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if cleanBaseURL != "" {
 		if _, vErr := netguard.Validate(cleanBaseURL, netguard.Options{BlockPrivateNetworks: true}); vErr != nil {
-			http.Error(w, `{"error":"invalid base_url: destination blocked by security policy"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid base_url: destination blocked by security policy", nil)
 			return
 		}
 	}
 	cleanEmail := strings.TrimSpace(req.Email)
 	cleanOrg := strings.TrimSpace(req.Organization)
 	if normalizedPlatform == pm.PlatformJira && (cleanBaseURL == "" || cleanEmail == "") {
-		http.Error(w, `{"error":"Jira requires base_url and email"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Jira requires base_url and email", nil)
 		return
 	}
 	if normalizedPlatform == pm.PlatformAzureBoards && cleanOrg == "" {
-		http.Error(w, `{"error":"Azure Boards requires organization"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "Azure Boards requires organization", nil)
 		return
 	}
 
@@ -381,7 +494,7 @@ func (c *IntegrationController) handleConnectPM(w http.ResponseWriter, r *http.R
 	if c.repo != nil {
 		err = c.repo.UpsertIntegrationConnection(r.Context(), wsID, provider, accountName, strings.TrimSpace(req.APIToken), true, 0)
 		if err != nil {
-			http.Error(w, `{"error":"failed recording PM integration"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed recording PM integration", nil)
 			return
 		}
 		c.savePMMetadata(r.Context(), wsID, normalizedPlatform, &pm.PMConnectionMetadata{
@@ -391,7 +504,7 @@ func (c *IntegrationController) handleConnectPM(w http.ResponseWriter, r *http.R
 			AccountName:  accountName,
 		})
 	} else {
-		http.Error(w, `{"error":"repository unavailable"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "repository unavailable", nil)
 		return
 	}
 
@@ -423,24 +536,24 @@ func (c *IntegrationController) handleConnectPM(w http.ResponseWriter, r *http.R
 func (c *IntegrationController) handleExportFindingToPM(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.ExportFindingToPMRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil || req.FindingID == uuid.Nil || req.Platform == "" || req.ProjectKey == "" {
-		http.Error(w, `{"error":"finding_id, platform, and project_key are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "finding_id, platform, and project_key are required", nil)
 		return
 	}
 	if c.repo == nil {
-		http.Error(w, `{"error":"repository unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "repository unavailable", nil)
 		return
 	}
 
 	// Query finding from database
 	finding, err := c.repo.GetFindingByID(r.Context(), wsID, req.FindingID)
 	if err != nil || finding == nil {
-		http.Error(w, `{"error":"finding not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "finding not found", nil)
 		return
 	}
 
@@ -482,7 +595,7 @@ func (c *IntegrationController) handleExportFindingToPM(w http.ResponseWriter, r
 	}
 
 	if adapter == nil {
-		http.Error(w, fmt.Sprintf(`{"error":"no active %s integration configured for workspace"}`, targetPlatform), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, fmt.Sprintf("no active %s integration configured for workspace", targetPlatform), nil)
 		return
 	}
 
@@ -510,7 +623,7 @@ func (c *IntegrationController) handleExportFindingToPM(w http.ResponseWriter, r
 func (c *IntegrationController) handleListPMTickets(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -538,14 +651,14 @@ func (c *IntegrationController) handleListPMTickets(w http.ResponseWriter, r *ht
 func (c *IntegrationController) handleGetPMAutoTicketConfig(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	repoIDStr := r.URL.Query().Get("repo_id")
 	repoID, err := uuid.Parse(repoIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"valid repo_id is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "valid repo_id is required", nil)
 		return
 	}
 
@@ -554,7 +667,7 @@ func (c *IntegrationController) handleGetPMAutoTicketConfig(w http.ResponseWrite
 		var err error
 		cfg, err = c.repo.GetPMAutoTicketConfig(r.Context(), wsID, repoID)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying auto ticket config"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying auto ticket config", nil)
 			return
 		}
 	}
@@ -574,13 +687,13 @@ func (c *IntegrationController) handleGetPMAutoTicketConfig(w http.ResponseWrite
 func (c *IntegrationController) handleSetPMAutoTicketConfig(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.PMAutoTicketConfigRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RepositoryID == uuid.Nil {
-		http.Error(w, `{"error":"valid repository_id is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "valid repository_id is required", nil)
 		return
 	}
 
@@ -601,7 +714,7 @@ func (c *IntegrationController) handleSetPMAutoTicketConfig(w http.ResponseWrite
 
 	if c.repo != nil {
 		if err := c.repo.SetPMAutoTicketConfig(r.Context(), cfg); err != nil {
-			http.Error(w, `{"error":"failed saving auto ticket config"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed saving auto ticket config", nil)
 			return
 		}
 	}
@@ -655,7 +768,7 @@ func (c *IntegrationController) handleTestConnection(w http.ResponseWriter, r *h
 func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -684,7 +797,7 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 	if c.repo != nil {
 		conns, err := c.repo.ListIntegrationConnections(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed loading connections"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed loading connections", nil)
 			return
 		}
 		for _, conn := range conns {
@@ -758,7 +871,7 @@ func (c *IntegrationController) handleGetOrganizationID(w http.ResponseWriter, r
 func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -769,7 +882,7 @@ func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWri
 	if c.repo != nil {
 		conns, err := c.repo.ListIntegrationConnections(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed checking connection status"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed checking connection status", nil)
 			return
 		}
 		for _, conn := range conns {
@@ -800,7 +913,7 @@ func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWri
 func (c *IntegrationController) handleIssuesSupported(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -808,7 +921,7 @@ func (c *IntegrationController) handleIssuesSupported(w http.ResponseWriter, r *
 	if c.repo != nil {
 		conns, listErr := c.repo.ListIntegrationConnections(r.Context(), wsID)
 		if listErr != nil {
-			http.Error(w, `{"error":"failed checking integration capabilities"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed checking integration capabilities", nil)
 			return
 		}
 		for _, conn := range conns {
@@ -835,7 +948,7 @@ func (c *IntegrationController) handleIssuesSupported(w http.ResponseWriter, r *
 func (c *IntegrationController) handleGetIntegrationConfigsByCategory(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -971,12 +1084,12 @@ func (c *IntegrationController) resolveGitLabIdentity(ctx context.Context, token
 func (c *IntegrationController) handlePatchConnection(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid connectionId", nil)
 		return
 	}
 	var req struct {
@@ -984,19 +1097,19 @@ func (c *IntegrationController) handlePatchConnection(w http.ResponseWriter, r *
 		ReviewEnabled *bool   `json:"reviewEnabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid connection update payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid connection update payload", nil)
 		return
 	}
 	updater, ok := c.repo.(interface {
 		UpdateIntegrationConnectionSettings(ctx context.Context, wsID, connID uuid.UUID, name *string, reviewEnabled *bool) (*models.IntegrationConnection, error)
 	})
 	if !ok {
-		http.Error(w, `{"error":"connection settings update unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "connection settings update unavailable", nil)
 		return
 	}
 	updated, err := updater.UpdateIntegrationConnectionSettings(r.Context(), wsID, connID, req.Name, req.ReviewEnabled)
 	if err != nil {
-		http.Error(w, `{"error":"connection not found or update failed"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "connection not found or update failed", nil)
 		return
 	}
 	c.invalidateIntegrationCache(r.Context(), wsID)
@@ -1015,24 +1128,24 @@ func (c *IntegrationController) handlePatchConnection(w http.ResponseWriter, r *
 func (c *IntegrationController) handleGetConnectionAccess(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid connectionId", nil)
 		return
 	}
 	reader, ok := c.repo.(interface {
 		GetIntegrationConnectionAccess(ctx context.Context, wsID, connID uuid.UUID) ([]string, error)
 	})
 	if !ok {
-		http.Error(w, `{"error":"connection access reader unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "connection access reader unavailable", nil)
 		return
 	}
 	userIDs, err := reader.GetIntegrationConnectionAccess(r.Context(), wsID, connID)
 	if err != nil {
-		http.Error(w, `{"error":"connection not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "connection not found", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1045,31 +1158,31 @@ func (c *IntegrationController) handleGetConnectionAccess(w http.ResponseWriter,
 func (c *IntegrationController) handleSetConnectionAccess(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	connID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "connectionId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid connectionId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid connectionId", nil)
 		return
 	}
 	var req struct {
 		UserIDs []string `json:"userIds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid access payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid access payload", nil)
 		return
 	}
 	writer, ok := c.repo.(interface {
 		SetIntegrationConnectionAccess(ctx context.Context, wsID, connID uuid.UUID, userIDs []string) ([]string, error)
 	})
 	if !ok {
-		http.Error(w, `{"error":"connection access writer unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "connection access writer unavailable", nil)
 		return
 	}
 	updated, err := writer.SetIntegrationConnectionAccess(r.Context(), wsID, connID, req.UserIDs)
 	if err != nil {
-		http.Error(w, `{"error":"connection not found or update failed"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "connection not found or update failed", nil)
 		return
 	}
 	c.invalidateIntegrationCache(r.Context(), wsID)
@@ -1083,7 +1196,7 @@ func (c *IntegrationController) handleSetConnectionAccess(w http.ResponseWriter,
 func (c *IntegrationController) handleCloneIntegration(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	var req struct {
@@ -1095,28 +1208,28 @@ func (c *IntegrationController) handleCloneIntegration(w http.ResponseWriter, r 
 		} `json:"integrationData"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid clone integration payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid clone integration payload", nil)
 		return
 	}
 	srcTeamID, err := uuid.Parse(strings.TrimSpace(req.TeamIDClone))
 	if err != nil {
-		http.Error(w, `{"error":"invalid teamIdClone"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid teamIdClone", nil)
 		return
 	}
 	dstTeamID, err := uuid.Parse(strings.TrimSpace(req.TeamID))
 	if err != nil {
-		http.Error(w, `{"error":"invalid teamId"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid teamId", nil)
 		return
 	}
 	cloner, ok := c.repo.(interface {
 		CloneIntegrationToTeam(ctx context.Context, wsID, sourceTeamID, targetTeamID uuid.UUID, platform, category string) error
 	})
 	if !ok {
-		http.Error(w, `{"error":"integration cloning unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "integration cloning unavailable", nil)
 		return
 	}
 	if err := cloner.CloneIntegrationToTeam(r.Context(), wsID, srcTeamID, dstTeamID, req.IntegrationData.Platform, req.IntegrationData.Category); err != nil {
-		http.Error(w, `{"error":"failed cloning team integration settings"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed cloning team integration settings", nil)
 		return
 	}
 	c.invalidateIntegrationCache(r.Context(), wsID)
@@ -1128,4 +1241,282 @@ func (c *IntegrationController) handleCloneIntegration(w http.ResponseWriter, r 
 			"cloned":  true,
 		},
 	})
+}
+
+func (c *IntegrationController) handleListRepoCloneTokens(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
+		return
+	}
+	store, ok := c.repo.(repoCloneTokenStore)
+	if !ok || store == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "per-repo token store unavailable", nil)
+		return
+	}
+	items, lErr := store.ListRepoCloneTokenStatuses(r.Context(), wsID)
+	if lErr != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing repository clone tokens", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data":       items,
+	})
+}
+
+func (c *IntegrationController) handleUpsertRepoCloneToken(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
+		return
+	}
+	repoID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "repositoryId")))
+	if err != nil || repoID == uuid.Nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid repositoryId", nil)
+		return
+	}
+	var req dtos.UpsertRepoCloneTokenRequest
+	if decErr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); decErr != nil || strings.TrimSpace(req.AccessToken) == "" {
+		writeJSONError(w, r, http.StatusBadRequest, "access_token is required", nil)
+		return
+	}
+	store, ok := c.repo.(repoCloneTokenStore)
+	if !ok || store == nil || c.repo == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "per-repo token store unavailable", nil)
+		return
+	}
+
+	repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
+	if listErr != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "failed resolving tracked repository", nil)
+		return
+	}
+	var targetRepo *models.TrackedRepository
+	for i := range repos {
+		if repos[i].ID == repoID {
+			targetRepo = &repos[i]
+			break
+		}
+	}
+	if targetRepo == nil {
+		writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+		return
+	}
+	cleanProv := models.SCMProvider(strings.ToLower(strings.TrimSpace(string(targetRepo.Provider))))
+	if cleanProv != models.ProviderGitLab && cleanProv != models.ProviderBitbucket {
+		writeJSONError(w, r, http.StatusBadRequest, "per-repo read-only clone tokens apply only to GitLab or Bitbucket repositories", nil)
+		return
+	}
+
+	validator := c.tokenValidator
+	if validator == nil {
+		validator = NewDefaultSCMCloneTokenValidator()
+	}
+	valRes, valErr := validator.ValidateReadOnlyToken(r.Context(), cleanProv, req.BaseURL, req.AccessToken, targetRepo.NamespacePath)
+	if valErr != nil {
+		code := "UNSAFE_TOKEN_SCOPE"
+		if errors.Is(valErr, ErrDisallowedSCMHost) {
+			code = "DISALLOWED_SCM_HOST"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": valErr.Error(),
+			"code":  code,
+		})
+		return
+	}
+
+	scopes := strings.Join(valRes.Scopes, ",")
+	if upErr := store.UpsertRepoReadOnlyCloneToken(r.Context(), wsID, repoID, cleanProv, scopes, req.AccessToken); upErr != nil {
+		if errors.Is(upErr, database.ErrTrackedRepositoryNotFound) {
+			writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+			return
+		}
+		writeJSONError(w, r, http.StatusInternalServerError, "failed persisting per-repo read-only token", nil)
+		return
+	}
+	c.auditGLBBTokenAction(r, wsID, "integration.repo_clone_token.rotated", repoID.String(), map[string]any{
+		"provider":  cleanProv,
+		"repo":      targetRepo.NamespacePath,
+		"scopes":    scopes,
+		"kms_bound": true,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"repositoryId":  repoID.String(),
+			"provider":      cleanProv,
+			"namespacePath": targetRepo.NamespacePath,
+			"configured":    true,
+			"scopes":        scopes,
+		},
+	})
+}
+
+func (c *IntegrationController) handleRevokeRepoCloneToken(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
+		return
+	}
+	repoID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "repositoryId")))
+	if err != nil || repoID == uuid.Nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid repositoryId", nil)
+		return
+	}
+	store, ok := c.repo.(repoCloneTokenStore)
+	if !ok || store == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "per-repo token store unavailable", nil)
+		return
+	}
+	if rErr := store.RevokeRepoReadOnlyCloneToken(r.Context(), wsID, repoID); rErr != nil {
+		if errors.Is(rErr, database.ErrTrackedRepositoryNotFound) {
+			writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+			return
+		}
+		writeJSONError(w, r, http.StatusInternalServerError, "failed revoking per-repo clone token", nil)
+		return
+	}
+	c.auditGLBBTokenAction(r, wsID, "integration.repo_clone_token.revoked", repoID.String(), nil)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": http.StatusOK,
+		"data": map[string]any{
+			"repositoryId": repoID.String(),
+			"configured":   false,
+		},
+	})
+}
+
+func (c *IntegrationController) handleGLBBKillSwitch(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
+		return
+	}
+	var req struct {
+		PauseSandboxes  bool   `json:"pauseSandboxes"`
+		RevokeAllTokens bool   `json:"revokeAllTokens"`
+		Reason          string `json:"reason"`
+	}
+	if decErr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); decErr != nil {
+		// Allow empty body as full emergency trigger cleanly.
+		req.PauseSandboxes = true
+		req.RevokeAllTokens = true
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = "emergency P0-08 kill switch activated"
+	}
+
+	var revokedCount int64
+	if req.RevokeAllTokens {
+		store, ok := c.repo.(repoCloneTokenStore)
+		if !ok || store == nil {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "per-repo token store unavailable", nil)
+			return
+		}
+		cnt, rErr := store.RevokeAllGLBBRepoCloneTokens(r.Context(), wsID)
+		if rErr != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "failed purging GL/BB clone tokens", nil)
+			return
+		}
+		revokedCount = cnt
+	}
+
+	dbPauseAttempted := false
+	dbPaused := false
+	redisPauseAttempted := false
+	redisPaused := false
+	var pauseErrors []string
+
+	if req.PauseSandboxes {
+		if polUpdater, ok := c.repo.(interface {
+			UpdateWorkspaceSandboxPolicy(ctx context.Context, wsID uuid.UUID, glBbEnabled *bool, sandboxPaused *bool, pausedReason *string) (*database.WorkspaceSandboxPolicy, error)
+		}); ok {
+			dbPauseAttempted = true
+			p := true
+			disableGLBB := false
+			if _, polErr := polUpdater.UpdateWorkspaceSandboxPolicy(r.Context(), wsID, &disableGLBB, &p, &req.Reason); polErr != nil {
+				slog.Error("GL/BB kill switch failed persisting workspace sandbox pause in DB",
+					"workspace_id", wsID, "error", polErr)
+				pauseErrors = append(pauseErrors, "database policy update failed")
+			} else {
+				dbPaused = true
+			}
+		}
+		if c.killSwitch != nil {
+			redisPauseAttempted = true
+			if ksErr := c.killSwitch.SetWorkspacePaused(r.Context(), wsID.String(), true, req.Reason); ksErr != nil {
+				slog.Error("GL/BB kill switch failed setting Redis workspace pause",
+					"workspace_id", wsID, "error", ksErr)
+				pauseErrors = append(pauseErrors, "redis kill switch update failed")
+			} else {
+				redisPaused = true
+			}
+		}
+	}
+
+	sandboxPaused := req.PauseSandboxes && len(pauseErrors) == 0 && (dbPaused || redisPaused || (!dbPauseAttempted && !redisPauseAttempted))
+	if req.PauseSandboxes && !dbPauseAttempted && !redisPauseAttempted {
+		pauseErrors = append(pauseErrors, "no pause backend configured")
+		sandboxPaused = false
+	}
+
+	auditSaved := c.auditGLBBTokenAction(r, wsID, "integration.gl_bb.kill_switch", wsID.String(), map[string]any{
+		"pause_sandboxes":    req.PauseSandboxes,
+		"sandbox_paused":     sandboxPaused,
+		"db_paused":          dbPaused,
+		"redis_paused":       redisPaused,
+		"pause_errors":       pauseErrors,
+		"revoke_all_tokens":  req.RevokeAllTokens,
+		"revoked_count":      revokedCount,
+		"reason":             req.Reason,
+	})
+
+	status := http.StatusOK
+	if req.PauseSandboxes && len(pauseErrors) > 0 {
+		status = http.StatusInternalServerError
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode": status,
+		"data": map[string]any{
+			"workspaceId":   wsID.String(),
+			"sandboxPaused": sandboxPaused,
+			"dbPaused":      dbPaused,
+			"redisPaused":   redisPaused,
+			"revokedCount":  revokedCount,
+			"auditRecorded": auditSaved,
+			"errors":        pauseErrors,
+		},
+	})
+}
+
+func (c *IntegrationController) auditGLBBTokenAction(r *http.Request, wsID uuid.UUID, action, targetID string, meta map[string]any) bool {
+	auditLogger, ok := c.repo.(interface {
+		InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
+	})
+	if !ok || auditLogger == nil {
+		return false
+	}
+	var actorID, actorEmail string
+	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
+		actorID = profile.ID.String()
+		actorEmail = profile.Email
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		slog.Error("failed marshaling GL/BB token audit metadata", "workspace_id", wsID, "action", action, "error", err)
+		return false
+	}
+	if err := auditLogger.InsertAuditLog(r.Context(), wsID, actorID, actorEmail, r.RemoteAddr, action, "repository", targetID, metaBytes); err != nil {
+		slog.Error("failed persisting GL/BB token audit log", "workspace_id", wsID, "action", action, "target_id", targetID, "error", err)
+		return false
+	}
+	return true
 }

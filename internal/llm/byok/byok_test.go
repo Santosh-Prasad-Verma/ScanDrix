@@ -172,3 +172,37 @@ func TestLimiterCooldown(t *testing.T) {
 	assert.GreaterOrEqual(t, elapsed, 90*time.Millisecond)
 	limiter.Release(0, 0)
 }
+
+func TestResolveModelSlot_FailsClosedOnCorruptedCiphertextAndProdKeyMismatch(t *testing.T) {
+	t.Setenv("KMS_MASTER_KEY", "master-key-one-32-bytes-minimum!")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "conflicting-legacy-key-should-lose")
+
+	enc, err := byok.EncryptKey("sk-ant-canonical-key")
+	require.NoError(t, err)
+
+	// Rotate KMS_MASTER_KEY so decryption fails -> must NOT leak ciphertext as APIKey
+	t.Setenv("KMS_MASTER_KEY", "master-key-two-different-value!!")
+	cfg := &byok.BYOKConfig{
+		Version: 2,
+		Credentials: []byok.BYOKCredential{
+			{ID: "cred-bad", Provider: "anthropic", APIKey: enc},
+		},
+		Models: []byok.BYOKModelConfig{
+			{ID: "m-bad", CredentialID: "cred-bad", Model: "claude-3-7-sonnet"},
+		},
+	}
+	assert.Nil(t, byok.ResolveModelSlot(cfg, "m-bad"), "corrupted/mismatched ciphertext must fail closed")
+
+	// In production, even a short non-ciphertext string that fails decrypt must fail closed
+	t.Setenv("APP_ENV", "production")
+	plainCfg := &byok.BYOKConfig{
+		Version: 2,
+		Credentials: []byok.BYOKCredential{
+			{ID: "cred-plain", Provider: "anthropic", APIKey: "enc-key-1"},
+		},
+		Models: []byok.BYOKModelConfig{
+			{ID: "m-plain", CredentialID: "cred-plain", Model: "claude-3-7-sonnet"},
+		},
+	}
+	assert.Nil(t, byok.ResolveModelSlot(plainCfg, "m-plain"), "failed decrypt must fail closed in production")
+}

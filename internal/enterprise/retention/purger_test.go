@@ -27,6 +27,8 @@ func TestPurger_SafeNilClientNoPanic(t *testing.T) {
 
 type fakePurgeRunner struct {
 	artifactBatches   [][][2]string
+	verifyBatches     [][][4]string
+	verifyTableExists bool
 	workspacePolicies []workspaceRetentionPolicy
 	execCounts        map[string]int64
 	execBatches       map[string][]int64
@@ -82,6 +84,26 @@ func (r *fakePurgeRows) Scan(dest ...any) error {
 	return nil
 }
 
+type fakeVerifyRows struct {
+	pgx.Rows
+	items [][4]string
+	idx   int
+}
+
+func (r *fakeVerifyRows) Close()     {}
+func (r *fakeVerifyRows) Err() error { return nil }
+func (r *fakeVerifyRows) Next() bool {
+	r.idx++
+	return r.idx < len(r.items)
+}
+func (r *fakeVerifyRows) Scan(dest ...any) error {
+	*dest[0].(*string) = r.items[r.idx][0]
+	*dest[1].(*string) = r.items[r.idx][1]
+	*dest[2].(*string) = r.items[r.idx][2]
+	*dest[3].(*string) = r.items[r.idx][3]
+	return nil
+}
+
 type fakePurgeTx struct {
 	pgx.Tx
 	runner *fakePurgeRunner
@@ -89,6 +111,9 @@ type fakePurgeTx struct {
 
 func (tx *fakePurgeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	tx.runner.queries = append(tx.runner.queries, sql)
+	if strings.Contains(sql, "to_regclass") {
+		return &fakePurgeRow{val: tx.runner.verifyTableExists}
+	}
 	return &fakePurgeRow{val: tx.runner.zeroEnabled}
 }
 
@@ -98,6 +123,14 @@ func (tx *fakePurgeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows,
 		items := tx.runner.workspacePolicies
 		tx.runner.workspacePolicies = nil
 		return &fakeWorkspaceRows{items: items, idx: -1}, nil
+	}
+	if strings.Contains(sql, "verify_scenario_executions") {
+		if len(tx.runner.verifyBatches) > 0 {
+			batch := tx.runner.verifyBatches[0]
+			tx.runner.verifyBatches = tx.runner.verifyBatches[1:]
+			return &fakeVerifyRows{items: batch, idx: -1}, nil
+		}
+		return &fakeVerifyRows{idx: -1}, nil
 	}
 	if len(tx.runner.artifactBatches) > 0 {
 		batch := tx.runner.artifactBatches[0]
@@ -222,4 +255,57 @@ func TestPurger_HardDeletesSuspendedWorkspacesAfter30Days(t *testing.T) {
 	joinedSQL := strings.Join(runner.queries, "\n")
 	assert.Contains(t, joinedSQL, "DELETE FROM public.workspaces")
 	assert.Contains(t, joinedSQL, "interval '30 days'")
+}
+
+func TestPurger_VerifyArtifactsImmediateAndSweep(t *testing.T) {
+	storageSpy := &spyRetentionStorage{}
+	wsID := uuid.New()
+	runner := &fakePurgeRunner{
+		zeroEnabled:       true,
+		verifyTableExists: true,
+		verifyBatches: [][][4]string{
+			{
+				{
+					"verify/ws-1/run-1/full.mp4",
+					"verify/ws-1/run-1/shortened.mp4",
+					`[{"object_key":"verify/ws-1/run-1/shot-1.webp"}]`,
+					`[{"object_key":"verify/ws-1/run-1/console.txt"}]`,
+				},
+			},
+		},
+	}
+
+	purger := newPurgerWithRunner(runner, nil, 2).WithArtifactStore(storageSpy)
+	sum, err := purger.PurgeWorkspaceImmediate(context.Background(), wsID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), sum.VerifyArtifactsDeleted)
+	assert.Equal(t, int64(4), sum.StorageObjectsDeleted)
+	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-1/full.mp4")
+	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-1/shortened.mp4")
+	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-1/shot-1.webp")
+	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-1/console.txt")
+
+	// SweepExpired drains verify_scenario_executions alongside review_artifacts
+	storageSpy.deleted = nil
+	runner.queries = nil
+	runner.artifactBatches = [][][2]string{
+		{{"art-1", "diffs/1.diff"}},
+	}
+	runner.verifyBatches = [][][4]string{
+		{
+			{"verify/ws-1/run-2/full.mp4", "", `[]`, `[]`},
+			{"verify/ws-1/run-3/full.mp4", "", `[]`, `[]`},
+		},
+		{
+			{"verify/ws-1/run-4/full.mp4", "", `[]`, `[]`},
+		},
+	}
+
+	sweepSum, err := purger.SweepExpired(context.Background(), time.Now().UTC())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), sweepSum.ReviewArtifactsDeleted)
+	assert.Equal(t, int64(3), sweepSum.VerifyArtifactsDeleted)
+	assert.Equal(t, int64(5), sweepSum.StorageObjectsDeleted)
+	assert.Contains(t, storageSpy.deleted, "review-artifacts/diffs/1.diff")
+	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-4/full.mp4")
 }

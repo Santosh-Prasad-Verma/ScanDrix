@@ -1,0 +1,23 @@
+---
+title: "OLAP Telemetry & Scheduled Reports"
+description: "Inspect 30/90/180-day engineering analytics backed by ClickHouse or PostgreSQL and schedule month-end-safe HMAC-signed CSV reports."
+---
+
+ScanDrix's **Reports** suite (`/reports`, `internal/analytics/olap`) pairs ClickHouse / PostgreSQL OLAP window queries with scheduled Natural-Language report generation.
+
+## OLAP Telemetry Windows (`GET /reports/olap`)
+
+Query `?window_days=30|90|180` for workspace counts across:
+
+- `single_parent_prs` (from ClickHouse `scandrix_pr_events` when `CLICKHOUSE_URL` is set; explicitly `null` + `unavailable` reason `no_data_source` in PostgreSQL-only mode — never substituted with proxy constants or fake zeros)
+- `ready_for_review_prs` & `merged_prs`
+- `ide_review_count` & `cli_review_count`
+- `verify_bug_count` (open `verify_findings`)
+
+When `CLICKHOUSE_URL` (and optional `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DATABASE`) are set in `.env`, ClickHouse HTTP queries use bound query parameters (`param_ws_id`, `param_days`).
+
+## Natural-Language Reports & Month-End Scheduling
+
+1. Author a prompt such as `Group PRs by author and priority last 90 days` in `/reports` or via `POST /reports/run-adhoc` (also exposed via the `run_nl_report` MCP tool).
+2. Schedule recurring runs with any standard 5-field cron expression in your IANA timezone **or** a calendar `month_end_day` (`1`–`31`), which safely clamps `29`–`31` to the final day of shorter months (e.g., Feb 28/29).
+3. Scheduled runs execute in `cmd/worker` (`ScheduledReportsCron`), store signed HMAC-SHA256 digests (`signed_export_key`) in `report_runs`, and deliver summaries to `netguard`-validated Slack webhooks (`delivery_channels_json`).

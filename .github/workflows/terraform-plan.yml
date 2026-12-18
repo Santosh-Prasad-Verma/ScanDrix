@@ -130,5 +130,11 @@ jobs:
       - name: Terraform Plan
         run: terraform -chdir=${{ env.TF_ROOT }} plan -no-color -out=tfplan
 
-      - name: Terraform Plan Summary
-        run: terraform -chdir=${{ env.TF_ROOT }} show -no-color tfplan || true
+      - name: Terraform Plan Summary (Redacted)
+        run: |
+          terraform -chdir=${{ env.TF_ROOT }} show -json tfplan \
+            | jq -r '
+              [.resource_changes[]? | {address, actions: .change.actions}]
+              | "Planned changes: \(length) resource(s)\n"
+              + (map("  - \(.actions | join(",")) \(.address)") | join("\n"))
+            '

@@ -12,12 +12,12 @@ import (
 )
 
 type fakeSpendEvalRunner struct {
-	queries    []string
-	pages      [][]any
-	pageCalls  int
-	usageRows  [][]any
-	limitRows  [][]any
-	ownerRows  [][]any
+	queries   []string
+	pages     [][]any
+	pageCalls int
+	usageRows [][]any
+	limitRows [][]any
+	ownerRows [][]any
 }
 
 type fakeSpendEvalTx struct {
@@ -31,7 +31,7 @@ type spendEvalRows struct {
 	idx  int
 }
 
-func (r *spendEvalRows) Close() {}
+func (r *spendEvalRows) Close()     {}
 func (r *spendEvalRows) Err() error { return nil }
 func (r *spendEvalRows) Next() bool {
 	r.idx++

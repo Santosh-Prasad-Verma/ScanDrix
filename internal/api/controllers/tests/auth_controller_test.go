@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -887,13 +888,26 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 	router := ctrl.Routes()
 
 	wsID := uuid.New()
+	otherWSID := uuid.New()
 	userUUID := uuid.New()
-	token, _ := authenticator.GenerateToken(userUUID, wsID, models.RoleAdmin)
+	adminToken, _ := authenticator.GenerateToken(userUUID, wsID, models.RoleAdmin)
+	ownerToken, _ := authenticator.GenerateToken(userUUID, wsID, models.RoleOwner)
+	otherOwnerToken, _ := authenticator.GenerateToken(uuid.New(), otherWSID, models.RoleOwner)
 
-	// 1. Request Domain Verification
+	// 0. RBAC: Admin / Member are denied Owner-only SSO domain & test-connection controls
+	reqAdmin := httptest.NewRequest(http.MethodPost, "/sso/domains/request-verification", bytes.NewBufferString(`{"domain":"acme.corp","contact_email":"admin@acme.corp"}`))
+	reqAdmin.Header.Set("Authorization", "Bearer "+adminToken)
+	reqAdmin.Header.Set("Content-Type", "application/json")
+	wAdmin := httptest.NewRecorder()
+	router.ServeHTTP(wAdmin, reqAdmin)
+	if wAdmin.Code != http.StatusForbidden {
+		t.Fatalf("Admin RequestDomainVerification expected 403, got %d: %s", wAdmin.Code, wAdmin.Body.String())
+	}
+
+	// 1. Request Domain Verification as Owner; token MUST NOT leak in HTTP response JSON
 	reqBody := bytes.NewBufferString(`{"domain":"acme.corp","contact_email":"admin@acme.corp"}`)
 	req := httptest.NewRequest(http.MethodPost, "/sso/domains/request-verification", reqBody)
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -909,10 +923,41 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 	if verifResp["domain"] != "acme.corp" {
 		t.Fatalf("Expected domain acme.corp, got %v", verifResp["domain"])
 	}
+	if _, leaked := verifResp["token"]; leaked {
+		t.Fatalf("RequestDomainVerification leaked email token in JSON response: %+v", verifResp)
+	}
+	txtExpected, _ := verifResp["txt_record_expected"].(string)
+	txtSecret := strings.TrimPrefix(txtExpected, "scandrix-domain-verification=")
+	if txtSecret == "" {
+		t.Fatalf("Expected non-empty txt_record_expected, got %v", txtExpected)
+	}
+
+	// Presenting DNS TXT challenge secret to /sso/domains/confirm-token must fail closed
+	reqTXTSpoof := httptest.NewRequest(http.MethodPost, "/sso/domains/confirm-token", bytes.NewBufferString(`{"token":"`+txtSecret+`"}`))
+	reqTXTSpoof.Header.Set("Authorization", "Bearer "+ownerToken)
+	reqTXTSpoof.Header.Set("Content-Type", "application/json")
+	wTXTSpoof := httptest.NewRecorder()
+	router.ServeHTTP(wTXTSpoof, reqTXTSpoof)
+	if wTXTSpoof.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400 when spoofing confirm-token with DNS TXT secret, got %d", wTXTSpoof.Code)
+	}
+
+	// Cross-workspace token confirmation must fail even with the real out-of-band token
+	recStatus, _ := ctrl.DomainVerifier().GetDomainStatus(context.Background(), wsID, "acme.corp")
+	if recStatus != nil && recStatus.Token != "" {
+		reqCross := httptest.NewRequest(http.MethodPost, "/sso/domains/confirm-token", bytes.NewBufferString(`{"token":"`+recStatus.Token+`"}`))
+		reqCross.Header.Set("Authorization", "Bearer "+otherOwnerToken)
+		reqCross.Header.Set("Content-Type", "application/json")
+		wCross := httptest.NewRecorder()
+		router.ServeHTTP(wCross, reqCross)
+		if wCross.Code != http.StatusBadRequest {
+			t.Fatalf("Expected cross-workspace ConfirmToken to fail, got %d", wCross.Code)
+		}
+	}
 
 	// 2. Get Domain Status
 	reqStatus := httptest.NewRequest(http.MethodGet, "/sso/domains/status?domain=acme.corp", nil)
-	reqStatus.Header.Set("Authorization", "Bearer "+token)
+	reqStatus.Header.Set("Authorization", "Bearer "+ownerToken)
 	wStatus := httptest.NewRecorder()
 	router.ServeHTTP(wStatus, reqStatus)
 
@@ -920,10 +965,10 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 		t.Fatalf("GetDomainStatus expected 200, got %d: %s", wStatus.Code, wStatus.Body.String())
 	}
 
-	// 3. Start SSO Connection Test
+	// 3. Start SSO Connection Test (Owner only)
 	startBody := bytes.NewBufferString(`{"provider_type":"SAML2","sso_url":"https://idp.acme.corp/sso","domains":["acme.corp"]}`)
 	reqStart := httptest.NewRequest(http.MethodPost, "/sso/test-connection/start", startBody)
-	reqStart.Header.Set("Authorization", "Bearer "+token)
+	reqStart.Header.Set("Authorization", "Bearer "+ownerToken)
 	reqStart.Header.Set("Content-Type", "application/json")
 	wStart := httptest.NewRecorder()
 	router.ServeHTTP(wStart, reqStart)
@@ -941,7 +986,7 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 		t.Fatalf("Expected valid session_id, got %v", startResp["session_id"])
 	}
 
-	// 4. Poll SSO Connection Test Result (requires authenticated workspace token and matching workspace)
+	// 4. Poll SSO Connection Test Result (requires authenticated Owner workspace token and matching workspace)
 	reqUnauthResult := httptest.NewRequest(http.MethodGet, "/sso/test-connection/result?session_id="+sessionID, nil)
 	wUnauthResult := httptest.NewRecorder()
 	router.ServeHTTP(wUnauthResult, reqUnauthResult)
@@ -950,7 +995,7 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 	}
 
 	reqResult := httptest.NewRequest(http.MethodGet, "/sso/test-connection/result?session_id="+sessionID, nil)
-	reqResult.Header.Set("Authorization", "Bearer "+token)
+	reqResult.Header.Set("Authorization", "Bearer "+ownerToken)
 	wResult := httptest.NewRecorder()
 	router.ServeHTTP(wResult, reqResult)
 

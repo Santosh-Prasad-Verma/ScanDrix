@@ -1,0 +1,89 @@
+name: "ScanDrix Security: CodeQL SAST (Go)"
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'pkg/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/codeql.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'pkg/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/codeql.yml'
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: codeql-go-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: "CodeQL (go)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@945b7d9e1ef2ede408e4a42d45f0579c33fc53ec # v3
+        with:
+          languages: go
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@945b7d9e1ef2ede408e4a42d45f0579c33fc53ec # v3
+        with:
+          upload: false
+          output: sarif-results
+
+      - name: Upload CodeQL SARIF Artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: codeql-go-sarif
+          path: sarif-results
+          retention-days: 7
+
+      - name: Fail on high-severity CodeQL findings
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = "sarif-results";
+            const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith(".sarif")) : [];
+            let errors = 0;
+            for (const f of files) {
+              const sarif = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+              for (const run of sarif.runs || []) {
+                for (const res of run.results || []) {
+                  if (res.level === "error") {
+                    errors++;
+                    console.error(`[CodeQL ERROR] ${res.ruleId}: ${res.message?.text || ""}`);
+                  }
+                }
+              }
+            }
+            console.log(`CodeQL SARIF checked (${files.length} file(s)), error findings: ${errors}`);
+            if (errors > 0) process.exit(1);
+          '

@@ -314,6 +314,74 @@ func (s *S3StorageDriver) DeleteArtifact(ctx context.Context, bucketID, fileID s
 	return nil
 }
 
+// PutRawObject uploads uncompressed media/log objects (e.g. video/mp4, image/webp, text/plain)
+// without Content-Encoding: zstd so S3/R2/B2 supports HTTP Accept-Ranges: bytes seeking.
+func (s *S3StorageDriver) PutRawObject(ctx context.Context, key, contentType string, body io.Reader, size int64, kmsKeyID string) error {
+	if s == nil || s.client == nil {
+		return errors.New("s3 storage driver unavailable")
+	}
+	if strings.TrimSpace(s.defaultBucket) == "" {
+		return errors.New("s3 raw upload target bucket cannot be empty")
+	}
+	cleanKey := strings.TrimLeft(strings.TrimSpace(key), "/")
+	if cleanKey == "" {
+		return errors.New("s3 raw upload key cannot be empty")
+	}
+	if body == nil {
+		return errors.New("s3 raw upload body cannot be nil")
+	}
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+
+	input := &s3.PutObjectInput{
+		Bucket:      aws.String(s.defaultBucket),
+		Key:         aws.String(cleanKey),
+		Body:        body,
+		ContentType: aws.String(ct),
+	}
+	if size >= 0 {
+		input.ContentLength = aws.Int64(size)
+	}
+	if trimmedKMS := strings.TrimSpace(kmsKeyID); trimmedKMS != "" {
+		input.ServerSideEncryption = types.ServerSideEncryptionAwsKms
+		input.SSEKMSKeyId = aws.String(trimmedKMS)
+	}
+
+	if _, err := s.client.PutObject(ctx, input); err != nil {
+		return fmt.Errorf("s3 put raw object (%s/%s): %w", s.defaultBucket, cleanKey, err)
+	}
+	return nil
+}
+
+// PresignGetObject generates a short-lived pre-signed GET URL for raw S3 objects (defaulting to 5 minutes).
+func (s *S3StorageDriver) PresignGetObject(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	if s == nil || s.client == nil {
+		return "", errors.New("s3 storage driver unavailable")
+	}
+	if strings.TrimSpace(s.defaultBucket) == "" {
+		return "", errors.New("s3 presign bucket cannot be empty")
+	}
+	cleanKey := strings.TrimLeft(strings.TrimSpace(key), "/")
+	if cleanKey == "" {
+		return "", errors.New("s3 presign key cannot be empty")
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+
+	presigner := s3.NewPresignClient(s.client)
+	presigned, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.defaultBucket),
+		Key:    aws.String(cleanKey),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", fmt.Errorf("s3 presign get object (%s/%s): %w", s.defaultBucket, cleanKey, err)
+	}
+	return presigned.URL, nil
+}
+
 // isZstdCompressed checks if the slice starts with the standard Zstandard magic header.
 func isZstdCompressed(b []byte) bool {
 	if len(b) < 4 {

@@ -26,13 +26,13 @@ func newMockSandbox() *mockSandboxInstance {
 	}
 }
 
-func (m *mockSandboxInstance) GetID() uuid.UUID                                        { return uuid.New() }
-func (m *mockSandboxInstance) GetTier() contracts.SandboxTier                          { return contracts.TierWorktree }
-func (m *mockSandboxInstance) GetRepoDir() string                                      { return "/tmp/mock-repo" }
-func (m *mockSandboxInstance) GetBaseBranch() string                                   { return "main" }
-func (m *mockSandboxInstance) RemoteCommands() contracts.RemoteCommands                { return nil }
-func (m *mockSandboxInstance) Cleanup(ctx context.Context) error                       { return nil }
-func (m *mockSandboxInstance) Destroy(ctx context.Context) error                       { return nil }
+func (m *mockSandboxInstance) GetID() uuid.UUID                         { return uuid.New() }
+func (m *mockSandboxInstance) GetTier() contracts.SandboxTier           { return contracts.TierWorktree }
+func (m *mockSandboxInstance) GetRepoDir() string                       { return "/tmp/mock-repo" }
+func (m *mockSandboxInstance) GetBaseBranch() string                    { return "main" }
+func (m *mockSandboxInstance) RemoteCommands() contracts.RemoteCommands { return nil }
+func (m *mockSandboxInstance) Cleanup(ctx context.Context) error        { return nil }
+func (m *mockSandboxInstance) Destroy(ctx context.Context) error        { return nil }
 func (m *mockSandboxInstance) RunCommand(ctx context.Context, req contracts.CommandRequest) (*contracts.CommandResult, error) {
 	return nil, nil
 }
@@ -176,4 +176,3 @@ func TestVerifyTestSuite_Failure(t *testing.T) {
 	assert.Equal(t, StatusUnverifiedCompilationFailed, res.Status)
 	assert.Contains(t, res.ErrorMessage, "Jest test suite failed")
 }
-

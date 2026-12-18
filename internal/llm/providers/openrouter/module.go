@@ -111,17 +111,17 @@ func (m *Module) ModelListing(providerID string) *kernel.ModelListing {
 }
 
 type openRouterChatRequest struct {
-	Model          string                 `json:"model"`
-	Messages       []map[string]any       `json:"messages"`
-	Tools          []map[string]any       `json:"tools,omitempty"`
-	ToolChoice     any                    `json:"tool_choice,omitempty"`
-	ResponseFormat any                    `json:"response_format,omitempty"`
-	Temperature    *float64               `json:"temperature,omitempty"`
-	MaxTokens      int                    `json:"max_tokens,omitempty"`
-	Transforms     []string               `json:"transforms,omitempty"`
-	Route          string                 `json:"route,omitempty"`
-	Provider       map[string]any         `json:"provider,omitempty"`
-	Reasoning      map[string]any         `json:"reasoning,omitempty"`
+	Model          string           `json:"model"`
+	Messages       []map[string]any `json:"messages"`
+	Tools          []map[string]any `json:"tools,omitempty"`
+	ToolChoice     any              `json:"tool_choice,omitempty"`
+	ResponseFormat any              `json:"response_format,omitempty"`
+	Temperature    *float64         `json:"temperature,omitempty"`
+	MaxTokens      int              `json:"max_tokens,omitempty"`
+	Transforms     []string         `json:"transforms,omitempty"`
+	Route          string           `json:"route,omitempty"`
+	Provider       map[string]any   `json:"provider,omitempty"`
+	Reasoning      map[string]any   `json:"reasoning,omitempty"`
 }
 
 type openRouterChatResponse struct {
@@ -129,7 +129,7 @@ type openRouterChatResponse struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role      string `json:"role"`
+			Role      string  `json:"role"`
 			Content   *string `json:"content"`
 			ToolCalls []struct {
 				ID       string `json:"id"`

@@ -46,10 +46,10 @@ graph LR
 
 ## Data Stores & Persistence
 
-- **PostgreSQL 16 + `pgvector`:** Single relational & 1536-dim HNSW vector store (`migrations/001`–`101`, Neon primary + Supabase backup/test). App services connect as least-privilege role `scandrix_runtime` with `FORCE ROW LEVEL SECURITY` enforced across **105 tables**; only `scandrix-migrate` uses owner credentials to apply extensions and DDL. *(ScanDrix does not use MongoDB.)*
+- **PostgreSQL + `pgvector`:** Single relational & 1536-dim HNSW vector store (Neon PostgreSQL). App services connect as least-privilege role `scandrix_runtime` with `FORCE ROW LEVEL SECURITY` enforced; only `scandrix-migrate` uses owner credentials to apply extensions and DDL. *(ScanDrix does not use MongoDB.)*
 - **Redis 7.2:** Distributed locks, token-bucket rate limiters, SSE review progress channels, token budgets, and webhook replay protection (`--requirepass` enabled).
 - **RabbitMQ 3.13 (and Failover Chain):** Quorum queues (`scandrix.reviews.v1`, `scandrix.fast.commands.v1`, `scandrix.billing.v1`, `scandrix.sandbox.invalidate.v1`, `scandrix.dlx`, `scandrix.delayed`), cascading through Fallback AMQP → AWS SQS FIFO → Cloudflare Queues → Upstash QStash → PostgreSQL In-Process Outbox Relay.
-- **Object Storage (`internal/storage/`):** Dual-rail zstd-compressed S3-compatible buckets (Backblaze B2 primary, AWS S3, Cloudflare R2, MinIO) for review artifacts, plus Neon Object Storage primary with Supabase Storage fallback for avatars. Skipped automatically when workspace **Zero Data Retention** is enabled.
+- **Object Storage (`internal/storage/`):** Dual-rail zstd-compressed S3-compatible buckets (Backblaze B2 primary, AWS S3, Cloudflare R2, MinIO) for review artifacts, plus Neon Object Storage for avatars. Skipped automatically when workspace **Zero Data Retention** is enabled.
 
 ## Review Flow
 

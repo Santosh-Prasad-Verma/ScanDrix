@@ -28,24 +28,24 @@ func CredentialFingerprint(apiKey string) string {
 // EnvProviderKeys carries explicit env/gateway keys so candidate resolution works
 // both from process environment variables and Gateway options.
 type EnvProviderKeys struct {
-	MistralKey          string
-	MistralKeys         []string
-	GeminiKey           string
-	GeminiKeys          []string
-	GroqKey             string
-	GroqKeys            []string
-	OpenRouterKey       string
-	OpenRouterKeys      []string
-	OpenRouterChatModel string
-	OpenAIKey           string
-	OpenAIURL           string
-	DeepSeekKey         string
-	CohereKey           string
-	CohereKeys          []string
-	CohereChatModel     string
-	RequestyKeys        []string
-	RequestyBaseURL     string
-	RequestyModel       string
+	MistralKey           string
+	MistralKeys          []string
+	GeminiKey            string
+	GeminiKeys           []string
+	GroqKey              string
+	GroqKeys             []string
+	OpenRouterKey        string
+	OpenRouterKeys       []string
+	OpenRouterChatModel  string
+	OpenAIKey            string
+	OpenAIURL            string
+	DeepSeekKey          string
+	CohereKey            string
+	CohereKeys           []string
+	CohereChatModel      string
+	RequestyKeys         []string
+	RequestyBaseURL      string
+	RequestyModel        string
 	CloudflareAITokens   []string
 	CloudflareAccountID  string
 	CloudflareAIBaseURL  string
@@ -54,9 +54,9 @@ type EnvProviderKeys struct {
 	NeonAIGatewayToken   string
 	NeonAIGatewayModel   string
 	AnthropicKey         string
-	DefaultModel        string
-	TrialModel          string
-	FallbackChain       []string
+	DefaultModel         string
+	TrialModel           string
+	FallbackChain        []string
 }
 
 func firstNonEmptyStr(vals ...string) string {
@@ -180,24 +180,24 @@ func LoadEnvProviderKeys(overrides EnvProviderKeys) EnvProviderKeys {
 	}
 
 	return EnvProviderKeys{
-		MistralKey:          firstOrEmpty(mistralKeys),
-		MistralKeys:         mistralKeys,
-		GeminiKey:           firstOrEmpty(geminiKeys),
-		GeminiKeys:          geminiKeys,
-		GroqKey:             firstOrEmpty(groqKeys),
-		GroqKeys:            groqKeys,
-		OpenRouterKey:       firstOrEmpty(openRouterKeys),
-		OpenRouterKeys:      openRouterKeys,
-		OpenRouterChatModel: firstNonEmptyStr(overrides.OpenRouterChatModel, os.Getenv("OPENROUTER_CHAT_MODEL")),
-		OpenAIKey:           directOpenAIKey,
-		OpenAIURL:           firstNonEmptyStr(overrides.OpenAIURL, os.Getenv("API_OPENAI_FORCE_BASE_URL"), os.Getenv("OPENAI_BASE_URL")),
-		DeepSeekKey:         deepSeekKey,
-		CohereKey:           firstOrEmpty(cohereKeys),
-		CohereKeys:          cohereKeys,
-		CohereChatModel:     firstNonEmptyStr(overrides.CohereChatModel, os.Getenv("COHERE_CHAT_MODEL")),
-		RequestyKeys:        requestyKeys,
-		RequestyBaseURL:     firstNonEmptyStr(overrides.RequestyBaseURL, os.Getenv("REQUESTY_BASE_URL"), "https://router.requesty.ai/v1"),
-		RequestyModel:       firstNonEmptyStr(overrides.RequestyModel, os.Getenv("REQUESTY_MODEL"), "nvidia/nemotron-3-ultra-550b-a55b"),
+		MistralKey:           firstOrEmpty(mistralKeys),
+		MistralKeys:          mistralKeys,
+		GeminiKey:            firstOrEmpty(geminiKeys),
+		GeminiKeys:           geminiKeys,
+		GroqKey:              firstOrEmpty(groqKeys),
+		GroqKeys:             groqKeys,
+		OpenRouterKey:        firstOrEmpty(openRouterKeys),
+		OpenRouterKeys:       openRouterKeys,
+		OpenRouterChatModel:  firstNonEmptyStr(overrides.OpenRouterChatModel, os.Getenv("OPENROUTER_CHAT_MODEL")),
+		OpenAIKey:            directOpenAIKey,
+		OpenAIURL:            firstNonEmptyStr(overrides.OpenAIURL, os.Getenv("API_OPENAI_FORCE_BASE_URL"), os.Getenv("OPENAI_BASE_URL")),
+		DeepSeekKey:          deepSeekKey,
+		CohereKey:            firstOrEmpty(cohereKeys),
+		CohereKeys:           cohereKeys,
+		CohereChatModel:      firstNonEmptyStr(overrides.CohereChatModel, os.Getenv("COHERE_CHAT_MODEL")),
+		RequestyKeys:         requestyKeys,
+		RequestyBaseURL:      firstNonEmptyStr(overrides.RequestyBaseURL, os.Getenv("REQUESTY_BASE_URL"), "https://router.requesty.ai/v1"),
+		RequestyModel:        firstNonEmptyStr(overrides.RequestyModel, os.Getenv("REQUESTY_MODEL"), "nvidia/nemotron-3-ultra-550b-a55b"),
 		CloudflareAITokens:   cloudflareTokens,
 		CloudflareAccountID:  firstNonEmptyStr(overrides.CloudflareAccountID, os.Getenv("CLOUDFLARE_AI_ACCOUNT_ID"), os.Getenv("CLOUDFLARE_ACCOUNT_ID")),
 		CloudflareAIBaseURL:  firstNonEmptyStr(overrides.CloudflareAIBaseURL, os.Getenv("CLOUDFLARE_AI_BASE_URL"), "https://api.cloudflare.com/client/v4/accounts"),
@@ -206,9 +206,9 @@ func LoadEnvProviderKeys(overrides EnvProviderKeys) EnvProviderKeys {
 		NeonAIGatewayToken:   firstNonEmptyStr(overrides.NeonAIGatewayToken, os.Getenv("NEON_AI_GATEWAY_TOKEN")),
 		NeonAIGatewayModel:   firstNonEmptyStr(overrides.NeonAIGatewayModel, os.Getenv("NEON_AI_GATEWAY_MODEL"), "gpt-5-mini"),
 		AnthropicKey:         anthropicKey,
-		DefaultModel:        defaultModel,
-		TrialModel:          trialModel,
-		FallbackChain:       fallbackChain,
+		DefaultModel:         defaultModel,
+		TrialModel:           trialModel,
+		FallbackChain:        fallbackChain,
 	}
 }
 
@@ -441,8 +441,9 @@ func appendDedupCandidateSlots(seen map[string]struct{}, dst []*NormalizedModel,
 // BuildManagedCandidateChain constructs a deduplicated, ordered list of runnable
 // managed model slots across all configured keys and providers.
 // For code review, strict provider failover order is:
-//   Mistral (all Mistral keys) -> Gemini (all Gemini keys) -> Groq (all Groq keys)
-//   -> OpenRouter / OpenAI / DeepSeek / Cohere / Requesty backups.
+//
+//	Mistral (all Mistral keys) -> Gemini (all Gemini keys) -> Groq (all Groq keys)
+//	-> OpenRouter / OpenAI / DeepSeek / Cohere / Requesty backups.
 func BuildManagedCandidateChain(keys EnvProviderKeys, reqModel string, preferMistralFirst bool) []*NormalizedModel {
 	var rawModels []string
 

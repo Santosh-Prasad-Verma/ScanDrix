@@ -99,6 +99,8 @@ func (c *RuleAtomCompiler) DecomposeRule(rule *DrixyRule, examples []DrixyRuleEx
 			Severity:       cand.Severity,
 			Category:       "drixy_rules",
 			NormativeLevel: cand.NormativeLevel,
+			ContextNeed:    ClassifyContextNeed(cand.Spec),
+			Cosmetic:       isCosmeticLinterRule(cand.Title + " " + cand.Spec),
 			PathGlobs:      rule.PathGlobs,
 			Remediation:    cand.Remediation,
 			Examples:       cand.Examples,
@@ -130,11 +132,19 @@ func (c *RuleAtomCompiler) DecomposeRule(rule *DrixyRule, examples []DrixyRuleEx
 }
 
 // EvaluateCompileGate executes the compile-time gate against atom examples:
+// 0. Explicitly decline cosmetic/linter formatting rules (belong in formatter/linter, not AI review)
 // 1. Pattern syntax validity
 // 2. ReDoS safety guard
-// 3. Recall check: must match at least one line of an incorrect example (if any provided)
-// 4. Precision check: must NOT match any line of a correct example
+// 3. Strict Recall check: must match 100% of incorrect examples (not just "at least one")
+// 4. Precision check: must match 0% of correct examples
 func (c *RuleAtomCompiler) EvaluateCompileGate(atom *DrixyRuleAtom, pattern, negativePattern string) CompileGateResult {
+	if atom != nil && (atom.Cosmetic || isCosmeticLinterRule(atom.Title+" "+atom.Spec)) {
+		return CompileGateResult{
+			Passed:        false,
+			DeclineReason: "cosmetic-linter-rule",
+		}
+	}
+
 	if pattern == "" {
 		pattern, negativePattern = c.SynthesizeHeuristicPattern(atom.Spec)
 	}
@@ -193,28 +203,25 @@ func (c *RuleAtomCompiler) EvaluateCompileGate(atom *DrixyRuleAtom, pattern, neg
 		}
 	}
 
-	// Gate 1: Recall check (must match at least one bad example line)
+	// Gate 1: Strict Recall check — MUST hit ALL incorrect examples (Kodus T0 compiler gate).
 	if len(badExamples) > 0 {
-		matchedAnyBad := false
 		for _, bad := range badExamples {
+			matchedThisBad := false
 			lines := strings.Split(bad.Snippet, "\n")
 			for _, line := range lines {
 				content := strings.TrimRight(line, "\r\n")
 				if rx.MatchString(content) {
 					if negRx == nil || !negRx.MatchString(content) {
-						matchedAnyBad = true
+						matchedThisBad = true
 						break
 					}
 				}
 			}
-			if matchedAnyBad {
-				break
-			}
-		}
-		if !matchedAnyBad {
-			return CompileGateResult{
-				Passed:        false,
-				DeclineReason: "missed-incorrect-example",
+			if !matchedThisBad {
+				return CompileGateResult{
+					Passed:        false,
+					DeclineReason: "missed-incorrect-example",
+				}
 			}
 		}
 	}
@@ -392,6 +399,41 @@ func isListItem(s string) bool {
 		return true
 	}
 	return false
+}
+
+func isCosmeticLinterRule(text string) bool {
+	lower := strings.ToLower(text)
+	for _, kw := range []string{
+		"semicolon", "indentation", "tabs vs spaces", "trailing whitespace",
+		"single quotes", "double quotes", "line length", "max-len", "prettier",
+		"gofmt", "import order", "blank line", "formatting only",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyContextNeed determines the minimum repository context required to verify an atom accurately.
+func ClassifyContextNeed(spec string) RuleContextNeed {
+	lower := strings.ToLower(spec)
+	switch {
+	case strings.Contains(lower, "caller") || strings.Contains(lower, "reference") ||
+		strings.Contains(lower, "unused") || strings.Contains(lower, "duplicate"):
+		return ContextSymbolReferences
+	case strings.Contains(lower, "test file") || strings.Contains(lower, "sibling") ||
+		strings.Contains(lower, "locale") || strings.Contains(lower, "companion"):
+		return ContextSiblingFile
+	case strings.Contains(lower, "docs/") || strings.Contains(lower, "adr") ||
+		strings.Contains(lower, "runbook") || strings.Contains(lower, "cited"):
+		return ContextCitedFile
+	case strings.Contains(lower, "file") || strings.Contains(lower, "handler") ||
+		strings.Contains(lower, "middleware") || strings.Contains(lower, "function"):
+		return ContextFullFile
+	default:
+		return ContextDiffOnly
+	}
 }
 
 func detectNormativeLevel(s string) RFC2119Level {

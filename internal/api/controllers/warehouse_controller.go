@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -273,15 +272,7 @@ func (c *WarehouseController) HandleGetHistory(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	limit := 25
-	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
-		if parsed, err := strconv.Atoi(limitStr); err == nil && parsed > 0 {
-			limit = parsed
-		}
-	}
-	if limit > 100 {
-		limit = 100
-	}
+	limit := ParsePagination(r, PaginationOptions{DefaultLimit: 25, MaxLimit: 100}).Limit
 
 	runs, err := c.syncer.GetHistory(r.Context(), wsID, limit)
 	if err != nil {

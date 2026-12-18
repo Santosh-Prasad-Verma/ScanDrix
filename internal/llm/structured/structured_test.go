@@ -131,4 +131,3 @@ func TestStripNullProps(t *testing.T) {
 	assert.False(t, hasX)
 	assert.Equal(t, "ok", arrMap["y"])
 }
-

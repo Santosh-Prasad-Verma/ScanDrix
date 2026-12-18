@@ -1,0 +1,102 @@
+{
+  "title": "ScanDrix Sandbox Security & Enclave SLOs (P0-09 / P0-11)",
+  "uid": "scandrix-sandbox-slo-p0",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["scandrix", "sandbox", "security", "slo", "p0-11"],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Active vs Max Sandbox Concurrency Slots (P0-11)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {"expr": "scandrix_sandbox_slots_in_use", "legendFormat": "Slots In Use"},
+        {"expr": "scandrix_sandbox_slots_max", "legendFormat": "Max Slots (8 Hobby / 80 Pro)"}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Global Sandbox Kill Switch State",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
+      "targets": [
+        {"expr": "scandrix_sandbox_global_paused", "legendFormat": "global_paused"}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "E2B Credit Usage Ratio",
+      "type": "gauge",
+      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
+      "targets": [
+        {"expr": "scandrix_sandbox_e2b_credit_used_ratio", "legendFormat": "Credit Used Ratio"}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Pre-Flight Failures & Retries (P0-11)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [
+        {"expr": "sum by (classification) (increase(scandrix_sandbox_preflight_failures_total[15m]))", "legendFormat": "Fail {{classification}}"},
+        {"expr": "sum by (outcome) (increase(scandrix_sandbox_preflight_retries_total[15m]))", "legendFormat": "Retry {{outcome}}"}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Clone Enclave Outcomes & >16 MiB Skips (P0-11)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [
+        {"expr": "sum by (provider, status) (increase(scandrix_sandbox_enclave_clones_total[15m]))", "legendFormat": "{{provider}} {{status}}"},
+        {"expr": "sum by (reason) (increase(scandrix_sandbox_enclave_skips_total[15m]))", "legendFormat": "Skip {{reason}}"}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Clone Enclave Opaque Archive Size p50 / p95 (Bytes)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum(rate(scandrix_sandbox_enclave_archive_bytes_bucket[15m])) by (le))", "legendFormat": "p50 Archive Bytes"},
+        {"expr": "histogram_quantile(0.95, sum(rate(scandrix_sandbox_enclave_archive_bytes_bucket[15m])) by (le))", "legendFormat": "p95 Archive Bytes"}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Security Boundaries: Canary Drift, HTTP Guard, KMS, Git Revoke (P0-09)",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "targets": [
+        {"expr": "sum(increase(scandrix_sandbox_canary_probes_total{status!=\"pass\"}[15m]))", "legendFormat": "Canary Non-Pass"},
+        {"expr": "sum(increase(scandrix_sandbox_http_guard_blocked_total[15m]))", "legendFormat": "HTTP Guard Blocked"},
+        {"expr": "sum(increase(scandrix_kms_decrypt_anomalies_total[15m]))", "legendFormat": "KMS Decrypt Anomalies"},
+        {"expr": "sum(increase(scandrix_git_token_revoke_failures_total[15m]))", "legendFormat": "Git Token Revoke Fails"},
+        {"expr": "sum(increase(scandrix_sandbox_orphans_reaped_total[15m]))", "legendFormat": "Orphans Reaped"}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "E2B API Status Classes & Redis Semaphore Errors",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "targets": [
+        {"expr": "sum by (status_class) (increase(scandrix_sandbox_e2b_api_requests_total[5m]))", "legendFormat": "E2B API {{status_class}}"},
+        {"expr": "increase(scandrix_sandbox_redis_semaphore_errors_total[5m])", "legendFormat": "Redis Semaphore Errors"}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Webhook HMAC Rejections & Rate Limiting",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "targets": [
+        {"expr": "sum by (provider) (increase(scandrix_webhook_hmac_invalid_total[5m]))", "legendFormat": "HMAC Invalid {{provider}}"},
+        {"expr": "sum by (scope) (increase(scandrix_webhook_rate_limited_total[5m]))", "legendFormat": "Rate Limited {{scope}}"}
+      ]
+    }
+  ]
+}
+

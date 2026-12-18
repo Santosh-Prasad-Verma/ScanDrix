@@ -219,6 +219,23 @@ jobs:
 
           echo "task_def_arn=${NEW_TASK_DEF_ARN}" >> "$GITHUB_OUTPUT"
 
+      - name: Record Previous ECS Task Definition Revision
+        id: prev-task-def
+        env:
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
+        run: |
+          set -euo pipefail
+          PREV_ARN=$(aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --region "${AWS_REGION}" \
+            --query 'services[0].taskDefinition' \
+            --output text || true)
+          if [ "$PREV_ARN" = "None" ]; then
+            PREV_ARN=""
+          fi
+          echo "previous_task_def_arn=${PREV_ARN}" >> "$GITHUB_OUTPUT"
+
       - name: Trigger Rolling ECS Deployment
         run: |
           aws ecs update-service \
@@ -234,3 +251,101 @@ jobs:
             --cluster ${{ env.ECS_CLUSTER }} \
             --services ${{ matrix.service.ecs_service }} \
             --region ${{ env.AWS_REGION }}
+
+      - name: Rollback ECS Service on Deployment Failure
+        if: failure() && steps.prev-task-def.outputs.previous_task_def_arn != ''
+        env:
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
+          PREV_TASK_DEF_ARN: ${{ steps.prev-task-def.outputs.previous_task_def_arn }}
+        run: |
+          echo "::warning::Deployment failed stability check; rolling ${ECS_SERVICE} back to ${PREV_TASK_DEF_ARN}"
+          aws ecs update-service \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_SERVICE}" \
+            --task-definition "${PREV_TASK_DEF_ARN}" \
+            --force-new-deployment \
+            --region "${AWS_REGION}"
+          aws ecs wait services-stable \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --region "${AWS_REGION}"
+
+  deploy-enclave:
+    name: "Build, Push & Roll Isolated Clone Enclave + Proxy"
+    needs: migrate
+    runs-on: ubuntu-latest
+    environment: production
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - name: "clone-enclave"
+            dockerfile: "docker/clone-enclave.Dockerfile"
+            ecs_service: "scandrix-production-clone-enclave"
+          - name: "clone-egress-proxy"
+            dockerfile: "docker/clone-egress-proxy.Dockerfile"
+            ecs_service: "scandrix-production-clone-egress-proxy"
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      - name: Determine Image Tag
+        id: tags
+        run: echo "tag_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and Push Enclave Image to ECR
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:${{ steps.tags.outputs.tag_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+
+      - name: Update Enclave ECS Service When Provisioned
+        env:
+          SERVICE_NAME: ${{ matrix.service.name }}
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:${{ steps.tags.outputs.tag_sha }}
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
+        run: |
+          set -euo pipefail
+          SVC_STATUS=$(aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --region "${AWS_REGION}" \
+            --query 'services[0].status' \
+            --output text 2>/dev/null || true)
+          if [ "$SVC_STATUS" != "ACTIVE" ]; then
+            echo "Service ${ECS_SERVICE} status=${SVC_STATUS}; pushed ECR image ${IMAGE_URI} and skipped ECS rollout until enable_clone_enclave=true."
+            exit 0
+          fi
+          TASK_DEF_JSON=$(aws ecs describe-task-definition --task-definition "${ECS_SERVICE}" --region "${AWS_REGION}" --query 'taskDefinition' --output json)
+          NEW_CONTAINER_DEFS=$(echo "$TASK_DEF_JSON" | jq --arg IMAGE "$IMAGE_URI" --arg CONTAINER "$SERVICE_NAME" '.containerDefinitions | map(if .name == $CONTAINER then .image = $IMAGE else . end)')
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --family "$(echo "$TASK_DEF_JSON" | jq -r '.family')" \
+            --task-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.taskRoleArn // empty')" \
+            --execution-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.executionRoleArn // empty')" \
+            --network-mode "$(echo "$TASK_DEF_JSON" | jq -r '.networkMode // empty')" \
+            --cpu "$(echo "$TASK_DEF_JSON" | jq -r '.cpu // empty')" \
+            --memory "$(echo "$TASK_DEF_JSON" | jq -r '.memory // empty')" \
+            --requires-compatibilities "$(echo "$TASK_DEF_JSON" | jq -r '.requiresCompatibilities // empty | join(" ")')" \
+            --container-definitions "$NEW_CONTAINER_DEFS" \
+            --region "${AWS_REGION}" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${NEW_TASK_DEF_ARN}" --force-new-deployment --region "${AWS_REGION}"
+          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"

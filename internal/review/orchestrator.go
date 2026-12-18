@@ -13,10 +13,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	harnessContracts "github.com/scandrix/backend/internal/agentharness/contracts"
+	"github.com/scandrix/backend/internal/billing/ledger"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/retention"
+	"github.com/scandrix/backend/internal/explain"
 	"github.com/scandrix/backend/internal/integrations/github"
 	"github.com/scandrix/backend/internal/integrations/pm"
+	"github.com/scandrix/backend/internal/issues"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/embedding"
 	notifapp "github.com/scandrix/backend/internal/notifications/application"
@@ -25,14 +28,21 @@ import (
 	"github.com/scandrix/backend/internal/platform"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	"github.com/scandrix/backend/internal/provenance/intoto"
+	"github.com/scandrix/backend/internal/review/analyzers"
 	"github.com/scandrix/backend/internal/review/behavior"
+	"github.com/scandrix/backend/internal/review/configengine"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/docdiscovery"
 	"github.com/scandrix/backend/internal/review/feedback"
+	"github.com/scandrix/backend/internal/review/gates"
 	"github.com/scandrix/backend/internal/review/rulesengine"
+	"github.com/scandrix/backend/internal/review/verifier"
 	"github.com/scandrix/backend/internal/rules"
 	drixyRepos "github.com/scandrix/backend/internal/rules/drixy/infrastructure/adapters/repositories"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/sandbox/enclave"
+	"github.com/scandrix/backend/internal/sandbox/proxy"
+	"github.com/scandrix/backend/internal/security/archreview"
 	"github.com/scandrix/backend/internal/storage"
 	"github.com/scandrix/backend/internal/workflows"
 	"github.com/scandrix/backend/pkg/models"
@@ -61,38 +71,65 @@ type ReviewBatchPublisher interface {
 	PublishBatchedReview(ctx context.Context, req platformgithub.BatchedReviewRequest) (*platformgithub.ReviewResponse, error)
 }
 
+// WorkspaceSandboxPolicyReader reads per-workspace P0-08/P0-04 sandbox allowlist and kill-switch state.
+type WorkspaceSandboxPolicyReader interface {
+	GetWorkspaceSandboxPolicy(ctx context.Context, wsID uuid.UUID) (*database.WorkspaceSandboxPolicy, error)
+}
+
+// RepoReadOnlyCloneTokenReader resolves per-repository GL/BB clone tokens bound with {ws_id, repo_id} KMS context.
+type RepoReadOnlyCloneTokenReader interface {
+	GetDecryptedRepoReadOnlyCloneToken(ctx context.Context, wsID, repoID uuid.UUID) (models.SCMProvider, string, string, error)
+}
+
 // Orchestrator coordinates the end-to-end pull request code review pipeline.
 type Orchestrator struct {
-	repo              *database.Repository
-	llmGateway        *llm.Gateway
-	artifactClient    storage.Driver
-	rulesEvaluator    *rules.Evaluator
-	scmPublisher      SCMPublisher
-	scmBatchPublisher ReviewBatchPublisher
-	platformAdapter   platform.SCMAdapter
-	tokenRotator      *platformgithub.AppTokenRotator
-	attestor          *intoto.ProvenanceAttestor
-	autoTicketMgr     *pm.AutoTicketManager
-	notifSvc          *notifapp.NotificationService
-	streamHub         *StreamHub
-	feedbackService   *feedback.SemanticFeedbackService
-	sandboxLeaseMgr   contracts.ISandboxLeaseManager
-	retentionPurger   ZeroRetentionPurger
-	docSearchSvc      *docdiscovery.DocumentationSearchService
-	wfClient          *workflows.CloudflareClient
-	settingsReader    repositorySettingsReader
-	orgParamReader    OrgParamReader
-	drixyRulesReader  DrixyRuleReader
-	supplyChainChecker *rulesengine.SupplyChainCooldownChecker
-	agentRunner        harnessContracts.AgentRunner
-	agentRunnerFactory AgentRunnerFactory
-	behaviorPromptFn   behavior.PromptBehaviorFunc
-	skillsDir          string
-	githubAPIBaseURL  string
-	githubHTTPClient  *http.Client
-	bgMu              sync.Mutex
-	bgDraining        bool
-	bgWG              sync.WaitGroup
+	repo                 *database.Repository
+	llmGateway           *llm.Gateway
+	artifactClient       storage.Driver
+	rulesEvaluator       *rules.Evaluator
+	scmPublisher         SCMPublisher
+	scmBatchPublisher    ReviewBatchPublisher
+	platformAdapter      platform.SCMAdapter
+	tokenRotator         *platformgithub.AppTokenRotator
+	attestor             *intoto.ProvenanceAttestor
+	autoTicketMgr        *pm.AutoTicketManager
+	notifSvc             *notifapp.NotificationService
+	streamHub            *StreamHub
+	feedbackService      *feedback.SemanticFeedbackService
+	sandboxLeaseMgr      contracts.ISandboxLeaseManager
+	retentionPurger      ZeroRetentionPurger
+	docSearchSvc         *docdiscovery.DocumentationSearchService
+	wfClient             *workflows.CloudflareClient
+	settingsReader       repositorySettingsReader
+	orgParamReader       OrgParamReader
+	drixyRulesReader     DrixyRuleReader
+	supplyChainChecker   *rulesengine.SupplyChainCooldownChecker
+	agentRunner          harnessContracts.AgentRunner
+	agentRunnerFactory   AgentRunnerFactory
+	behaviorPromptFn     behavior.PromptBehaviorFunc
+	severityClassifierFn SeverityClassifierPromptFunc
+	skillsDir            string
+	githubAPIBaseURL     string
+	githubHTTPClient     *http.Client
+	configStore          *configengine.PostgresConfigStore
+	knowledgeStore       *docdiscovery.PostgresKnowledgeRepoStore
+	guidelineSvc         *rules.CrossRepoGuidelineService
+	creditLedger         *ledger.Service
+	credentialBroker     *proxy.CredentialBroker
+	walkthroughMgr       *LivingWalkthroughManager
+	slopStore            SlopStore
+	riskApprovalStore    MergeRiskApprovalStore
+	checkOverrideStore   gates.CheckOverrideStore
+	secArchStore         *archreview.Store
+	formalVerifier       *verifier.FormalVerifier
+	issueIntelStore      *issues.PostgresIntelStore
+	explainStore         *explain.PostgresStore
+	cloneEnclaveClient   *enclave.Client
+	sandboxPolicyReader  WorkspaceSandboxPolicyReader
+	repoCloneTokenReader RepoReadOnlyCloneTokenReader
+	bgMu                 sync.Mutex
+	bgDraining           bool
+	bgWG                 sync.WaitGroup
 }
 
 // trackBackgroundTask registers and launches a detached post-review goroutine
@@ -172,7 +209,7 @@ func NewOrchestrator(
 	if !strings.EqualFold(strings.TrimSpace(os.Getenv("SCANDRIX_DISABLE_SUPPLY_CHAIN_COOLDOWN")), "true") {
 		scChecker = rulesengine.NewSupplyChainCooldownChecker(rulesengine.NewHTTPPackageMetadataFetcher())
 	}
-	return &Orchestrator{
+	o := &Orchestrator{
 		repo:               repo,
 		llmGateway:         llmGateway,
 		artifactClient:     artifactClient,
@@ -186,6 +223,8 @@ func NewOrchestrator(
 		agentRunnerFactory: NewSlotAgentRunnerFactory(llmGateway),
 		skillsDir:          ResolveDefaultSkillsDir(),
 	}
+	o.initPlatformSubsystems(repo)
+	return o
 }
 
 func (o *Orchestrator) SetSupplyChainChecker(c *rulesengine.SupplyChainCooldownChecker) {
@@ -207,17 +246,26 @@ func (o *Orchestrator) SetBehaviorPromptFunc(fn behavior.PromptBehaviorFunc) {
 	o.behaviorPromptFn = fn
 }
 
-func (o *Orchestrator) SetRetentionPurger(p ZeroRetentionPurger)                  { o.retentionPurger = p }
+// SetSeverityClassifierFunc injects a pinned model classifier for decoupled severity rating.
+func (o *Orchestrator) SetSeverityClassifierFunc(fn SeverityClassifierPromptFunc) {
+	o.severityClassifierFn = fn
+}
 
-func (o *Orchestrator) SetOrgParamReader(r OrgParamReader)                       { o.orgParamReader = r }
-func (o *Orchestrator) SetDrixyRuleReader(r DrixyRuleReader)                    { o.drixyRulesReader = r }
-func (o *Orchestrator) SetSkillsDir(dir string)                                  { o.skillsDir = dir }
-func (o *Orchestrator) SetFeedbackService(fb *feedback.SemanticFeedbackService) { o.feedbackService = fb }
-func (o *Orchestrator) SetStreamHub(hub *StreamHub)                             { o.streamHub = hub }
-func (o *Orchestrator) SetSCMPublisher(pub SCMPublisher)                        { o.scmPublisher = pub }
-func (o *Orchestrator) SetSCMBatchPublisher(pub ReviewBatchPublisher)           { o.scmBatchPublisher = pub }
-func (o *Orchestrator) SetSCMAdapter(adapter platform.SCMAdapter)               { o.platformAdapter = adapter }
-func (o *Orchestrator) SetTokenRotator(rotator *platformgithub.AppTokenRotator) { o.tokenRotator = rotator }
+func (o *Orchestrator) SetRetentionPurger(p ZeroRetentionPurger) { o.retentionPurger = p }
+
+func (o *Orchestrator) SetOrgParamReader(r OrgParamReader)   { o.orgParamReader = r }
+func (o *Orchestrator) SetDrixyRuleReader(r DrixyRuleReader) { o.drixyRulesReader = r }
+func (o *Orchestrator) SetSkillsDir(dir string)              { o.skillsDir = dir }
+func (o *Orchestrator) SetFeedbackService(fb *feedback.SemanticFeedbackService) {
+	o.feedbackService = fb
+}
+func (o *Orchestrator) SetStreamHub(hub *StreamHub)                   { o.streamHub = hub }
+func (o *Orchestrator) SetSCMPublisher(pub SCMPublisher)              { o.scmPublisher = pub }
+func (o *Orchestrator) SetSCMBatchPublisher(pub ReviewBatchPublisher) { o.scmBatchPublisher = pub }
+func (o *Orchestrator) SetSCMAdapter(adapter platform.SCMAdapter)     { o.platformAdapter = adapter }
+func (o *Orchestrator) SetTokenRotator(rotator *platformgithub.AppTokenRotator) {
+	o.tokenRotator = rotator
+}
 func (o *Orchestrator) SetProvenanceAttestor(attestor *intoto.ProvenanceAttestor) {
 	o.attestor = attestor
 }
@@ -227,6 +275,15 @@ func (o *Orchestrator) SetNotificationService(svc *notifapp.NotificationService)
 }
 func (o *Orchestrator) SetSandboxLeaseManager(lm contracts.ISandboxLeaseManager) {
 	o.sandboxLeaseMgr = lm
+}
+func (o *Orchestrator) SetCloneEnclaveClient(c *enclave.Client) {
+	o.cloneEnclaveClient = c
+}
+func (o *Orchestrator) SetWorkspaceSandboxPolicyReader(r WorkspaceSandboxPolicyReader) {
+	o.sandboxPolicyReader = r
+}
+func (o *Orchestrator) SetRepoCloneTokenReader(r RepoReadOnlyCloneTokenReader) {
+	o.repoCloneTokenReader = r
 }
 func (o *Orchestrator) SetDocSearchService(svc *docdiscovery.DocumentationSearchService) {
 	o.docSearchSvc = svc
@@ -265,6 +322,10 @@ type ExecutionTask struct {
 	HeadSHA        string
 	BaseSHA        string
 	BaseBranch     string
+	SourceBranch   string
+	IsFork         bool
+	PRBody         string
+	IsPrivateRepo  *bool
 	Author         string
 	RawDiff        string
 	CustomRules    string
@@ -274,6 +335,7 @@ type ExecutionTask struct {
 	IsTrial        bool
 	Provider       models.SCMProvider
 	SCMAdapter     platform.SCMAdapter
+	SkippedFiles   []SkippedFile
 }
 
 // ProcessReview executes all analysis stages, records findings, and uploads scan artifacts.
@@ -319,10 +381,43 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 		return fmt.Errorf("diff parse failed: %w", err)
 	}
 
-	leaseID, sandboxHandle := o.acquireSandboxLease(ctx, task)
-	if leaseID != "" || sandboxHandle != nil {
-		defer o.releaseSandboxLease(leaseID, sandboxHandle)
+	intake := SelectReviewablePatches(patches, IntakeSelectionOptions{
+		UserExcludePatterns: settings.IgnoredPaths,
+	})
+	if len(intake.Skipped) > 0 {
+		slog.Info("Deterministic intake filtered files before analysis",
+			"review_id", task.ReviewID,
+			"kept", len(intake.Kept),
+			"skipped", len(intake.Skipped))
 	}
+	task.SkippedFiles = intake.Skipped
+	patches = intake.Kept
+	if len(patches) == 0 && len(intake.Skipped) > 0 {
+		slog.Info("Review completed with all files skipped by deterministic intake", "review_id", task.ReviewID)
+		if o.repo != nil && task.WorkspaceID != uuid.Nil && task.ReviewID != uuid.Nil {
+			_ = o.repo.UpdateReviewState(ctx, task.WorkspaceID, task.ReviewID, models.ReviewStateSkipped, 0)
+		}
+		if stickyPub != nil && task.RepoNamespace != "" && task.PullNumber > 0 {
+			if parts := strings.Split(task.RepoNamespace, "/"); len(parts) == 2 {
+				skipBody := stickyProgressMarker + "\n## ScanDrix Review — All Changed Files Skipped\n\n" + RenderSkippedFilesAccordion(intake.Skipped)
+				o.upsertStickyComment(ctx, stickyPub, parts[0], parts[1], task.PullNumber, initialCommentID, skipBody)
+			}
+		}
+		return nil
+	}
+
+	leaseID, sandboxHandle, vmACloneParams := o.acquireSandboxLeaseForStage(ctx, task, "static")
+	activeSandboxHandle := sandboxHandle
+	defer func() {
+		if vmACloneParams != nil {
+			for i := range vmACloneParams.OpaqueArchive {
+				vmACloneParams.OpaqueArchive[i] = 0
+			}
+		}
+		if leaseID != "" || activeSandboxHandle != nil {
+			o.releaseSandboxLease(leaseID, activeSandboxHandle)
+		}
+	}()
 
 	resolved := o.resolveRulesAndSkillsForReview(ctx, task, patches)
 	if resolved.CombinedPromptRules != "" {
@@ -332,17 +427,101 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 			task.CustomRules = resolved.CombinedPromptRules
 		}
 	}
+	cfgRes, crossRepoRefs := o.applySevenStepConfigAndSnapshot(ctx, task, patches)
+	for _, sr := range cfgRes.ScopedRules {
+		if strings.TrimSpace(sr.Content) != "" {
+			task.CustomRules += "\n\n" + sr.Content
+		}
+	}
+	task.CustomRules = o.appendConnectedKnowledgeAndCrossRepoContext(ctx, task, patches, task.CustomRules, crossRepoRefs)
+
+	if resID, reserved, creditErr := o.reserveFundedPRCredits(ctx, task, len(patches)); creditErr != nil {
+		lastErrMsg = "Workspace review credits exhausted: " + creditErr.Error()
+		return creditErr
+	} else if reserved {
+		defer o.settleFundedPRCredits(task, resID, len(patches))
+	}
 
 	allFindings := o.runStaticAndASTAnalysis(ctx, task, patches, resolved.DetectorRules)
+	if sandboxHandle != nil {
+		changedPaths := collectPatchPaths(patches)
+		if len(changedPaths) > 0 {
+			anReport := analyzers.RunSandboxAnalyzers(ctx, sandboxHandle, task.ReviewID, task.WorkspaceID, changedPaths)
+			if len(anReport.Findings) > 0 {
+				allFindings = append(allFindings, anReport.Findings...)
+			}
+			slog.Info("Deterministic sandbox analyzers completed",
+				"review_id", task.ReviewID,
+				"executed", anReport.ToolsExecuted,
+				"findings", len(anReport.Findings),
+				"skipped", len(anReport.ToolsSkipped))
+		}
+	}
 	scoredFiles, patchMap := scoreAndPrioritizePatches(task.ReviewID, patches)
 
 	synth := o.runAISynthesisStage(ctx, task, settings, sovereigntyPolicy, patches, scoredFiles, patchMap, resolved, sandboxHandle)
+	sandboxTierReal := sandboxHandle != nil && sandboxHandle.GetTier() != contracts.TierNull
+	synth.sandboxVerified = sandboxTierReal
+	synth.sandboxUnavailable = o.sandboxLeaseMgr != nil && len(patches) > 0 && !sandboxTierReal
 	allFindings = append(allFindings, synth.findings...)
-	if sandboxHandle != nil && len(allFindings) > 0 {
-		allFindings = verifyFindingsInSandbox(ctx, sandboxHandle, allFindings)
-	}
+	allFindings = o.applyNoiseFunnel(ctx, task, patches, allFindings)
 
-	o.archiveReviewDiffArtifact(ctx, task, sovereigntyPolicy)
+	// Independent stages after noise funneling: sandbox verification mutates allFindings,
+	// while formal verification and raw diff artifact archival only read patches/task (PERF-003).
+	var postStageWG sync.WaitGroup
+	if o.formalVerifier != nil && len(patches) > 0 {
+		postStageWG.Add(1)
+		go func() {
+			defer postStageWG.Done()
+			if fRun, fErr := o.formalVerifier.VerifyStage(ctx, task.WorkspaceID, task.ReviewID, task.RepoNamespace, task.PullNumber, task.HeadSHA, patches, nil); fErr != nil {
+				slog.Warn("Selective formal verification stage warning", "review_id", task.ReviewID, "error", fErr)
+			} else if fRun != nil && fRun.Status == verifier.FormalCounterexample {
+				slog.Warn("Formal verifier found invariant counterexample", "review_id", task.ReviewID, "engine", fRun.VerifierEngine, "file", fRun.FilePath)
+			}
+		}()
+	}
+	postStageWG.Add(1)
+	go func() {
+		defer postStageWG.Done()
+		o.archiveReviewDiffArtifact(ctx, task, sovereigntyPolicy)
+	}()
+	if activeSandboxHandle != nil && findingsNeedSandboxVerification(allFindings) {
+		var testHandle contracts.SandboxInstance
+		if transitionMgr, ok := o.sandboxLeaseMgr.(contracts.StageTransitionManager); ok && leaseID != "" && vmACloneParams != nil {
+			vmBParams := *vmACloneParams
+			metaCopy := make(map[string]string, len(vmACloneParams.SandboxMetadata)+1)
+			for k, v := range vmACloneParams.SandboxMetadata {
+				metaCopy[k] = v
+			}
+			metaCopy["stage"] = "test"
+			vmBParams.SandboxMetadata = metaCopy
+
+			nextVM, tErr := transitionMgr.TransitionStage(ctx, leaseID, activeSandboxHandle, "test", &vmBParams)
+			// TransitionStage destroys VM-A cleanly before creating VM-B; never fall back to dead VM-A.
+			activeSandboxHandle = nextVM
+			if tErr != nil {
+				slog.Warn("P0-02: failed provisioning isolated VM-B (test) after destroying VM-A; skipping fix verification",
+					"review_id", task.ReviewID,
+					"lease_id", leaseID,
+					"error", tErr,
+				)
+			} else {
+				testHandle = nextVM
+			}
+		} else if !contracts.IsProductionLikeEnv() {
+			// Dev/unit test stubs without StageTransitionManager run directly against the injected handle.
+			testHandle = activeSandboxHandle
+		} else {
+			slog.Warn("P0-02: sandbox lease manager lacks StageTransitionManager in production-like env; skipping fix verification",
+				"review_id", task.ReviewID,
+			)
+		}
+		if testHandle != nil {
+			allFindings = verifyFindingsInSandbox(ctx, testHandle, allFindings)
+		}
+	}
+	postStageWG.Wait()
+
 	allFindings = o.suppressAndValidateFindings(ctx, task, allFindings)
 	outcomeDecision, _ := o.resolveTaskOutcomeDecision(ctx, task, settings, patches, allFindings, 0, synth)
 
@@ -356,6 +535,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	}
 
 	o.publishReviewOutcomes(ctx, task, settings, patches, allFindings, synth, initialCommentID, &checkRunCompleted)
+	o.compileAndSaveExplainSnapshot(ctx, task, patches, allFindings)
 	o.emitReviewNotifications(ctx, task, settings, sovereigntyPolicy, patches, allFindings, synth)
 	o.attestReviewProvenance(ctx, task, allFindings, outcomeDecision)
 	o.enforceZeroRetentionPostReview(ctx, task, sovereigntyPolicy)
@@ -382,13 +562,35 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	return nil
 }
 
+func findingsNeedSandboxVerification(findings []models.CodeFinding) bool {
+	for _, f := range findings {
+		if strings.TrimSpace(f.FilePath) != "" && (strings.TrimSpace(f.Remediation) != "" || strings.TrimSpace(f.SuggestedDiff) != "") {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *Orchestrator) releaseSandboxLease(leaseID string, sandboxHandle contracts.SandboxInstance) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if leaseID != "" {
+	if sandboxHandle != nil && leaseID != "" && sandboxHandle.GetTier() != contracts.TierNull && o.cloneEnclaveClient != nil && o.cloneEnclaveClient.IsConfigured() {
+		// Ephemeral per-job P0-02 microVMs terminate immediately once the review completes,
+		// without prematurely double-calling Release via LeaseBoundSandboxInstance.Cleanup.
+		if unwrapper, ok := sandboxHandle.(interface{ DestroyUnderlying(context.Context) error }); ok {
+			_ = unwrapper.DestroyUnderlying(ctx)
+		} else {
+			_ = sandboxHandle.Cleanup(ctx)
+		}
+	}
+	if leaseID != "" && o.sandboxLeaseMgr != nil {
 		_ = o.sandboxLeaseMgr.Release(ctx, leaseID, &contracts.ReleaseOptions{IdleTimeout: 30 * time.Second})
 	} else if sandboxHandle != nil {
-		_ = sandboxHandle.Cleanup(ctx)
+		if unwrapper, ok := sandboxHandle.(interface{ DestroyUnderlying(context.Context) error }); ok {
+			_ = unwrapper.DestroyUnderlying(ctx)
+		} else {
+			_ = sandboxHandle.Cleanup(ctx)
+		}
 	}
 }
 

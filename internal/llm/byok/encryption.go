@@ -66,22 +66,56 @@ func detectRuntimeEnv() string {
 	return ""
 }
 
+// CanonicalMasterKeyEnvOrder is the single authoritative lookup precedence shared by
+// BYOK encryption, legacy org-param decryption, and TenantKMSRouter fallback.
+var CanonicalMasterKeyEnvOrder = []string{
+	"KMS_MASTER_KEY",
+	"SCANDRIX_MASTER_ENCRYPTION_KEY",
+	"SCANDRIX_ENCRYPTION_KEY",
+	"INTEGRATION_ENCRYPTION_KEY",
+	"DATABASE_ENCRYPTION_KEY",
+	"APP_ENCRYPTION_KEY",
+}
+
+var masterKeyConflictWarnOnce sync.Once
+
 // ResolveEncryptionKey resolves the 32-byte AES key from environment variables.
 // Fails closed whenever no master key is configured unless running locally in
 // development/test with ALLOW_INSECURE_DEV_KEYS=true (in which case a process-random
 // ephemeral key is used instead of a hardcoded literal).
 func ResolveEncryptionKey() ([]byte, error) {
-	for _, envName := range []string{
-		"SCANDRIX_ENCRYPTION_KEY",
-		"SCANDRIX_MASTER_ENCRYPTION_KEY",
-		"DATABASE_ENCRYPTION_KEY",
-		"INTEGRATION_ENCRYPTION_KEY",
-		"KMS_MASTER_KEY",
-	} {
+	var (
+		selectedName string
+		selectedVal  string
+		distinct     = make(map[string]string)
+	)
+	for _, envName := range CanonicalMasterKeyEnvOrder {
 		if keyStr := strings.TrimSpace(os.Getenv(envName)); keyStr != "" {
-			hash := sha256.Sum256([]byte(keyStr))
-			return hash[:], nil
+			if selectedVal == "" {
+				selectedName = envName
+				selectedVal = keyStr
+			}
+			distinct[envName] = keyStr
 		}
+	}
+	if selectedVal != "" {
+		if len(distinct) > 1 {
+			hasMismatch := false
+			for _, v := range distinct {
+				if v != selectedVal {
+					hasMismatch = true
+					break
+				}
+			}
+			if hasMismatch {
+				masterKeyConflictWarnOnce.Do(func() {
+					slog.Warn("Multiple distinct master encryption env vars are set; using canonical precedence",
+						"selected_env", selectedName)
+				})
+			}
+		}
+		hash := sha256.Sum256([]byte(selectedVal))
+		return hash[:], nil
 	}
 
 	env := detectRuntimeEnv()

@@ -437,12 +437,12 @@ func TestCallGraphMatrix_MermaidAndMarkdownFormatting(t *testing.T) {
 	})
 
 	cg.AddEdge(CallGraphEdge{
-		CallerName:     "ProcessPayment",
-		CallerFile:     "services/billing.go",
-		CallerLine:     112,
-		CalleeName:     "AuthorizeCard",
-		CalleeFile:     "services/stripe.go",
-		IsCrossFile:    true,
+		CallerName:  "ProcessPayment",
+		CallerFile:  "services/billing.go",
+		CallerLine:  112,
+		CalleeName:  "AuthorizeCard",
+		CalleeFile:  "services/stripe.go",
+		IsCrossFile: true,
 	})
 
 	formatter := NewGraphFormatter()

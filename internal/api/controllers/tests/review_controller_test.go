@@ -145,13 +145,13 @@ func TestReviewControllerTriggerReviewMemberAccepted(t *testing.T) {
 
 type mockReviewTriggerRepo struct {
 	controllers.ReviewRepository
-	wsID          uuid.UUID
-	repo          models.TrackedRepository
-	conn          *models.IntegrationConnection
-	decryptedTok  string
-	savedReview   *models.PullRequestReview
-	savedOutbox   *models.OutboxRecord
-	auditLogged   int
+	wsID         uuid.UUID
+	repo         models.TrackedRepository
+	conn         *models.IntegrationConnection
+	decryptedTok string
+	savedReview  *models.PullRequestReview
+	savedOutbox  *models.OutboxRecord
+	auditLogged  int
 }
 
 func (m *mockReviewTriggerRepo) GetWorkspacePlanDetails(ctx context.Context, wsID uuid.UUID) (*models.WorkspacePlanDetails, error) {

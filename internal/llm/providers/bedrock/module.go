@@ -155,9 +155,9 @@ type bedrockMessageWire struct {
 }
 
 type bedrockConverseRequestWire struct {
-	Messages        []bedrockMessageWire   `json:"messages"`
-	System          []bedrockContentWire   `json:"system,omitempty"`
-	InferenceConfig map[string]any         `json:"inferenceConfig,omitempty"`
+	Messages        []bedrockMessageWire `json:"messages"`
+	System          []bedrockContentWire `json:"system,omitempty"`
+	InferenceConfig map[string]any       `json:"inferenceConfig,omitempty"`
 }
 
 type bedrockConverseResponseWire struct {

@@ -148,7 +148,7 @@ func (c *SkillsController) resolveSkillManifest(skillName string) (*agentSkills.
 func (c *SkillsController) handleGetSkillMeta(w http.ResponseWriter, r *http.Request) {
 	skillName := chi.URLParam(r, "skillName")
 	if strings.TrimSpace(skillName) == "" {
-		http.Error(w, `{"error":"skillName is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "skillName is required", nil)
 		return
 	}
 
@@ -192,7 +192,7 @@ func (c *SkillsController) handleGetSkillMeta(w http.ResponseWriter, r *http.Req
 func (c *SkillsController) handleGetSkillInstructions(w http.ResponseWriter, r *http.Request) {
 	skillName := chi.URLParam(r, "skillName")
 	if strings.TrimSpace(skillName) == "" {
-		http.Error(w, `{"error":"skillName is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "skillName is required", nil)
 		return
 	}
 

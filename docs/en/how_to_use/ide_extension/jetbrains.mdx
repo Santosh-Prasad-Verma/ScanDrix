@@ -1,0 +1,28 @@
+---
+title: "JetBrains IDE Plugin (IntelliJ, GoLand, PyCharm, WebStorm)"
+description: "Run PKCE-authenticated ScanDrix pre-PR code reviews inside JetBrains IDEs with the ScanDrix Review tool window."
+---
+
+The **ScanDrix Code Review** JetBrains plugin (`jetbrains-plugin/`) integrates ScanDrix's `/v1/ide/reviews` SSE streaming workflow directly into IntelliJ IDEA, GoLand, PyCharm, WebStorm, and other JetBrains Platform 2024.2+ IDEs.
+
+## Capabilities
+
+- **Browser PKCE Sign-In (`ScanDrixAuthService`):** Binds an ephemeral `127.0.0.1` loopback listener, completes OAuth S256 PKCE via `/auth/ide`, exchanges codes at `/v1/auth/ide/exchange`, and persists `access_token` + rotated `refresh_token` in IntelliJ **`PasswordSafe`**.
+- **Enterprise MDM Policy Support:** Reads `/etc/scandrix/policy.json` (`enforced_api_url`, `enforced_web_url`, `require_tls`) cleanly before connecting.
+- **Git Change Collection (`ScanDrixReviewAction`):** Reads uncommitted changes from `ChangeListManager` + `Git4Idea`, computes repo-relative paths (`VfsUtilCore.getRelativePath`), captures `beforeText` + `afterText`, marks `A`/`M`/`D`/`R` statuses, and filters binary or oversized (`> 512 KB`) files.
+- **Resilient SSE & Interactive Findings (`ScanDrixToolWindowFactory`):** Streams findings into the **ScanDrix Review** bottom tool window with `401` token auto-refresh + single retry, `Last-Event-ID` stream resumption, double-click `OpenFileDescriptor` line navigation, and **Helpful** / **Dismiss** feedback buttons (`POST /v1/ide/reviews/{id}/findings/{findingId}/feedback`).
+
+## Building from Source
+
+```bash
+cd jetbrains-plugin
+./gradlew --no-daemon compileKotlin buildPlugin
+```
+
+Install the resulting `.zip` archive from `jetbrains-plugin/build/distributions/` via **Settings → Plugins → Gear icon → Install Plugin from Disk...**.
+
+## Launching a Review
+
+1. Open **Tools → ScanDrix: Review Changes** (or click the action inside the Git Commit toolbar `Vcs.MessageActionGroup`).
+2. Approve sign-in in your browser on first run; future reviews reuse tokens from `PasswordSafe` and auto-refresh on expiry.
+3. Double-click any item in the **ScanDrix Review** panel to jump directly to the file and line.

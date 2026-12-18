@@ -21,12 +21,12 @@ const (
 
 // SubLocationAnchor identifies an occurrence of a repeated finding across files or lines.
 type SubLocationAnchor struct {
-	FilePath    string `json:"file_path"`
-	LineStart   int    `json:"line_start"`
-	LineEnd     int    `json:"line_end"`
-	CommitSHA   string `json:"commit_sha,omitempty"`
-	Snippet     string `json:"snippet,omitempty"`
-	FindingID   string `json:"finding_id"`
+	FilePath  string `json:"file_path"`
+	LineStart int    `json:"line_start"`
+	LineEnd   int    `json:"line_end"`
+	CommitSHA string `json:"commit_sha,omitempty"`
+	Snippet   string `json:"snippet,omitempty"`
+	FindingID string `json:"finding_id"`
 }
 
 // ClusteringInformation decorates suggestions with master/sub-location hierarchy matching repeatedClusteringSchema.
@@ -55,16 +55,16 @@ type RepeatedClusteringPayload struct {
 
 // ClusteredMasterSuggestion groups repeated occurrences into a high-visibility master review item.
 type ClusteredMasterSuggestion struct {
-	MasterID              string                   `json:"master_id"`
-	Category              string                   `json:"category"`
-	Severity              models.FindingSeverity   `json:"severity"`
-	RuleID                string                   `json:"rule_id,omitempty"`
-	MasterFinding         models.CodeFinding       `json:"master_finding"`
-	RelatedFindings       []models.CodeFinding     `json:"related_findings"`
-	ProblemDescription    string                   `json:"problem_description"`
-	ActionStatement       string                   `json:"action_statement"`
-	Locations             []SubLocationAnchor      `json:"locations"`
-	FormattedMasterBody   string                   `json:"formatted_master_body"`
+	MasterID            string                 `json:"master_id"`
+	Category            string                 `json:"category"`
+	Severity            models.FindingSeverity `json:"severity"`
+	RuleID              string                 `json:"rule_id,omitempty"`
+	MasterFinding       models.CodeFinding     `json:"master_finding"`
+	RelatedFindings     []models.CodeFinding   `json:"related_findings"`
+	ProblemDescription  string                 `json:"problem_description"`
+	ActionStatement     string                 `json:"action_statement"`
+	Locations           []SubLocationAnchor    `json:"locations"`
+	FormattedMasterBody string                 `json:"formatted_master_body"`
 }
 
 // SuggestionClusterEngine clusters recurring suggestions across pull requests to eliminate reviewer alert fatigue.

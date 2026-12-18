@@ -13,7 +13,7 @@ This document catalogs every top-level module in `cmd/`, `internal/`, and `pkg/`
 | `scandrix-worker` | [`cmd/worker`](../../cmd/worker) | **Production Core** | Asynchronous code review worker executing AST/rules/LLM review pipelines and publishing PR comments. |
 | `scandrix-mcp-manager` | [`cmd/mcp-manager`](../../cmd/mcp-manager) | **Production Core** | Isolated MCP connector host for enterprise external tool integrations. |
 | `scandrix-server` | [`cmd/server`](../../cmd/server) | **Self-Hosted All-in-One** | Unified single-binary runtime embedding API, webhook ingestion, and background relay. |
-| `scandrix-migrate` | [`cmd/migrate`](../../cmd/migrate) | **Ops Tooling** | Forward-only PostgreSQL migration runner (Neon primary / Supabase backup; `migrations/001` through `101`). |
+| `scandrix-migrate` | [`cmd/migrate`](../../cmd/migrate) | **Ops Tooling** | Forward-only PostgreSQL migration runner (Neon primary; advisory-lock serialized). |
 | `scandrix-envcheck` | [`cmd/envcheck`](../../cmd/envcheck) | **CI / Release Gate** | AST-generated environment contract verifier (`go generate ./cmd/envcheck`). |
 | `scandrix-canary` | [`cmd/canary`](../../cmd/canary) | **Reliability Gate** | Synthetic probe validating `/healthz`, `/readyz`, EdDSA `/.well-known/jwks.json`, HMAC webhooks, and dashboard headers. |
 | `scandrix-keygen` | [`cmd/scandrix-keygen`](../../cmd/scandrix-keygen) | **Licensing Tooling** | Offline Ed25519 key and signed enterprise license generator. |

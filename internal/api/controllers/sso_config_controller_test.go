@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/auth/sso"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -285,6 +286,7 @@ func TestSSOConfigRoutesAreMounted(t *testing.T) {
 	for _, want := range []string{
 		"GET /",
 		"POST /",
+		"POST /fetch-metadata",
 		"POST /test-connection",
 		"GET /test-connection/{sessionId}",
 		"POST /verify-domain",
@@ -293,4 +295,111 @@ func TestSSOConfigRoutesAreMounted(t *testing.T) {
 			t.Errorf("expected route %q to be mounted, got %v", want, mounted)
 		}
 	}
+}
+
+func TestSSOConfigRejectsUnverifiedActiveDomains(t *testing.T) {
+	verifier := sso.NewDomainVerifierService(nil, true)
+	repo := &fakeSSORepo{}
+	ctrl := NewSSOConfigController(&AuthController{domainVerifier: verifier}, repo)
+
+	body := `{
+		"protocol": "OIDC",
+		"active": true,
+		"domains": ["victim-corp.com"],
+		"providerConfig": {
+			"idpIssuer": "https://evil.idp.test",
+			"clientId": "scandrix",
+			"clientSecret": "sec",
+			"authorizeUrl": "https://evil.idp.test/authorize",
+			"tokenUrl": "https://evil.idp.test/token"
+		}
+	}`
+	rr := httptest.NewRecorder()
+	ctrl.handleCreateOrUpdateSSOConfig(rr, requestWithWorkspace(t, http.MethodPost, "/", body))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for unverified domain in active SSO config, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if repo.upsertCalls != 0 {
+		t.Fatalf("expected 0 repository writes on unverified domain, got %d", repo.upsertCalls)
+	}
+
+	wsID := uuid.MustParse("0b609524-8c01-4a79-86d4-7411d681442d")
+	rec, err := verifier.RequestVerification(context.Background(), wsID, "victim-corp.com", "admin@victim-corp.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.ConfirmToken(context.Background(), wsID, rec.Token); err != nil {
+		t.Fatal(err)
+	}
+
+	rrOK := httptest.NewRecorder()
+	ctrl.handleCreateOrUpdateSSOConfig(rrOK, requestWithWorkspace(t, http.MethodPost, "/", body))
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK after domain verification, got %d: %s", rrOK.Code, rrOK.Body.String())
+	}
+}
+
+func TestSSOConfigFetchMetadataSSRFAndParsing(t *testing.T) {
+	// 1. Default production client blocks loopback / metadata SSRF targets
+	ctrl := NewSSOConfigController(nil, &fakeSSORepo{})
+	for _, blockedURL := range []string{
+		"http://127.0.0.1:8080/meta.xml",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::ffff:169.254.169.254]/meta.xml",
+		"file:///etc/passwd",
+	} {
+		rr := httptest.NewRecorder()
+		req := requestWithWorkspace(t, http.MethodPost, "/fetch-metadata", `{"url":`+mustJSON(blockedURL)+`}`)
+		ctrl.handleFetchMetadata(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF rejection for %q, got %d: %s", blockedURL, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 2. Valid metadata XML fetched via server client parses fields cleanly
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/huge":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("A", int(maxSAMLMetadataBytes)+128)))
+		default:
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?>
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.acme.corp/saml2">
+  <md:IDPSSODescriptor>
+    <md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>CERTDATA
+    LINE2</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.acme.corp/sso/redirect"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>`))
+		}
+	}))
+	defer srv.Close()
+
+	testCtrl := NewSSOConfigController(nil, &fakeSSORepo{}).WithMetadataHTTPClient(srv.Client())
+	rr := httptest.NewRecorder()
+	testCtrl.handleFetchMetadata(rr, requestWithWorkspace(t, http.MethodPost, "/fetch-metadata", `{"url":`+mustJSON(srv.URL+"/ok.xml")+`}`))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid SAML metadata, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["idpIssuer"] != "https://idp.acme.corp/saml2" || parsed["entryPoint"] != "https://idp.acme.corp/sso/redirect" || parsed["cert"] != "CERTDATALINE2" {
+		t.Fatalf("unexpected parsed SAML metadata: %+v", parsed)
+	}
+
+	// 3. Responses exceeding 512 KB are rejected with 413
+	rrHuge := httptest.NewRecorder()
+	testCtrl.handleFetchMetadata(rrHuge, requestWithWorkspace(t, http.MethodPost, "/fetch-metadata", `{"url":`+mustJSON(srv.URL+"/huge")+`}`))
+	if rrHuge.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized SAML metadata, got %d: %s", rrHuge.Code, rrHuge.Body.String())
+	}
+}
+
+func mustJSON(v string) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }

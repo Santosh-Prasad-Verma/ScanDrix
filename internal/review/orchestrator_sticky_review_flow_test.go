@@ -172,8 +172,13 @@ func TestOrchestratorStickyReviewFlowAndDiffBoundaryInlineFiltering(t *testing.T
 			t.Fatalf("expected out-of-hunk line 999 to be filtered from inline comments, got %+v", sub.Comments)
 		}
 	}
-	if len(sub.Comments) == 0 {
-		t.Fatalf("expected at least 1 valid in-hunk inline comment")
+	// Single-shot gateway runs without an adversarial verifier, so unverified LLM candidates
+	// MUST stay out of inline PR comments and appear inside the collapsed non-blocking summary tier.
+	if len(sub.Comments) != 0 {
+		t.Fatalf("expected unverified single-shot LLM findings withheld from inline comments, got %+v", sub.Comments)
+	}
+	if !strings.Contains(finalSticky, "Additional Notes & Unverified Candidates") || !strings.Contains(finalSticky, "Unsanitized SQL query in login") {
+		t.Fatalf("expected unverified in-hunk finding inside collapsed summary tier, got:\n%s", finalSticky)
 	}
 }
 

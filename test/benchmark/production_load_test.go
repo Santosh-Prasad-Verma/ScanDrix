@@ -26,6 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type unlimitedLoadLimiter struct{}
+
+func (unlimitedLoadLimiter) Allow(context.Context, string, float64) (*limiter.RateLimitResult, error) {
+	return &limiter.RateLimitResult{Allowed: true, Remaining: 1e6}, nil
+}
+
 func signGitHubWebhook(secret string, payload []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(payload)
@@ -48,7 +54,7 @@ func TestWebhookBurstAndReplayCertification(t *testing.T) {
 	resolver := ingestion.NewStaticSecretResolver(map[string]string{
 		"github": secret,
 	})
-	handler := ingestion.NewIngestionHandler(resolver, outbox)
+	handler := ingestion.NewIngestionHandler(resolver, outbox).WithRateLimiters(unlimitedLoadLimiter{}, unlimitedLoadLimiter{})
 	handler.WithReplayGuard(ingestion.NewReplayGuard(rdb, nil))
 
 	const totalRequests = 1000
@@ -172,7 +178,7 @@ func BenchmarkWebhookIngestionLatency(b *testing.B) {
 	handler := ingestion.NewIngestionHandler(
 		ingestion.NewStaticSecretResolver(map[string]string{"github": secret}),
 		outbox,
-	)
+	).WithRateLimiters(unlimitedLoadLimiter{}, unlimitedLoadLimiter{})
 	payload := []byte(`{"action":"opened","number":1,"pull_request":{"title":"Bench","head":{"sha":"h1"},"base":{"sha":"main"},"user":{"login":"dev"}},"repository":{"full_name":"acme/bench"}}`)
 	sig := signGitHubWebhook(secret, payload)
 

@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/agents/deliberation"
-	"github.com/scandrix/backend/internal/analytics/dora"
 	"github.com/scandrix/backend/internal/api/streaming"
 	"github.com/scandrix/backend/internal/codeanalysis/ast"
 	"github.com/scandrix/backend/internal/provenance/intoto"
@@ -35,7 +34,6 @@ func TestCompleteEndToEndEnterpriseReviewCycle(t *testing.T) {
 	outbox := relay.NewOutboxStore()
 	inbox := relay.NewInboxDeduplicator()
 	streamBroker := streaming.NewStreamBroker()
-	doraStore := dora.NewDORAStore()
 	astAnalyzer := ast.NewASTComplexityAnalyzer()
 	deliberator := deliberation.NewAgentDeliberator(0.70)
 
@@ -175,6 +173,7 @@ func Process(amount int) bool {
 	}
 
 	// 4. Step 3: Cryptographic Attestation Generation (in-toto SLSA)
+	consensusScore := 0.85
 	attestationPred := intoto.ReviewAttestationPredicate{
 		WorkspaceID:           wsID,
 		RepoNamespace:         repoNamespace,
@@ -184,7 +183,7 @@ func Process(amount int) bool {
 		TotalFindings:         1,
 		CriticalCount:         0,
 		HighCount:             1,
-		ConsensusScore:        0.85,
+		ConsensusScore:        &consensusScore,
 		EvaluatedRules:        []string{"SEC001_AMOUNT_VALIDATION"},
 		AttestedAt:            time.Now().UTC(),
 		ReviewerAgentIdentity: "scandrix-multi-agent-v1",
@@ -203,29 +202,7 @@ func Process(amount int) bool {
 		t.Fatalf("commit SHA mismatch: got %s, want %s", verifiedStmt.Predicate.CommitSHA, taskPayload.HeadSHA)
 	}
 
-	// 5. Step 4: DORA Metrics Record & Velocity Report
-	now := time.Now().UTC()
-	err = doraStore.RecordDeployment(ctx, dora.DeploymentRecord{
-		WorkspaceID:   wsID,
-		RepoNamespace: repoNamespace,
-		CommitSHA:     taskPayload.HeadSHA,
-		DeployedAt:    now,
-		LeadDuration:  45 * time.Minute,
-		IsFailed:      false,
-	})
-	if err != nil {
-		t.Fatalf("failed recording DORA deployment: %v", err)
-	}
-
-	doraReport, err := doraStore.GenerateReport(ctx, wsID, now.Add(-24*time.Hour), now.Add(1*time.Hour), 1, 1)
-	if err != nil {
-		t.Fatalf("failed generating DORA report: %v", err)
-	}
-	if doraReport.OverallTier != dora.TierElite {
-		t.Fatalf("expected ELITE DORA tier, got %s", doraReport.OverallTier)
-	}
-
-	// 6. Step 5: Verify Real-Time SSE Events Received
+	// 5. Step 4: Verify Real-Time SSE Events Received
 	eventsCount := 0
 drainLoop:
 	for {

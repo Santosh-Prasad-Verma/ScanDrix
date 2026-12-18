@@ -47,7 +47,7 @@ func (c *AutomationController) Routes() chi.Router {
 func (c *AutomationController) handleListRules(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -56,7 +56,7 @@ func (c *AutomationController) handleListRules(w http.ResponseWriter, r *http.Re
 		var err error
 		rules, err = c.repo.ListAutomationRules(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying automations"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying automations", nil)
 			return
 		}
 	}
@@ -75,20 +75,20 @@ func (c *AutomationController) handleListRules(w http.ResponseWriter, r *http.Re
 func (c *AutomationController) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var rule automation.AutomationRule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
 	rule.WorkspaceID = wsID
 	if c.repo != nil {
 		if err := c.repo.CreateAutomationRule(r.Context(), &rule); err != nil {
-			http.Error(w, `{"error":"failed creating automation rule"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating automation rule", nil)
 			return
 		}
 	}
@@ -101,20 +101,20 @@ func (c *AutomationController) handleCreateRule(w http.ResponseWriter, r *http.R
 func (c *AutomationController) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	idStr := chi.URLParam(r, "id")
 	ruleID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid rule id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid rule id", nil)
 		return
 	}
 
 	if c.repo != nil {
 		if err := c.repo.DeleteAutomationRule(r.Context(), wsID, ruleID); err != nil {
-			http.Error(w, `{"error":"failed deleting automation rule"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed deleting automation rule", nil)
 			return
 		}
 	}
@@ -133,26 +133,26 @@ type ToggleRulePayload struct {
 func (c *AutomationController) handleToggleRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	idStr := chi.URLParam(r, "id")
 	ruleID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid rule id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid rule id", nil)
 		return
 	}
 
 	var payload ToggleRulePayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
 	if c.repo != nil {
 		if err := c.repo.ToggleAutomationRule(r.Context(), wsID, ruleID, payload.Enabled); err != nil {
-			http.Error(w, `{"error":"failed toggling automation rule"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed toggling automation rule", nil)
 			return
 		}
 	}

@@ -118,7 +118,7 @@ func GetGolangRules() []RuleDefinition {
 			PathPattern: "*.go",
 			Severity:    models.SeverityMedium,
 			CWE:         "CWE-476",
-			RegexRule:   `(?i)[\w\.]+\(\s*nil\s*,\s*.*\)`,
+			RegexRule:   `(?:^|[^\w\.])(?:context\.With(?:Cancel|CancelCause|Deadline|DeadlineCause|Timeout|TimeoutCause|Value)|http\.NewRequestWithContext|exec\.CommandContext|\w+\.(?:Query|QueryRow|Exec|Prepare|Begin)(?:Tx)?Context)\(\s*nil\s*,`,
 			Description: "Passing nil instead of context.Context causes panic when downstream libraries attempt to read trace spans or deadlines.",
 			Remediation: "Use context.Background() or context.TODO() instead of nil.",
 		},
@@ -225,6 +225,19 @@ func GetGolangRules() []RuleDefinition {
 			RegexRule:   `exec\.Command\(\s*(?:req\.|params|input|cmdName)`,
 			Description: "Using variable user input as the executable binary name allows executing arbitrary binaries from PATH.",
 			Remediation: "Hardcode the binary name as a string literal and validate all parameter slices.",
+		},
+		{
+			ID:          GenerateDeterministicUUID("GOLANG-HTTP-GET-DYNAMIC-URL"),
+			Code:        "GOLANG-HTTP-GET-DYNAMIC-URL",
+			Name:        "Outbound http.Get with Unvalidated Dynamic URL (SSRF)",
+			Category:    "SECURITY_SSRF",
+			Language:    "GO",
+			PathPattern: "*.go",
+			Severity:    models.SeverityHigh,
+			CWE:         "CWE-918",
+			RegexRule:   `\bhttp\.Get\(\s*[a-zA-Z_][\w.]*\s*\)`,
+			Description: "Passing a dynamic URL variable directly to http.Get without allowlisting or private-IP dial guards risks SSRF.",
+			Remediation: "Validate target hosts/schemes and use a netguard HTTP client blocking private/link-local IPs.",
 		},
 	}
 }
