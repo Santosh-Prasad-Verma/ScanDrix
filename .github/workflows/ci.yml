@@ -222,7 +222,7 @@ jobs:
       # test-only and tooling packages that no cmd imports.
       - name: Compile All Packages
         run: |
-          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          mapfile -t pkgs < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '/node_modules/')
           go build "${pkgs[@]}"
 
       - name: Build All 8 Applications
