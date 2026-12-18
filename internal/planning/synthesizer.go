@@ -141,7 +141,7 @@ func SynthesizeCodingPlanVersion(in SynthesisInput) *CodingPlanVersion {
 		summary += fmt.Sprintf(" Refined across %d collaborative feedback note(s).", len(in.FeedbackNotes))
 	}
 
-	ctxSources := make([]string, 0, len(kb)+len(relIssues)+len(in.Attachments))
+	ctxSources := make([]string, 0)
 	ctxSources = append(ctxSources, kb...)
 	ctxSources = append(ctxSources, relIssues...)
 	for _, a := range in.Attachments {

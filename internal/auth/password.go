@@ -345,7 +345,7 @@ func VerifyPasswordWithContext(ctx context.Context, password, hash string) (bool
 		return true, nil
 	}
 
-	slog.Error("Unrecognized password hash format", "prefix", hash[:min(len(hash), 12)])
+	slog.Error("Unrecognized password hash format")
 	return false, nil
 }
 
@@ -359,14 +359,14 @@ func verifyArgon2id(password, hash string) bool {
 
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		slog.Error("Unsupported or missing Argon2id version", "version", parts[2])
+		slog.Error("Unsupported or missing Argon2id version")
 		return false
 	}
 
 	var memory, time uint32
 	var threads uint8
 	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &time, &threads); err != nil {
-		slog.Error("Failed parsing Argon2id parameters", "params", parts[3], "error", err)
+		slog.Error("Failed parsing Argon2id parameters", "error", err)
 		return false
 	}
 

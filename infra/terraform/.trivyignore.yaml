@@ -1,0 +1,16 @@
+# Documented baseline waivers migrated 1:1 from infra/terraform/.tfsec.yml
+# (tfsec v1.28.14 cannot parse Terraform 1.5+ `check` blocks in cloudwatch.tf).
+# All other HIGH/CRITICAL misconfigurations strictly fail CI.
+misconfigurations:
+  - id: AWS-0104
+    statement: >-
+      ECS tasks intentionally make outbound TLS/AMQP/Postgres/SMTP calls to external SaaS
+      endpoints (GitHub, LLMs, Neon, CloudAMQP). Matches aws-ec2-no-public-egress-sgr in .tfsec.yml.
+  - id: AWS-0164
+    statement: >-
+      Public subnets auto-assign public IPs for the NAT-less topology (enable_nat_gateway=false).
+      Matches aws-ec2-no-public-ip-subnet in .tfsec.yml.
+  - id: AWS-0095
+    statement: >-
+      Customer-managed KMS CMK encryption for the SNS alerts topic is deferred to the
+      enterprise-tier AWS budget phase. Matches aws-sns-enable-topic-encryption in .tfsec.yml.

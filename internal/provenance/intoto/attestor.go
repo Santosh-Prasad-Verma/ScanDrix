@@ -324,7 +324,7 @@ func (a *ProvenanceAttestor) verifyEnvelopeRaw(env *DSSEEnvelope, pubKey ed25519
 // "DSSEv1" + " " + len(type) + " " + type + " " + len(body) + " " + body
 func ComputeDSSEPAE(payloadType string, payload []byte) []byte {
 	header := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	pae := make([]byte, 0, len(header)+len(payload))
+	pae := make([]byte, 0)
 	pae = append(pae, []byte(header)...)
 	pae = append(pae, payload...)
 	return pae

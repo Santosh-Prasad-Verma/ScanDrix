@@ -171,8 +171,16 @@ func (l *localBinarySolver) ExecuteSolver(ctx context.Context, engine FormalEngi
 			return FormalProved, "tlaplus model check passed with zero invariant violations", nil
 		}
 		if jar := strings.TrimSpace(os.Getenv("TLA2TOOLS_JAR")); jar != "" {
+			cleanJar := filepath.Clean(jar)
+			if strings.HasPrefix(cleanJar, "-") || !strings.HasSuffix(strings.ToLower(cleanJar), ".jar") {
+				return FormalInconclusive, "invalid_tla2tools_jar_path", nil
+			}
+			// #nosec G703 -- operator-configured TLA2TOOLS_JAR path verified as .jar regular file
+			if info, statErr := os.Stat(cleanJar); statErr != nil || !info.Mode().IsRegular() {
+				return FormalInconclusive, "tla2tools_jar_unavailable", nil
+			}
 			if javaBin, err := exec.LookPath("java"); err == nil {
-				cmd := exec.CommandContext(ctx, javaBin, "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", specPath)
+				cmd := exec.CommandContext(ctx, javaBin, "-XX:+UseParallelGC", "-cp", cleanJar, "tlc2.TLC", "-workers", "1", "-cleanup", specPath) // #nosec G702 -- cleanJar validated as existing regular .jar file, argv execution without shell
 				out, runErr := cmd.CombinedOutput()
 				if ctx.Err() != nil {
 					return FormalInconclusive, "solver_timeout_exceeded", ctx.Err()

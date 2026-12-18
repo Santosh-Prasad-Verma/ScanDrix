@@ -4,9 +4,12 @@ import (
 	"context"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -27,8 +30,18 @@ func main() {
 		if strings.HasPrefix(target, ":") {
 			target = "127.0.0.1" + target
 		}
+		_, portStr, err := net.SplitHostPort(target)
+		port, pErr := strconv.Atoi(portStr)
+		if err != nil || pErr != nil || port < 1 || port > 65535 {
+			os.Exit(1)
+		}
+		healthURL := url.URL{
+			Scheme: "http",
+			Host:   net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+			Path:   "/health",
+		}
 		client := &http.Client{Timeout: 3 * time.Second}
-		resp, err := client.Get("http://" + target + "/health")
+		resp, err := client.Get(healthURL.String()) // #nosec G704 -- loopback-only self-healthcheck with validated port
 		if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
 			os.Exit(1)
 		}

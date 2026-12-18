@@ -67,7 +67,9 @@ jobs:
             -c "ALTER ROLE scandrix_runtime WITH LOGIN PASSWORD 'test_password'"
 
       - name: Run Tests
-        run: go test -race $(go list ./... | grep -v '/node_modules/')
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          go test -race "${pkgs[@]}"
 
   migrate:
     name: "Run Pre-Deploy Staging DB Migrations"

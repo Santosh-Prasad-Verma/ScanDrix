@@ -481,9 +481,10 @@ func runSkillsCmd(args []string) int {
 		fmt.Fprintln(os.Stderr, "Error: SCANDRIX_TOKEN or `scandrix auth login` required.")
 		return 1
 	}
+	// #nosec G704 -- validated by resolveAPIURLAndToken (HTTPS required except loopback, no userinfo)
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, fmt.Sprintf("%s/api/v1/chatops/skills/%s/download", validated, url.PathEscape(slug)), nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- validated API URL and strict redirect policy in resolveAPIURLAndToken
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed downloading skill %q: %v\n", slug, err)
 		return 1

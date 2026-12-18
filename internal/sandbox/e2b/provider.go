@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1240,6 +1241,9 @@ func encodeConnectFrame(v any) ([]byte, error) {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
+	}
+	if len(payload) > math.MaxUint32-5 {
+		return nil, fmt.Errorf("connect frame payload too large: %d bytes", len(payload))
 	}
 	frame := make([]byte, 5+len(payload))
 	frame[0] = 0x00

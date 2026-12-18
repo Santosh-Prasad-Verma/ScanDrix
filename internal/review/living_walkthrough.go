@@ -591,7 +591,7 @@ func (m *LivingWalkthroughManager) PublishLivingWalkthrough(
 	}
 
 	// Build validated diagram + interactive preserved checkboxes
-	blocks := make([]string, 0, len(modularBlocks)+5)
+	blocks := make([]string, 0)
 	if sb := strings.TrimSpace(sections.SlopBanner); sb != "" {
 		blocks = append(blocks, sb)
 	}

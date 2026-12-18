@@ -168,7 +168,7 @@ function renderSignedOut(state: ReviewPanelState): string {
     <div class="card">
       <div class="row">
         <span class="brand">${logoUri ? `<img src="${esc(logoUri)}" class="brand-logo" alt="ScanDrix" />` : ''}ScanDrix AI Review</span>
-        <span class="badge">${state.region.toUpperCase()}</span>
+        <span class="badge">${esc(String(state.region).toUpperCase())}</span>
       </div>
       <div class="muted">Review uncommitted and branch changes locally before opening a PR.</div>
 

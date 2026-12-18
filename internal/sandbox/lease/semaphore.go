@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -273,7 +274,7 @@ func (s *RedisSandboxSemaphore) AcquireSlot(ctx context.Context, workspaceID str
 	case 1:
 		if len(vals) >= 2 {
 			if gActive, ok := toInt64(vals[1]); ok {
-				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(int(gActive), s.cfg.MaxGlobalSlots)
+				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(clampInt64ToInt(gActive), s.cfg.MaxGlobalSlots)
 			}
 		}
 		return &SlotLease{
@@ -287,14 +288,14 @@ func (s *RedisSandboxSemaphore) AcquireSlot(ctx context.Context, workspaceID str
 	case -1:
 		if len(vals) >= 2 {
 			if gActive, ok := toInt64(vals[1]); ok {
-				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(int(gActive), s.cfg.MaxGlobalSlots)
+				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(clampInt64ToInt(gActive), s.cfg.MaxGlobalSlots)
 			}
 		}
 		return nil, fmt.Errorf("%w: global cap %d/%d reached", ErrGlobalSlotsExhausted, s.cfg.MaxGlobalSlots, s.cfg.MaxGlobalSlots)
 	case -2:
 		if len(vals) >= 2 {
 			if gActive, ok := toInt64(vals[1]); ok {
-				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(int(gActive), s.cfg.MaxGlobalSlots)
+				telemetry.GetMetrics().UpdateSandboxSlotOccupancy(clampInt64ToInt(gActive), s.cfg.MaxGlobalSlots)
 			}
 		}
 		return nil, fmt.Errorf("%w: workspace %s cap %d/%d reached", ErrWorkspaceSlotsExhausted, cleanWS, s.cfg.MaxWorkspaceSlots, s.cfg.MaxWorkspaceSlots)
@@ -325,9 +326,19 @@ func (s *RedisSandboxSemaphore) ReleaseSlot(ctx context.Context, slot *SlotLease
 		return err
 	}
 	if rem, ok := toInt64(res); ok {
-		telemetry.GetMetrics().UpdateSandboxSlotOccupancy(int(rem), s.cfg.MaxGlobalSlots)
+		telemetry.GetMetrics().UpdateSandboxSlotOccupancy(clampInt64ToInt(rem), s.cfg.MaxGlobalSlots)
 	}
 	return nil
+}
+
+func clampInt64ToInt(v int64) int {
+	if v < 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int(v)
 }
 
 func toInt64(v any) (int64, bool) {

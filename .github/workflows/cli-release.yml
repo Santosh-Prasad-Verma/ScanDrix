@@ -50,7 +50,7 @@ jobs:
       - name: Generate SHA-256 & Keyless Cosign Signature
         run: |
           cd dist
-          sha256sum * > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
+          sha256sum -- ./* > "checksums-${{ matrix.goos }}-${{ matrix.goarch }}.txt"
           for f in scandrix-*; do
             cosign sign-blob --yes --output-signature "${f}.sig" --output-certificate "${f}.pem" "$f"
           done

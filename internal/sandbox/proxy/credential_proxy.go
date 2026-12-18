@@ -235,9 +235,26 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := url.Parse(upstreamURL); err != nil {
+	parsedUpstream, err := url.Parse(upstreamURL)
+	if err != nil || parsedUpstream.Host == "" {
 		http.Error(w, "invalid upstream target", http.StatusBadRequest)
 		return
+	}
+	upstreamScheme := strings.ToLower(parsedUpstream.Scheme)
+	upstreamHost := strings.ToLower(parsedUpstream.Host)
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/llm/") || r.URL.Path == "/llm":
+		allowedLLM, lErr := url.Parse(strings.TrimSpace(grant.LLMUpstreamURL))
+		if lErr != nil || !strings.EqualFold(parsedUpstream.Host, allowedLLM.Host) || !strings.EqualFold(upstreamScheme, allowedLLM.Scheme) {
+			http.Error(w, "target llm host denied by egress policy", http.StatusForbidden)
+			return
+		}
+	case strings.HasPrefix(r.URL.Path, "/git/"):
+		if (upstreamScheme != "https" && !(upstreamScheme == "http" && isLoopbackHostname(upstreamHost))) ||
+			!hostAllowed(grant.AllowedGitHosts, upstreamHost) || isPrivateOrMetadataHost(upstreamHost) {
+			http.Error(w, "target git host denied by egress policy", http.StatusForbidden)
+			return
+		}
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxProxiedBodyBytes))
@@ -245,7 +262,8 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed reading request body", http.StatusBadRequest)
 		return
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, strings.NewReader(string(bodyBytes)))
+	// #nosec G704 -- upstream scheme and host strictly verified against session grant allowlist above
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, parsedUpstream.String(), strings.NewReader(string(bodyBytes)))
 	if err != nil {
 		http.Error(w, "failed creating upstream request", http.StatusInternalServerError)
 		return
@@ -263,7 +281,7 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upReq.SetBasicAuth(user, grant.GitToken)
 	}
 
-	resp, err := b.httpClient.Do(upReq)
+	resp, err := b.httpClient.Do(upReq) // #nosec G704 -- upstream URL and egress policy validated above
 	if err != nil {
 		http.Error(w, "upstream proxy request failed", http.StatusBadGateway)
 		return

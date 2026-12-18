@@ -205,9 +205,19 @@ func (o *OAuthServer) HandleAuthorizeConsent(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	target, err := url.Parse(redirectURI)
+	normalizedRedirectURI := strings.ReplaceAll(redirectURI, "\\", "/")
+	target, err := url.Parse(normalizedRedirectURI)
 	if err != nil {
 		http.Error(w, `{"error":"invalid redirect_uri"}`, http.StatusBadRequest)
+		return
+	}
+	switch strings.ToLower(target.Scheme) {
+	case "javascript", "data", "file", "vbscript":
+		http.Error(w, `{"error":"invalid redirect_uri scheme"}`, http.StatusBadRequest)
+		return
+	case "":
+		// Relative or protocol-relative URIs are never valid OAuth redirect targets.
+		http.Error(w, `{"error":"invalid redirect_uri scheme"}`, http.StatusBadRequest)
 		return
 	}
 	q := target.Query()

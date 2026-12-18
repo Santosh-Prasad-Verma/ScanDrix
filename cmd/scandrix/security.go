@@ -359,7 +359,13 @@ func newHardenedHTTPClient(caCertPath string, timeout time.Duration) (*http.Clie
 		certFile = strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
 	}
 	if certFile != "" {
-		pemBytes, readErr := os.ReadFile(certFile)
+		cleanCertFile := filepath.Clean(certFile)
+		// #nosec G703 -- explicit user-provided CLI CA cert or SSL_CERT_FILE verified as regular file
+		info, statErr := os.Stat(cleanCertFile)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("CA certificate %q must be an existing regular file", certFile)
+		}
+		pemBytes, readErr := os.ReadFile(cleanCertFile) // #nosec G703 -- explicit user-provided CLI CA cert or SSL_CERT_FILE
 		if readErr != nil {
 			return nil, fmt.Errorf("read CA certificate %q: %w", certFile, readErr)
 		}

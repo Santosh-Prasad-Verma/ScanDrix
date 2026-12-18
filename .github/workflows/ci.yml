@@ -120,8 +120,8 @@ jobs:
 
       - name: Run Tests with Race Detector, Coverage & Generate JUnit Report
         run: |
-          pkgs=$(go list ./... | grep -v '/node_modules/')
-          gotestsum --junitfile junit.xml --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out $pkgs
+          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          gotestsum --junitfile junit.xml --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out "${pkgs[@]}"
 
       - name: Run Synthetic Benchmark Evaluator Regressions
         run: make eval
@@ -221,7 +221,9 @@ jobs:
       # it -- but nothing ran on the untracked file. `go build ./...` also covers
       # test-only and tooling packages that no cmd imports.
       - name: Compile All Packages
-        run: go build $(go list ./... | grep -v '/node_modules/')
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          go build "${pkgs[@]}"
 
       - name: Build All 8 Applications
         run: |

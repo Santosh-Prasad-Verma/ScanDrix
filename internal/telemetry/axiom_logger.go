@@ -349,7 +349,7 @@ func (h *fanoutSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		sanitizedAttrs = append(sanitizedAttrs, sanitizeSlogAttr(sanitizer, prefix, a))
 	}
 
-	merged := make([]slog.Attr, 0, len(h.attrs)+len(sanitizedAttrs))
+	merged := make([]slog.Attr, 0)
 	merged = append(merged, h.attrs...)
 	merged = append(merged, sanitizedAttrs...)
 	return &fanoutSlogHandler{

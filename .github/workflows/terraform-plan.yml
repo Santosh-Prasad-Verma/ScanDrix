@@ -62,12 +62,16 @@ jobs:
       - name: Terraform Validate
         run: terraform -chdir=${{ env.TF_ROOT }} validate -no-color
 
-      - name: IaC Security Scan (tfsec)
-        uses: aquasecurity/tfsec-action@b466648d6e39e7c75324f25d83891162a721f2d6 # v1.0.3
+      - name: IaC Security Scan (Trivy Config)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:
-          working_directory: ${{ env.TF_ROOT }}
-          additional_args: "--config-file .tfsec.yml"
-          soft_fail: false
+          scan-type: config
+          scan-ref: ${{ env.TF_ROOT }}
+          trivyignores: ${{ env.TF_ROOT }}/.trivyignore.yaml
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          hide-progress: true
+          format: table
 
       - name: IaC Security Scan (Checkov)
         uses: bridgecrewio/checkov-action@ff57ccd7030b021e82aaf32ec655caea04f3ed83 # v12.2626.0
@@ -90,28 +94,21 @@ jobs:
       id-token: write   # required for the AWS OIDC role
       pull-requests: write
     steps:
-      - name: Resolve trusted ref
-        id: ref
-        env:
-          INPUT_REF: ${{ inputs.ref }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_REF: ${{ github.ref }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_REF" ]; then
-            echo "value=$INPUT_REF" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_NAME" = "pull_request_target" ]; then
-            # Base ref, never the PR head: the PR's .tf files must not be
-            # evaluated in a process that holds AWS credentials.
-            echo "value=$PR_BASE_REF" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=$EVENT_REF" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout trusted ref
+      - name: Checkout base ref (pull_request_target)
+        if: github.event_name == 'pull_request_target'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ steps.ref.outputs.value }}
+          # Immutable base commit SHA, never the PR head: PR-controlled .tf files
+          # must not be evaluated in a process that holds AWS credentials.
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Checkout requested ref (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
 
       - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4

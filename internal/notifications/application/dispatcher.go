@@ -250,7 +250,7 @@ func (d *NotificationDispatcherService) dispatchToWorkspaceChannels(
 			continue
 		}
 
-		meta := make(map[string]interface{}, len(msg.Payload)+2)
+		meta := make(map[string]interface{})
 		for k, v := range msg.Payload {
 			meta[k] = v
 		}
@@ -317,7 +317,7 @@ func (d *NotificationDispatcherService) dispatchToWorkspaceWebhookSubscriptions(
 	statusDeliverer, hasStatusDeliverer := adapter.(webhookStatusDeliverer)
 
 	for _, target := range targets {
-		meta := make(map[string]interface{}, len(msg.Payload)+2)
+		meta := make(map[string]interface{})
 		for k, v := range msg.Payload {
 			meta[k] = v
 		}

@@ -17,6 +17,9 @@ on:
       - 'internal/llm/**'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   evals:
     name: "Run Deterministic & Blind AI Evals"
@@ -31,10 +34,13 @@ jobs:
           go-version-file: 'go.mod'
           cache: true
 
-      - name: Verify quarantined benchmark cases stay excluded
+      - name: Verify tracked benchmark suite is present
         run: |
-          test -d evals/investigation/quarantined
-          echo "Active investigation set excludes quarantined mislabeled cases."
+          test -f evals/benchmark/datasets/sdrx_golden_benchmark.json
+          if [ -d evals/investigation ]; then
+            test -d evals/investigation/quarantined
+          fi
+          echo "Tracked benchmark dataset present and quarantined investigation cases excluded."
 
       - name: Run Deterministic & Blind AI Evals (-race)
         run: go test -race -count=1 -v ./evals/...

@@ -14,6 +14,7 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -83,52 +84,57 @@ func (c *ExplainController) handleUpsertDraftReview(w http.ResponseWriter, r *ht
 			return
 		}
 		if parts := strings.SplitN(repoNS, "/", 2); len(parts) == 2 && c.ghAdv != nil {
-			existing, _ := c.store.GetDraftReview(r.Context(), wsID, repoID, prNum, profile.ID)
-			if existing != nil && existing.ExternalReviewID != "" {
-				// Replace stale GitHub pending review so updated/added comments stay synced on GitHub.
-				delEndpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews/%s", parts[0], parts[1], prNum, existing.ExternalReviewID)
-				if delReq, dErr := http.NewRequestWithContext(r.Context(), http.MethodDelete, delEndpoint, nil); dErr == nil {
-					delReq.Header.Set("Authorization", "Bearer "+userTok)
-					delReq.Header.Set("Accept", "application/vnd.github+json")
-					if delResp, doErr := c.httpClient.Do(delReq); doErr == nil {
-						_ = delResp.Body.Close()
+			owner, repo, validRepo := validateGitHubOwnerRepo(parts[0], parts[1])
+			if validRepo {
+				existing, _ := c.store.GetDraftReview(r.Context(), wsID, repoID, prNum, profile.ID)
+				if existing != nil && isDigitsOnly(existing.ExternalReviewID) {
+					// Replace stale GitHub pending review so updated/added comments stay synced on GitHub.
+					delEndpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews/%s", url.PathEscape(owner), url.PathEscape(repo), prNum, existing.ExternalReviewID)
+					// #nosec G704 -- host pinned to api.github.com and path segments validated above
+					if delReq, dErr := http.NewRequestWithContext(r.Context(), http.MethodDelete, delEndpoint, nil); dErr == nil {
+						delReq.Header.Set("Authorization", "Bearer "+userTok)
+						delReq.Header.Set("Accept", "application/vnd.github+json")
+						if delResp, doErr := c.httpClient.Do(delReq); doErr == nil { // #nosec G704 -- pinned api.github.com request validated above
+							_ = delResp.Body.Close()
+						}
 					}
 				}
-			}
-			// Create native GitHub PENDING review (omitting `event` keeps it PENDING)
-			endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews", parts[0], parts[1], prNum)
-			payload := map[string]any{}
-			if snap != nil && snap.HeadSHA != "" {
-				payload["commit_id"] = snap.HeadSHA
-			}
-			var ghComments []map[string]any
-			for _, cm := range body.Comments {
-				if cm.FilePath != "" && cm.Line > 0 {
-					ghComments = append(ghComments, map[string]any{
-						"path": cm.FilePath,
-						"line": cm.Line,
-						"side": nonEmptyExplainStr(cm.Side, "RIGHT"),
-						"body": cm.Body,
-					})
+				// Create native GitHub PENDING review (omitting `event` keeps it PENDING)
+				endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), prNum)
+				payload := map[string]any{}
+				if snap != nil && snap.HeadSHA != "" {
+					payload["commit_id"] = snap.HeadSHA
 				}
-			}
-			if len(ghComments) > 0 {
-				payload["comments"] = ghComments
-			}
-			rawBody, _ := json.Marshal(payload)
-			req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
-			if reqErr == nil {
-				req.Header.Set("Authorization", "Bearer "+userTok)
-				req.Header.Set("Accept", "application/vnd.github+json")
-				req.Header.Set("Content-Type", "application/json")
-				if resp, doErr := c.httpClient.Do(req); doErr == nil {
-					defer resp.Body.Close()
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						var created struct {
-							ID int64 `json:"id"`
-						}
-						if json.NewDecoder(resp.Body).Decode(&created) == nil && created.ID > 0 {
-							extReviewID = strconv.FormatInt(created.ID, 10)
+				var ghComments []map[string]any
+				for _, cm := range body.Comments {
+					if cm.FilePath != "" && cm.Line > 0 {
+						ghComments = append(ghComments, map[string]any{
+							"path": cm.FilePath,
+							"line": cm.Line,
+							"side": nonEmptyExplainStr(cm.Side, "RIGHT"),
+							"body": cm.Body,
+						})
+					}
+				}
+				if len(ghComments) > 0 {
+					payload["comments"] = ghComments
+				}
+				rawBody, _ := json.Marshal(payload)
+				// #nosec G704 -- host pinned to api.github.com and owner/repo segments validated above
+				req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
+				if reqErr == nil {
+					req.Header.Set("Authorization", "Bearer "+userTok)
+					req.Header.Set("Accept", "application/vnd.github+json")
+					req.Header.Set("Content-Type", "application/json")
+					if resp, doErr := c.httpClient.Do(req); doErr == nil { // #nosec G704 -- pinned api.github.com request validated above
+						defer resp.Body.Close()
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							var created struct {
+								ID int64 `json:"id"`
+							}
+							if json.NewDecoder(resp.Body).Decode(&created) == nil && created.ID > 0 {
+								extReviewID = strconv.FormatInt(created.ID, 10)
+							}
 						}
 					}
 				}
@@ -207,15 +213,21 @@ func (c *ExplainController) handleSubmitDraftReview(w http.ResponseWriter, r *ht
 			writeJSONError(w, r, http.StatusBadRequest, "invalid repository namespace", nil)
 			return
 		}
-		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews", parts[0], parts[1], prNum)
-		if draft != nil && draft.ExternalReviewID != "" {
-			endpoint = fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews/%s/events", parts[0], parts[1], prNum, draft.ExternalReviewID)
+		owner, repo, validRepo := validateGitHubOwnerRepo(parts[0], parts[1])
+		if !validRepo {
+			writeJSONError(w, r, http.StatusBadRequest, "invalid repository namespace", nil)
+			return
+		}
+		endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), prNum)
+		if draft != nil && isDigitsOnly(draft.ExternalReviewID) {
+			endpoint = fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/reviews/%s/events", url.PathEscape(owner), url.PathEscape(repo), prNum, draft.ExternalReviewID)
 		}
 		payload := map[string]any{
 			"event": event,
 			"body":  body.Body,
 		}
 		raw, _ := json.Marshal(payload)
+		// #nosec G704 -- host pinned to api.github.com and path segments validated above
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(raw))
 		if err != nil {
 			writeJSONError(w, r, http.StatusInternalServerError, "failed building GitHub review request", err)
@@ -224,7 +236,7 @@ func (c *ExplainController) handleSubmitDraftReview(w http.ResponseWriter, r *ht
 		req.Header.Set("Authorization", "Bearer "+userTok)
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.httpClient.Do(req) // #nosec G704 -- pinned api.github.com request validated above
 		if err != nil {
 			writeJSONError(w, r, http.StatusBadGateway, "GitHub review submission failed", err)
 			return
@@ -603,4 +615,38 @@ func nonEmptyExplainStr(v, fb string) string {
 		return strings.TrimSpace(v)
 	}
 	return fb
+}
+
+func validateGitHubOwnerRepo(owner, repo string) (string, string, bool) {
+	o, r := strings.TrimSpace(owner), strings.TrimSpace(repo)
+	if !isSafeGitHubSegment(o) || !isSafeGitHubSegment(r) {
+		return "", "", false
+	}
+	return o, r, true
+}
+
+func isSafeGitHubSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || len(s) > 100 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
