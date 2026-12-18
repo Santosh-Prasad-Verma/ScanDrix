@@ -321,6 +321,7 @@ resource "aws_security_group" "redis" {
 # VPC endpoints for NAT-less path (enable_nat_gateway=false).
 # Lets Fargate pull ECR, SecretsManager, CloudWatch without $33/mo NAT.
 resource "aws_security_group" "endpoints" {
+  #checkov:skip=CKV2_AWS_5:Attached to interface VPC endpoints (e.g. ecr_api) when enable_nat_gateway=false; Checkov does not resolve count-indexed [0] references across conditional endpoints.
   count       = var.enable_nat_gateway ? 0 : 1
   name        = "${var.project_name}-${var.environment}-endpoints-sg"
   description = "VPC endpoints HTTPS from VPC"

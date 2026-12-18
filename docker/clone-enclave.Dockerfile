@@ -19,8 +19,8 @@ COPY pkg ./pkg
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/clone-enclave ./cmd/clone-enclave
 
 FROM debian:bookworm-slim
-# hadolint ignore=DL3008
 # Debian Bookworm security point releases prune superseded patch versions; track latest patched versions within the pinned bookworm-slim base.
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd -g 10002 enclave && useradd -m -u 10002 -g enclave -s /bin/sh enclave

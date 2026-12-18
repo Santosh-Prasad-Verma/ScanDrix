@@ -22,13 +22,18 @@ window.addEventListener('message', (event: MessageEvent) => {
 
 vscodeApi.postMessage({ type: 'ready' });
 
-function esc(value: string): string {
-  return value
+function esc(value: unknown): string {
+  return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function num(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
 }
 
 function render(state: ReviewPanelState): void {
@@ -100,7 +105,7 @@ function render(state: ReviewPanelState): void {
           ${(['all', 'committed', 'uncommitted'] as ReviewScope[])
             .map(
               (sc) =>
-                `<button data-scope="${sc}" class="${state.scope === sc ? 'active' : ''}">${sc === 'all' ? 'All' : sc === 'committed' ? 'Committed' : 'Uncommitted'}</button>`,
+                `<button data-scope="${esc(sc)}" class="${state.scope === sc ? 'active' : ''}">${sc === 'all' ? 'All' : sc === 'committed' ? 'Committed' : 'Uncommitted'}</button>`,
             )
             .join('')}
         </div>
@@ -109,7 +114,7 @@ function render(state: ReviewPanelState): void {
 
     <div class="card">
       <div class="row">
-        <span><strong>${selectedCount}</strong> of ${state.candidates.length} changed file(s)</span>
+        <span><strong>${num(selectedCount)}</strong> of ${num(state.candidates.length)} changed file(s)</span>
         <div class="row" style="gap:4px;">
           <button id="btn-select-all" class="link">All</button>
           <button id="btn-select-none" class="link">None</button>
@@ -139,11 +144,11 @@ function render(state: ReviewPanelState): void {
       ${
         state.reviewRunning
           ? `
-        <div class="progress-wrap"><div class="progress-fill" style="width:${Math.max(8, Math.min(100, state.progressPercent))}%"></div></div>
+        <div class="progress-wrap"><div class="progress-fill" style="width:${Math.max(8, Math.min(100, num(state.progressPercent)))}%"></div></div>
         <div class="muted">${esc(state.progressMessage || 'Reviewing changes...')}</div>
         <button id="btn-cancel" class="danger">Stop Review</button>
       `
-          : `<button id="btn-review" ${selectedCount === 0 ? 'disabled' : ''}>Review ${selectedCount > 0 ? `${selectedCount} File(s)` : 'Changes'}</button>`
+          : `<button id="btn-review" ${selectedCount === 0 ? 'disabled' : ''}>Review ${selectedCount > 0 ? `${num(selectedCount)} File(s)` : 'Changes'}</button>`
       }
     </div>
     `
@@ -153,7 +158,7 @@ function render(state: ReviewPanelState): void {
 
     <div class="card">
       <div class="row">
-        <span class="muted">Issues: <strong>${state.findingsCount}</strong> · Nitpicks: <strong>${state.nitpicksCount}</strong></span>
+        <span class="muted">Issues: <strong>${num(state.findingsCount)}</strong> · Nitpicks: <strong>${num(state.nitpicksCount)}</strong></span>
         <button id="btn-settings" class="link">Settings</button>
       </div>
       <div class="muted">Agent: <strong>${esc(state.agentType)}</strong> · Auto-review: <strong>${esc(state.autoReviewMode)}</strong></div>
