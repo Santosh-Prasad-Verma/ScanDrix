@@ -38,7 +38,11 @@ test-race:
 
 eval:
 	@echo "Running synthetic benchmark evaluator regressions (not model-quality measurement)..."
-	go test -race -count=1 ./evals/benchmark ./evals/realreview
+	@if [ -d ./evals/realreview ]; then \
+		go test -race -count=1 ./evals/benchmark ./evals/realreview; \
+	else \
+		go test -race -count=1 ./evals/benchmark; \
+	fi
 
 bench:
 	@echo "Running micro-benchmarks with memory profiling..."
