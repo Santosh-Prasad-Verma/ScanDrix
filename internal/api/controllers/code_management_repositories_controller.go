@@ -227,6 +227,10 @@ func (c *CodeManagementController) handleListSelectedRepositories(w http.Respons
 
 // handleSaveRepositories persists user-selected repositories from the web dashboard.
 func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter, r *http.Request) {
+	type repositoryUntracker interface {
+		UntrackRepository(ctx context.Context, wsID, repoID uuid.UUID) error
+	}
+
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
 		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
@@ -237,6 +241,7 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 		Repositories []WebRepositoryItem `json:"repositories"`
 		TeamID       string              `json:"teamId"`
 		Type         string              `json:"type"` // "replace" | "append"
+		ConnectionID string              `json:"connectionId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
@@ -248,43 +253,70 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 		return
 	}
 
+	resolveProvider := func(repo WebRepositoryItem) models.SCMProvider {
+		switch strings.ToLower(strings.TrimSpace(repo.Provider)) {
+		case "gitlab":
+			return models.ProviderGitLab
+		case "bitbucket":
+			return models.ProviderBitbucket
+		case "azure", "azure_repos", "azure_devops":
+			return models.SCMProviderAzureDevOps
+		case "forgejo", "gitea":
+			return models.ProviderForgejo
+		case "github":
+			return models.ProviderGitHub
+		default:
+			if strings.Contains(strings.ToLower(repo.HTTPUrl), "gitlab.com") {
+				return models.ProviderGitLab
+			}
+			return models.ProviderGitHub
+		}
+	}
+
 	savedCount := 0
 	var conflictMsgs []string
 	var savedGitHubRepos []string
+	keptExtKeys := make(map[string]struct{}, len(req.Repositories))
+	keptPathKeys := make(map[string]struct{}, len(req.Repositories))
+	savedIDs := make(map[uuid.UUID]struct{}, len(req.Repositories))
+	replaceProviders := make(map[models.SCMProvider]struct{})
+
+	if connRaw := strings.TrimSpace(req.ConnectionID); connRaw != "" {
+		if connID, parseErr := uuid.Parse(connRaw); parseErr == nil && connID != uuid.Nil {
+			if conn, cErr := c.repo.GetIntegrationConnectionByID(r.Context(), wsID, connID); cErr == nil && conn != nil && conn.Provider != "" {
+				replaceProviders[conn.Provider] = struct{}{}
+			}
+		}
+	}
+
 	for _, repo := range req.Repositories {
-		if repo.FullName == "" {
+		fullName := strings.TrimSpace(repo.FullName)
+		if fullName == "" {
 			continue
 		}
 		defBranch := repo.DefaultBranch
 		if defBranch == "" {
 			defBranch = "main"
 		}
-		extID := repo.ID
+		extID := strings.TrimSpace(repo.ID)
 		if extID == "" {
-			extID = repo.FullName
+			extID = fullName
 		}
-		provider := models.ProviderGitHub
-		switch strings.ToLower(strings.TrimSpace(repo.Provider)) {
-		case "gitlab":
-			provider = models.ProviderGitLab
-		case "bitbucket":
-			provider = models.ProviderBitbucket
-		case "azure", "azure_repos", "azure_devops":
-			provider = models.SCMProviderAzureDevOps
-		case "forgejo", "gitea":
-			provider = models.ProviderForgejo
-		case "github":
-			provider = models.ProviderGitHub
-		default:
-			if strings.Contains(strings.ToLower(repo.HTTPUrl), "gitlab.com") {
-				provider = models.ProviderGitLab
-			}
+		provider := resolveProvider(repo)
+		if len(replaceProviders) == 0 || strings.TrimSpace(req.ConnectionID) == "" {
+			replaceProviders[provider] = struct{}{}
 		}
-		_, err := c.repo.TrackRepository(r.Context(), wsID, provider, extID, repo.FullName, defBranch)
+		keptExtKeys[string(provider)+"|"+extID] = struct{}{}
+		keptPathKeys[string(provider)+"|"+strings.ToLower(fullName)] = struct{}{}
+
+		saved, err := c.repo.TrackRepository(r.Context(), wsID, provider, extID, fullName, defBranch)
 		if err == nil {
 			savedCount++
+			if saved != nil && saved.ID != uuid.Nil {
+				savedIDs[saved.ID] = struct{}{}
+			}
 			if provider == models.ProviderGitHub {
-				savedGitHubRepos = append(savedGitHubRepos, repo.FullName)
+				savedGitHubRepos = append(savedGitHubRepos, fullName)
 			}
 		} else if errors.Is(err, database.ErrRepositoryTrackedOtherWorkspace) {
 			conflictMsgs = append(conflictMsgs, err.Error())
@@ -300,6 +332,52 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 		return
 	}
 
+	// Honor type: "replace" by untracking active repositories omitted from the submitted list.
+	// Guard against wiping existing repositories when every submitted item failed to save.
+	removedCount := 0
+	if strings.EqualFold(strings.TrimSpace(req.Type), "replace") && (len(req.Repositories) == 0 || savedCount > 0) {
+		if untracker, ok := c.repo.(repositoryUntracker); ok {
+			existing, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
+			if listErr == nil {
+				seenKeptPath := make(map[string]struct{}, len(keptPathKeys))
+				for _, tr := range existing {
+					if !tr.IsActive {
+						continue
+					}
+					if len(replaceProviders) > 0 {
+						if _, matchProvider := replaceProviders[tr.Provider]; !matchProvider {
+							continue
+						}
+					}
+					extKey := string(tr.Provider) + "|" + strings.TrimSpace(tr.ExternalID)
+					pathKey := string(tr.Provider) + "|" + strings.ToLower(strings.TrimSpace(tr.NamespacePath))
+					_, matchExt := keptExtKeys[extKey]
+					_, matchPath := keptPathKeys[pathKey]
+					keep := matchExt || matchPath
+					if keep {
+						// If duplicate active rows exist for the same repo path, keep only the canonical saved ID (or first seen).
+						if len(savedIDs) > 0 {
+							if _, isSaved := savedIDs[tr.ID]; !isSaved {
+								if _, alreadyKept := seenKeptPath[pathKey]; alreadyKept {
+									keep = false
+								}
+							}
+						} else if _, alreadyKept := seenKeptPath[pathKey]; alreadyKept {
+							keep = false
+						}
+					}
+					if keep {
+						seenKeptPath[pathKey] = struct{}{}
+						continue
+					}
+					if uErr := untracker.UntrackRepository(r.Context(), wsID, tr.ID); uErr == nil {
+						removedCount++
+					}
+				}
+			}
+		}
+	}
+
 	// Update integration connection repository count
 	_ = c.repo.UpdateIntegrationRepoCount(r.Context(), wsID, savedCount)
 
@@ -308,6 +386,7 @@ func (c *CodeManagementController) handleSaveRepositories(w http.ResponseWriter,
 	dataPayload := map[string]any{
 		"success": true,
 		"count":   savedCount,
+		"removed": removedCount,
 	}
 	if webhooksSummary != nil {
 		dataPayload["webhooks"] = webhooksSummary
