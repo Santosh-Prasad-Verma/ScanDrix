@@ -181,7 +181,7 @@ func (c *SQSClient) SendMessageWithDelay(ctx context.Context, queueURL, body, gr
 			return fmt.Errorf("gzip close sqs payload: %w", err)
 		}
 		payloadBody = base64.StdEncoding.EncodeToString(buf.Bytes())
-		copied := make(map[string]string, len(attrs)+1)
+		copied := make(map[string]string)
 		for k, v := range attrs {
 			copied[k] = v
 		}
@@ -205,7 +205,7 @@ func (c *SQSClient) SendMessageWithDelay(ctx context.Context, queueURL, body, gr
 		form.Set("MessageGroupId", groupID)
 		form.Set("MessageDeduplicationId", dedupID)
 		if delaySeconds > 0 {
-			copied := make(map[string]string, len(attrs)+1)
+			copied := make(map[string]string)
 			for k, v := range attrs {
 				copied[k] = v
 			}

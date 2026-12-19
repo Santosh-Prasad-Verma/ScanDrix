@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -105,7 +106,7 @@ func (uc *SavePullRequestUseCase) normalizeGitHub(payload map[string]interface{}
 	repoMap, _ := payload["repository"].(map[string]interface{})
 	userMap, _ := prMap["user"].(map[string]interface{})
 
-	num := int(asInt64(prMap["number"]))
+	num := clampInt64ToInt(asInt64(prMap["number"]))
 	title := asString(prMap["title"])
 	url := asString(prMap["html_url"])
 	state := strings.ToUpper(asString(prMap["state"]))
@@ -147,9 +148,9 @@ func (uc *SavePullRequestUseCase) normalizeGitHub(payload map[string]interface{}
 			ID:       fmt.Sprintf("%v", userMap["id"]),
 			Username: asString(userMap["login"]),
 		},
-		TotalAdded:   int(asInt64(prMap["additions"])),
-		TotalDeleted: int(asInt64(prMap["deletions"])),
-		TotalChanges: int(asInt64(prMap["changed_files"])),
+		TotalAdded:   clampInt64ToInt(asInt64(prMap["additions"])),
+		TotalDeleted: clampInt64ToInt(asInt64(prMap["deletions"])),
+		TotalChanges: clampInt64ToInt(asInt64(prMap["changed_files"])),
 		Files:        []models.File{},
 		Commits:      []models.Commit{},
 		CreatedAt:    time.Now().UTC(),
@@ -166,7 +167,7 @@ func (uc *SavePullRequestUseCase) normalizeGitLab(payload map[string]interface{}
 	projMap, _ := payload["project"].(map[string]interface{})
 	userMap, _ := payload["user"].(map[string]interface{})
 
-	num := int(asInt64(attrs["iid"]))
+	num := clampInt64ToInt(asInt64(attrs["iid"]))
 	title := asString(attrs["title"])
 	url := asString(attrs["url"])
 	state := strings.ToUpper(asString(attrs["state"]))
@@ -211,7 +212,7 @@ func (uc *SavePullRequestUseCase) normalizeBitbucket(payload map[string]interfac
 	repoMap, _ := payload["repository"].(map[string]interface{})
 	authorMap, _ := prMap["author"].(map[string]interface{})
 
-	num := int(asInt64(prMap["id"]))
+	num := clampInt64ToInt(asInt64(prMap["id"]))
 	title := asString(prMap["title"])
 	state := strings.ToUpper(asString(prMap["state"]))
 
@@ -249,7 +250,7 @@ func (uc *SavePullRequestUseCase) normalizeAzure(payload map[string]interface{},
 	repoMap, _ := resource["repository"].(map[string]interface{})
 	createdBy, _ := resource["createdBy"].(map[string]interface{})
 
-	num := int(asInt64(resource["pullRequestId"]))
+	num := clampInt64ToInt(asInt64(resource["pullRequestId"]))
 	title := asString(resource["title"])
 	status := strings.ToUpper(asString(resource["status"]))
 
@@ -279,7 +280,7 @@ func (uc *SavePullRequestUseCase) normalizeAzure(payload map[string]interface{},
 }
 
 func (uc *SavePullRequestUseCase) normalizeGeneric(payload map[string]interface{}, platform string, orgID string) (*models.PullRequest, error) {
-	num := int(asInt64(payload["number"]))
+	num := clampInt64ToInt(asInt64(payload["number"]))
 	title := asString(payload["title"])
 
 	return &models.PullRequest{
@@ -326,4 +327,14 @@ func asInt64(v interface{}) int64 {
 	default:
 		return 0
 	}
+}
+
+func clampInt64ToInt(v int64) int {
+	if v < 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int(v)
 }
