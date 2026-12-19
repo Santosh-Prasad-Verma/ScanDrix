@@ -214,8 +214,9 @@ jobs:
               "umask 077 && ([ -f /home/ubuntu/ScanDrix/.env ] && cp -p /home/ubuntu/ScanDrix/.env /home/ubuntu/ScanDrix/.env.prev || true) && cat > /home/ubuntu/ScanDrix/.env.tmp && chmod 600 /home/ubuntu/ScanDrix/.env.tmp && mv /home/ubuntu/ScanDrix/.env.tmp /home/ubuntu/ScanDrix/.env" < .env.doppler
 
             ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts "${EC2_USER}@${host}" \
-              COMPOSE_FILES="${COMPOSE_FILES}" bash -s << 'EOF'
+              bash -s -- ${COMPOSE_FILES} << 'EOF'
               set -euo pipefail
+              COMPOSE_FILES="$*"
               cd /home/ubuntu/ScanDrix
 
               docker compose ${COMPOSE_FILES} rm -sf scandrix-migrate 2>/dev/null || true
