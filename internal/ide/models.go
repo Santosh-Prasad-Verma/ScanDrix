@@ -41,6 +41,7 @@ func ConfigFromEnv() Config {
 		"windsurf://scandrix.scandrix-vscode/auth",
 		"vscodium://scandrix.scandrix-vscode/auth",
 		"antigravity://scandrix.scandrix-vscode/auth",
+		"antigravity-ide://scandrix.scandrix-vscode/auth",
 		"kiro://scandrix.scandrix-vscode/auth",
 		"trae://scandrix.scandrix-vscode/auth",
 	}
