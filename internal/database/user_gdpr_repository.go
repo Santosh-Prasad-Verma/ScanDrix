@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ErrSoleOwnerHasMembers is returned when the sole owner of a workspace with
@@ -136,12 +137,12 @@ type UserPrivacyPreferences struct {
 
 // UserPrivacyPreferencesUpdate carries validated updates to itemized DPDP/GDPR consent choices.
 type UserPrivacyPreferencesUpdate struct {
-	MarketingOptIn       *bool  `json:"marketingOptIn"`
-	AnalyticsConsent     *bool  `json:"analyticsConsent"`
-	ConsentNoticeVersion string `json:"consentNoticeVersion"`
+	MarketingOptIn       *bool   `json:"marketingOptIn"`
+	AnalyticsConsent     *bool   `json:"analyticsConsent"`
+	ConsentNoticeVersion string  `json:"consentNoticeVersion"`
 	DPDPNomineeName      *string `json:"dpdpNomineeName"`
 	DPDPNomineeEmail     *string `json:"dpdpNomineeEmail"`
-	WithdrawAll          bool   `json:"withdrawAll"`
+	WithdrawAll          bool    `json:"withdrawAll"`
 }
 
 // PrivacyGrievance represents a persisted DPDP Section 13 / GDPR privacy grievance ticket.
@@ -963,10 +964,10 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 			}
 		}
 
-		// Clear DPDP nominee/analytics fields & redact grievance tickets cleanly in savepoints
-		// so pre-096 test schemas degrade gracefully without aborting the outer transaction.
-		_, _ = tx.Exec(ctx, `SAVEPOINT sp_dpdp_user_fields`)
-		if _, dpErr := tx.Exec(ctx, `
+		// Clear DPDP nominee/analytics fields & redact Wave-4/6/IDE personal tables
+		// in savepoints so pre-migration test schemas lacking optional tables/columns degrade
+		// safely while real database failures abort the outer transaction.
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_dpdp_user_fields", `
 			UPDATE users
 			SET analytics_consent = FALSE,
 			    analytics_consent_at = NULL,
@@ -975,40 +976,98 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 			    dpdp_nominee_email = NULL,
 			    dpdp_nominee_updated_at = NULL
 			WHERE uuid = $1;
-		`, userID); dpErr != nil {
-			_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_dpdp_user_fields`)
-		} else {
-			_, _ = tx.Exec(ctx, `RELEASE SAVEPOINT sp_dpdp_user_fields`)
+		`, userID); err != nil {
+			return err
 		}
 
-		_, _ = tx.Exec(ctx, `SAVEPOINT sp_dpdp_grievances`)
-		if _, grErr := tx.Exec(ctx, `
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_dpdp_grievances", `
 			UPDATE public.privacy_grievances
 			SET reporter_email = $2,
 			    description = '[REDACTED_BY_USER_ERASURE]',
 			    updated_at = NOW()
 			WHERE user_id = $1 OR ($3 <> '' AND LOWER(reporter_email) = LOWER($3));
-		`, userID, pseudoEmail, existingEmail); grErr != nil {
-			_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_dpdp_grievances`)
-		} else {
-			_, _ = tx.Exec(ctx, `RELEASE SAVEPOINT sp_dpdp_grievances`)
+		`, userID, pseudoEmail, existingEmail); err != nil {
+			return err
 		}
 
 		if existingEmail != "" {
 			emailHash := HashConsentIdentifier(existingEmail)
 			if emailHash != "" {
-				_, _ = tx.Exec(ctx, `SAVEPOINT sp_public_consent_purge`)
-				if _, pcErr := tx.Exec(ctx, `
+				if err := execOptionalGDPRErasure(ctx, tx, "sp_public_consent_purge", `
 					DELETE FROM public.public_consent_records
 					WHERE email_sha256 = $1;
-				`, emailHash); pcErr != nil {
-					_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_public_consent_purge`)
-				} else {
-					_, _ = tx.Exec(ctx, `RELEASE SAVEPOINT sp_public_consent_purge`)
+				`, emailHash); err != nil {
+					return err
 				}
+			}
+		}
+
+		// DB-007: Remove/pseudonymize personal OAuth tokens, Slack links, verification/change tokens,
+		// IDE review emails/codes, in-app notifications, and partitioned PR event emails.
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_scm_oauth",
+			`DELETE FROM public.user_scm_oauth_tokens WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_slack_links",
+			`DELETE FROM public.user_slack_links WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_email_verif",
+			`DELETE FROM public.email_verification_tokens WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_email_change",
+			`DELETE FROM public.email_change_tokens WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_ide_oauth",
+			`DELETE FROM public.ide_oauth_codes WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_notifications",
+			`DELETE FROM public.in_app_notifications WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_ide_reviews", `
+			UPDATE public.ide_reviews
+			SET user_email = $2
+			WHERE user_id = $1 OR ($3 <> '' AND LOWER(user_email) = LOWER($3));
+		`, userID, pseudoEmail, existingEmail); err != nil {
+			return err
+		}
+		if existingEmail != "" {
+			if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_pr_events", `
+				UPDATE public.analytics_pull_request_events
+				SET author_email = $2
+				WHERE LOWER(author_email) = LOWER($1);
+			`, existingEmail, pseudoEmail); err != nil {
+				return err
 			}
 		}
 
 		return nil
 	})
+}
+
+func execOptionalGDPRErasure(ctx context.Context, tx pgx.Tx, savepoint, query string, args ...any) error {
+	if _, err := tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, query, args...); err != nil {
+		if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr != nil {
+			return fmt.Errorf("rollback savepoint %s after %w: %v", savepoint, err, rbErr)
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "42703") {
+			if _, relErr := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); relErr != nil {
+				return relErr
+			}
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	return nil
 }

@@ -1,0 +1,78 @@
+rules:
+  - id: scandrix.go.sql.sprintf-query
+    languages: [go]
+    severity: ERROR
+    message: "SQL injection risk: dynamic string formatted into database query via fmt.Sprintf instead of parameterized placeholders."
+    patterns:
+      - pattern-either:
+          - pattern: |
+              $Q := fmt.Sprintf(...)
+              ...
+              $DB.Query($Q, ...)
+          - pattern: |
+              $Q := fmt.Sprintf(...)
+              ...
+              $DB.QueryRow($Q, ...)
+          - pattern: |
+              $Q := fmt.Sprintf(...)
+              ...
+              $DB.Exec($Q, ...)
+          - pattern: $DB.Query(fmt.Sprintf(...), ...)
+          - pattern: $DB.QueryRow(fmt.Sprintf(...), ...)
+          - pattern: $DB.Exec(fmt.Sprintf(...), ...)
+
+  - id: scandrix.go.ssrf.dynamic-http-get
+    languages: [go]
+    severity: ERROR
+    message: "Server-Side Request Forgery (SSRF): http.Get invoked on a non-constant URL without SSRF dial validation."
+    patterns:
+      - pattern: http.Get($URL)
+      - pattern-not: http.Get("...")
+
+  - id: scandrix.python.traversal.open-unvalidated-path
+    languages: [python]
+    severity: ERROR
+    message: "Path traversal risk: user-derived filename formatted into file open() without os.path.realpath / Path.is_relative_to containment."
+    patterns:
+      - pattern-either:
+          - pattern: open(f"...{$X}...", ...)
+          - pattern: open(os.path.join(..., $X), ...)
+      - pattern-not-inside: |
+          if $SAFE.is_relative_to(...):
+              ...
+      - pattern-not-inside: |
+          if os.path.realpath(...).startswith(...):
+              ...
+
+  - id: scandrix.python.cmdi.subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: "OS command injection risk: subprocess invoked with shell=True."
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.check_output(..., shell=True, ...)
+
+  - id: scandrix.ts.xss.dangerously-set-inner-html
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "DOM XSS risk: unescaped value passed to dangerouslySetInnerHTML without DOMPurify.sanitize()."
+    patterns:
+      - pattern-either:
+          - pattern: '<$TAG ... dangerouslySetInnerHTML={{ __html: $VAL }} ... />'
+          - pattern: '<$TAG ... dangerouslySetInnerHTML={{ __html: $VAL }} ...>$...BODY</$TAG>'
+      - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(...) }} ... />'
+      - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(...) }} ...>$...BODY</$TAG>'
+      - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{ __html: "..." }} ... />'
+
+  - id: scandrix.java.sqli.jdbc-statement-concat
+    languages: [java]
+    severity: ERROR
+    message: "SQL injection risk: dynamic string concatenation passed to JDBC Statement query instead of PreparedStatement."
+    patterns:
+      - pattern-either:
+          - pattern: $ST.executeQuery("..." + $X)
+          - pattern: $ST.executeQuery($X + "...")
+          - pattern: $ST.executeUpdate("..." + $X)
+          - pattern: $ST.execute("..." + $X)

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -60,28 +59,9 @@ func (c *IssuesController) handleListIssues(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	limit := 50
-	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
-		if parsed, convErr := strconv.Atoi(rawLimit); convErr == nil {
-			limit = parsed
-		}
-	}
-	if limit <= 0 {
-		limit = 50
-	} else if limit > 200 {
-		limit = 200
-	}
-
-	offset := 0
-	if rawOffset := r.URL.Query().Get("offset"); rawOffset != "" {
-		if parsed, convErr := strconv.Atoi(rawOffset); convErr == nil && parsed >= 0 {
-			offset = parsed
-		}
-	} else if rawPage := r.URL.Query().Get("page"); rawPage != "" {
-		if page, convErr := strconv.Atoi(rawPage); convErr == nil && page > 1 {
-			offset = (page - 1) * limit
-		}
-	}
+	p := ParsePagination(r, PaginationOptions{DefaultLimit: 50, MaxLimit: 200})
+	limit := p.Limit
+	offset := p.Offset
 
 	statusFilter := issues.IssueStatus(strings.TrimSpace(r.URL.Query().Get("status")))
 	if strings.EqualFold(string(statusFilter), "all") {
@@ -114,12 +94,12 @@ func (c *IssuesController) handleListIssues(w http.ResponseWriter, r *http.Reque
 func (c *IssuesController) handleCountIssues(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -129,7 +109,7 @@ func (c *IssuesController) handleCountIssues(w http.ResponseWriter, r *http.Requ
 	}
 	count, countErr := c.repo.CountTrackedIssues(r.Context(), wsID, statusFilter)
 	if countErr != nil {
-		http.Error(w, `{"error":"failed counting issues"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed counting issues", nil)
 		return
 	}
 
@@ -142,25 +122,25 @@ func (c *IssuesController) handleCountIssues(w http.ResponseWriter, r *http.Requ
 func (c *IssuesController) handleGetIssue(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	idStr := chi.URLParam(r, "id")
 	issueID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid issue id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid issue id", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"issue not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "issue not found", nil)
 		return
 	}
 
 	issue, err := c.repo.GetTrackedIssue(r.Context(), wsID, issueID)
 	if err != nil {
-		http.Error(w, `{"error":"issue not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "issue not found", nil)
 		return
 	}
 
@@ -171,7 +151,7 @@ func (c *IssuesController) handleGetIssue(w http.ResponseWriter, r *http.Request
 func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -179,14 +159,14 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 	// be able to resolve or reopen issues. Matches the guard on triggerReview.
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if ok && profile != nil && profile.Role == models.RoleViewer {
-		http.Error(w, `{"error":"forbidden: viewers cannot update issue status"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: viewers cannot update issue status", nil)
 		return
 	}
 
 	idStr := chi.URLParam(r, "id")
 	issueID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid issue id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid issue id", nil)
 		return
 	}
 
@@ -196,7 +176,7 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 		Value  string `json:"value"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid request json"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request json", nil)
 		return
 	}
 
@@ -215,7 +195,7 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 	// constraint. An unvalidated value persisted silently and then broke every
 	// analytics filter that groups by status.
 	if !issues.ValidIssueStatus(issues.IssueStatus(targetStatus)) {
-		http.Error(w, `{"error":"invalid issue status"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid issue status", nil)
 		return
 	}
 
@@ -223,15 +203,15 @@ func (c *IssuesController) handleUpdateIssue(w http.ResponseWriter, r *http.Requ
 		_, err := c.repo.GetTrackedIssue(r.Context(), wsID, issueID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				http.Error(w, `{"error":"issue not found"}`, http.StatusNotFound)
+				writeJSONError(w, r, http.StatusNotFound, "issue not found", nil)
 				return
 			}
-			http.Error(w, `{"error":"failed retrieving issue"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed retrieving issue", nil)
 			return
 		}
 		if err := c.repo.UpdateTrackedIssueStatus(r.Context(), wsID, issueID, issues.IssueStatus(targetStatus)); err != nil {
 			slog.Error("Failed to update tracked issue status", "workspace_id", wsID, "issue_id", issueID, "status", targetStatus, "error", err)
-			http.Error(w, `{"error":"failed updating issue"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating issue", nil)
 			return
 		}
 	}

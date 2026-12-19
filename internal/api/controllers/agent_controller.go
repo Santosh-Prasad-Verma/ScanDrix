@@ -66,12 +66,12 @@ func (c *AgentController) Routes() chi.Router {
 func (c *AgentController) handleConversation(w http.ResponseWriter, r *http.Request) {
 	var body AgentConversationRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
 	if strings.TrimSpace(body.Prompt) == "" {
-		http.Error(w, `{"error":"prompt is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "prompt is required", nil)
 		return
 	}
 
@@ -81,13 +81,13 @@ func (c *AgentController) handleConversation(w http.ResponseWriter, r *http.Requ
 	// spend that tenant's LLM budget (AUDIT_REMEDIATION.md F-15b).
 	wsID, wsErr := auth.WorkspaceFromContext(r.Context())
 	if wsErr != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	orgID := wsID.String()
 
 	if bodyOrg := strings.TrimSpace(body.OrganizationAndTeamData.OrganizationID); bodyOrg != "" && bodyOrg != orgID {
-		http.Error(w, `{"error":"organizationId does not match the authenticated workspace"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "organizationId does not match the authenticated workspace", nil)
 		return
 	}
 
@@ -112,7 +112,7 @@ func (c *AgentController) handleConversation(w http.ResponseWriter, r *http.Requ
 	}
 
 	if c.conversationProvider == nil {
-		http.Error(w, `{"error":"conversation agent provider not initialized"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "conversation agent provider not initialized", nil)
 		return
 	}
 
@@ -131,7 +131,7 @@ func (c *AgentController) handleConversation(w http.ResponseWriter, r *http.Requ
 func (c *AgentController) handleBusinessRulesValidation(w http.ResponseWriter, r *http.Request) {
 	var body BusinessRulesValidationRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid JSON request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid JSON request body", nil)
 		return
 	}
 
@@ -139,12 +139,12 @@ func (c *AgentController) handleBusinessRulesValidation(w http.ResponseWriter, r
 	// (AUDIT_REMEDIATION.md F-15b).
 	wsID, wsErr := auth.WorkspaceFromContext(r.Context())
 	if wsErr != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	orgID := wsID.String()
 	if bodyOrg := strings.TrimSpace(body.OrganizationAndTeamData.OrganizationID); bodyOrg != "" && bodyOrg != orgID {
-		http.Error(w, `{"error":"organizationId does not match the authenticated workspace"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "organizationId does not match the authenticated workspace", nil)
 		return
 	}
 
@@ -166,7 +166,7 @@ func (c *AgentController) handleBusinessRulesValidation(w http.ResponseWriter, r
 	}
 
 	if c.businessRules == nil {
-		http.Error(w, `{"error":"business rules validation provider not initialized"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "business rules validation provider not initialized", nil)
 		return
 	}
 

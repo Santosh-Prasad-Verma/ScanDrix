@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -403,3 +404,121 @@ func TestReviewConsumerErrorSanitization(t *testing.T) {
 	}
 }
 
+type mockDeadLetterStore struct {
+	mu      sync.Mutex
+	records []string
+}
+
+func (m *mockDeadLetterStore) RecordConsumerDeadLetter(
+	_ context.Context,
+	taskID uuid.UUID,
+	_ uuid.UUID,
+	consumerGroupID string,
+	_ string,
+	_ string,
+	_ string,
+	_ int,
+	attemptCount int,
+	errMsg string,
+	_ []byte,
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.records = append(m.records, taskID.String()+":"+consumerGroupID+":"+errMsg)
+	return nil
+}
+
+func TestReviewConsumer_ConcurrentCrossReplicaDeduplicatesStrictlyOnce(t *testing.T) {
+	ctx := context.Background()
+	sharedInbox := relay.NewInboxDeduplicator()
+	var executions int64
+
+	exec := func(ctx context.Context, task consumer.ReviewTaskPayload) ([]models.CodeFinding, error) {
+		atomic.AddInt64(&executions, 1)
+		time.Sleep(15 * time.Millisecond)
+		return nil, nil
+	}
+
+	cfg := consumer.ConsumerConfig{QueueName: "review_tasks", MaxRetries: 3, ClaimTTL: 5 * time.Minute}
+	replicaA := consumer.NewReviewConsumer(cfg, sharedInbox, exec, consumer.WithConsumerGroupID("review-consumer"))
+	replicaB := consumer.NewReviewConsumer(cfg, sharedInbox, exec, consumer.WithConsumerGroupID("review-consumer"))
+
+	task := consumer.ReviewTaskPayload{
+		TaskID:      uuid.New(),
+		WorkspaceID: uuid.New(),
+	}
+
+	var wg sync.WaitGroup
+	results := make([]consumer.TaskExecutionResult, 2)
+	for i, c := range []*consumer.ReviewConsumer{replicaA, replicaB} {
+		wg.Add(1)
+		go func(idx int, rc *consumer.ReviewConsumer) {
+			defer wg.Done()
+			results[idx] = rc.ProcessTask(ctx, task)
+		}(i, c)
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&executions); got != 1 {
+		t.Fatalf("expected exactly 1 execution across concurrent replicas, got %d", got)
+	}
+	var successes, duplicates int
+	for _, r := range results {
+		switch r.Status {
+		case consumer.TaskStatusSuccess:
+			successes++
+		case consumer.TaskStatusDuplicate:
+			duplicates++
+		}
+	}
+	if successes != 1 || duplicates != 1 {
+		t.Fatalf("expected 1 SUCCESS and 1 DUPLICATE across replicas, got %+v", results)
+	}
+}
+
+func TestReviewConsumer_ExpiredLeaseReclaimsAndPersistsDurableDLQ(t *testing.T) {
+	ctx := context.Background()
+	inbox := relay.NewInboxDeduplicator()
+	taskID := uuid.New()
+
+	// Simulate crashed worker 1 holding an active short lease.
+	ok, err := inbox.ClaimMessageWithLease(ctx, taskID.String(), "review-consumer", 25*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("initial lease claim failed: ok=%v err=%v", ok, err)
+	}
+
+	// While lease is active, replica B cannot reclaim.
+	ok2, err := inbox.ClaimMessageWithLease(ctx, taskID.String(), "review-consumer", 25*time.Millisecond)
+	if err != nil || ok2 {
+		t.Fatalf("expected active lease to block duplicate claim, got ok=%v err=%v", ok2, err)
+	}
+
+	// After lease expiry, replica B reclaims and upon exhausting MaxRetries persists into DeadLetterStore.
+	time.Sleep(40 * time.Millisecond)
+
+	dlqStore := &mockDeadLetterStore{}
+	c := consumer.NewReviewConsumer(
+		consumer.ConsumerConfig{QueueName: "review_tasks", MaxRetries: 2, ClaimTTL: time.Minute},
+		inbox,
+		func(_ context.Context, _ consumer.ReviewTaskPayload) ([]models.CodeFinding, error) {
+			return nil, errors.New("persistent sandbox failure")
+		},
+		consumer.WithConsumerGroupID("review-consumer"),
+		consumer.WithDeadLetterStore(dlqStore),
+	)
+
+	res := c.ProcessTask(ctx, consumer.ReviewTaskPayload{
+		TaskID:            taskID,
+		WorkspaceID:       uuid.New(),
+		Provider:          models.ProviderGitHub,
+		RepoNamespace:     "acme/app",
+		PullRequestNumber: 7,
+		AttemptCount:      1,
+	})
+	if res.Status != consumer.TaskStatusDeadLetter {
+		t.Fatalf("expected reclaimed task exceeding MaxRetries to dead-letter, got %+v", res)
+	}
+	if len(dlqStore.records) != 1 || !strings.Contains(dlqStore.records[0], "review-consumer") {
+		t.Fatalf("expected durable DeadLetterStore record, got %+v", dlqStore.records)
+	}
+}

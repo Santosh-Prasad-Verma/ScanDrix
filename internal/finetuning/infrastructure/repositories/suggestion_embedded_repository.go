@@ -371,15 +371,31 @@ func (r *SuggestionEmbeddedDatabaseRepository) Find(
 		if wsErr != nil {
 			return nil, wsErr
 		}
-		results := make([]*suggestionembedded.SuggestionEmbeddedEntity, 0)
+		limit := filter.Limit
+		if limit <= 0 {
+			limit = 100
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		offset := filter.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		results := make([]*suggestionembedded.SuggestionEmbeddedEntity, 0, limit)
 		if txErr := runner.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 			rows, qErr := tx.Query(ctx, `
 				SELECT id::text, raw_content
 				FROM drixy_embedding_vectors
 				WHERE workspace_id = $1
 				  AND entity_type = $2
+				  AND ($3 = '' OR raw_content::jsonb ->> 'repository_id' = $3)
+				  AND ($4 = '' OR raw_content::jsonb ->> 'repository_full_name' = $4)
+				  AND ($5 = '' OR LOWER(COALESCE(raw_content::jsonb ->> 'language', '')) = LOWER($5))
+				  AND ($6 = '' OR raw_content::jsonb ->> 'feedback_type' = $6)
 				ORDER BY created_at DESC
-			`, wsID, suggestionEntityType)
+				LIMIT $7 OFFSET $8
+			`, wsID, suggestionEntityType, filter.RepositoryID, filter.RepositoryFullName, filter.Language, filter.FeedbackType, limit, offset)
 			if qErr != nil {
 				return qErr
 			}
@@ -397,16 +413,13 @@ func (r *SuggestionEmbeddedDatabaseRepository) Find(
 				if obj.UUID == "" {
 					obj.UUID = idStr
 				}
-				entity := suggestionembedded.NewSuggestionEmbeddedEntity(obj)
-				if matchesSuggestionFilter(entity, filter) {
-					results = append(results, entity)
-				}
+				results = append(results, suggestionembedded.NewSuggestionEmbeddedEntity(obj))
 			}
 			return rows.Err()
 		}); txErr != nil {
 			return nil, fmt.Errorf("failed querying suggestion embeddings from postgres: %w", txErr)
 		}
-		return applySuggestionPagination(results, filter), nil
+		return results, nil
 	}
 
 	return r.mem.Find(ctx, filter)

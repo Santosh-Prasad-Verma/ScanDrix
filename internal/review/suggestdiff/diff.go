@@ -20,11 +20,23 @@ type DiffLine struct {
 	Content string       `json:"content"`
 }
 
+const maxLCSLines = 4096
+
 // ComputeLineDiff computes a line-level diff using Myers LCS (Longest Common Subsequence).
 func ComputeLineDiff(oldLines, newLines []string) []DiffLine {
 	m, n := len(oldLines), len(newLines)
 	if m == 0 && n == 0 {
 		return nil
+	}
+	if m > maxLCSLines || n > maxLCSLines {
+		out := make([]DiffLine, 0)
+		for _, line := range oldLines {
+			out = append(out, DiffLine{Type: DiffDeleted, Content: line})
+		}
+		for _, line := range newLines {
+			out = append(out, DiffLine{Type: DiffAdded, Content: line})
+		}
+		return out
 	}
 
 	// 1. Build LCS Dynamic Programming Table

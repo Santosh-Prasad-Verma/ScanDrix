@@ -248,7 +248,16 @@ func TestHeuristicSkepticalArbiter_SqlInjectionRefutation(t *testing.T) {
 	require.Len(t, evals, 1)
 
 	assert.Equal(t, ArbiterDisputed, evals[0].Verdict)
-	assert.Contains(t, evals[0].Reasoning, "parameterized query placeholders")
+	assert.Contains(t, evals[0].Reasoning, "parameterized query call with placeholders")
+
+	// A placeholder character alone is not a refutation: interpolation in the
+	// same snippet keeps the finding.
+	interpolated := finding
+	interpolated.ID = uuid.New()
+	interpolated.ExistingCode = `db.Query(fmt.Sprintf("SELECT id FROM users WHERE email = '%s'", email))`
+	evals, err = arbiter.EvaluateFindings(context.Background(), []AgentFinding{interpolated}, files)
+	require.NoError(t, err)
+	assert.NotEqual(t, ArbiterDisputed, evals[0].Verdict)
 }
 
 func TestHeuristicSkepticalArbiter_ConsensusEnhancement(t *testing.T) {
@@ -272,8 +281,7 @@ func TestHeuristicSkepticalArbiter_ConsensusEnhancement(t *testing.T) {
 	require.Len(t, evals, 1)
 
 	assert.Equal(t, ArbiterEnhanced, evals[0].Verdict)
-	require.NotNil(t, evals[0].AdjustedBlocking)
-	assert.True(t, *evals[0].AdjustedBlocking)
+	assert.Nil(t, evals[0].AdjustedBlocking, "agent agreement is correlated and must not force blocking")
 }
 
 func TestHeuristicSkepticalArbiter_HallucinatedFileDisputed(t *testing.T) {

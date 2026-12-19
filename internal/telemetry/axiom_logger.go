@@ -65,37 +65,59 @@ func NewConfiguredJSONLogger(serviceName string, opts *slog.HandlerOptions) (*sl
 	}), shipper.Shutdown
 }
 
-func resolveLogTargetsFromEnv() []logSinkTarget {
-	var targets []logSinkTarget
+func resolveTelemetryLogSinkMode() string {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("TELEMETRY_LOG_SINK")))
+	switch mode {
+	case "", "auto":
+		return "auto"
+	case "grafana", "betterstack", "axiom", "stdout":
+		return mode
+	default:
+		_, _ = fmt.Fprintf(os.Stderr, "[telemetry] unknown TELEMETRY_LOG_SINK=%q; defaulting to auto\n", mode)
+		return "auto"
+	}
+}
 
-	axiomToken := firstNonEmptyStr(os.Getenv("AXIOM_INGEST_TOKEN"), os.Getenv("AXIOM_API_TOKEN"), os.Getenv("AXIOM_TOKEN"))
-	axiomLogsDataset := firstNonEmptyStr(os.Getenv("AXIOM_LOGS_DATASET"), os.Getenv("AXIOM_DATASET"))
-	if axiomToken != "" && axiomLogsDataset != "" {
-		base := strings.TrimRight(strings.TrimSpace(os.Getenv("AXIOM_ENDPOINT")), "/")
-		if base == "" {
-			base = "https://api.axiom.co"
-		}
-		targets = append(targets, logSinkTarget{
-			name:     "axiom",
-			endpoint: base + "/v1/ingest/" + axiomLogsDataset,
-			token:    axiomToken,
-			orgID:    strings.TrimSpace(os.Getenv("AXIOM_ORG_ID")),
-		})
-	} else if axiomToken != "" {
-		_, _ = fmt.Fprintln(os.Stderr, "[telemetry] AXIOM token set without AXIOM_LOGS_DATASET (or AXIOM_DATASET); Axiom log shipping disabled")
+func resolveLogTargetsFromEnv() []logSinkTarget {
+	mode := resolveTelemetryLogSinkMode()
+	if mode == "grafana" || mode == "stdout" {
+		return nil
 	}
 
-	bsToken := strings.TrimSpace(os.Getenv("BETTERSTACK_SOURCE_TOKEN"))
-	if bsToken != "" {
-		bsEndpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("BETTERSTACK_LOGS_ENDPOINT")), "/")
-		if bsEndpoint == "" {
-			bsEndpoint = "https://in.logs.betterstack.com"
+	var targets []logSinkTarget
+
+	if mode == "auto" || mode == "axiom" {
+		axiomToken := firstNonEmptyStr(os.Getenv("AXIOM_INGEST_TOKEN"), os.Getenv("AXIOM_API_TOKEN"), os.Getenv("AXIOM_TOKEN"))
+		axiomLogsDataset := firstNonEmptyStr(os.Getenv("AXIOM_LOGS_DATASET"), os.Getenv("AXIOM_DATASET"))
+		if axiomToken != "" && axiomLogsDataset != "" {
+			base := strings.TrimRight(strings.TrimSpace(os.Getenv("AXIOM_ENDPOINT")), "/")
+			if base == "" {
+				base = "https://api.axiom.co"
+			}
+			targets = append(targets, logSinkTarget{
+				name:     "axiom",
+				endpoint: base + "/v1/ingest/" + axiomLogsDataset,
+				token:    axiomToken,
+				orgID:    strings.TrimSpace(os.Getenv("AXIOM_ORG_ID")),
+			})
+		} else if axiomToken != "" {
+			_, _ = fmt.Fprintln(os.Stderr, "[telemetry] AXIOM token set without AXIOM_LOGS_DATASET (or AXIOM_DATASET); Axiom log shipping disabled")
 		}
-		targets = append(targets, logSinkTarget{
-			name:     "betterstack",
-			endpoint: bsEndpoint,
-			token:    bsToken,
-		})
+	}
+
+	if mode == "auto" || mode == "betterstack" {
+		bsToken := strings.TrimSpace(os.Getenv("BETTERSTACK_SOURCE_TOKEN"))
+		if bsToken != "" {
+			bsEndpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("BETTERSTACK_LOGS_ENDPOINT")), "/")
+			if bsEndpoint == "" {
+				bsEndpoint = "https://in.logs.betterstack.com"
+			}
+			targets = append(targets, logSinkTarget{
+				name:     "betterstack",
+				endpoint: bsEndpoint,
+				token:    bsToken,
+			})
+		}
 	}
 
 	return targets
@@ -327,7 +349,7 @@ func (h *fanoutSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		sanitizedAttrs = append(sanitizedAttrs, sanitizeSlogAttr(sanitizer, prefix, a))
 	}
 
-	merged := make([]slog.Attr, 0, len(h.attrs)+len(sanitizedAttrs))
+	merged := make([]slog.Attr, 0)
 	merged = append(merged, h.attrs...)
 	merged = append(merged, sanitizedAttrs...)
 	return &fanoutSlogHandler{

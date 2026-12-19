@@ -217,3 +217,48 @@ type CodeManagementConnectionStatus struct {
 	PlatformName    string `json:"platformName"`
 	Category        string `json:"category,omitempty"`
 }
+
+// CheckRunDetail describes a single CI check run or commit status entry.
+type CheckRunDetail struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Status      string     `json:"status"`     // queued | in_progress | completed
+	Conclusion  string     `json:"conclusion"` // success | failure | neutral | cancelled | skipped | timed_out | action_required
+	DetailsURL  string     `json:"detailsUrl,omitempty"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	CompletedAt *time.Time `json:"completedAt,omitempty"`
+}
+
+// CheckRollupResult summarizes paginated CI check runs and statuses for a commit.
+type CheckRollupResult struct {
+	State     string           `json:"state"` // pass | fail | pending | truncated | unknown
+	Truncated bool             `json:"truncated"`
+	Total     int              `json:"total"`
+	Checks    []CheckRunDetail `json:"checks"`
+}
+
+// MergeQueueResult reports the outcome of enqueuing a pull request into a provider merge queue/train.
+type MergeQueueResult struct {
+	Queued   bool   `json:"queued"`
+	State    string `json:"state"` // queued | merged | rejected
+	Position int    `json:"position,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+// CommitCompareResult summarizes divergence and missing base files between base and head refs.
+type CommitCompareResult struct {
+	AheadBy          int      `json:"aheadBy"`
+	BehindBy         int      `json:"behindBy"`
+	Status           string   `json:"status,omitempty"`
+	BaseFilesMissing []string `json:"baseFilesMissing,omitempty"`
+}
+
+// FileCommitAuthor aggregates recent commit activity by author for a file path.
+type FileCommitAuthor struct {
+	Path        string    `json:"path"`
+	AuthorLogin string    `json:"authorLogin"`
+	AuthorName  string    `json:"authorName"`
+	AuthorEmail string    `json:"authorEmail,omitempty"`
+	CommitCount int       `json:"commitCount"`
+	LastCommit  time.Time `json:"lastCommit"`
+}

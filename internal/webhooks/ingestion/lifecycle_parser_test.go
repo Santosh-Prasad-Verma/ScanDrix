@@ -56,3 +56,47 @@ func TestGitHubWebhookParserExtractsInstallationAndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected installation_repositories event: %+v", removedEvent)
 	}
 }
+
+func TestWebhookParser_DetectsForkAndSourceBranchAcrossProviders(t *testing.T) {
+	parser := ingestion.NewWebhookParser()
+
+	ghFork, err := parser.Parse(models.ProviderGitHub, "pull_request", []byte(`{
+		"action": "opened",
+		"number": 9,
+		"pull_request": {
+			"number": 9,
+			"head": {"sha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "ref": "fork-fix", "repo": {"full_name": "outsider/webapp", "fork": true}},
+			"base": {"sha": "1111111111111111111111111111111111111111", "ref": "main", "repo": {"full_name": "acme/webapp"}}
+		},
+		"repository": {"full_name": "acme/webapp"}
+	}`))
+	if err != nil || !ghFork.IsFork || ghFork.HeadBranch != "fork-fix" || ghFork.BaseBranch != "main" {
+		t.Fatalf("unexpected GitHub fork parse: event=%+v err=%v", ghFork, err)
+	}
+
+	bbFork, err := parser.Parse(models.ProviderBitbucket, "pullrequest:created", []byte(`{
+		"pullrequest": {
+			"id": 15,
+			"title": "fork pr",
+			"source": {"branch": {"name": "attacker-branch"}, "commit": {"hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}, "repository": {"full_name": "attacker/webapp"}},
+			"destination": {"branch": {"name": "main"}, "repository": {"full_name": "acme/webapp"}}
+		},
+		"repository": {"full_name": "acme/webapp"}
+	}`))
+	if err != nil || !bbFork.IsFork || bbFork.HeadBranch != "attacker-branch" {
+		t.Fatalf("unexpected Bitbucket fork parse: event=%+v err=%v", bbFork, err)
+	}
+
+	bbSame, err := parser.Parse(models.ProviderBitbucket, "pullrequest:created", []byte(`{
+		"pullrequest": {
+			"id": 16,
+			"title": "internal pr",
+			"source": {"branch": {"name": "feat/clean"}, "commit": {"hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}, "repository": {"full_name": "acme/webapp"}},
+			"destination": {"branch": {"name": "main"}, "repository": {"full_name": "acme/webapp"}}
+		},
+		"repository": {"full_name": "acme/webapp"}
+	}`))
+	if err != nil || bbSame.IsFork || bbSame.HeadBranch != "feat/clean" {
+		t.Fatalf("unexpected Bitbucket same-repo parse: event=%+v err=%v", bbSame, err)
+	}
+}

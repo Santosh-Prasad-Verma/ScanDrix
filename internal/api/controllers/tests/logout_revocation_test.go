@@ -272,3 +272,40 @@ func TestLogoutSurfacesRevocationFailure(t *testing.T) {
 			rec.Code, rec.Body.String())
 	}
 }
+
+// SEC-010: Even without a refresh token in body, logout with a Bearer/cookie access token must
+// revoke previously minted access tokens for that user immediately.
+func TestLogoutWithBearerAccessTokenOnlyRevokesSession(t *testing.T) {
+	authSvc := auth.NewAuthenticator("test-jwt-secret-key-123456789012")
+	userID := uuid.New()
+	wsID := uuid.New()
+	repo := &stubAuthRepo{refreshOwner: userID, refreshKnown: false}
+
+	authSvc.SetRevocationChecker(func(ctx context.Context, u uuid.UUID, issuedAt int64) bool {
+		revoked, err := repo.IsAccessTokenRevoked(ctx, u, issuedAt)
+		if err != nil {
+			return true
+		}
+		return revoked
+	})
+
+	router := controllers.NewAuthController(authSvc, repo).Routes()
+	accessToken, _, err := authSvc.GenerateTokenPair(userID, wsID, models.RoleOwner)
+	if err != nil {
+		t.Fatalf("generate token pair: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/logout", bytes.NewBufferString(`{}`))
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on bearer-only logout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if repo.revokeCalls != 1 {
+		t.Fatalf("expected 1 access token revocation write on bearer logout, got %d", repo.revokeCalls)
+	}
+	if check := login(t, router, accessToken); check.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after bearer-only logout, got %d: %s", check.Code, check.Body.String())
+	}
+}

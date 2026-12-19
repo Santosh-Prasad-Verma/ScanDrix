@@ -47,15 +47,22 @@ func (a *WebhookChannelAdapter) Channel() enums.Channel {
 
 // Deliver signs the notification event with HMAC-SHA256 and transmits via HTTP POST.
 func (a *WebhookChannelAdapter) Deliver(ctx context.Context, deliveryCtx contracts.DeliveryContext) error {
+	_, err := a.DeliverWithStatus(ctx, deliveryCtx)
+	return err
+}
+
+// DeliverWithStatus signs the notification event with HMAC-SHA256, transmits via HTTP POST,
+// and returns the upstream HTTP status code (0 if no HTTP response was received).
+func (a *WebhookChannelAdapter) DeliverWithStatus(ctx context.Context, deliveryCtx contracts.DeliveryContext) (int, error) {
 	endpointURL := a.defaultURL
 	if custom, ok := deliveryCtx.Metadata["webhookUrl"].(string); ok && custom != "" {
 		endpointURL = custom
 	}
 	if endpointURL == "" {
-		return fmt.Errorf("no target webhook URL provided")
+		return 0, fmt.Errorf("no target webhook URL provided")
 	}
 	if err := validateTargetURL(endpointURL, a.netguardOpts); err != nil {
-		return err
+		return 0, err
 	}
 
 	secret := a.defaultSecret
@@ -66,6 +73,15 @@ func (a *WebhookChannelAdapter) Deliver(ctx context.Context, deliveryCtx contrac
 	now := time.Now().UTC()
 	timestampStr := strconv.FormatInt(now.Unix(), 10)
 
+	// Strip internal webhook delivery routing keys before serializing customer payload.
+	cleanData := make(map[string]interface{}, len(deliveryCtx.Metadata))
+	for k, v := range deliveryCtx.Metadata {
+		if k == "webhookUrl" || k == "webhookSecret" {
+			continue
+		}
+		cleanData[k] = v
+	}
+
 	payload := map[string]interface{}{
 		"id":             deliveryCtx.DeliveryID,
 		"event":          deliveryCtx.Event,
@@ -75,19 +91,19 @@ func (a *WebhookChannelAdapter) Deliver(ctx context.Context, deliveryCtx contrac
 		"title":          deliveryCtx.Title,
 		"body":           deliveryCtx.Body,
 		"ctaUrl":         deliveryCtx.CtaURL,
-		"data":           deliveryCtx.Metadata,
+		"data":           cleanData,
 		"correlationId":  deliveryCtx.CorrelationID,
 		"timestamp":      now.Format(time.RFC3339),
 	}
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal outbound webhook payload: %w", err)
+		return 0, fmt.Errorf("failed to marshal outbound webhook payload: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return fmt.Errorf("failed to build webhook request: %w", err)
+		return 0, fmt.Errorf("failed to build webhook request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -106,13 +122,13 @@ func (a *WebhookChannelAdapter) Deliver(ctx context.Context, deliveryCtx contrac
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("outbound webhook request failed: %w", err)
+		return 0, fmt.Errorf("outbound webhook request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook endpoint responded with HTTP %d: %s", resp.StatusCode, netguard.ReadErrorSnippet(resp.Body, netguard.DefaultMaxErrorBodyBytes))
+		return resp.StatusCode, fmt.Errorf("webhook endpoint responded with HTTP %d: %s", resp.StatusCode, netguard.ReadErrorSnippet(resp.Body, netguard.DefaultMaxErrorBodyBytes))
 	}
 
-	return nil
+	return resp.StatusCode, nil
 }

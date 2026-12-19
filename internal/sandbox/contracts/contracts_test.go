@@ -243,4 +243,3 @@ func TestDecomposePrKey(t *testing.T) {
 		t.Fatalf("unexpected decomposed fields for CLI mode: %+v", decCLI)
 	}
 }
-

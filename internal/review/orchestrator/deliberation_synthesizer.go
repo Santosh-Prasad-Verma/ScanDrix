@@ -6,10 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/scandrix/backend/pkg/models"
 	"regexp"
 	"sort"
 	"strings"
-	"github.com/scandrix/backend/pkg/models"
 )
 
 // ArbiterVerdict represents the result of the Skeptical Arbiter evaluation.
@@ -39,9 +39,10 @@ type SkepticalArbiter interface {
 // HeuristicSkepticalArbiter evaluates findings deterministically using AST, diff boundaries,
 // and anti-speculation heuristics to refute false positives without additional LLM latency.
 type HeuristicSkepticalArbiter struct {
-	speculativeRegex *regexp.Regexp
-	paramQueryRegex  *regexp.Regexp
-	nilCheckRegex    *regexp.Regexp
+	speculativeRegex       *regexp.Regexp
+	paramQueryRegex        *regexp.Regexp
+	parameterizedCallRegex *regexp.Regexp
+	nilCheckRegex          *regexp.Regexp
 }
 
 // NewHeuristicSkepticalArbiter constructs a concrete deterministic arbiter.
@@ -49,7 +50,11 @@ func NewHeuristicSkepticalArbiter() *HeuristicSkepticalArbiter {
 	return &HeuristicSkepticalArbiter{
 		speculativeRegex: regexp.MustCompile(`(?i)\b(might want to consider|could potentially|in case you ever|just a thought|not strictly necessary|may want to verify if|consider checking whether|nitpick|cosmetic)\b`),
 		paramQueryRegex:  regexp.MustCompile(`(\$\d+|\?|:[a-zA-Z_]\w*|@p\d+)`),
-		nilCheckRegex:    regexp.MustCompile(`(?i)(if\s+[a-zA-Z0-9_.]+\s*==\s*nil|if\s+err\s*!=\s*nil|return|guard\s+let)`),
+		// A placeholder alone proves nothing; it must accompany a real
+		// parameterized query API call.
+		parameterizedCallRegex: regexp.MustCompile(`(?i)\b(exec|execcontext|query|querycontext|queryrow|queryrowcontext)\s*\(`),
+		// A bare `return` is not a nil guard: it refuted unrelated findings.
+		nilCheckRegex: regexp.MustCompile(`(?i)(if\s+[a-zA-Z0-9_.]+\s*==\s*nil|if\s+err\s*!=\s*nil|guard\s+let)`),
 	}
 }
 
@@ -67,7 +72,6 @@ func (h *HeuristicSkepticalArbiter) EvaluateFindings(
 
 	evals := make([]ArbiterEvaluation, 0, len(findings))
 	blockingFalse := false
-	blockingTrue := true
 
 	for _, f := range findings {
 		fID := f.ID.String()
@@ -103,24 +107,33 @@ func (h *HeuristicSkepticalArbiter) EvaluateFindings(
 			continue
 		}
 
-		// 3. Multi-agent consensus enhancement: if 2 or more distinct agents flagged this issue
+		// 3. Multi-agent consensus is a confidence boost, not proof: the agents
+		// share prompts and tools, so agreement is correlated and must not force
+		// a finding to blocking on its own.
 		if len(f.ContributingAgents) >= 2 {
 			evals = append(evals, ArbiterEvaluation{
-				FindingID:        fID,
-				Verdict:          ArbiterEnhanced,
-				AdjustedBlocking: &blockingTrue,
-				Reasoning:        fmt.Sprintf("Confirmed by multi-agent consensus (%s)", strings.Join(f.ContributingAgents, ", ")),
+				FindingID: fID,
+				Verdict:   ArbiterEnhanced,
+				Reasoning: fmt.Sprintf("Corroborated by multiple agents (%s); blocking unchanged", strings.Join(f.ContributingAgents, ", ")),
 			})
 			continue
 		}
 
-		// 4. False-Positive SQL Injection filter: if flagged as SQL injection but query uses parameterized placeholders
-		if strings.EqualFold(f.Category, "security") || strings.Contains(strings.ToLower(f.Title), "sql injection") {
-			if f.ExistingCode != "" && h.paramQueryRegex.MatchString(f.ExistingCode) {
+		// 4. False-Positive SQL Injection filter: only when the finding is
+		//    actually about SQL injection AND the cited code both uses a
+		//    placeholder and calls a parameterized query API with no string
+		//    interpolation in the same snippet.
+		if strings.Contains(strings.ToLower(f.Title), "sql injection") {
+			code := f.ExistingCode
+			if code != "" &&
+				!strings.Contains(code, "fmt.Sprintf") &&
+				!strings.Contains(code, "+ ") &&
+				h.paramQueryRegex.MatchString(code) &&
+				h.parameterizedCallRegex.MatchString(code) {
 				evals = append(evals, ArbiterEvaluation{
 					FindingID: fID,
 					Verdict:   ArbiterDisputed,
-					Reasoning: "SQL injection refutation: code snippet uses parameterized query placeholders",
+					Reasoning: "SQL injection refutation: cited code uses a parameterized query call with placeholders and no interpolation",
 				})
 				continue
 			}
@@ -163,15 +176,8 @@ func (h *HeuristicSkepticalArbiter) EvaluateFindings(
 			}
 		}
 
-		// 7. Verified Committable Diff bonus: if suggested diff is concrete, confirm
-		if f.SuggestedDiff != "" && strings.Contains(f.SuggestedDiff, "@@") {
-			evals = append(evals, ArbiterEvaluation{
-				FindingID: fID,
-				Verdict:   ArbiterConfirmed,
-				Reasoning: "Verified actionable suggestion with committable unified diff",
-			})
-			continue
-		}
+		// A concrete unified diff proves the finding is actionable, not that it
+		// is real; it no longer auto-confirms a finding.
 
 		// Default: Confirmed
 		evals = append(evals, ArbiterEvaluation{
@@ -360,9 +366,9 @@ func ReconcileFindings(findings []AgentFinding) []AgentFinding {
 		primary.ContributingAgents = contributors
 		primary.Blocking = anyBlocking
 
-		// Multi-agent consensus elevates confidence to HIGH
+		// Agent agreement resolves the dispute but does not create certainty:
+		// the agents share prompts and tools, so their confidence is correlated.
 		if len(contributors) >= 2 {
-			primary.Confidence = "HIGH"
 			primary.DisputeStatus = "RESOLVED"
 		}
 
@@ -385,7 +391,10 @@ func NewDeliberationSynthesizer(arbiter SkepticalArbiter, deduper *SemanticDedup
 		arbiter = NewHeuristicSkepticalArbiter()
 	}
 	if deduper == nil {
-		deduper = NewSemanticDeduplicator(nil)
+		cfg := DefaultSemanticDedupConfig()
+		cfg.CrossStream = true
+		cfg.PreferSpecific = true
+		deduper = NewSemanticDeduplicator(nil, cfg)
 	}
 	if validator == nil {
 		validator = NewDiffBoundaryValidator()

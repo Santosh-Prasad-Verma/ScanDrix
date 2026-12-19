@@ -7,15 +7,15 @@ import (
 
 // PlatformDescriptionLimits defines the exact platform enforced character limits for pull request descriptions.
 var PlatformDescriptionLimits = map[SCMPlatformType]int{
-	PlatformAzureDevOps: 4000,      // API enforced with InvalidArgumentValueException
-	PlatformBitbucket:   32768,     // Official Atlassian limit for description and branch fields
-	PlatformGitHub:      65536,     // HTTP 422 Body is too long (maximum is 65536 characters)
-	PlatformGitLab:      1048576,   // 1 MiB default in application_setting.rb
+	PlatformAzureDevOps:        4000,    // API enforced with InvalidArgumentValueException
+	PlatformBitbucket:          32768,   // Official Atlassian limit for description and branch fields
+	PlatformGitHub:             65536,   // HTTP 422 Body is too long (maximum is 65536 characters)
+	PlatformGitLab:             1048576, // 1 MiB default in application_setting.rb
 	SCMPlatformType("forgejo"): 1048576, // 1 MiB sane application ceiling
 }
 
 const (
-	TruncationNotice = "\n\n_…(truncated by ScanDrix to fit the platform description size limit)_\n"
+	TruncationNotice   = "\n\n_…(truncated by ScanDrix to fit the platform description size limit)_\n"
 	SummaryStartMarker = "<!-- scandrix-pr-summary:start -->"
 	SummaryEndMarker   = "<!-- scandrix-pr-summary:end -->"
 )

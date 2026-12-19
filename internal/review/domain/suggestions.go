@@ -198,12 +198,12 @@ func (s CodeSuggestion) GetFingerprint() string {
 
 // SuggestionControlConfig defines limits and priority thresholds for a review run.
 type SuggestionControlConfig struct {
-	MaxSuggestions         int             `json:"maxSuggestions"`
-	GroupingMode           string          `json:"groupingMode"` // "by_file", "by_severity", "flat"
-	LimitationType         string          `json:"limitationType"`
-	SeverityLevelFilter    ReviewSeverity  `json:"severityLevelFilter"`
-	ApplyFiltersToRules    bool            `json:"applyFiltersToRules"`
-	SeverityLimits         *SeverityLimits `json:"severityLimits,omitempty"`
+	MaxSuggestions      int             `json:"maxSuggestions"`
+	GroupingMode        string          `json:"groupingMode"` // "by_file", "by_severity", "flat"
+	LimitationType      string          `json:"limitationType"`
+	SeverityLevelFilter ReviewSeverity  `json:"severityLevelFilter"`
+	ApplyFiltersToRules bool            `json:"applyFiltersToRules"`
+	SeverityLimits      *SeverityLimits `json:"severityLimits,omitempty"`
 }
 
 // SeverityLimits sets maximum allowable suggestions per severity tier.

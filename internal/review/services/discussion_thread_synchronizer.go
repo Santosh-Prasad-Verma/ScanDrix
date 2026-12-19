@@ -51,23 +51,23 @@ type CollectedReaction struct {
 
 // SynchronizedThreadState represents the active state of an inline SCM discussion.
 type SynchronizedThreadState struct {
-	ThreadID           string               `json:"thread_id"`
-	CommentID          string               `json:"comment_id"`
-	SuggestionID       string               `json:"suggestion_id"`
-	Platform           SCMPlatformType      `json:"platform"`
-	RepoID             string               `json:"repo_id"`
-	PullNumber         int                  `json:"pull_number"`
-	FilePath           string               `json:"file_path"`
-	Line               int                  `json:"line"`
-	Status             ThreadSyncStatus     `json:"status"`
-	ResolutionStatus   ThreadStatus         `json:"resolution_status"`
-	Reactions          []CollectedReaction  `json:"reactions"`
-	LastDeveloperReply string               `json:"last_developer_reply,omitempty"`
-	ReplyAuthor        string               `json:"reply_author,omitempty"`
-	AutomatedReplies   []string             `json:"automated_replies,omitempty"`
-	LastSyncedAt       time.Time            `json:"last_synced_at"`
-	CreatedAt          time.Time            `json:"created_at"`
-	UpdatedAt          time.Time            `json:"updated_at"`
+	ThreadID           string              `json:"thread_id"`
+	CommentID          string              `json:"comment_id"`
+	SuggestionID       string              `json:"suggestion_id"`
+	Platform           SCMPlatformType     `json:"platform"`
+	RepoID             string              `json:"repo_id"`
+	PullNumber         int                 `json:"pull_number"`
+	FilePath           string              `json:"file_path"`
+	Line               int                 `json:"line"`
+	Status             ThreadSyncStatus    `json:"status"`
+	ResolutionStatus   ThreadStatus        `json:"resolution_status"`
+	Reactions          []CollectedReaction `json:"reactions"`
+	LastDeveloperReply string              `json:"last_developer_reply,omitempty"`
+	ReplyAuthor        string              `json:"reply_author,omitempty"`
+	AutomatedReplies   []string            `json:"automated_replies,omitempty"`
+	LastSyncedAt       time.Time           `json:"last_synced_at"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
 }
 
 // ThreadSyncOutboxPayload represents an event queued for asynchronous processing.

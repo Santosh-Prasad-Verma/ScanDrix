@@ -16,7 +16,7 @@ ScanDrix is built with privacy-first multi-tenant isolation. This policy explain
 | **PostgreSQL 16 + `pgvector`** | Account profiles, workspace memberships, SSO/SCIM configs, encrypted BYOK & SCM credentials, pull request review metadata, findings, pre-merge gate evaluations, fix commit records, AST symbols/chunks, custom rules, billing/credit ledgers (`org_credit_ledger`), DPDP consent & grievance records (`privacy_grievances`), public form consent proofs (`public_consent_records` using SHA-256 hashed identifiers), and immutable audit logs (`audit_logs`). |
 | **Redis 7.2** | Short-lived operational state: token-bucket rate limiters, distributed worker locks, SSE review progress channels, token quotas, and webhook replay guards. |
 | **RabbitMQ 3.13** *(or configured queue failover)* | Review job envelopes (`scandrix.reviews.v1`, `scandrix.fast.commands.v1`, `scandrix.billing.v1`, `scandrix.sandbox.invalidate.v1`, DLQ/delayed queues). |
-| **Object Storage (S3 / Cloudflare R2 / Backblaze B2 / MinIO / Supabase Storage)** | zstd-compressed review diff artifacts (`review_artifacts`) when Zero Data Retention is disabled, plus optional profile avatars. |
+| **Object Storage (S3 / Cloudflare R2 / Backblaze B2 / MinIO / Neon Object Storage)** | zstd-compressed review diff artifacts (`review_artifacts`) when Zero Data Retention is disabled, plus optional profile avatars. |
 
 ## 2. How Source Code & Diffs Are Protected
 

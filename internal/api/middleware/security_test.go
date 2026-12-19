@@ -39,8 +39,8 @@ func TestSecurityHeadersMiddleware(t *testing.T) {
 	if w.Header().Get("X-Frame-Options") != "DENY" {
 		t.Errorf("expected X-Frame-Options: DENY, got %s", w.Header().Get("X-Frame-Options"))
 	}
-	if w.Header().Get("X-XSS-Protection") != "1; mode=block" {
-		t.Errorf("expected X-XSS-Protection: 1; mode=block, got %s", w.Header().Get("X-XSS-Protection"))
+	if w.Header().Get("X-XSS-Protection") != "0" {
+		t.Errorf("expected X-XSS-Protection: 0, got %s", w.Header().Get("X-XSS-Protection"))
 	}
 	if w.Header().Get("Strict-Transport-Security") == "" {
 		t.Errorf("expected Strict-Transport-Security header to be present")
@@ -136,6 +136,26 @@ func TestCSRFProtectionMiddleware(t *testing.T) {
 	csrfHandler.ServeHTTP(wEvil, reqEvil)
 	if wEvil.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for evil origin POST, got %d", wEvil.Code)
+	}
+
+	// 5b. POST with spoofed Host header matching arbitrary Origin must be blocked (SEC-015)
+	reqHostSpoof := httptest.NewRequest(http.MethodPost, "/api/v1/resource", nil)
+	reqHostSpoof.Host = "evil-spoofed-host.com"
+	reqHostSpoof.Header.Set("Origin", "https://evil-spoofed-host.com")
+	wHostSpoof := httptest.NewRecorder()
+	csrfHandler.ServeHTTP(wHostSpoof, reqHostSpoof)
+	if wHostSpoof.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for Host-header matched untrusted Origin, got %d", wHostSpoof.Code)
+	}
+
+	// 5c. SecurityHeaders must set Permissions-Policy (SEC-015)
+	secH := middleware.SecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	secW := httptest.NewRecorder()
+	secH.ServeHTTP(secW, httptest.NewRequest(http.MethodGet, "/", nil))
+	if pp := secW.Header().Get("Permissions-Policy"); pp == "" {
+		t.Fatal("expected Permissions-Policy header from SecurityHeaders")
 	}
 
 	// 6. POST carrying ambient session cookies without Origin or Sec-Fetch-Site must fail closed
@@ -800,4 +820,3 @@ func TestTierRateLimitFailsClosedInProductionOnMissingOrDownRedis(t *testing.T) 
 		}
 	})
 }
-

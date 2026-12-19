@@ -45,12 +45,12 @@ type EnvProviderResolution struct {
 
 // EnvKindToProvider maps resolution kind to BYOKProvider enum.
 var EnvKindToProvider = map[string]BYOKProvider{
-	"gemini_studio":   ProviderGoogleGemini,
-	"gemini_vertex":   ProviderGoogleVertex,
-	"claude_vertex":   ProviderGoogleVertex,
+	"gemini_studio":    ProviderGoogleGemini,
+	"gemini_vertex":    ProviderGoogleVertex,
+	"claude_vertex":    ProviderGoogleVertex,
 	"claude_anthropic": ProviderAnthropic,
-	"openai_compat":   ProviderOpenAICompatible,
-	"vertex_adc":      ProviderGoogleVertex,
+	"openai_compat":    ProviderOpenAICompatible,
+	"vertex_adc":       ProviderGoogleVertex,
 }
 
 // EnvReasoningDescriptor describes the self-hosted model provider and name.

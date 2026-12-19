@@ -251,15 +251,15 @@ func (idx *SymbolIndex) indexGoFile(filePath string, content string) {
 			}
 
 			def := SymbolDefinition{
-				ID:       uuid.New(),
-				Name:     funcName,
-				Package:  pkgName,
-				Kind:     kind,
-				Location: SymbolLocation{FilePath: filePath, StartLine: startPos.Line, EndLine: endPos.Line},
+				ID:        uuid.New(),
+				Name:      funcName,
+				Package:   pkgName,
+				Kind:      kind,
+				Location:  SymbolLocation{FilePath: filePath, StartLine: startPos.Line, EndLine: endPos.Line},
 				Docstring: strings.TrimSpace(doc),
-				Exported: isExported,
-				Language: "go",
-				Receiver: receiver,
+				Exported:  isExported,
+				Language:  "go",
+				Receiver:  receiver,
 			}
 			idx.AddDefinition(def)
 

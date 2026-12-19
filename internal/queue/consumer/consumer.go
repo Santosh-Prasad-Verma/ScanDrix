@@ -2,8 +2,10 @@ package consumer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,8 +20,46 @@ import (
 // 1. CONSUMER SCHEMA & EXECUTOR CALLBACK (Worker state & retry thresholds)
 // ═══════════════════════════════════════════════════════════════
 
+const maxInMemoryDeadLetters = 500
+
 // ReviewExecutor defines the callback invoked when a review job executes.
 type ReviewExecutor func(ctx context.Context, task ReviewTaskPayload) ([]models.CodeFinding, error)
+
+// DeadLetterStore durably persists exhausted tasks so dead-letter history survives pod restarts.
+type DeadLetterStore interface {
+	RecordConsumerDeadLetter(
+		ctx context.Context,
+		taskID uuid.UUID,
+		workspaceID uuid.UUID,
+		consumerGroupID string,
+		queueName string,
+		provider string,
+		repoNamespace string,
+		prNumber int,
+		attemptCount int,
+		errMsg string,
+		payloadJSON []byte,
+	) error
+}
+
+// ConsumerOption configures optional ReviewConsumer dependencies or identity.
+type ConsumerOption func(*ReviewConsumer)
+
+// WithConsumerGroupID sets the deterministic logical inbox consumer group shared across worker replicas.
+func WithConsumerGroupID(groupID string) ConsumerOption {
+	return func(c *ReviewConsumer) {
+		if trimmed := strings.TrimSpace(groupID); trimmed != "" {
+			c.workerID = trimmed
+		}
+	}
+}
+
+// WithDeadLetterStore attaches durable DB persistence for exhausted tasks.
+func WithDeadLetterStore(store DeadLetterStore) ConsumerOption {
+	return func(c *ReviewConsumer) {
+		c.dlqStore = store
+	}
+}
 
 // ReviewConsumer processes tasks with inbox idempotency, retries, and dead-lettering.
 type ReviewConsumer struct {
@@ -29,6 +69,7 @@ type ReviewConsumer struct {
 	executor    ReviewExecutor
 	workerID    string
 	deadLetters []ReviewTaskPayload
+	dlqStore    DeadLetterStore
 	sanitizer   *observability.SanitizationProcessor
 }
 
@@ -36,19 +77,38 @@ type ReviewConsumer struct {
 // 2. CONSUMER FACTORY & WORKER INITIALIZATION (Worker ID & inbox binding)
 // ═══════════════════════════════════════════════════════════════
 
-// NewReviewConsumer initializes the consumer.
-func NewReviewConsumer(cfg ConsumerConfig, inbox *relay.InboxDeduplicator, executor ReviewExecutor) *ReviewConsumer {
+// NewReviewConsumer initializes the consumer with a deterministic logical consumer group ID
+// so sibling replicas share the same inbox_records deduplication key.
+func NewReviewConsumer(cfg ConsumerConfig, inbox *relay.InboxDeduplicator, executor ReviewExecutor, opts ...ConsumerOption) *ReviewConsumer {
 	if cfg.MaxRetries <= 0 {
 		cfg.MaxRetries = 5
 	}
-	return &ReviewConsumer{
+	groupID := strings.TrimSpace(cfg.ConsumerGroupID)
+	if groupID == "" {
+		groupID = strings.TrimSpace(cfg.QueueName)
+	}
+	if groupID == "" {
+		groupID = "review-consumer"
+	}
+	c := &ReviewConsumer{
 		cfg:         cfg,
 		inbox:       inbox,
 		executor:    executor,
-		workerID:    fmt.Sprintf("worker-%s", uuid.New().String()[:8]),
+		workerID:    groupID,
 		deadLetters: make([]ReviewTaskPayload, 0),
 		sanitizer:   observability.NewSanitizationProcessor(),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// ConsumerGroupID returns the deterministic logical group ID used for inbox deduplication.
+func (c *ReviewConsumer) ConsumerGroupID() string {
+	return c.workerID
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -62,7 +122,7 @@ func (c *ReviewConsumer) ProcessTask(ctx context.Context, task ReviewTaskPayload
 
 	// 1. Claim task in inbox to enforce idempotency (Master Rule: Idempotency inbox pattern)
 	if c.inbox != nil {
-		claimed, err := c.inbox.ClaimMessage(ctx, taskIDStr, c.workerID)
+		claimed, err := c.inbox.ClaimMessageWithLease(ctx, taskIDStr, c.workerID, c.cfg.ClaimTTL)
 		if err != nil || !claimed {
 			return TaskExecutionResult{
 				TaskID:       task.TaskID,
@@ -122,8 +182,30 @@ func (c *ReviewConsumer) ProcessTask(ctx context.Context, task ReviewTaskPayload
 		// 4. Check if retries exhausted
 		if task.AttemptCount >= c.cfg.MaxRetries {
 			c.mu.Lock()
-			c.deadLetters = append(c.deadLetters, task)
+			if len(c.deadLetters) >= maxInMemoryDeadLetters {
+				c.deadLetters = append(c.deadLetters[1:], task)
+			} else {
+				c.deadLetters = append(c.deadLetters, task)
+			}
+			dlqStore := c.dlqStore
 			c.mu.Unlock()
+
+			if dlqStore != nil {
+				payloadBytes, _ := json.Marshal(task)
+				_ = dlqStore.RecordConsumerDeadLetter(
+					ctx,
+					task.TaskID,
+					task.WorkspaceID,
+					c.workerID,
+					c.cfg.QueueName,
+					string(task.Provider),
+					task.RepoNamespace,
+					task.PullRequestNumber,
+					task.AttemptCount,
+					sanitizedErr,
+					payloadBytes,
+				)
+			}
 
 			if c.inbox != nil {
 				_ = c.inbox.MarkCompleted(ctx, taskIDStr, c.workerID)

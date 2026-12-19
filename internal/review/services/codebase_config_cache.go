@@ -35,11 +35,11 @@ type ConfigResolverFunction func(ctx context.Context, orgID, repoID string, file
 
 // CodebaseConfigCacheService provides commit-aware caching for enterprise review configurations.
 type CodebaseConfigCacheService struct {
-	mu            sync.RWMutex
-	cache         map[string]CachedConfigEntry
-	defaultTTL    time.Duration
-	stats         ConfigCacheStats
-	statsMu       sync.Mutex
+	mu         sync.RWMutex
+	cache      map[string]CachedConfigEntry
+	defaultTTL time.Duration
+	stats      ConfigCacheStats
+	statsMu    sync.Mutex
 }
 
 // NewCodebaseConfigCacheService constructs a configuration cache with 5-minute default TTL.

@@ -357,4 +357,3 @@ func TestPullRequestController_ResolvesAuthorMeIntoSQLAliases(t *testing.T) {
 	require.Equal(t, http.StatusOK, anonRec.Code)
 	assert.Equal(t, []string{"__unresolved_self__"}, repo.lastFilter.AuthorAliases)
 }
-

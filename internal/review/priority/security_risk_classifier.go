@@ -22,6 +22,7 @@ const (
 	DomainPaymentBilling    SecurityRiskDomain = "payment_billing"
 	DomainCryptography      SecurityRiskDomain = "cryptography"
 	DomainNetworkGateway    SecurityRiskDomain = "network_gateway"
+	DomainInfraCICD         SecurityRiskDomain = "infra_cicd"
 	DomainCoreSharedLogic   SecurityRiskDomain = "core_shared_logic"
 	DomainStandardBusiness  SecurityRiskDomain = "standard_business"
 	DomainTestingFixture    SecurityRiskDomain = "testing_fixture"
@@ -30,10 +31,10 @@ const (
 
 // SecurityDomainConfig details risk weights and detection patterns for a domain.
 type SecurityDomainConfig struct {
-	Domain          SecurityRiskDomain
+	Domain           SecurityRiskDomain
 	WeightMultiplier float64
-	PathPatterns    []string
-	ContentKeywords []string
+	PathPatterns     []string
+	ContentKeywords  []string
 }
 
 // DefaultDomainConfigurations provides calibrated blast-radius weights for enterprise repositories.
@@ -112,6 +113,19 @@ func DefaultDomainConfigurations() []SecurityDomainConfig {
 			},
 		},
 		{
+			Domain:           DomainInfraCICD,
+			WeightMultiplier: 3.0,
+			PathPatterns: []string{
+				"**/terraform/**", "**/*.tf", "**/k8s/**", "**/kubernetes/**",
+				"**/helm/**", "**/.github/workflows/**", "**/Dockerfile*",
+				"**/docker-compose*.yml", "**/iam/**",
+			},
+			ContentKeywords: []string{
+				"security_group", "privileged", "iam_role", "iam_policy", "secretsmanager",
+				"kms_key", "ingress", "cidr_blocks", "permissions:",
+			},
+		},
+		{
 			Domain:           DomainCoreSharedLogic,
 			WeightMultiplier: 1.8,
 			PathPatterns: []string{
@@ -141,28 +155,28 @@ func DefaultDomainConfigurations() []SecurityDomainConfig {
 
 // SecurityRiskClassifier evaluates repository file changes for security blast-radius and review criticality.
 type SecurityRiskClassifier struct {
-	domainConfigs []SecurityDomainConfig
+	domainConfigs      []SecurityDomainConfig
 	branchKeywordRegex *regexp.Regexp
 }
 
 // NewSecurityRiskClassifier constructs a risk classifier.
 func NewSecurityRiskClassifier() *SecurityRiskClassifier {
 	return &SecurityRiskClassifier{
-		domainConfigs: DefaultDomainConfigurations(),
+		domainConfigs:      DefaultDomainConfigurations(),
 		branchKeywordRegex: regexp.MustCompile(`\b(if|else|for|switch|case|select|while|catch|&&|\|\|)\b`),
 	}
 }
 
 // ClassifiedSecurityRisk details the security posture and blast-radius evaluation for a file.
 type ClassifiedSecurityRisk struct {
-	FilePath            string             `json:"file_path"`
-	PrimaryDomain       SecurityRiskDomain `json:"primary_domain"`
-	MatchedDomains      []SecurityRiskDomain `json:"matched_domains"`
-	DomainMultiplier    float64            `json:"domain_multiplier"`
-	ComplexityMultiplier float64           `json:"complexity_multiplier"`
-	CompositeRiskScore  float64            `json:"composite_risk_score"`
-	RecommendedTier     CoverageTier       `json:"recommended_tier"`
-	SecurityFlags       []string           `json:"security_flags"`
+	FilePath             string               `json:"file_path"`
+	PrimaryDomain        SecurityRiskDomain   `json:"primary_domain"`
+	MatchedDomains       []SecurityRiskDomain `json:"matched_domains"`
+	DomainMultiplier     float64              `json:"domain_multiplier"`
+	ComplexityMultiplier float64              `json:"complexity_multiplier"`
+	CompositeRiskScore   float64              `json:"composite_risk_score"`
+	RecommendedTier      CoverageTier         `json:"recommended_tier"`
+	SecurityFlags        []string             `json:"security_flags"`
 }
 
 // ClassifyFile evaluates path heuristics, keywords, and diff structure.
@@ -265,7 +279,7 @@ func (c *SecurityRiskClassifier) ClassifyFile(filePath string, content string, p
 
 	// 4. Assign recommended coverage tier
 	tier := TierWarm
-	if compositeScore >= 3.0 || primaryDomain == DomainAuthCredentials || primaryDomain == DomainAccessControlRBAC || primaryDomain == DomainPaymentBilling {
+	if compositeScore >= 3.0 || primaryDomain == DomainAuthCredentials || primaryDomain == DomainAccessControlRBAC || primaryDomain == DomainPaymentBilling || primaryDomain == DomainInfraCICD {
 		tier = TierCritical
 	}
 
@@ -279,6 +293,96 @@ func (c *SecurityRiskClassifier) ClassifyFile(filePath string, content string, p
 		RecommendedTier:      tier,
 		SecurityFlags:        securityFlags,
 	}
+}
+
+// PRFileRiskInput describes one changed file evaluated by the deep review gate.
+type PRFileRiskInput struct {
+	FilePath  string
+	Status    FileChangeStatus
+	Additions int
+	Deletions int
+	Content   string
+	Patch     string
+}
+
+// PRRiskAssessment captures whether a PR should trigger the Deep CI / full cross-model verification gate.
+type PRRiskAssessment struct {
+	ShouldTriggerDeepGate bool                     `json:"should_trigger_deep_gate"`
+	Reasons               []string                 `json:"reasons"`
+	HighestDomain         SecurityRiskDomain       `json:"highest_domain"`
+	MaxCompositeScore     float64                  `json:"max_composite_score"`
+	CodeFilesChanged      int                      `json:"code_files_changed"`
+	TopRiskyFiles         []ClassifiedSecurityRisk `json:"top_risky_files"`
+}
+
+// AssessPRDeepReviewRisk combines domain path globs, keyword density, patch branching complexity,
+// AST call-graph in-degree blast radius, and PR file-count threshold to decide whether a PR
+// warrants the deep verification gate.
+func AssessPRDeepReviewRisk(files []PRFileRiskInput, edges []GraphEdge, maxFilesThreshold int) PRRiskAssessment {
+	if maxFilesThreshold <= 0 {
+		maxFilesThreshold = 10
+	}
+	classifier := NewSecurityRiskClassifier()
+	scoredInputs := make([]ScoredFileChange, 0, len(files))
+	classifiedByPath := make(map[string]ClassifiedSecurityRisk, len(files))
+	assessment := PRRiskAssessment{
+		HighestDomain: DomainStandardBusiness,
+		Reasons:       make([]string, 0),
+		TopRiskyFiles: make([]ClassifiedSecurityRisk, 0),
+	}
+
+	seenReasons := make(map[string]struct{})
+	addReason := func(r string) {
+		if _, ok := seenReasons[r]; ok {
+			return
+		}
+		seenReasons[r] = struct{}{}
+		assessment.Reasons = append(assessment.Reasons, r)
+	}
+
+	for _, f := range files {
+		risk := classifier.ClassifyFile(f.FilePath, f.Content, f.Patch)
+		classifiedByPath[f.FilePath] = risk
+		if risk.PrimaryDomain != DomainTestingFixture && risk.PrimaryDomain != DomainDocumentation {
+			assessment.CodeFilesChanged++
+		}
+		if risk.CompositeRiskScore > assessment.MaxCompositeScore {
+			assessment.MaxCompositeScore = risk.CompositeRiskScore
+			assessment.HighestDomain = risk.PrimaryDomain
+		}
+		if risk.RecommendedTier == TierCritical {
+			assessment.ShouldTriggerDeepGate = true
+			assessment.TopRiskyFiles = append(assessment.TopRiskyFiles, risk)
+			addReason(fmt.Sprintf("touches critical domain %s (%s, score=%.2f)", risk.PrimaryDomain, risk.FilePath, risk.CompositeRiskScore))
+		}
+		status := f.Status
+		if status == "" {
+			status = StatusModified
+		}
+		scoredInputs = append(scoredInputs, ScoredFileChange{
+			FilePath:  f.FilePath,
+			Status:    status,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+		})
+	}
+
+	if assessment.CodeFilesChanged > maxFilesThreshold {
+		assessment.ShouldTriggerDeepGate = true
+		addReason(fmt.Sprintf("large PR (%d production files changed > threshold %d)", assessment.CodeFilesChanged, maxFilesThreshold))
+	}
+
+	for _, sc := range ScoreAndPrioritizeFiles(scoredInputs, edges) {
+		if sc.InDegreeCalls >= 5 {
+			assessment.ShouldTriggerDeepGate = true
+			addReason(fmt.Sprintf("high blast-radius symbol file %s (%d incoming call edges)", sc.FilePath, sc.InDegreeCalls))
+			if r, ok := classifiedByPath[sc.FilePath]; ok && r.RecommendedTier != TierCritical {
+				assessment.TopRiskyFiles = append(assessment.TopRiskyFiles, r)
+			}
+		}
+	}
+
+	return assessment
 }
 
 // IsTestFile returns true if the file is a unit/integration test, mock, or fixture.

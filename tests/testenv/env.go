@@ -7,147 +7,109 @@ package testenv
 
 import (
 	"os"
-	"path/filepath"
+	"strings"
 
 	"github.com/joho/godotenv"
+	"github.com/scandrix/backend/internal/database"
 )
 
-func init() {
-	Load()
-}
-
-// Load searches parent directories to locate and load .env into the process environment.
+// Load loads an explicit test env file only when SCANDRIX_ENV_FILE is configured.
+// Tests never silently read .env so running `go test ./...` locally cannot target
+// live or production databases.
 func Load() {
-	dir, err := os.Getwd()
-	if err != nil {
-		return
-	}
-	for i := 0; i < 6; i++ {
-		candidate := filepath.Join(dir, ".env")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			_ = godotenv.Load(candidate)
-			return
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
+	if envFile := strings.TrimSpace(os.Getenv("SCANDRIX_ENV_FILE")); envFile != "" {
+		_ = godotenv.Load(envFile)
 	}
 }
 
-// WebhookSecret retrieves GITHUB_WEBHOOK_SECRET from .env in compliance with Master Rule 1.1.
+// WebhookSecret retrieves GITHUB_WEBHOOK_SECRET from the environment or returns a
+// deterministic test-only fixture for local httptest suites.
 func WebhookSecret() string {
-	Load()
-	sec := os.Getenv("GITHUB_WEBHOOK_SECRET")
-	if sec == "" {
-		sec = os.Getenv("WEBHOOK_SECRET")
+	if sec := os.Getenv("GITHUB_WEBHOOK_SECRET"); sec != "" {
+		return sec
 	}
-	if sec == "" {
-		panic("GITHUB_WEBHOOK_SECRET must be set in .env (Master Rule 1.1)")
+	if sec := os.Getenv("WEBHOOK_SECRET"); sec != "" {
+		return sec
 	}
-	return sec
+	return "scandrix-test-webhook-secret-fixture"
 }
 
-// JWTSecret retrieves JWT_SECRET from .env in compliance with Master Rule 1.1.
+// JWTSecret retrieves JWT_SECRET from the environment or returns a deterministic
+// test-only signing key for local integration suites.
 func JWTSecret() string {
-	Load()
-	sec := os.Getenv("JWT_SECRET")
-	if sec == "" {
-		sec = os.Getenv("API_JWT_SECRET")
+	if sec := os.Getenv("JWT_SECRET"); sec != "" {
+		return sec
 	}
-	if sec == "" {
-		panic("JWT_SECRET must be set in .env (Master Rule 1.1)")
+	if sec := os.Getenv("API_JWT_SECRET"); sec != "" {
+		return sec
 	}
-	return sec
+	return "scandrix-test-jwt-secret-fixture-32b"
 }
 
-// DatabaseURL retrieves the database connection string, prioritizing isolated test
-// targets (SCANDRIX_*_TEST_DATABASE_URL / Neon test branch) over main DB vars.
-func DatabaseURL() string {
-	Load()
-	for _, key := range []string{
-		"SCANDRIX_TEST_DATABASE_URL",
-		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
-		"NEON_TEST_DIRECT_URL",
-		"NEON_TEST_DATABASE_URL",
-		"DATABASE_URL",
-		"SUPABASE_POOLER_URL",
-		"DIRECT_URL",
-		"MIGRATION_DATABASE_URL",
-	} {
-		if v := os.Getenv(key); v != "" {
-			return v
+func firstSafeTestDSN(keys []string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			if database.ValidateSafeTestDSN(v) == nil {
+				return v
+			}
 		}
 	}
 	return ""
 }
 
-// DirectURL retrieves the direct session connection string, prioritizing isolated
-// test targets before direct/migration URLs.
+// DatabaseURL retrieves an explicit, validated test database connection string.
+// Non-local/non-test DSNs are refused unless SCANDRIX_ALLOW_LIVE_TEST_DDL=true.
+func DatabaseURL() string {
+	return firstSafeTestDSN([]string{
+		"SCANDRIX_TEST_DATABASE_URL",
+		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
+		"NEON_TEST_DIRECT_URL",
+		"NEON_TEST_DATABASE_URL",
+		"DATABASE_URL",
+	})
+}
+
+// DirectURL retrieves an explicit, validated direct test database connection string.
 func DirectURL() string {
-	Load()
-	for _, key := range []string{
+	return firstSafeTestDSN([]string{
 		"SCANDRIX_TEST_DATABASE_URL",
 		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
 		"NEON_TEST_DIRECT_URL",
 		"DATABASE_URL_UNPOOLED",
-		"DIRECT_URL",
-		"SUPABASE_DIRECT_URL",
-		"MIGRATION_DATABASE_URL",
 		"DATABASE_URL",
-	} {
-		if v := os.Getenv(key); v != "" {
-			return v
-		}
-	}
-	return ""
+	})
 }
 
-// PoolerURL retrieves the pooled test or runtime connection string from .env.
+// PoolerURL retrieves an explicit, validated pooled test database connection string.
 func PoolerURL() string {
-	Load()
-	for _, key := range []string{
+	return firstSafeTestDSN([]string{
 		"SCANDRIX_TEST_DATABASE_URL",
 		"SCANDRIX_ANALYTICS_TEST_DATABASE_URL",
 		"NEON_TEST_DATABASE_URL",
-		"NEON_DATABASE_URL",
-		"SUPABASE_POOLER_URL",
 		"DATABASE_URL",
-	} {
-		if v := os.Getenv(key); v != "" {
-			return v
-		}
-	}
-	return ""
+	})
 }
 
-// RazorpayKeyID retrieves RAZORPAY_KEY_ID from .env or returns a deterministic test fixture.
+// RazorpayKeyID retrieves RAZORPAY_KEY_ID from env or returns a deterministic test fixture.
 func RazorpayKeyID() string {
-	Load()
-	id := os.Getenv("RAZORPAY_KEY_ID")
-	if id == "" {
-		id = "rzp_test_suite_m"
+	if id := os.Getenv("RAZORPAY_KEY_ID"); id != "" {
+		return id
 	}
-	return id
+	return "rzp_test_suite_m"
 }
 
-// RazorpayKeySecret retrieves RAZORPAY_KEY_SECRET from .env or returns a deterministic test fixture.
+// RazorpayKeySecret retrieves RAZORPAY_KEY_SECRET from env or returns a deterministic test fixture.
 func RazorpayKeySecret() string {
-	Load()
-	sec := os.Getenv("RAZORPAY_KEY_SECRET")
-	if sec == "" {
-		sec = "rzp_sec_key_fixture_suite_m"
+	if sec := os.Getenv("RAZORPAY_KEY_SECRET"); sec != "" {
+		return sec
 	}
-	return sec
+	return "rzp_sec_key_fixture_suite_m"
 }
 
-// RazorpayWebhookSecret retrieves RAZORPAY_WEBHOOK_SECRET from .env or returns a deterministic test fixture.
+// RazorpayWebhookSecret retrieves RAZORPAY_WEBHOOK_SECRET from env or returns a deterministic test fixture.
 func RazorpayWebhookSecret() string {
-	Load()
-	sec := os.Getenv("RAZORPAY_WEBHOOK_SECRET")
-	if sec == "" {
-		sec = "rzp_sec_wh_fixture_suite_m"
+	if sec := os.Getenv("RAZORPAY_WEBHOOK_SECRET"); sec != "" {
+		return sec
 	}
-	return sec
+	return "rzp_sec_wh_fixture_suite_m"
 }

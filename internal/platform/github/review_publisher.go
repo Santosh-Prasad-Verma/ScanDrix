@@ -294,7 +294,6 @@ func (p *ReviewPublisher) PublishChunkedReviews(
 	return responses, nil
 }
 
-
 // buildSanitizedPayload normalizes multi-line diff coordinates and rolls overflow comments (>50)
 // into a collapsible markdown section inside the summary body.
 func buildSanitizedPayload(req BatchedReviewRequest) createReviewPayload {

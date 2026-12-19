@@ -2,6 +2,8 @@ package byok
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"strings"
 
 	"github.com/google/uuid"
@@ -216,6 +218,21 @@ func (f *FallbackSlot) FallbackToSlot() *NormalizedModel {
 	}
 }
 
+func looksLikeCiphertext(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "{") {
+		return true
+	}
+	if b, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(b) >= 28 {
+		return true
+	}
+	if len(trimmed) >= 56 && len(trimmed)%2 == 0 {
+		if b, err := hex.DecodeString(trimmed); err == nil && len(b) >= 28 {
+			return true
+		}
+	}
+	return false
+}
+
 func decryptSlotSecret(config *BYOKConfig, raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -234,8 +251,9 @@ func decryptSlotSecret(config *BYOKConfig, raw string) (string, bool) {
 	if dec, err := DecryptKey(trimmed); err == nil && dec != "" {
 		return dec, false
 	}
-	if strings.HasPrefix(trimmed, "{") {
-		// Never surface raw encrypted envelope JSON as a bearer/API key.
+	env := detectRuntimeEnv()
+	if env == "production" || env == "staging" || looksLikeCiphertext(trimmed) {
+		// Never forward raw ciphertext or failed-decrypt values as an API/bearer key.
 		return "", true
 	}
 	return raw, false

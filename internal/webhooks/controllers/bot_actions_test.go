@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,7 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/chatops"
+	"github.com/scandrix/backend/internal/triage"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 func generateSlackHeaders(secret string, body []byte) (string, string) {
@@ -269,5 +274,139 @@ func TestBotActions_ErrorResponsesSanitized(t *testing.T) {
 	}
 	if strings.Contains(rr4.Body.String(), "unmarshal") || strings.Contains(rr4.Body.String(), "invalid character") {
 		t.Fatalf("bad request Teams error leaked internal detail: %q", rr4.Body.String())
+	}
+}
+
+type mockBotAuthzStore struct {
+	bindings map[string]uuid.UUID
+	approved map[string]bool
+	links    map[string]*triage.UserSlackLink
+	roles    map[uuid.UUID]struct {
+		role   string
+		active bool
+	}
+}
+
+func (m *mockBotAuthzStore) ResolveWorkspaceBinding(_ context.Context, p chatops.Provider, id string) (uuid.UUID, error) {
+	return m.bindings[string(p)+":"+id], nil
+}
+func (m *mockBotAuthzStore) ResolveWorkspaceForSlackTeam(context.Context, string) (uuid.UUID, error) {
+	return uuid.Nil, nil
+}
+func (m *mockBotAuthzStore) IsChannelApproved(_ context.Context, wsID uuid.UUID, p chatops.Provider, tID, cID string) (bool, error) {
+	return m.approved[wsID.String()+":"+string(p)+":"+tID+":"+cID], nil
+}
+func (m *mockBotAuthzStore) GetWorkspaceMemberRole(_ context.Context, _, userID uuid.UUID) (string, bool, error) {
+	r, ok := m.roles[userID]
+	if !ok {
+		return "", false, nil
+	}
+	return r.role, r.active, nil
+}
+func (m *mockBotAuthzStore) ResolveSlackUserByExternalID(_ context.Context, wsID uuid.UUID, teamID, slackUserID string) (*triage.UserSlackLink, error) {
+	return m.links[wsID.String()+":"+teamID+":"+slackUserID], nil
+}
+
+type mockBotActionRepo struct {
+	outboxCount  int
+	resolvedKeys []string
+}
+
+func (r *mockBotActionRepo) InsertOutboxEvent(context.Context, *models.OutboxRecord) error {
+	r.outboxCount++
+	return nil
+}
+func (r *mockBotActionRepo) ResolveFindingByTicketKey(_ context.Context, _ uuid.UUID, _, key, _, _ string) (int, error) {
+	r.resolvedKeys = append(r.resolvedKeys, key)
+	return 1, nil
+}
+
+func TestBotActions_EnforceTenantBindingAndMemberRBAC(t *testing.T) {
+	wsBound := uuid.New()
+	wsOther := uuid.New()
+	viewerID := uuid.New()
+	memberID := uuid.New()
+
+	authz := &mockBotAuthzStore{
+		bindings: map[string]uuid.UUID{
+			"slack:T_OK":      wsBound,
+			"teams:TENANT_OK": wsBound,
+		},
+		approved: map[string]bool{
+			wsBound.String() + ":teams:TENANT_OK:CH_APPROVED": true,
+		},
+		links: map[string]*triage.UserSlackLink{
+			wsBound.String() + ":T_OK:U_VIEWER": {UserID: viewerID},
+			wsBound.String() + ":T_OK:U_MEMBER": {UserID: memberID},
+		},
+		roles: map[uuid.UUID]struct {
+			role   string
+			active bool
+		}{
+			viewerID: {role: "viewer", active: true},
+			memberID: {role: "member", active: true},
+		},
+	}
+	repo := &mockBotActionRepo{}
+	ctrl := controllers.NewBotActionsController(nil, "slack-sec", "teams-sec").WithAuthzStore(authz, repo)
+
+	doSlack := func(teamID, userID, valJSON string) *httptest.ResponseRecorder {
+		form := url.Values{}
+		form.Set("payload", fmt.Sprintf(`{"type":"block_actions","team":{"id":%q},"user":{"id":%q,"username":"actor"},"actions":[{"action_id":"approve_pr","value":%q}]}`, teamID, userID, valJSON))
+		rawBody := form.Encode()
+		sig, ts := generateSlackHeaders("slack-sec", []byte(rawBody))
+		req := httptest.NewRequest(http.MethodPost, "/slack/actions", bytes.NewBufferString(rawBody))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Slack-Signature", sig)
+		req.Header.Set("X-Slack-Request-Timestamp", ts)
+		rr := httptest.NewRecorder()
+		ctrl.HandleSlackActions(rr, req)
+		return rr
+	}
+
+	// 1. Unlinked Slack user rejected (403)
+	if rr := doSlack("T_OK", "U_UNLINKED", fmt.Sprintf(`{"workspace_id":%q,"repo":"acme/api","pr_number":1}`, wsBound)); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected unlinked Slack user 403, got %d", rr.Code)
+	}
+	// 2. Spoofed cross-workspace ID rejected (403)
+	if rr := doSlack("T_OK", "U_MEMBER", fmt.Sprintf(`{"workspace_id":%q,"repo":"acme/api","pr_number":1}`, wsOther)); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected workspace mismatch 403, got %d", rr.Code)
+	}
+	// 3. Viewer role rejected for approve_pr (403)
+	if rr := doSlack("T_OK", "U_VIEWER", fmt.Sprintf(`{"workspace_id":%q,"repo":"acme/api","pr_number":1}`, wsBound)); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected viewer Slack user 403, got %d", rr.Code)
+	}
+	// 4. Linked active Member succeeds (200)
+	if rr := doSlack("T_OK", "U_MEMBER", fmt.Sprintf(`{"workspace_id":%q,"repo":"acme/api","pr_number":1}`, wsBound)); rr.Code != http.StatusOK {
+		t.Fatalf("expected linked member Slack approve_pr 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 5. Teams unapproved channel rejected (403), Entra #EXT# guest rejected (403), approved channel accepted (200)
+	doTeams := func(tenantID, channelID, aadID, wsClaim string) *httptest.ResponseRecorder {
+		payload := map[string]any{
+			"type":         "invoke",
+			"from":         map[string]any{"id": aadID, "aadObjectId": aadID, "name": "Teams User"},
+			"channelData":  map[string]any{"tenant": map[string]any{"id": tenantID}},
+			"conversation": map[string]any{"id": channelID},
+			"value":        map[string]any{"action": "approve_pr", "repo": "acme/api", "pr_number": 9, "workspace_id": wsClaim},
+		}
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/teams/actions", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer teams-sec")
+		rr := httptest.NewRecorder()
+		ctrl.HandleTeamsActions(rr, req)
+		return rr
+	}
+	if rr := doTeams("TENANT_OK", "CH_APPROVED", "guest#EXT#@evil.com", wsBound.String()); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected Entra #EXT# guest 403, got %d", rr.Code)
+	}
+	if rr := doTeams("TENANT_OK", "CH_UNAPPROVED", "aad-1", wsBound.String()); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected unapproved Teams channel 403, got %d", rr.Code)
+	}
+	if rr := doTeams("TENANT_OK", "CH_APPROVED", "aad-1", wsBound.String()); rr.Code != http.StatusOK {
+		t.Fatalf("expected approved Teams channel 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if repo.outboxCount != 2 {
+		t.Fatalf("expected exactly 2 outbox events recorded after authorized actions, got %d", repo.outboxCount)
 	}
 }

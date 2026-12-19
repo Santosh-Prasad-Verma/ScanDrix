@@ -27,6 +27,9 @@ func TestReviewAnalyticsPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("SCANDRIX_ANALYTICS_TEST_DATABASE_URL is not configured")
 	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		t.Skip(err.Error())
+	}
 	ctx := context.Background()
 	admin, err := pgxpool.New(ctx, dsn)
 	require.NoError(t, err)

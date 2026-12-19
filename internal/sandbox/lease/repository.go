@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ type ISandboxLeaseRepository interface {
 	MarkInvalidated(ctx context.Context, prKey string) error
 	FindByPrKey(ctx context.Context, prKey string) (*SandboxLease, error)
 	FindExpired(ctx context.Context, now time.Time) ([]*SandboxLease, error)
+	ListActiveExternalIDs(ctx context.Context, now time.Time) (map[string]struct{}, error)
 	Delete(ctx context.Context, prKey string) error
 	SetKillAt(ctx context.Context, prKey string, killAt time.Time) error
 	ClearKillAt(ctx context.Context, prKey string) error
@@ -279,10 +281,20 @@ func (r *PgSandboxLeaseRepository) MarkInvalidated(ctx context.Context, prKey st
 	query := `
 		UPDATE sandbox_leases
 		SET state = 'INVALIDATED'
-		WHERE pr_key = $1 AND state IN ('CREATING', 'READY');
+		WHERE (pr_key = $1 OR ($2 != '' AND pr_key LIKE $2 ESCAPE '\'))
+		  AND state IN ('CREATING', 'READY');
 	`
-	_, err := r.execAsSystem(ctx, query, prKey)
+	likePrefix := ""
+	if strings.Count(prKey, ":") == 2 {
+		likePrefix = escapeLikeLiteral(prKey) + ":%"
+	}
+	_, err := r.execAsSystem(ctx, query, prKey, likePrefix)
 	return err
+}
+
+func escapeLikeLiteral(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 func (r *PgSandboxLeaseRepository) FindByPrKey(ctx context.Context, prKey string) (*SandboxLease, error) {
@@ -342,6 +354,40 @@ func (r *PgSandboxLeaseRepository) FindExpired(ctx context.Context, now time.Tim
 		return nil, err
 	}
 	return result, nil
+}
+
+func (r *PgSandboxLeaseRepository) ListActiveExternalIDs(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("database pool uninitialized")
+	}
+
+	query := `
+		SELECT sandbox_id, external_sandbox_id
+		FROM sandbox_leases
+		WHERE state IN ('CREATING', 'READY', 'PAUSED')
+		  AND expires_at >= $1;
+	`
+
+	active := make(map[string]struct{})
+	err := r.queryAsSystem(ctx, func(rows pgx.Rows) error {
+		for rows.Next() {
+			var sbxID, extID *string
+			if err := rows.Scan(&sbxID, &extID); err != nil {
+				return err
+			}
+			if sbxID != nil && *sbxID != "" {
+				active[*sbxID] = struct{}{}
+			}
+			if extID != nil && *extID != "" {
+				active[*extID] = struct{}{}
+			}
+		}
+		return rows.Err()
+	}, query, now)
+	if err != nil {
+		return nil, err
+	}
+	return active, nil
 }
 
 func (r *PgSandboxLeaseRepository) Delete(ctx context.Context, prKey string) error {
@@ -591,9 +637,16 @@ func (m *MemorySandboxLeaseRepository) MarkInvalidated(ctx context.Context, prKe
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	lease, ok := m.leases[prKey]
-	if ok && (lease.State == StateCreating || lease.State == StateReady) {
-		lease.State = StateInvalidated
+	matchPrefix := ""
+	if strings.Count(prKey, ":") == 2 {
+		matchPrefix = prKey + ":"
+	}
+	for k, lease := range m.leases {
+		if k == prKey || (matchPrefix != "" && strings.HasPrefix(k, matchPrefix)) {
+			if lease.State == StateCreating || lease.State == StateReady {
+				lease.State = StateInvalidated
+			}
+		}
 	}
 	return nil
 }
@@ -622,6 +675,25 @@ func (m *MemorySandboxLeaseRepository) FindExpired(ctx context.Context, now time
 		}
 	}
 	return expired, nil
+}
+
+func (m *MemorySandboxLeaseRepository) ListActiveExternalIDs(ctx context.Context, now time.Time) (map[string]struct{}, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	active := make(map[string]struct{})
+	for _, l := range m.leases {
+		if l.State == StateInvalidated || l.ExpiresAt.Before(now) {
+			continue
+		}
+		if l.SandboxID != "" {
+			active[l.SandboxID] = struct{}{}
+		}
+		if l.ExternalSandboxID != "" {
+			active[l.ExternalSandboxID] = struct{}{}
+		}
+	}
+	return active, nil
 }
 
 func (m *MemorySandboxLeaseRepository) Delete(ctx context.Context, prKey string) error {

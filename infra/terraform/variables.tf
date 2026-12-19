@@ -144,7 +144,7 @@ variable "private_subnet_cidrs" {
 variable "api_cpu" {
   type        = number
   description = "CPU units for the API container (256 = 0.25 vCPU, 512 = 0.5 vCPU, 1024 = 1 vCPU)"
-  default     = 512
+  default     = 1024
 
   validation {
     condition     = var.api_cpu >= 256 && var.api_cpu <= 8192
@@ -156,7 +156,7 @@ variable "api_cpu" {
 variable "api_memory" {
   type        = number
   description = "Memory for the API container in MB"
-  default     = 1024
+  default     = 2048
 
   validation {
     condition     = var.api_memory >= 512 && var.api_memory <= 32768
@@ -167,12 +167,12 @@ variable "api_memory" {
 
 variable "api_desired_count" {
   type        = number
-  description = "Number of API task instances to run in ECS"
-  default     = 1
+  description = "Number of API task instances to run in ECS (2+ recommended for zero-downtime HA deployments)"
+  default     = 2
 
   validation {
     condition     = var.api_desired_count >= 0 && var.api_desired_count <= 50
-    error_message = "api_desired_count must be between 0 and 50 (current default 1)."
+    error_message = "api_desired_count must be between 0 and 50 (default 2 for HA)."
   }
 
 }
@@ -180,7 +180,7 @@ variable "api_desired_count" {
 variable "worker_cpu" {
   type        = number
   description = "CPU units for the background worker container"
-  default     = 256
+  default     = 1024
 
   validation {
     condition     = var.worker_cpu >= 256 && var.worker_cpu <= 8192
@@ -192,7 +192,7 @@ variable "worker_cpu" {
 variable "worker_memory" {
   type        = number
   description = "Memory for the background worker container in MB"
-  default     = 512
+  default     = 2048
 
   validation {
     condition     = var.worker_memory >= 512 && var.worker_memory <= 32768
@@ -204,11 +204,11 @@ variable "worker_memory" {
 variable "worker_desired_count" {
   type        = number
   description = "Number of worker task instances to run in ECS"
-  default     = 1
+  default     = 2
 
   validation {
     condition     = var.worker_desired_count >= 0 && var.worker_desired_count <= 50
-    error_message = "worker_desired_count must be between 0 and 50 (current default 1)."
+    error_message = "worker_desired_count must be between 0 and 50 (default 2 for HA)."
   }
 
 }
@@ -216,11 +216,11 @@ variable "worker_desired_count" {
 variable "worker_min_capacity" {
   type        = number
   description = "Minimum number of worker tasks in the auto-scaling group"
-  default     = 1
+  default     = 2
 
   validation {
     condition     = var.worker_min_capacity >= 0 && var.worker_min_capacity <= 50
-    error_message = "worker_min_capacity must be between 0 and 50 (current default 1)."
+    error_message = "worker_min_capacity must be between 0 and 50 (default 2)."
   }
 
 }
@@ -228,7 +228,7 @@ variable "worker_min_capacity" {
 variable "worker_max_capacity" {
   type        = number
   description = "Maximum number of worker tasks in the auto-scaling group"
-  default     = 4
+  default     = 8
   validation {
     condition     = var.worker_max_capacity >= var.worker_min_capacity
     error_message = "worker_max_capacity must be greater than or equal to worker_min_capacity."
@@ -364,7 +364,7 @@ variable "cloudflare_account_id" {
 
 variable "enable_nat_gateway" {
   type        = bool
-  description = "Create NAT Gateway ($33/mo). False = public subnets + VPC endpoints, for $100-credit path with Supabase/CloudAMQP external."
+  description = "Create NAT Gateway ($33/mo). False = public subnets + VPC endpoints, for $100-credit path with Neon/CloudAMQP external."
   default     = false
 }
 
@@ -401,4 +401,77 @@ variable "worker_spot_weight" {
     condition     = var.worker_spot_weight >= 0 && var.worker_spot_weight <= 100
     error_message = "worker_spot_weight must be between 0 and 100."
   }
+}
+
+# ─────────────────────────────────────────────────────────────
+# P0-05: Isolated Secretless Git Clone Enclave Variables
+# ─────────────────────────────────────────────────────────────
+variable "enable_clone_enclave" {
+  type        = bool
+  description = "Deploy the isolated secretless clone-enclave Fargate service and restrict worker repo clones to opaque archives"
+  default     = false
+}
+
+variable "clone_enclave_image_tag" {
+  type        = string
+  description = "Immutable release or commit-SHA tag for the clone-enclave container image"
+  default     = "disabled"
+
+  validation {
+    condition     = length(trimspace(var.clone_enclave_image_tag)) > 0 && !startswith(trimspace(var.clone_enclave_image_tag), "latest")
+    error_message = "clone_enclave_image_tag must be an explicit immutable tag (or 'disabled' when enable_clone_enclave=false), never 'latest'."
+  }
+}
+
+variable "clone_enclave_cpu" {
+  type        = number
+  description = "CPU units for the clone-enclave container (256 = 0.25 vCPU, 512 = 0.5 vCPU)"
+  default     = 512
+}
+
+variable "clone_enclave_memory" {
+  type        = number
+  description = "Memory (MiB) for the clone-enclave container"
+  default     = 1024
+}
+
+variable "clone_enclave_desired_count" {
+  type        = number
+  description = "Desired count of clone-enclave Fargate tasks when enabled"
+  default     = 1
+}
+
+variable "clone_enclave_proxy_url" {
+  type        = string
+  description = "Optional external internal-VPC allowlist HTTP proxy URL for clone-enclave egress; when empty and enable_clone_enclave_proxy=true, Terraform wires the managed Squid allowlist proxy"
+  default     = ""
+}
+
+variable "enable_clone_enclave_proxy" {
+  type        = bool
+  description = "Deploy the dedicated Squid HTTP CONNECT allowlist proxy (github.com/gitlab.com/bitbucket.org:443 ONLY) alongside clone-enclave when clone_enclave_proxy_url is unset"
+  default     = true
+}
+
+variable "clone_enclave_proxy_image_tag" {
+  type        = string
+  description = "Immutable release or commit-SHA tag for the clone-egress-proxy container image"
+  default     = "disabled"
+
+  validation {
+    condition     = length(trimspace(var.clone_enclave_proxy_image_tag)) > 0 && !startswith(trimspace(var.clone_enclave_proxy_image_tag), "latest")
+    error_message = "clone_enclave_proxy_image_tag must be an explicit immutable tag (or 'disabled' when disabled), never 'latest'."
+  }
+}
+
+variable "clone_enclave_proxy_cpu" {
+  type        = number
+  description = "CPU units for the clone-egress-proxy container"
+  default     = 256
+}
+
+variable "clone_enclave_proxy_memory" {
+  type        = number
+  description = "Memory (MiB) for the clone-egress-proxy container"
+  default     = 512
 }

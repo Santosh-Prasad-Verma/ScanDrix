@@ -227,6 +227,26 @@ func TestPostgresSuggestionEmbeddedRepository_CRUDDeleteAndFailClosed(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "disk full")
 
+	// DB-006: Find must push filter criteria and LIMIT/OFFSET into SQL rather than fetching unbounded rows.
+	runner.queries = nil
+	_, err = repo.Find(ctx, suggestionembedded.SuggestionFilter{
+		OrganizationID:     wsID.String(),
+		RepositoryID:       "repo-1",
+		RepositoryFullName: "org/repo",
+		Language:           "go",
+		FeedbackType:       "positive",
+		Limit:              25,
+		Offset:             10,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, runner.queries)
+	lastSQL := runner.queries[len(runner.queries)-1]
+	assert.Contains(t, lastSQL, "->> 'repository_id'")
+	assert.Contains(t, lastSQL, "->> 'repository_full_name'")
+	assert.Contains(t, lastSQL, "->> 'language'")
+	assert.Contains(t, lastSQL, "->> 'feedback_type'")
+	assert.Contains(t, lastSQL, "LIMIT $7 OFFSET $8")
+
 	// Nil DB runner constructed with Postgres constructor fails closed (never silently uses RAM)
 	unwired := repositories.NewPostgresSuggestionEmbeddedRepository(nil)
 	_, err = unwired.Create(ctx, suggestionembedded.SuggestionEmbedded{

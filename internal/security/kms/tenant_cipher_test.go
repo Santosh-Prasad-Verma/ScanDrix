@@ -2,8 +2,12 @@ package kms_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -135,4 +139,107 @@ func TestEncryptAndDecryptWithTenantKMS_EnforcesAADAndRevocation(t *testing.T) {
 	platPlain, err := kms.DecryptWithTenantKMS(ctx, router, wsOther, kms.PurposeIntegrationToken, platCipher)
 	require.NoError(t, err)
 	assert.Equal(t, "ghp_platform_tok", platPlain)
+}
+
+func TestEncryptAndDecryptRepoSecretWithTenantKMS_EnforcesRepoAndAWSKMSContext(t *testing.T) {
+	ctx := context.Background()
+	store := kms.NewMemKMSBindingStore()
+	fallback, err := kms.NewLocalMemoryKMS(kms.PlatformFallbackKeyID)
+	require.NoError(t, err)
+
+	wsID := uuid.New()
+	repoA := uuid.New()
+	repoB := uuid.New()
+
+	var encryptCtxSeen []map[string]string
+	var decryptCtxSeen []map[string]string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		var body struct {
+			Plaintext         string            `json:"Plaintext"`
+			CiphertextBlob    string            `json:"CiphertextBlob"`
+			EncryptionContext map[string]string `json:"EncryptionContext"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		w.Header().Set("Content-Type", "application/json")
+		switch target {
+		case "TrentService.Encrypt":
+			encryptCtxSeen = append(encryptCtxSeen, body.EncryptionContext)
+			encCtxJSON, _ := json.Marshal(body.EncryptionContext)
+			wrapped := base64.StdEncoding.EncodeToString([]byte(string(encCtxJSON) + "::" + body.Plaintext))
+			_ = json.NewEncoder(w).Encode(map[string]string{"CiphertextBlob": wrapped})
+		case "TrentService.Decrypt":
+			decryptCtxSeen = append(decryptCtxSeen, body.EncryptionContext)
+			raw, dErr := base64.StdEncoding.DecodeString(body.CiphertextBlob)
+			require.NoError(t, dErr)
+			parts := strings.SplitN(string(raw), "::", 2)
+			require.Len(t, parts, 2)
+			var origCtx map[string]string
+			require.NoError(t, json.Unmarshal([]byte(parts[0]), &origCtx))
+			if !reflect.DeepEqual(origCtx, body.EncryptionContext) {
+				http.Error(w, `{"__type":"InvalidCiphertextException"}`, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"Plaintext": parts[1]})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	_, err = store.UpsertBinding(ctx, kms.TenantKMSBinding{
+		WorkspaceID: wsID,
+		Provider:    "aws_kms",
+		KeyURI:      "arn:aws:kms:us-east-1:111122223333:key/repo-cmek",
+		Active:      true,
+	})
+	require.NoError(t, err)
+
+	awsProv, err := kms.NewAWSKMSProvider(kms.CloudKMSConfig{
+		Provider:   "aws_kms",
+		Region:     "us-east-1",
+		Endpoint:   srv.URL,
+		AccessKey:  "AKIA_TEST_KEY",
+		SecretKey:  "secret-test-key",
+		HTTPClient: srv.Client(),
+	})
+	require.NoError(t, err)
+
+	router := kms.NewTenantKMSRouter(store, fallback, func(kms.TenantKMSBinding) (kms.MasterKeyProvider, error) {
+		return awsProv, nil
+	})
+	defer router.Stop()
+
+	sealed, err := kms.EncryptRepoSecretWithTenantKMS(ctx, router, wsID, repoA, kms.PurposeRepoReadOnlyClone, "glpat-ro-only-repoA")
+	require.NoError(t, err)
+	require.Len(t, encryptCtxSeen, 1)
+	assert.Equal(t, map[string]string{
+		"workspace_id":  wsID.String(),
+		"repository_id": repoA.String(),
+		"purpose":       kms.PurposeRepoReadOnlyClone,
+	}, encryptCtxSeen[0])
+
+	// Valid decrypt under matching (wsID, repoA)
+	plain, err := kms.DecryptRepoSecretWithTenantKMS(ctx, router, wsID, repoA, kms.PurposeRepoReadOnlyClone, sealed)
+	require.NoError(t, err)
+	assert.Equal(t, "glpat-ro-only-repoA", plain)
+	require.Len(t, decryptCtxSeen, 1)
+	assert.Equal(t, encryptCtxSeen[0], decryptCtxSeen[0])
+
+	// Wrong repo_id must fail closed before/at AAD & context verification
+	_, err = kms.DecryptRepoSecretWithTenantKMS(ctx, router, wsID, repoB, kms.PurposeRepoReadOnlyClone, sealed)
+	require.ErrorIs(t, err, kms.ErrTenantKMSMismatch)
+
+	// Workspace-only decrypt must fail closed on repo-bound envelope
+	_, err = kms.DecryptWithTenantKMS(ctx, router, wsID, kms.PurposeRepoReadOnlyClone, sealed)
+	require.ErrorIs(t, err, kms.ErrTenantKMSMismatch)
+
+	// Tampered repository_id metadata still fails AES-GCM AAD + AWS KMS EncryptionContext
+	var env kms.EncryptedEnvelope
+	require.NoError(t, json.Unmarshal([]byte(sealed), &env))
+	env.RepositoryID = repoB.String()
+	tampered, _ := json.Marshal(env)
+	_, err = kms.DecryptRepoSecretWithTenantKMS(ctx, router, wsID, repoB, kms.PurposeRepoReadOnlyClone, string(tampered))
+	require.Error(t, err)
 }

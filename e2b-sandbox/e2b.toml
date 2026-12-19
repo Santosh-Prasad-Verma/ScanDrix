@@ -1,12 +1,8 @@
-# ScanDrix E2B Sandbox Template Configuration
-# You can use template ID or template name (scandrix-sandbox) to create a sandbox:
+# ScanDrix P0-02 E2B Pro Sandbox Templates
+#
+# VM-A (static analyzers, 1.5 GiB / 2 vCPU): alias = "scandrix-static-vm" (E2B_TEMPLATE_STATIC_ID)
+# VM-B (isolated test & verify, 4 GiB / 4 vCPU): alias = "scandrix-test-vm" (E2B_TEMPLATE_TEST_ID)
+# Built via `e2b-sandbox/build.ts` (zero sudo, uid=10001, SUID-stripped, zero Shadowsocks).
 
-# JS/TS SDK
-# import { Sandbox } from 'e2b'
-# const sandbox = await Sandbox.create('scandrix-sandbox')
-
-# Go SDK / REST API:
-# POST https://api.e2b.dev/sandboxes {"templateID": "scandrix-sandbox"}
-
-dockerfile = "e2b.Dockerfile"
-template_name = "scandrix-sandbox"
+dockerfile = "../docker/sandbox.Dockerfile"
+template_name = "scandrix-static-vm"

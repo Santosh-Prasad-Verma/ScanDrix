@@ -36,6 +36,11 @@ func (p *LocalSandboxProvider) IsAvailable() bool {
 	return true
 }
 
+// IsLoopbackReachable reports that local host sandboxes can reach API loopback collectors.
+func (p *LocalSandboxProvider) IsLoopbackReachable() bool {
+	return p != nil
+}
+
 func (p *LocalSandboxProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.CreateSandboxParams) (sandbox.SandboxInstance, error) {
 	tempDir, err := os.MkdirTemp("", "scandrix-sandbox-local-*")
 	if err != nil {
@@ -176,7 +181,6 @@ func NewLocalSandboxInstance(repoDir, baseBranch string) *LocalSandboxInstance {
 		baseBranch: baseBranch,
 	}
 }
-
 
 func (s *LocalSandboxInstance) GetID() uuid.UUID {
 	return s.id

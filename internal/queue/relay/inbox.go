@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const defaultInboxLeaseTTL = 5 * time.Minute
+
 // InboxStore persists inbox records across distributed worker instances.
 type InboxStore interface {
 	ClaimInboxMessage(ctx context.Context, messageID, consumerID string) (bool, error)
@@ -16,11 +18,18 @@ type InboxStore interface {
 	ReleaseInboxMessage(ctx context.Context, messageID, consumerID string, attemptCount int) error
 }
 
+// LeaseAwareInboxStore is optionally implemented by InboxStore backends that enforce
+// lease expiry so crashed PROCESSING workers can be reclaimed automatically.
+type LeaseAwareInboxStore interface {
+	ClaimInboxMessageWithLease(ctx context.Context, messageID, consumerID string, leaseTTL time.Duration) (bool, error)
+}
+
 // InboxDeduplicator enforces idempotent execution for incoming asynchronous consumers.
 type InboxDeduplicator struct {
-	store   InboxStore
-	mu      sync.Mutex
-	records map[string]*InboxRecord // key: messageID:consumerID
+	store    InboxStore
+	leaseTTL time.Duration
+	mu       sync.Mutex
+	records  map[string]*InboxRecord // key: messageID:consumerID
 }
 
 // NewInboxDeduplicator initializes the inbox idempotency engine with optional persistent backend.
@@ -30,40 +39,77 @@ func NewInboxDeduplicator(store ...InboxStore) *InboxDeduplicator {
 		s = store[0]
 	}
 	return &InboxDeduplicator{
-		store:   s,
-		records: make(map[string]*InboxRecord),
+		store:    s,
+		leaseTTL: defaultInboxLeaseTTL,
+		records:  make(map[string]*InboxRecord),
 	}
 }
 
-// ClaimMessage attempts to atomically claim a message for processing.
-// Returns (true, nil) if the claim succeeded, (false, nil) if already processed or processing.
+// SetLeaseTTL configures the in-flight processing lease duration before a stalled claim becomes reclaimable.
+func (d *InboxDeduplicator) SetLeaseTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	d.mu.Lock()
+	d.leaseTTL = ttl
+	d.mu.Unlock()
+}
+
+// ClaimMessage attempts to atomically claim a message using the deduplicator's default lease TTL.
 func (d *InboxDeduplicator) ClaimMessage(ctx context.Context, messageID, consumerID string) (bool, error) {
+	return d.ClaimMessageWithLease(ctx, messageID, consumerID, 0)
+}
+
+// ClaimMessageWithLease attempts to atomically claim a message for processing with an explicit processing lease.
+// Returns (true, nil) if the claim succeeded, (false, nil) if already completed or held under an active lease.
+func (d *InboxDeduplicator) ClaimMessageWithLease(ctx context.Context, messageID, consumerID string, leaseTTL time.Duration) (bool, error) {
+	if leaseTTL <= 0 {
+		d.mu.Lock()
+		leaseTTL = d.leaseTTL
+		d.mu.Unlock()
+		if leaseTTL <= 0 {
+			leaseTTL = defaultInboxLeaseTTL
+		}
+	}
+
 	if d.store != nil {
+		if leaseStore, ok := d.store.(LeaseAwareInboxStore); ok {
+			return leaseStore.ClaimInboxMessageWithLease(ctx, messageID, consumerID, leaseTTL)
+		}
 		return d.store.ClaimInboxMessage(ctx, messageID, consumerID)
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	now := time.Now().UTC()
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	rec, exists := d.records[key]
 
 	if exists {
-		if rec.Status == InboxCompleted || rec.Status == InboxProcessing {
-			return false, nil // Duplicate detected
+		if rec.Status == InboxCompleted {
+			return false, nil
 		}
-		// Message was released for retry or failed; reclaim
+		if rec.Status == InboxProcessing && (rec.LeaseExpiresAt.IsZero() || rec.LeaseExpiresAt.After(now)) {
+			return false, nil // Duplicate or active non-expired lease
+		}
+		if rec.Status == InboxProcessing {
+			rec.AttemptCount++
+		}
+		// Message was released for retry, failed, or its processing lease expired; reclaim atomically.
 		rec.Status = InboxProcessing
-		rec.ProcessedAt = time.Now().UTC()
+		rec.ProcessedAt = now
+		rec.LeaseExpiresAt = now.Add(leaseTTL)
 		return true, nil
 	}
 
 	d.records[key] = &InboxRecord{
-		MessageID:    messageID,
-		ConsumerID:   consumerID,
-		Status:       InboxProcessing,
-		AttemptCount: 0,
-		ProcessedAt:  time.Now().UTC(),
+		MessageID:      messageID,
+		ConsumerID:     consumerID,
+		Status:         InboxProcessing,
+		AttemptCount:   0,
+		ProcessedAt:    now,
+		LeaseExpiresAt: now.Add(leaseTTL),
 	}
 	return true, nil
 }

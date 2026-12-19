@@ -1,11 +1,13 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -79,22 +81,29 @@ func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, pull
 	return all, nil
 }
 
-// FindStickyIssueCommentID locates the earliest existing comment containing marker (e.g. stickyProgressMarker)
-// so follow-up runs update the same thread in-place rather than spamming new comments.
-func (c *Client) FindStickyIssueCommentID(ctx context.Context, owner, repo string, pullNumber int, marker string) (int64, error) {
+// FindStickyIssueComment locates the earliest existing comment containing marker (e.g. stickyProgressMarker)
+// returning both its numeric comment ID and current body so callers can preserve stateful controls (checkboxes).
+func (c *Client) FindStickyIssueComment(ctx context.Context, owner, repo string, pullNumber int, marker string) (int64, string, error) {
 	if strings.TrimSpace(marker) == "" {
-		return 0, nil
+		return 0, "", nil
 	}
 	comments, err := c.ListIssueComments(ctx, owner, repo, pullNumber)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	for _, cm := range comments {
 		if strings.Contains(cm.Body, marker) {
-			return cm.ID, nil
+			return cm.ID, cm.Body, nil
 		}
 	}
-	return 0, nil
+	return 0, "", nil
+}
+
+// FindStickyIssueCommentID locates the earliest existing comment containing marker (e.g. stickyProgressMarker)
+// so follow-up runs update the same thread in-place rather than spamming new comments.
+func (c *Client) FindStickyIssueCommentID(ctx context.Context, owner, repo string, pullNumber int, marker string) (int64, error) {
+	id, _, err := c.FindStickyIssueComment(ctx, owner, repo, pullNumber, marker)
+	return id, err
 }
 
 // ListPullRequestReviews fetches submitted PR reviews for duplicate/idempotency verification.
@@ -173,4 +182,63 @@ func (c *Client) ListInstallationRepositories(ctx context.Context) ([]Installati
 		}
 	}
 	return repos, nil
+}
+
+// AddPRLabels applies one or more labels to a pull request (GitHub Issues Labels API).
+func (c *Client) AddPRLabels(ctx context.Context, owner, repo string, pullNumber int, labels []string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]any{"labels": labels})
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", strings.TrimRight(c.baseURL, "/"), owner, repo, pullNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("failed creating add labels request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github add labels failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("github add labels rejected (HTTP %d): %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// RemovePRLabel removes a label from a pull request (ignoring 404 Already Absent).
+func (c *Client) RemovePRLabel(ctx context.Context, owner, repo string, pullNumber int, label string) error {
+	if strings.TrimSpace(label) == "" {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels/%s", strings.TrimRight(c.baseURL, "/"), owner, repo, pullNumber, url.PathEscape(label))
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed creating remove label request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github remove label failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return fmt.Errorf("github remove label rejected (HTTP %d): %s", resp.StatusCode, string(body))
 }

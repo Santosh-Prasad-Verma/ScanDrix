@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,46 +21,78 @@ import (
 
 	"github.com/google/uuid"
 	sandbox "github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/telemetry"
 )
 
 const (
 	defaultE2BDomain     = "e2b.dev"
-	defaultE2BTimeoutSec = 35 * 60 // 35 minutes ceiling
+	defaultE2BTimeoutSec = DefaultHardenedTimeoutSec // 15 minutes ceiling (P0-03)
 	repoDir              = "/home/user/repo"
 )
 
-// defaultDenyOutCIDRs blocks RFC1918 private networks, CGNAT, loopback, and
-// link-local/cloud metadata ranges at the E2B microVM network boundary.
-var defaultDenyOutCIDRs = []string{
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
+var defaultE2BTransport = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 20,
+	TLSHandshakeTimeout: 5 * time.Second,
+	IdleConnTimeout:     90 * time.Second,
+}
+
+var defaultE2BHTTPClient = &http.Client{
+	Timeout:   60 * time.Second,
+	Transport: defaultE2BTransport,
+}
+
+func sharedE2BClient(base *http.Client, minTimeout time.Duration) *http.Client {
+	if base == nil {
+		base = defaultE2BHTTPClient
+	}
+	if minTimeout <= 0 || base.Timeout == 0 || base.Timeout >= minTimeout {
+		return base
+	}
+	transport := base.Transport
+	if transport == nil {
+		transport = defaultE2BTransport
+	}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       minTimeout,
+	}
 }
 
 // Config holds options for connecting to E2B and spinning up microVMs.
 type Config struct {
-	APIKey          string
-	Domain          string
-	Endpoint        string
-	TemplateID      string
-	TemplateGraphID string
-	ProxyHost       string
-	ProxyPort       string
-	ProxyPassword   string
-	ProxyMethod     string
-	AllowOut        []string
-	DenyOut         []string
-	HTTPClient      *http.Client
-	DefaultTTL      time.Duration
+	APIKey           string
+	Domain           string
+	Endpoint         string
+	Environment      string
+	TemplateID       string
+	TemplateStaticID string
+	TemplateTestID   string
+	TemplateGraphID  string
+	ProxyHost        string
+	ProxyPort        string
+	ProxyPassword    string
+	ProxyMethod      string
+	AllowOut         []string
+	DenyOut          []string
+	HTTPClient       *http.Client
+	DefaultTTL       time.Duration
+	KillSwitch       *KillSwitchController
 }
 
 // E2BProvider implements sandbox.ISandboxProvider using cloud-isolated E2B microVMs.
 type E2BProvider struct {
+	mu         sync.RWMutex
 	cfg        Config
 	httpClient *http.Client
+	guard      *PolicyGuardTransport
+	killSwitch *KillSwitchController
 }
 
 // NewE2BProvider initializes an E2B cloud microVM sandbox provider.
@@ -72,20 +106,169 @@ func NewE2BProvider(cfg Config) *E2BProvider {
 	if cfg.TemplateID == "" {
 		cfg.TemplateID = "scandrix-sandbox"
 	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 60 * time.Second}
+	baseClient := cfg.HTTPClient
+	if baseClient == nil {
+		baseClient = defaultE2BHTTPClient
 	}
+	timeout := baseClient.Timeout
+	if timeout <= 0 {
+		timeout = defaultE2BHTTPClient.Timeout
+	}
+	guard := NewPolicyGuardTransport(baseClient.Transport, cfg.Endpoint)
+	guardedClient := &http.Client{
+		Transport: guard,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return fmt.Errorf("%w: HTTP redirects are blocked on E2B client", ErrPolicyViolation)
+		},
+		Jar:     baseClient.Jar,
+		Timeout: timeout,
+	}
+	cfg.HTTPClient = guardedClient
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = time.Duration(defaultE2BTimeoutSec) * time.Second
 	}
+	ks := cfg.KillSwitch
+	if ks == nil {
+		ks = NewKillSwitchController(nil, cfg.Environment)
+	}
+	cfg.KillSwitch = ks
 	return &E2BProvider{
 		cfg:        cfg,
-		httpClient: cfg.HTTPClient,
+		httpClient: guardedClient,
+		guard:      guard,
+		killSwitch: ks,
 	}
 }
 
+// KillSwitch returns the provider's P0-04 kill-switch / circuit-breaker controller.
+func (p *E2BProvider) KillSwitch() *KillSwitchController {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.killSwitch
+}
+
+// SetKillSwitch replaces the provider's kill-switch controller safely.
+func (p *E2BProvider) SetKillSwitch(ks *KillSwitchController) {
+	if p == nil || ks == nil {
+		return
+	}
+	p.mu.Lock()
+	p.killSwitch = ks
+	p.mu.Unlock()
+}
+
+// ListRunningOrPaused polls GET /v2/sandboxes?state=running,paused through the policy guard
+// and returns the active or paused remote E2B sandbox IDs for this API key.
+func (p *E2BProvider) ListRunningOrPaused(ctx context.Context) ([]string, error) {
+	if p == nil || strings.TrimSpace(p.cfg.APIKey) == "" {
+		return nil, nil
+	}
+	var ids []string
+	nextToken := ""
+	seenTokens := make(map[string]struct{})
+	for page := 0; page < 50; page++ {
+		reqURL := fmt.Sprintf("%s/v2/sandboxes?state=running,paused&limit=100", strings.TrimRight(p.cfg.Endpoint, "/"))
+		if nextToken != "" {
+			reqURL += "&nextToken=" + url.QueryEscape(nextToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed creating E2B v2 list request: %w", err)
+		}
+		req.Header.Set("X-API-Key", p.cfg.APIKey)
+		resp, err := p.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("E2B v2 list request failed: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("reading E2B v2 list response: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, sandbox.ClassifyHTTPResponse("e2b", resp.StatusCode, string(body))
+		}
+		var pageItems []struct {
+			SandboxID string `json:"sandboxID"`
+		}
+		if err := json.Unmarshal(body, &pageItems); err != nil {
+			return nil, fmt.Errorf("decoding E2B v2 sandbox list: %w", err)
+		}
+		for _, item := range pageItems {
+			if id := strings.TrimSpace(item.SandboxID); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		tok := strings.TrimSpace(resp.Header.Get("X-Next-Token"))
+		if tok == "" {
+			break
+		}
+		if _, dup := seenTokens[tok]; dup {
+			break
+		}
+		seenTokens[tok] = struct{}{}
+		nextToken = tok
+	}
+	return ids, nil
+}
+
+var stockUnsafeE2BTemplates = map[string]struct{}{
+	"base":                {},
+	"default":             {},
+	"code-interpreter-v1": {},
+	"desktop":             {},
+	"universal":           {},
+	"ci":                  {},
+}
+
+// IsStockUnsafeTemplate reports whether tmpl is empty or a known stock E2B template.
+func IsStockUnsafeTemplate(tmpl string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tmpl))
+	if lower == "" {
+		return true
+	}
+	if strings.HasPrefix(lower, "stock:") || strings.HasPrefix(lower, "builtin:") {
+		return true
+	}
+	_, bad := stockUnsafeE2BTemplates[lower]
+	return bad
+}
+
+// ValidateProductionConfig verifies this E2B provider has an API key and non-stock custom template(s).
+func (p *E2BProvider) ValidateProductionConfig() error {
+	if p == nil || !p.IsAvailable() {
+		return errors.New("E2B API key is not configured")
+	}
+	hasDefault := strings.TrimSpace(p.cfg.TemplateID) != ""
+	hasSplit := strings.TrimSpace(p.cfg.TemplateStaticID) != "" && strings.TrimSpace(p.cfg.TemplateTestID) != ""
+	if !hasDefault && !hasSplit {
+		return errors.New("production E2B sandbox requires custom hardened template ID(s)")
+	}
+	for _, pair := range []struct {
+		name string
+		val  string
+	}{
+		{"E2B_TEMPLATE_ID", p.cfg.TemplateID},
+		{"E2B_TEMPLATE_STATIC_ID", p.cfg.TemplateStaticID},
+		{"E2B_TEMPLATE_TEST_ID", p.cfg.TemplateTestID},
+		{"E2B_TEMPLATE_GRAPH_ID", p.cfg.TemplateGraphID},
+	} {
+		v := strings.TrimSpace(pair.val)
+		if v == "" {
+			continue
+		}
+		if IsStockUnsafeTemplate(v) {
+			return fmt.Errorf("security violation: %s=%q is a stock template forbidden in production/staging", pair.name, v)
+		}
+	}
+	return nil
+}
+
 func (p *E2BProvider) IsAvailable() bool {
-	return p.cfg.APIKey != ""
+	return p != nil && p.cfg.APIKey != ""
 }
 
 func (p *E2BProvider) ProviderName() string {
@@ -109,44 +292,48 @@ func (p *E2BProvider) DestroyExternal(ctx context.Context, externalID string) er
 		return err
 	}
 	_ = resp.Body.Close()
+	if p.guard != nil {
+		p.guard.UnregisterSandbox(externalID)
+	}
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return nil
 	}
 	return fmt.Errorf("unexpected E2B destroy status: %d", resp.StatusCode)
 }
 
-// CreateSandboxWithRepo provisions an E2B microVM and clones the target repo inside it.
-func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.CreateSandboxParams) (sandbox.SandboxInstance, error) {
-	if !p.IsAvailable() {
-		return nil, errors.New("E2B_API_KEY is not configured; cannot provision hardware-isolated microVM")
-	}
-
-	// 1. Choose template (graph template for graph build stages, default otherwise)
+func (p *E2BProvider) selectTemplate(params sandbox.CreateSandboxParams) string {
 	templateID := p.cfg.TemplateID
-	if params.SandboxMetadata != nil && (params.SandboxMetadata["stage"] == "graph-build" || params.SandboxMetadata["stage"] == "graph-incremental") {
-		if p.cfg.TemplateGraphID != "" {
-			templateID = p.cfg.TemplateGraphID
+	if params.SandboxMetadata != nil {
+		switch strings.ToLower(strings.TrimSpace(params.SandboxMetadata["stage"])) {
+		case "static":
+			if tmpl := strings.TrimSpace(p.cfg.TemplateStaticID); tmpl != "" {
+				return tmpl
+			}
+		case "test":
+			if tmpl := strings.TrimSpace(p.cfg.TemplateTestID); tmpl != "" {
+				return tmpl
+			}
+		case "graph-build", "graph-incremental":
+			if tmpl := strings.TrimSpace(p.cfg.TemplateGraphID); tmpl != "" {
+				return tmpl
+			}
 		}
 	}
+	return templateID
+}
 
-	// 2. Call E2B API: POST /sandboxes
-	timeoutSec := int(p.cfg.DefaultTTL.Seconds())
-	if timeoutSec <= 0 {
-		timeoutSec = defaultE2BTimeoutSec
+// createSingleVM issues one hardened POST /sandboxes call via BuildCreateSandboxRequest + PolicyGuardTransport.
+func (p *E2BProvider) createSingleVM(ctx context.Context, params sandbox.CreateSandboxParams, templateID string) (*MicroVMSandbox, error) {
+	createPayload, err := BuildCreateSandboxRequest(p.cfg, params, templateID)
+	if err != nil {
+		return nil, sandbox.ClassifyProviderError("e2b", err)
+	}
+	payloadBytes, err := json.Marshal(createPayload)
+	if err != nil {
+		return nil, fmt.Errorf("failed marshaling sandbox request: %w", err)
 	}
 
-	createPayload := map[string]any{
-		"templateID": templateID,
-		"timeout":    timeoutSec,
-		"autoPause":  true,
-		"network":    buildNetworkPolicy(p.cfg),
-	}
-	if len(params.SandboxMetadata) > 0 {
-		createPayload["metadata"] = params.SandboxMetadata
-	}
-	payloadBytes, _ := json.Marshal(createPayload)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", p.cfg.Endpoint+"/sandboxes", bytes.NewReader(payloadBytes))
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(p.cfg.Endpoint, "/")+"/sandboxes", bytes.NewReader(payloadBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed creating sandbox request: %w", err)
 	}
@@ -155,9 +342,20 @@ func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
+		telemetry.GetMetrics().RecordE2BAPIRequest("create", "err")
 		return nil, fmt.Errorf("failed communicating with E2B API: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		telemetry.GetMetrics().RecordE2BAPIRequest("create", "429")
+	} else if resp.StatusCode >= 500 {
+		telemetry.GetMetrics().RecordE2BAPIRequest("create", "5xx")
+	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		telemetry.GetMetrics().RecordE2BAPIRequest("create", "4xx")
+	} else {
+		telemetry.GetMetrics().RecordE2BAPIRequest("create", "2xx")
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -165,13 +363,23 @@ func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.
 	}
 
 	var sbxResp struct {
-		SandboxID       string `json:"sandboxID"`
-		Domain          string `json:"domain"`
-		EnvdAccessToken string `json:"envdAccessToken"`
-		EnvdVersion     string `json:"envdVersion"`
+		SandboxID          string `json:"sandboxID"`
+		Domain             string `json:"domain"`
+		EnvdAccessToken    string `json:"envdAccessToken"`
+		TrafficAccessToken string `json:"trafficAccessToken"`
+		EnvdVersion        string `json:"envdVersion"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&sbxResp); err != nil {
 		return nil, fmt.Errorf("failed decoding E2B create response: %w", err)
+	}
+
+	sbxResp.SandboxID = strings.TrimSpace(sbxResp.SandboxID)
+	if !sandboxIDPattern.MatchString(sbxResp.SandboxID) {
+		return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: invalid sandboxID %q in E2B create response", ErrPolicyViolation, sbxResp.SandboxID))
+	}
+	if createPayload.Secure && strings.TrimSpace(sbxResp.EnvdAccessToken) == "" {
+		_ = p.DestroyExternal(ctx, sbxResp.SandboxID)
+		return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: E2B create response missing envdAccessToken on secure sandbox", ErrPolicyViolation))
 	}
 
 	sbxUUID, _ := uuid.Parse(sbxResp.SandboxID)
@@ -184,20 +392,122 @@ func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.
 		sbxDomain = p.cfg.Domain
 	}
 
-	inst := &MicroVMSandbox{
-		id:                sbxUUID,
-		e2bID:             sbxResp.SandboxID,
-		remoteProvisioned: true,
-		apiKey:            p.cfg.APIKey,
-		endpoint:        p.cfg.Endpoint,
-		domain:          sbxDomain,
-		envdAccessToken: sbxResp.EnvdAccessToken,
-		httpClient:      p.httpClient,
-		repoDir:         repoDir,
-		baseBranch:      params.BaseBranch,
-		files:           make(map[string][]byte),
-		createdAt:       time.Now().UTC(),
-		expiresAt:       time.Now().UTC().Add(p.cfg.DefaultTTL),
+	if p.guard != nil {
+		p.guard.RegisterSandbox(sbxResp.SandboxID)
+	}
+
+	ttl := time.Duration(createPayload.Timeout) * time.Second
+	return &MicroVMSandbox{
+		id:                 sbxUUID,
+		e2bID:              sbxResp.SandboxID,
+		remoteProvisioned:  true,
+		apiKey:             p.cfg.APIKey,
+		endpoint:           strings.TrimRight(p.cfg.Endpoint, "/"),
+		domain:             sbxDomain,
+		envdAccessToken:    sbxResp.EnvdAccessToken,
+		trafficAccessToken: sbxResp.TrafficAccessToken,
+		httpClient:         p.httpClient,
+		guard:              p.guard,
+		repoDir:            repoDir,
+		baseBranch:         params.BaseBranch,
+		files:              make(map[string][]byte),
+		createdAt:          time.Now().UTC(),
+		expiresAt:          time.Now().UTC().Add(ttl),
+	}, nil
+}
+
+// ProvisionSandbox boots a hardened E2B microVM, enforces global/workspace kill switches,
+// and executes the ~1s P0-04 pre-flight egress + positive-control check BEFORE any code upload.
+// On a pre-flight failure, it destroys the bad VM, retries once on a fresh VM, and trips
+// global_paused if the retry also fails or >=2 failures occur in 10 minutes.
+func (p *E2BProvider) ProvisionSandbox(ctx context.Context, params sandbox.CreateSandboxParams) (*MicroVMSandbox, error) {
+	if !p.IsAvailable() {
+		return nil, errors.New("E2B_API_KEY is not configured; cannot provision hardware-isolated microVM")
+	}
+	ks := p.KillSwitch()
+	if ks != nil {
+		if paused, reason, kErr := ks.IsGlobalPaused(ctx); kErr != nil {
+			return nil, sandbox.ClassifyProviderError("e2b", kErr)
+		} else if paused {
+			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: global_paused (%s)", ErrSandboxPaused, reason))
+		}
+		if wsID := params.SandboxMetadata["workspace_id"]; wsID != "" {
+			if wsPaused, reason, kErr := ks.IsWorkspacePaused(ctx, wsID); kErr != nil {
+				return nil, sandbox.ClassifyProviderError("e2b", kErr)
+			} else if wsPaused {
+				return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: ws_paused for %s (%s)", ErrSandboxPaused, wsID, reason))
+			}
+		}
+	}
+
+	templateID := p.selectTemplate(params)
+	for attempt := 0; attempt < 2; attempt++ {
+		inst, err := p.createSingleVM(ctx, params, templateID)
+		if err != nil {
+			return nil, err
+		}
+
+		report, pfErr := RunPreFlight(ctx, inst)
+		if pfErr == nil && report.Status == PreFlightPassed {
+			return inst, nil
+		}
+
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = inst.Cleanup(cleanCtx)
+		cancel()
+
+		pfClass := "egress_or_probe_failed"
+		if errors.Is(pfErr, ErrPreFlightInfraFailure) {
+			pfClass = "PREFLIGHT_INFRA_FAILURE"
+		}
+		telemetry.GetMetrics().RecordSandboxPreFlightFailure("vm_boot", pfClass)
+
+		var recentCount int
+		var tripped bool
+		if ks != nil {
+			recentCount, tripped, _ = ks.RecordPreFlightFailure(ctx, report.ErrorSummary())
+		}
+		if attempt == 1 || tripped || recentCount >= PreFlightTripThreshold {
+			if ks != nil {
+				_ = ks.SetGlobalPaused(ctx, true, report.ErrorSummary())
+			}
+			telemetry.GetMetrics().RecordSandboxPreFlightRetry("tripped_global_paused", report.ErrorSummary())
+			slog.Error("E2B pre-flight failed and tripped global_paused kill switch",
+				"attempt", attempt+1,
+				"recent_failures_10m", recentCount,
+				"reason", report.ErrorSummary(),
+			)
+			return nil, sandbox.ClassifyProviderError("e2b", pfErr)
+		}
+
+		telemetry.GetMetrics().RecordSandboxPreFlightRetry("recovered", report.ErrorSummary())
+		slog.Warn("E2B pre-flight check failed on VM, destroying VM and retrying once on fresh VM",
+			"attempt", attempt+1,
+			"reason", report.ErrorSummary(),
+		)
+	}
+	return nil, sandbox.ClassifyProviderError("e2b", ErrPreFlightInfraFailure)
+}
+
+// CreateSandboxWithRepo provisions a pre-flight-verified E2B microVM and (when OpaqueArchive is provided)
+// unpacks the repository cleanly via scandrix-unpack. In production/staging, raw Git credentials
+// (AuthToken / CloneURL fallback) and Shadowsocks ProxyHost are strictly prohibited fail-closed.
+func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.CreateSandboxParams) (sandbox.SandboxInstance, error) {
+	if sandbox.IsProductionLikeEnv() {
+		if strings.TrimSpace(p.cfg.ProxyHost) != "" {
+			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: Shadowsocks ProxyHost is forbidden in hardened production/staging sandboxes", ErrPolicyViolation))
+		}
+		if strings.TrimSpace(params.AuthToken) != "" {
+			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: raw AuthToken must never enter production/staging microVMs", ErrPolicyViolation))
+		}
+		if strings.TrimSpace(params.CloneURL) != "" && len(params.OpaqueArchive) == 0 {
+			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: direct in-sandbox git clone fallback is disabled in production/staging (use OpaqueArchive from clone-enclave)", ErrPolicyViolation))
+		}
+	}
+
+	inst, err := p.ProvisionSandbox(ctx, params)
+	if err != nil {
+		return nil, err
 	}
 
 	cleanupOnFailure := true
@@ -214,53 +524,88 @@ func (p *E2BProvider) CreateSandboxWithRepo(ctx context.Context, params sandbox.
 		}
 	}
 
-	// 4. Clone repo inside sandbox
-	if err := inst.cloneRepository(ctx, params); err != nil {
-		return nil, fmt.Errorf("failed cloning repository in E2B sandbox: %w", err)
+	// 4. Populate repo inside sandbox: prefer pre-fetched opaque enclave archive
+	//    (worker never unpacks; E2B VM never receives Git tokens). Otherwise clone
+	//    directly inside the sandbox when CloneURL is specified.
+	if len(params.OpaqueArchive) > 0 {
+		if err := inst.ExtractArchiveOpaque(ctx, params.OpaqueArchive); err != nil {
+			return nil, fmt.Errorf("failed extracting opaque repository archive in E2B sandbox: %w", err)
+		}
+	} else if strings.TrimSpace(params.CloneURL) != "" {
+		if err := inst.cloneRepository(ctx, params); err != nil {
+			return nil, fmt.Errorf("failed cloning repository in E2B sandbox: %w", err)
+		}
 	}
 
 	cleanupOnFailure = false
 	return inst, nil
 }
 
-// MicroVMSandbox implements sandbox.SandboxInstance and sandbox.ISandbox for remote containerized execution.
+// MicroVMSandbox implements sandbox.SandboxInstance, sandbox.ISandbox, and sandbox.SnapshotCapableSandbox for remote containerized execution.
 type MicroVMSandbox struct {
-	mu                sync.RWMutex
-	id                uuid.UUID
-	e2bID             string
-	remoteProvisioned bool
-	apiKey            string
-	endpoint        string
-	domain          string
-	envdAccessToken string
-	httpClient      *http.Client
-	repoDir         string
-	baseBranch      string
-	files           map[string][]byte
-	createdAt       time.Time
-	expiresAt       time.Time
-	destroyed       bool
+	mu                 sync.RWMutex
+	id                 uuid.UUID
+	e2bID              string
+	remoteProvisioned  bool
+	apiKey             string
+	endpoint           string
+	domain             string
+	envdAccessToken    string
+	trafficAccessToken string
+	httpClient         *http.Client
+	guard              *PolicyGuardTransport
+	repoDir            string
+	baseBranch         string
+	files              map[string][]byte
+	createdAt          time.Time
+	expiresAt          time.Time
+	destroyed          bool
 }
 
 // NewMicroVMSandbox initializes an isolated microVM sandbox lease (compatibility factory).
 func NewMicroVMSandbox(apiKey, endpoint string, ttl time.Duration) *MicroVMSandbox {
 	now := time.Now().UTC()
 	if ttl <= 0 {
-		ttl = 15 * time.Minute
+		ttl = time.Duration(defaultE2BTimeoutSec) * time.Second
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	guard := NewPolicyGuardTransport(defaultE2BTransport, endpoint)
 	return &MicroVMSandbox{
-		id:         uuid.New(),
-		e2bID:      uuid.New().String(),
-		apiKey:     apiKey,
-		endpoint:   endpoint,
-		httpClient: client,
-		repoDir:    repoDir,
-		files:      make(map[string][]byte),
-		createdAt:  now,
-		expiresAt:  now.Add(ttl),
-		destroyed:  false,
+		id:       uuid.New(),
+		e2bID:    uuid.New().String(),
+		apiKey:   apiKey,
+		endpoint: endpoint,
+		httpClient: &http.Client{
+			Timeout:   defaultE2BHTTPClient.Timeout,
+			Transport: guard,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return fmt.Errorf("%w: HTTP redirects are blocked on E2B client", ErrPolicyViolation)
+			},
+		},
+		guard:     guard,
+		repoDir:   repoDir,
+		files:     make(map[string][]byte),
+		createdAt: now,
+		expiresAt: now.Add(ttl),
+		destroyed: false,
 	}
+}
+
+// TrafficAccessToken returns the E2B e2b-traffic-access-token issued on create
+// for inbound guest-port probes (not required for envd Process/Start).
+func (s *MicroVMSandbox) TrafficAccessToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.trafficAccessToken
+}
+
+// Domain returns the E2B sandbox ingress domain (e.g., e2b.app or e2b.dev).
+func (s *MicroVMSandbox) Domain() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if d := strings.TrimSpace(s.domain); d != "" {
+		return d
+	}
+	return defaultE2BDomain
 }
 
 func (s *MicroVMSandbox) GetID() uuid.UUID {
@@ -375,6 +720,49 @@ func (s *MicroVMSandbox) ReadFile(relPath string) ([]byte, error) {
 	return nil, fmt.Errorf("file %s not found in sandbox", relPath)
 }
 
+// ExtractArchiveOpaque transfers compressed tar/tar.gz bytes into the microVM without
+// unpacking on the worker host, enforcing the 16 MiB launch cap before transfer and delegating
+// extraction to the VM's non-root scandrix-unpack helper.
+func (s *MicroVMSandbox) ExtractArchiveOpaque(ctx context.Context, archive []byte) error {
+	if int64(len(archive)) > sandbox.MaxLaunchArchiveBytes {
+		return fmt.Errorf("%w: compressed archive %d bytes exceeds 16 MiB launch cap", sandbox.ErrArchiveTooLarge, len(archive))
+	}
+	if len(archive) == 0 {
+		return errors.New("empty archive payload")
+	}
+	s.mu.RLock()
+	destroyed := s.destroyed
+	repoPath := s.repoDir
+	s.mu.RUnlock()
+	if destroyed {
+		return fmt.Errorf("sandbox %s already destroyed", s.id)
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(archive)
+	unpackCmd := fmt.Sprintf(
+		"command -v scandrix-unpack >/dev/null 2>&1 || { echo 'scandrix-unpack missing' >&2; exit 127; }; printf '%%s' %s | base64 -d | scandrix-unpack -dest %s",
+		sandbox.ShSingleQuote(b64),
+		sandbox.ShSingleQuote(repoPath),
+	)
+	res, err := s.runInDir(ctx, "", unpackCmd, nil, 60*time.Second)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.ExitCode != 0 {
+		code := -1
+		stderr := "nil run result"
+		if res != nil {
+			code = res.ExitCode
+			stderr = res.Stderr
+		}
+		if code == 2 {
+			return fmt.Errorf("%w: %s", sandbox.ErrArchiveTooLarge, stderr)
+		}
+		return fmt.Errorf("scandrix-unpack exited %d: %s", code, stderr)
+	}
+	return nil
+}
+
 func (s *MicroVMSandbox) Run(ctx context.Context, command string, envs map[string]string, timeout time.Duration) (*sandbox.SandboxRunResult, error) {
 	s.mu.RLock()
 	repoDirPath := s.repoDir
@@ -401,6 +789,9 @@ func (s *MicroVMSandbox) runInDir(ctx context.Context, cwd, command string, envs
 
 	// 1. Remote execution via E2B envd ConnectRPC (process.Process/Start)
 	if apiKey != "" && endpoint != "" {
+		if strings.TrimSpace(envdToken) == "" {
+			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("%w: missing X-Access-Token for envd execution", ErrPolicyViolation))
+		}
 		filteredEnvs := sandbox.FilterEnv(envs)
 		if timeout <= 0 {
 			timeout = 60 * time.Second
@@ -429,21 +820,9 @@ func (s *MicroVMSandbox) runInDir(ctx context.Context, cwd, command string, envs
 		}
 		httpReq.Header.Set("Content-Type", "application/connect+json")
 		httpReq.Header.Set("Connect-Protocol-Version", "1")
-		if envdToken != "" {
-			httpReq.Header.Set("X-Access-Token", envdToken)
-		}
+		httpReq.Header.Set("X-Access-Token", envdToken)
 
-		client := httpClient
-		if client == nil {
-			client = &http.Client{Timeout: execTimeout}
-		} else if client.Timeout > 0 && client.Timeout < execTimeout {
-			client = &http.Client{
-				Transport:     client.Transport,
-				CheckRedirect: client.CheckRedirect,
-				Jar:           client.Jar,
-				Timeout:       execTimeout,
-			}
-		}
+		client := sharedE2BClient(httpClient, execTimeout)
 
 		resp, err := client.Do(httpReq)
 		if err != nil {
@@ -458,7 +837,7 @@ func (s *MicroVMSandbox) runInDir(ctx context.Context, cwd, command string, envs
 		}
 		defer resp.Body.Close()
 
-		rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		rawResp, err := io.ReadAll(io.LimitReader(resp.Body, sandbox.MaxEnvdStreamBytes))
 		if err != nil {
 			return nil, sandbox.ClassifyProviderError("e2b", fmt.Errorf("failed reading E2B command response: %w", err))
 		}
@@ -513,6 +892,123 @@ func (s *MicroVMSandbox) runInDir(ctx context.Context, cwd, command string, envs
 // binary was never invoked.
 const devMockExitCode = 127
 
+var _ sandbox.SnapshotCapableSandbox = (*MicroVMSandbox)(nil)
+
+// CaptureSnapshot pauses the remote E2B microVM via POST /sandboxes/{id}/pause
+// and returns its sandbox ID for subsequent RestoreSnapshot calls.
+func (s *MicroVMSandbox) CaptureSnapshot(ctx context.Context) (string, error) {
+	s.mu.RLock()
+	destroyed := s.destroyed
+	remote := s.remoteProvisioned
+	apiKey := s.apiKey
+	endpoint := s.endpoint
+	e2bID := s.e2bID
+	httpClient := s.httpClient
+	s.mu.RUnlock()
+
+	if destroyed {
+		return "", fmt.Errorf("sandbox %s already destroyed", s.id)
+	}
+	if !remote || apiKey == "" || endpoint == "" || e2bID == "" {
+		return "", sandbox.ErrSnapshotUnsupported
+	}
+
+	pauseURL := fmt.Sprintf("%s/sandboxes/%s/pause", strings.TrimRight(endpoint, "/"), url.PathEscape(e2bID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pauseURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed creating E2B pause request: %w", err)
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := sharedE2BClient(httpClient, 60*time.Second).Do(req)
+	if err != nil {
+		return "", sandbox.ClassifyProviderError("e2b", fmt.Errorf("E2B pause request failed: %w", err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		return e2bID, nil
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		return "", fmt.Errorf("%w: E2B pause returned HTTP %d", sandbox.ErrSnapshotUnsupported, resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return "", sandbox.ClassifyHTTPResponse("e2b", resp.StatusCode, string(body))
+}
+
+// RestoreSnapshot resumes a paused E2B microVM via POST /sandboxes/{id}/resume.
+func (s *MicroVMSandbox) RestoreSnapshot(ctx context.Context, snapshotID string) error {
+	s.mu.RLock()
+	destroyed := s.destroyed
+	remote := s.remoteProvisioned
+	apiKey := s.apiKey
+	endpoint := s.endpoint
+	httpClient := s.httpClient
+	s.mu.RUnlock()
+
+	if destroyed {
+		return fmt.Errorf("sandbox %s already destroyed", s.id)
+	}
+	if !remote || apiKey == "" || endpoint == "" {
+		return sandbox.ErrSnapshotUnsupported
+	}
+	trimmedID := strings.TrimSpace(snapshotID)
+	if trimmedID == "" {
+		return fmt.Errorf("%w: empty snapshot ID", sandbox.ErrSnapshotNotFound)
+	}
+
+	resumeURL := fmt.Sprintf("%s/sandboxes/%s/resume", strings.TrimRight(endpoint, "/"), url.PathEscape(trimmedID))
+	payloadBytes, _ := json.Marshal(map[string]any{"timeout": defaultE2BTimeoutSec})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, resumeURL, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return fmt.Errorf("failed creating E2B resume request: %w", err)
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := sharedE2BClient(httpClient, 60*time.Second).Do(req)
+	if err != nil {
+		return sandbox.ClassifyProviderError("e2b", fmt.Errorf("E2B resume request failed: %w", err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+		var sbxResp struct {
+			SandboxID       string `json:"sandboxID"`
+			Domain          string `json:"domain"`
+			EnvdAccessToken string `json:"envdAccessToken"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&sbxResp); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("failed decoding E2B resume response: %w", err)
+		}
+		s.mu.Lock()
+		if strings.TrimSpace(sbxResp.SandboxID) != "" {
+			s.e2bID = strings.TrimSpace(sbxResp.SandboxID)
+		} else {
+			s.e2bID = trimmedID
+		}
+		if strings.TrimSpace(sbxResp.Domain) != "" {
+			s.domain = strings.TrimSpace(sbxResp.Domain)
+		}
+		if sbxResp.EnvdAccessToken != "" {
+			s.envdAccessToken = sbxResp.EnvdAccessToken
+		}
+		s.expiresAt = time.Now().UTC().Add(time.Duration(defaultE2BTimeoutSec) * time.Second)
+		s.mu.Unlock()
+		return nil
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("%w: E2B sandbox %s returned HTTP %d", sandbox.ErrSnapshotNotFound, trimmedID, resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		return fmt.Errorf("%w: E2B resume returned HTTP %d", sandbox.ErrSnapshotUnsupported, resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return sandbox.ClassifyHTTPResponse("e2b", resp.StatusCode, string(body))
+}
+
 func (s *MicroVMSandbox) Cleanup(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -521,7 +1017,7 @@ func (s *MicroVMSandbox) Cleanup(ctx context.Context) error {
 	s.files = nil
 
 	if s.apiKey != "" && s.endpoint != "" && s.e2bID != "" {
-		delReq, err := http.NewRequestWithContext(ctx, "DELETE", fmt.Sprintf("%s/sandboxes/%s", s.endpoint, s.e2bID), nil)
+		delReq, err := http.NewRequestWithContext(ctx, "DELETE", fmt.Sprintf("%s/sandboxes/%s", strings.TrimRight(s.endpoint, "/"), s.e2bID), nil)
 		if err == nil {
 			delReq.Header.Set("X-API-Key", s.apiKey)
 			delReq.Header.Set("Authorization", "Bearer "+s.apiKey)
@@ -530,6 +1026,9 @@ func (s *MicroVMSandbox) Cleanup(ctx context.Context) error {
 				_ = resp.Body.Close()
 			}
 		}
+	}
+	if s.guard != nil && s.e2bID != "" {
+		s.guard.UnregisterSandbox(s.e2bID)
 	}
 
 	return nil
@@ -718,32 +1217,6 @@ type envdStreamEventFrame struct {
 	} `json:"event"`
 }
 
-func buildNetworkPolicy(cfg Config) map[string]any {
-	seen := make(map[string]struct{}, len(defaultDenyOutCIDRs)+len(cfg.DenyOut))
-	denyOut := make([]string, 0, len(defaultDenyOutCIDRs)+len(cfg.DenyOut))
-	for _, cidr := range defaultDenyOutCIDRs {
-		seen[cidr] = struct{}{}
-		denyOut = append(denyOut, cidr)
-	}
-	for _, cidr := range cfg.DenyOut {
-		trimmed := strings.TrimSpace(cidr)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := seen[trimmed]; !ok {
-			seen[trimmed] = struct{}{}
-			denyOut = append(denyOut, trimmed)
-		}
-	}
-	netCfg := map[string]any{
-		"denyOut": denyOut,
-	}
-	if len(cfg.AllowOut) > 0 {
-		netCfg["allowOut"] = cfg.AllowOut
-	}
-	return netCfg
-}
-
 func isLoopbackEndpoint(rawEndpoint string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawEndpoint))
 	if err != nil {
@@ -768,6 +1241,9 @@ func encodeConnectFrame(v any) ([]byte, error) {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
+	}
+	if len(payload) > math.MaxUint32-5 {
+		return nil, fmt.Errorf("connect frame payload too large: %d bytes", len(payload))
 	}
 	frame := make([]byte, 5+len(payload))
 	frame[0] = 0x00
@@ -858,8 +1334,8 @@ func parseConnectProcessStream(raw []byte, start time.Time) (*sandbox.SandboxRun
 	}
 
 	return &sandbox.SandboxRunResult{
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
+		Stdout:   sandbox.SanitizeSandboxStdio(stdoutBuf.String(), int(sandbox.MaxEnvdStreamBytes)),
+		Stderr:   sandbox.SanitizeSandboxStdio(stderrBuf.String(), int(sandbox.MaxEnvdStreamBytes)),
 		ExitCode: exitCode,
 		Duration: time.Since(start),
 	}, nil

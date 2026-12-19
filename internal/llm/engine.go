@@ -303,6 +303,41 @@ func (e *Engine) RunLoopWithCandidates(
 	return res, finalSlot, err
 }
 
+// resolveAgentToolChoice forces the single remaining tool when ForceFinalizePolicy
+// narrows an agent turn down to its terminal submit tool, respecting provider wire formats
+// and model traits (e.g. GLM models reject forced tool choice).
+func resolveAgentToolChoice(slot byok.NormalizedModel, tools []kernel.ToolDefinition) any {
+	if len(tools) != 1 || tools[0].Name == "" {
+		return "auto"
+	}
+	traits := kernel.ResolveCompatibleReasoningTraits(slot.Model)
+	if !traits.ForcedToolChoiceSupported {
+		return "auto"
+	}
+	prov := strings.ToLower(string(slot.Provider))
+	switch {
+	case strings.Contains(prov, "anthropic"):
+		return map[string]any{
+			"type": "tool",
+			"name": tools[0].Name,
+		}
+	case strings.Contains(prov, "gemini") || strings.Contains(prov, "google"):
+		return map[string]any{
+			"functionCallingConfig": map[string]any{
+				"mode":                 "ANY",
+				"allowedFunctionNames": []string{tools[0].Name},
+			},
+		}
+	default:
+		return map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": tools[0].Name,
+			},
+		}
+	}
+}
+
 // BuildAgentRunner constructs an enterprise AgentRunner bound to a model slot.
 func (e *Engine) BuildAgentRunner(slot byok.NormalizedModel) (contracts.AgentRunner, error) {
 	return e.BuildAgentRunnerWithOptions(slot, false)
@@ -359,7 +394,7 @@ func (e *Engine) BuildAgentRunnerWithOptions(slot byok.NormalizedModel, zeroRete
 		kReq := kernel.ExecutionRequest{
 			Messages:        chatMsgs,
 			Tools:           req.Tools,
-			ToolChoice:      "auto",
+			ToolChoice:      resolveAgentToolChoice(slot, req.Tools),
 			SystemCacheHint: true,
 			ZeroRetention:   zeroRetention,
 			Temperature:     req.Temperature,

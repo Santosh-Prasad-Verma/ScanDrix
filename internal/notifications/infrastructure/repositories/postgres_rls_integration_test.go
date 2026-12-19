@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/notifications/domain/entities"
 	"github.com/scandrix/backend/internal/notifications/domain/enums"
@@ -23,13 +22,15 @@ import (
 
 func setupNotificationRLSTestClient(t *testing.T) (client *database.Client, runtimePool *pgxpool.Pool, wsA, wsB, userA, userB uuid.UUID) {
 	t.Helper()
-	_ = godotenv.Load(filepath.Join("..", "..", "..", "..", ".env"))
 	dsn := strings.TrimSpace(os.Getenv("SCANDRIX_ANALYTICS_TEST_DATABASE_URL"))
 	if dsn == "" {
 		dsn = strings.TrimSpace(os.Getenv("SCANDRIX_TEST_DATABASE_URL"))
 	}
 	if dsn == "" {
 		t.Skip("SCANDRIX_TEST_DATABASE_URL not set; skipping Postgres notification RLS integration test")
+	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		t.Skip(err.Error())
 	}
 
 	ctx := context.Background()

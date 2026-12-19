@@ -68,9 +68,9 @@ func NewGitHubRateLimitGateService(client *Client, logger *slog.Logger) *GitHubR
 		logger = slog.Default()
 	}
 	return &GitHubRateLimitGateService{
-		client:     client,
-		cache:      make(map[string]*CachedRateLimit),
-		logger:     logger,
+		client: client,
+		cache:  make(map[string]*CachedRateLimit),
+		logger: logger,
 		httpClient: netguard.NewClient(10, netguard.Options{
 			AllowedHosts:         []string{"api.github.com"},
 			BlockPrivateNetworks: true,

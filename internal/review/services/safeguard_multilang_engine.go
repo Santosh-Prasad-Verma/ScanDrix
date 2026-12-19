@@ -33,10 +33,10 @@ const (
 
 // ASTSymbol represents a declared identifier in a source file.
 type ASTSymbol struct {
-	Name      string `json:"name"`
-	Kind      string `json:"kind"` // "function", "class", "interface", "variable", "import", "type"
-	Line      int    `json:"line"`
-	IsExported bool  `json:"is_exported"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"` // "function", "class", "interface", "variable", "import", "type"
+	Line       int    `json:"line"`
+	IsExported bool   `json:"is_exported"`
 }
 
 // ASTFileIndex holds all extracted symbols and imports for a single source file.
@@ -58,10 +58,10 @@ type ReplacementSyntaxReport struct {
 
 // SafeguardMultiLangEngine performs AST boundary verification and hallucination detection across 12 languages.
 type SafeguardMultiLangEngine struct {
-	mu           sync.RWMutex
-	builtins     map[SupportedLanguage]map[string]bool
-	keywordMap   map[SupportedLanguage]map[string]bool
-	identRegex   *regexp.Regexp
+	mu         sync.RWMutex
+	builtins   map[SupportedLanguage]map[string]bool
+	keywordMap map[SupportedLanguage]map[string]bool
+	identRegex *regexp.Regexp
 }
 
 // NewSafeguardMultiLangEngine constructs an engine initialized with prelude tables for 12 languages.
@@ -739,5 +739,3 @@ func stripStringLiterals(code string) string {
 	re := regexp.MustCompile(`(?s)"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|` + "`" + `[^` + "`" + `]*` + "`")
 	return re.ReplaceAllString(code, " ")
 }
-
-

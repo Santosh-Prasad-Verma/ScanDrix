@@ -69,7 +69,7 @@ func (c *BootstrapController) Routes() chi.Router {
 func (c *BootstrapController) HandleGetWorkspaceBootstrap(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 

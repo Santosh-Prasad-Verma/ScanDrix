@@ -2,22 +2,35 @@ package database
 
 import "testing"
 
-func TestResolveDefaultMaxConns_SupabaseSessionPooler(t *testing.T) {
+func TestResolveDefaultMaxConns_NeonAndOverride(t *testing.T) {
 	t.Setenv("DATABASE_MAX_CONNS", "")
 	t.Setenv("DB_MAX_CONNS", "")
 
-	sessionDSN := "postgres://postgres.proj:pw@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
-	if got := resolveDefaultMaxConns(sessionDSN, "aws-0-ap-south-1.pooler.supabase.com", 5432); got != 4 {
-		t.Fatalf("expected cap of 4 for Supabase port 5432 session pooler, got %d", got)
-	}
-
-	txDSN := "postgres://postgres.proj:pw@aws-0-ap-south-1.pooler.supabase.com:6543/postgres"
-	if got := resolveDefaultMaxConns(txDSN, "aws-0-ap-south-1.pooler.supabase.com", 6543); got != 40 {
-		t.Fatalf("expected 40 for transaction pooler, got %d", got)
+	neonDSN := "postgres://user:pw@ep-example-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require"
+	if got := resolveDefaultMaxConns(neonDSN, "ep-example-pooler.us-east-1.aws.neon.tech", 5432); got != 40 {
+		t.Fatalf("expected default 40 for Neon pooler, got %d", got)
 	}
 
 	t.Setenv("DATABASE_MAX_CONNS", "7")
-	if got := resolveDefaultMaxConns(sessionDSN, "aws-0-ap-south-1.pooler.supabase.com", 5432); got != 7 {
+	if got := resolveDefaultMaxConns(neonDSN, "ep-example-pooler.us-east-1.aws.neon.tech", 5432); got != 7 {
 		t.Fatalf("expected DATABASE_MAX_CONNS override 7, got %d", got)
+	}
+}
+
+func TestConfigurePoolConfig_DelegatesToResolveDefaultMaxConns(t *testing.T) {
+	t.Setenv("DATABASE_MAX_CONNS", "")
+	t.Setenv("DB_MAX_CONNS", "")
+
+	opts := DefaultPoolOptions()
+	if opts.MaxConns != 0 {
+		t.Fatalf("expected DefaultPoolOptions().MaxConns == 0 when unset so resolveDefaultMaxConns applies, got %d", opts.MaxConns)
+	}
+
+	neonCfg, err := configurePoolConfig("postgres://user:pw@ep-example-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require", opts)
+	if err != nil {
+		t.Fatalf("configurePoolConfig Neon failed: %v", err)
+	}
+	if neonCfg.MaxConns != 40 {
+		t.Fatalf("expected Neon pooler default 40 when DATABASE_MAX_CONNS unset, got %d", neonCfg.MaxConns)
 	}
 }

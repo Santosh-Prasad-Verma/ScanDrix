@@ -51,6 +51,17 @@ type WorkspaceChannelReader interface {
 	ListNotificationChannels(ctx context.Context, wsID uuid.UUID) ([]models.NotificationChannel, error)
 }
 
+// WorkspaceWebhookSubscriptionStore loads enabled tenant webhook subscriptions
+// matching an event key and records immutable delivery attempts.
+type WorkspaceWebhookSubscriptionStore interface {
+	ListMatchingEnabledWebhookTargets(ctx context.Context, wsID uuid.UUID, eventType string) ([]models.OutboundWebhookTarget, error)
+	RecordOutboundWebhookDelivery(ctx context.Context, rec *models.OutboundWebhookDelivery) error
+}
+
+type webhookStatusDeliverer interface {
+	DeliverWithStatus(ctx context.Context, deliveryCtx contracts.DeliveryContext) (int, error)
+}
+
 // NotificationDispatcherService coordinates recipient resolution, channel matrix routing, and adapter dispatch.
 type NotificationDispatcherService struct {
 	adapters         map[enums.Channel]contracts.ChannelAdapter
@@ -60,11 +71,20 @@ type NotificationDispatcherService struct {
 	sseService       *NotificationSseService
 	templateResolver InAppTemplateResolver
 	wsChannelReader  WorkspaceChannelReader
+	wsWebhookStore   WorkspaceWebhookSubscriptionStore
 }
 
 // SetWorkspaceChannelReader attaches a repository used to resolve workspace alert webhook/email destinations.
 func (d *NotificationDispatcherService) SetWorkspaceChannelReader(reader WorkspaceChannelReader) {
 	d.wsChannelReader = reader
+	if subStore, ok := reader.(WorkspaceWebhookSubscriptionStore); ok && d.wsWebhookStore == nil {
+		d.wsWebhookStore = subStore
+	}
+}
+
+// SetWebhookSubscriptionStore attaches a repository used to deliver workspace outbound webhook subscriptions.
+func (d *NotificationDispatcherService) SetWebhookSubscriptionStore(store WorkspaceWebhookSubscriptionStore) {
+	d.wsWebhookStore = store
 }
 
 // NewNotificationDispatcherService constructs a fully wired notification dispatcher.
@@ -154,7 +174,28 @@ func (d *NotificationDispatcherService) Dispatch(ctx context.Context, msg Notifi
 	// 4. Dispatch to workspace-level configured alert channels (Discord, Slack, Teams, Webhook, Email).
 	d.dispatchToWorkspaceChannels(ctx, msg, defaults, orgUUID, deliveredEmails)
 
+	// 5. Dispatch to matching tenant outbound webhook subscriptions with signed HMAC payloads.
+	d.dispatchToWorkspaceWebhookSubscriptions(ctx, msg, defaults, orgUUID)
+
 	return nil
+}
+
+func (d *NotificationDispatcherService) resolveWorkspacePresentation(
+	msg NotificationMessage,
+	defaults catalog.EventDefaults,
+) (string, string, string) {
+	title, body, ctaURL := d.resolveTemplate(msg.Event, msg.Payload, defaults)
+	if title == "" {
+		title = defaults.Label
+	}
+	if body == "" {
+		if summary, ok := msg.Payload["summary"].(string); ok && summary != "" {
+			body = summary
+		} else {
+			body = defaults.Label
+		}
+	}
+	return title, body, ctaURL
 }
 
 func (d *NotificationDispatcherService) dispatchToWorkspaceChannels(
@@ -174,17 +215,7 @@ func (d *NotificationDispatcherService) dispatchToWorkspaceChannels(
 	}
 
 	eventRank := resolveNotificationSeverityRank(msg.Payload, defaults.Criticality)
-	title, body, ctaURL := d.resolveTemplate(msg.Event, msg.Payload, defaults)
-	if title == "" {
-		title = defaults.Label
-	}
-	if body == "" {
-		if summary, ok := msg.Payload["summary"].(string); ok && summary != "" {
-			body = summary
-		} else {
-			body = defaults.Label
-		}
-	}
+	title, body, ctaURL := d.resolveWorkspacePresentation(msg, defaults)
 
 	seen := make(map[string]bool)
 	for _, ch := range channels {
@@ -219,7 +250,7 @@ func (d *NotificationDispatcherService) dispatchToWorkspaceChannels(
 			continue
 		}
 
-		meta := make(map[string]interface{}, len(msg.Payload)+2)
+		meta := make(map[string]interface{})
 		for k, v := range msg.Payload {
 			meta[k] = v
 		}
@@ -250,6 +281,109 @@ func (d *NotificationDispatcherService) dispatchToWorkspaceChannels(
 				"channel_id", ch.ID.String(),
 				"channel_type", chType,
 				"error", err,
+			)
+		}
+	}
+}
+
+func (d *NotificationDispatcherService) dispatchToWorkspaceWebhookSubscriptions(
+	ctx context.Context,
+	msg NotificationMessage,
+	defaults catalog.EventDefaults,
+	orgUUID uuid.UUID,
+) {
+	if d.wsWebhookStore == nil || orgUUID == uuid.Nil {
+		return
+	}
+	adapter, ok := d.adapters[enums.ChannelWebhook]
+	if !ok || adapter == nil {
+		return
+	}
+
+	targets, err := d.wsWebhookStore.ListMatchingEnabledWebhookTargets(ctx, orgUUID, string(msg.Event))
+	if err != nil {
+		slog.Warn("Failed loading outbound webhook subscriptions",
+			"workspace_id", orgUUID.String(),
+			"event", string(msg.Event),
+			"error", err,
+		)
+		return
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	title, body, ctaURL := d.resolveWorkspacePresentation(msg, defaults)
+	statusDeliverer, hasStatusDeliverer := adapter.(webhookStatusDeliverer)
+
+	for _, target := range targets {
+		meta := make(map[string]interface{})
+		for k, v := range msg.Payload {
+			meta[k] = v
+		}
+		meta["webhookUrl"] = target.Subscription.URL
+		meta["webhookSecret"] = target.SigningSecret
+
+		deliveryID := uuid.NewString()
+		deliveryCtx := contracts.DeliveryContext{
+			DeliveryID:     deliveryID,
+			OrganizationID: msg.OrganizationID,
+			Event:          msg.Event,
+			Criticality:    defaults.Criticality,
+			Title:          title,
+			Body:           body,
+			CtaURL:         ctaURL,
+			Category:       string(defaults.Category),
+			Metadata:       meta,
+			CorrelationID:  msg.CorrelationID,
+		}
+
+		start := time.Now()
+		var httpStatus int
+		var deliverErr error
+		if hasStatusDeliverer {
+			httpStatus, deliverErr = statusDeliverer.DeliverWithStatus(ctx, deliveryCtx)
+		} else {
+			deliverErr = adapter.Deliver(ctx, deliveryCtx)
+			if deliverErr == nil {
+				httpStatus = 200
+			}
+		}
+		durationMs := int(time.Since(start).Milliseconds())
+
+		rec := &models.OutboundWebhookDelivery{
+			WorkspaceID:    orgUUID,
+			SubscriptionID: target.Subscription.ID,
+			EventType:      string(msg.Event),
+			DeliveryID:     deliveryID,
+			Status:         "delivered",
+			DurationMs:     durationMs,
+			AttemptCount:   1,
+		}
+		if httpStatus > 0 {
+			code := httpStatus
+			rec.HTTPStatus = &code
+		}
+		if deliverErr != nil {
+			rec.Status = "failed"
+			msgText := deliverErr.Error()
+			if len(msgText) > 512 {
+				msgText = msgText[:512]
+			}
+			rec.ErrorMessage = &msgText
+			slog.Warn("Outbound webhook subscription delivery failed",
+				"workspace_id", orgUUID.String(),
+				"subscription_id", target.Subscription.ID.String(),
+				"event", string(msg.Event),
+				"error", deliverErr,
+			)
+		}
+
+		if recErr := d.wsWebhookStore.RecordOutboundWebhookDelivery(ctx, rec); recErr != nil {
+			slog.Warn("Failed recording outbound webhook delivery telemetry",
+				"workspace_id", orgUUID.String(),
+				"subscription_id", target.Subscription.ID.String(),
+				"error", recErr,
 			)
 		}
 	}

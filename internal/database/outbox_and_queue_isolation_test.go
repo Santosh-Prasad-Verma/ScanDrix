@@ -16,9 +16,9 @@ import (
 
 type singleRowPgxTx struct {
 	pgx.Tx
-	capturedSQL []string
-	capturedArg [][]any
-	row         pgx.Row
+	capturedSQL  []string
+	capturedArg  [][]any
+	row          pgx.Row
 	rowsAffected int64
 }
 

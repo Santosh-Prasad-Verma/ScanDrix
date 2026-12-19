@@ -47,7 +47,7 @@ func (c *PullRequestMessagesController) Routes() chi.Router {
 func (c *PullRequestMessagesController) handleOverrideCounts(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if summaryProvider, ok := c.repo.(interface {
@@ -163,7 +163,7 @@ func defaultPullRequestMessagesCascadeMap() map[string]any {
 func (c *PullRequestMessagesController) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -189,7 +189,7 @@ func (c *PullRequestMessagesController) handleGetMessages(w http.ResponseWriter,
 	settings, err := c.repo.GetPullRequestMessages(r.Context(), wsID, repoID, directoryID)
 	if err != nil {
 		slog.Error("Failed fetching messages", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed fetching messages"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed fetching messages", nil)
 		return
 	}
 
@@ -222,7 +222,7 @@ func (c *PullRequestMessagesController) handleGetMessages(w http.ResponseWriter,
 func (c *PullRequestMessagesController) handleSaveMessages(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -242,7 +242,7 @@ func (c *PullRequestMessagesController) handleSaveMessages(w http.ResponseWriter
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request json"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request json", nil)
 		return
 	}
 
@@ -275,7 +275,7 @@ func (c *PullRequestMessagesController) handleSaveMessages(w http.ResponseWriter
 	if c.repo != nil {
 		if err := c.repo.SavePullRequestMessages(r.Context(), wsID, &settings); err != nil {
 			slog.Error("Failed saving message settings", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed saving message settings"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed saving message settings", nil)
 			return
 		}
 	}

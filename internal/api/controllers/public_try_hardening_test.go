@@ -31,6 +31,8 @@ func signBFFClientIPHeader(secret, clientIP string, ts int64) string {
 func TestPublicTryController_IgnoresFingerprintRotationAndEnforcesRedisAndTurnstile(t *testing.T) {
 	t.Run("production_without_redis_fails_closed_503", func(t *testing.T) {
 		t.Setenv("APP_ENV", "production")
+		t.Setenv("TURNSTILE_SECRET_KEY", "")
+		t.Setenv("CLOUDFLARE_TURNSTILE_SECRET_KEY", "")
 		ctrl := controllers.NewPublicTryController(nil)
 		defer ctrl.Stop()
 

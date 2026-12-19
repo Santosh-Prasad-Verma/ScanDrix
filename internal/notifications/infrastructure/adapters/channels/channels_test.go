@@ -188,3 +188,55 @@ func TestEmailChannelAdapter_StrictSplitRoutesPRReviewAndAuthRails(t *testing.T)
 		t.Fatalf("expected auth rail untouched when strict PR review delivery fails, got %d", len(authProvider.Sent))
 	}
 }
+
+func TestWebhookAdapterDeliverWithStatusRedactsInternalMetadataAndCapturesHTTPStatus(t *testing.T) {
+	ctx := context.Background()
+	var receivedBody string
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		receivedBody = string(b)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer okServer.Close()
+
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway from receiver", http.StatusBadGateway)
+	}))
+	defer errServer.Close()
+
+	adapter := channels.NewWebhookChannelAdapterWithOptions("", "", netguard.Options{AllowHTTPLoopback: true})
+	status, err := adapter.DeliverWithStatus(ctx, contracts.DeliveryContext{
+		DeliveryID:     "del-1",
+		OrganizationID: "org-1",
+		Event:          catalog.EventReviewCompleted,
+		Criticality:    enums.CriticalityTransactional,
+		Title:          "Review done",
+		Body:           "Completed",
+		Category:       "review",
+		Metadata: map[string]any{
+			"webhookUrl":    okServer.URL,
+			"webhookSecret": "whsec_do_not_serialize",
+			"prNumber":      17,
+		},
+	})
+	if err != nil || status != http.StatusAccepted {
+		t.Fatalf("expected HTTP 202 and nil err, got status=%d err=%v", status, err)
+	}
+	if strings.Contains(receivedBody, "whsec_do_not_serialize") || strings.Contains(receivedBody, "webhookSecret") {
+		t.Fatalf("expected webhookSecret redacted from serialized JSON payload, got %s", receivedBody)
+	}
+
+	failStatus, failErr := adapter.DeliverWithStatus(ctx, contracts.DeliveryContext{
+		DeliveryID:     "del-2",
+		OrganizationID: "org-1",
+		Event:          catalog.EventReviewCompleted,
+		Criticality:    enums.CriticalityTransactional,
+		Metadata: map[string]any{
+			"webhookUrl":    errServer.URL,
+			"webhookSecret": "whsec_secret",
+		},
+	})
+	if failErr == nil || failStatus != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 502 error, got status=%d err=%v", failStatus, failErr)
+	}
+}

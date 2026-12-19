@@ -21,6 +21,7 @@ import (
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
+	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -182,15 +183,13 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		rec, rdb := startFakeRedisRecorder(t)
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{"github": "gh-secret-123"})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		svc.SetRedisClient(rdb)
-		ctrl := controllers.NewGitHubController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox).WithCancellationRedis(rdb)
 
 		req := httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(syncBody))
 		req.Header.Set("X-GitHub-Event", "pull_request")
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 		assert.Empty(t, rec.PublishedChannels(), "unauthenticated webhook must never publish cancellation signal")
@@ -203,16 +202,14 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		rec, rdb := startFakeRedisRecorder(t)
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{"github": "gh-secret-123"})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		svc.SetRedisClient(rdb)
-		ctrl := controllers.NewGitHubController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox).WithCancellationRedis(rdb)
 
 		req := httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(syncBody))
 		req.Header.Set("X-GitHub-Event", "pull_request")
 		req.Header.Set("X-Hub-Signature-256", "sha256=0000000000000000000000000000000000000000000000000000000000000000")
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 		assert.Empty(t, rec.PublishedChannels())
@@ -222,38 +219,34 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		rec, rdb := startFakeRedisRecorder(t)
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		svc.SetRedisClient(rdb)
-		ctrl := controllers.NewGitHubController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox).WithCancellationRedis(rdb)
 
 		req := httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(syncBody))
 		req.Header.Set("X-GitHub-Event", "pull_request")
 		req.Header.Set("X-Hub-Signature-256", signSHA256HexPrefixed("", syncBody))
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 		assert.Empty(t, rec.PublishedChannels())
 	})
 
-	t.Run("valid signature on synchronize still publishes cancellation and returns 200", func(t *testing.T) {
+	t.Run("valid signature on synchronize still publishes cancellation and returns 202", func(t *testing.T) {
 		rec, rdb := startFakeRedisRecorder(t)
 		outbox := relay.NewOutboxStore()
 		secret := "gh-secret-123"
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{"github": secret})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		svc.SetRedisClient(rdb)
-		ctrl := controllers.NewGitHubController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox).WithCancellationRedis(rdb)
 
 		req := httptest.NewRequest(http.MethodPost, "/github/webhook", bytes.NewReader(syncBody))
 		req.Header.Set("X-GitHub-Event", "pull_request")
 		req.Header.Set("X-Hub-Signature-256", signSHA256HexPrefixed(secret, syncBody))
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
-		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, http.StatusAccepted, w.Code)
 		assert.Contains(t, rec.PublishedChannels(), "cancel:pr:acme/repo:7")
 	})
 }
@@ -264,29 +257,27 @@ func TestWebhookFailClosed_Forgejo(t *testing.T) {
 	t.Run("empty secret rejects request with 401", func(t *testing.T) {
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		ctrl := controllers.NewForgejoController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox)
 
 		req := httptest.NewRequest(http.MethodPost, "/forgejo/webhook", bytes.NewReader(body))
 		req.Header.Set("X-Forgejo-Event", "pull_request")
 		req.Header.Set("X-Gitea-Signature", signSHA256HexPrefixed("", body))
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderForgejo)(w, req)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 
 	t.Run("missing signature with configured secret rejects request with 401", func(t *testing.T) {
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{"forgejo": "forgejo-secret"})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		ctrl := controllers.NewForgejoController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox)
 
 		req := httptest.NewRequest(http.MethodPost, "/forgejo/webhook", bytes.NewReader(body))
 		req.Header.Set("X-Forgejo-Event", "pull_request")
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderForgejo)(w, req)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 }
@@ -297,29 +288,27 @@ func TestWebhookFailClosed_Bitbucket(t *testing.T) {
 	t.Run("empty secret rejects request with 401", func(t *testing.T) {
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		ctrl := controllers.NewBitbucketController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox)
 
 		req := httptest.NewRequest(http.MethodPost, "/bitbucket/webhook", bytes.NewReader(body))
 		req.Header.Set("X-Event-Key", "pullrequest:created")
 		req.Header.Set("X-Hub-Signature", signSHA256HexPrefixed("", body))
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderBitbucket)(w, req)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 
 	t.Run("missing signature with configured secret rejects request with 401", func(t *testing.T) {
 		outbox := relay.NewOutboxStore()
 		resolver := ingestion.NewStaticSecretResolver(map[string]string{"bitbucket": "bb-secret"})
-		svc := controllers.NewWebhookEnqueueService(nil, outbox, resolver)
-		ctrl := controllers.NewBitbucketController(svc)
+		handler := ingestion.NewIngestionHandler(resolver, outbox)
 
 		req := httptest.NewRequest(http.MethodPost, "/bitbucket/webhook", bytes.NewReader(body))
 		req.Header.Set("X-Event-Key", "pullrequest:created")
 		w := httptest.NewRecorder()
 
-		ctrl.HandleWebhook(w, req)
+		handler.ServeProvider(models.ProviderBitbucket)(w, req)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 }

@@ -1,4 +1,3 @@
-// ScanDrix AI - Enterprise Multi-Agent Code Review Platform
 // Copyright (c) 2026 ScanDrix Authors. All rights reserved.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
 // Domain: scandrix.dev
@@ -6,10 +5,18 @@
 package configengine
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -31,18 +38,154 @@ func (p *InRepoConfigParser) IsConfigFilePath(filePath string) bool {
 	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "./"), "/")
 	base := filepath.Base(clean)
 
-	if base == ".scandrix.yml" || base == ".scandrix.yaml" || base == ".scandrix.json" ||
+	if base == ".scandrix.yml" || base == ".scandrix.yaml" || base == ".scandrix.json" || base == ".scandrix.ts" ||
 		base == ".drixy.yaml" || base == ".drixy.yml" ||
-		base == ".coderabbit.yaml" || base == ".coderabbit.yml" {
+		base == ".coderabbit.yaml" || base == ".coderabbit.yml" || base == ".coderabbit.ts" {
 		return true
 	}
-	if clean == ".scandrix/config.json" || clean == ".scandrix/config.yml" || clean == ".scandrix/config.yaml" {
+	if clean == ".scandrix/config.json" || clean == ".scandrix/config.yml" || clean == ".scandrix/config.yaml" || clean == ".scandrix/config.ts" ||
+		strings.HasSuffix(clean, "/.scandrix/config.json") || strings.HasSuffix(clean, "/.scandrix/config.yml") ||
+		strings.HasSuffix(clean, "/.scandrix/config.yaml") || strings.HasSuffix(clean, "/.scandrix/config.ts") {
 		return true
 	}
 	if clean == ".drixy/config.json" || clean == ".drixy/config.yml" || clean == ".drixy/config.yaml" {
 		return true
 	}
 	return false
+}
+
+// IsSubdirRulePath reports whether filePath belongs to a `.scandrix/rules/` directory and returns its scoping directory.
+func (p *InRepoConfigParser) IsSubdirRulePath(filePath string) (string, bool) {
+	clean := filepath.ToSlash(filepath.Clean(filePath))
+	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "./"), "/")
+	ext := strings.ToLower(filepath.Ext(clean))
+	if ext != ".md" && ext != ".mdx" && ext != ".yaml" && ext != ".yml" {
+		return "", false
+	}
+	if strings.HasPrefix(clean, ".scandrix/rules/") {
+		return ".", true
+	}
+	if idx := strings.Index(clean, "/.scandrix/rules/"); idx > 0 {
+		return clean[:idx], true
+	}
+	return "", false
+}
+
+// SubdirScopeForConfigPath extracts the directory prefix for nested `.scandrix.*` or `.scandrix/config.*` files.
+func (p *InRepoConfigParser) SubdirScopeForConfigPath(filePath string) string {
+	clean := filepath.ToSlash(filepath.Clean(filePath))
+	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "./"), "/")
+	if idx := strings.Index(clean, "/.scandrix/"); idx > 0 {
+		return clean[:idx]
+	}
+	dir := filepath.ToSlash(filepath.Dir(clean))
+	if dir == "" || dir == "." {
+		return "."
+	}
+	return dir
+}
+
+var (
+	tsForbiddenGadgetPattern = regexp.MustCompile(`(?i)\b(?:require|eval|Function|import\s*\(|process|globalThis|child_process|XMLHttpRequest|fetch\s*\(|fs\b|Bun\b|Deno\b)\b|\$\{`)
+	tsCommentLinePattern     = regexp.MustCompile(`(?m)//[^\n]*$`)
+	tsExportDefaultPattern   = regexp.MustCompile(`(?s)(?:export\s+default|module\.exports\s*=)\s*(\{[\s\S]*\})(?:\s*(?:as\s+const|satisfies\s+[A-Za-z0-9_<>.]+)\s*)?;?\s*$`)
+	tsTrailingCommaPattern   = regexp.MustCompile(`,(\s*[}\]])`)
+)
+
+// EvaluateTSConfig parses `.scandrix/config.ts` using an isolated sandbox runner if supplied,
+// or strictly validates and evaluates static exported object literals with zero host JS execution.
+func (p *InRepoConfigParser) EvaluateTSConfig(
+	ctx context.Context,
+	filePath string,
+	rawSource []byte,
+	sandboxRunner TSConfigSandboxRunner,
+) (*InRepoConfiguration, []string, error) {
+	if len(rawSource) == 0 {
+		return nil, nil, fmt.Errorf("TypeScript config %s is empty", filePath)
+	}
+	if len(rawSource) > 64*1024 {
+		return nil, nil, fmt.Errorf("TypeScript config %s exceeds 64 KiB cap", filePath)
+	}
+	if tsForbiddenGadgetPattern.Match(rawSource) {
+		return nil, nil, fmt.Errorf("TypeScript config %s contains disallowed runtime gadget or dynamic import", filePath)
+	}
+
+	if sandboxRunner != nil {
+		jsonBytes, err := sandboxRunner.EvaluateTypeScriptConfig(ctx, filePath, rawSource)
+		if err != nil {
+			return nil, nil, fmt.Errorf("isolated TS config evaluation failed for %s: %w", filePath, err)
+		}
+		return p.ParseContent(".scandrix/config.json", jsonBytes)
+	}
+
+	cleaned := tsCommentLinePattern.ReplaceAllString(string(rawSource), "")
+	matches := tsExportDefaultPattern.FindStringSubmatch(strings.TrimSpace(cleaned))
+	if len(matches) < 2 {
+		return nil, nil, fmt.Errorf("TypeScript config %s must export a static configuration object without dynamic runtime logic", filePath)
+	}
+	objLiteral := tsTrailingCommaPattern.ReplaceAllString(matches[1], "$1")
+	return p.ParseContent(".scandrix/config.yaml", []byte(objLiteral))
+}
+
+// FetchRemoteConfig safely retrieves and parses an organization or central `remote_config` URL (HTTPS required, SSRF-checked).
+func (p *InRepoConfigParser) FetchRemoteConfig(ctx context.Context, rawURL string, httpClient *http.Client) (*InRepoConfiguration, []string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid remote_config URL: %w", err)
+	}
+	if u.User != nil || u.Host == "" {
+		return nil, nil, errors.New("remote_config URL must specify a host without embedded credentials")
+	}
+	host := strings.ToLower(u.Hostname())
+	ip := net.ParseIP(host)
+	isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+	if strings.EqualFold(u.Scheme, "http") {
+		if !isLoopback {
+			return nil, nil, fmt.Errorf("remote_config URL must use HTTPS (got %q)", rawURL)
+		}
+	} else if !strings.EqualFold(u.Scheme, "https") {
+		return nil, nil, fmt.Errorf("unsupported remote_config scheme %q", u.Scheme)
+	}
+	if ip != nil && !isLoopback && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		return nil, nil, fmt.Errorf("remote_config blocked private/link-local IP %s", ip.String())
+	}
+
+	client := httpClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+					return errors.New("remote_config blocked cross-host or scheme-downgrade redirect")
+				}
+				if len(via) >= 3 {
+					return errors.New("remote_config exceeded max redirects")
+				}
+				return nil
+			},
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetch remote_config: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil, fmt.Errorf("remote_config endpoint returned status %d", resp.StatusCode)
+	}
+	const maxRemoteConfigBytes = 64 * 1024
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteConfigBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(raw) > maxRemoteConfigBytes {
+		return nil, nil, errors.New("remote_config payload exceeds 64 KiB cap")
+	}
+	return p.ParseContent(u.Path, raw)
 }
 
 // ParseContent parses raw bytes into an InRepoConfiguration according to file format.

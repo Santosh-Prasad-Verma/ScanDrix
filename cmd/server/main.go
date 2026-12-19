@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,10 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	contracts "github.com/scandrix/backend/internal/platform/domain/contracts"
-	github "github.com/scandrix/backend/internal/platform/github"
-	gitlab "github.com/scandrix/backend/internal/platform/gitlab"
-	bitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	"github.com/scandrix/backend/internal/api"
 	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/auth"
@@ -31,23 +28,28 @@ import (
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/enterprise/retention"
 	"github.com/scandrix/backend/internal/enterprise/scim"
+	"github.com/scandrix/backend/internal/ide"
 	"github.com/scandrix/backend/internal/integrations/pm"
 	"github.com/scandrix/backend/internal/integrations/zoho"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/notifications"
+	bitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
+	contracts "github.com/scandrix/backend/internal/platform/domain/contracts"
+	github "github.com/scandrix/backend/internal/platform/github"
+	gitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/scandrix/backend/internal/platform/ipintel"
-	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/realtime"
 	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/docdiscovery"
 	"github.com/scandrix/backend/internal/rules"
-	"github.com/scandrix/backend/pkg/models"
 	"github.com/scandrix/backend/internal/sandbox"
+	"github.com/scandrix/backend/internal/sandbox/e2b"
 	"github.com/scandrix/backend/internal/sandbox/lease"
 	"github.com/scandrix/backend/internal/storage"
 	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/internal/try"
 	"github.com/scandrix/backend/internal/workflows"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 func main() {
@@ -71,8 +73,8 @@ func main() {
 		slog.Error("Configuration error", "error", err)
 		os.Exit(1)
 	}
-	if err := intoto.ValidateDurableSigningConfig(string(cfg.Environment)); err != nil {
-		slog.Error("Provenance signing key configuration error", "error", err)
+	if err := apiservices.ValidateSecurityBootstrap(cfg); err != nil {
+		slog.Error("Startup security configuration error", "error", err)
 		os.Exit(1)
 	}
 
@@ -143,8 +145,6 @@ func main() {
 	}
 
 	avatarStorage := storage.BuildAvatarStorage(storage.AvatarStorageConfig{
-		SupabaseURL:                cfg.SupabaseURL,
-		SupabaseServiceKey:         cfg.SupabaseServiceKey,
 		NeonStorageBucket:          cfg.NeonStorageBucket,
 		NeonStorageEndpoint:        cfg.NeonStorageEndpoint,
 		NeonStorageRegion:          cfg.NeonStorageRegion,
@@ -156,17 +156,7 @@ func main() {
 	if closer, ok := avatarStorage.(interface{ Close(context.Context) error }); ok {
 		shutdownHooks = append(shutdownHooks, closer.Close)
 	}
-	serverAIOpts := []llm.GatewayOption{
-		llm.WithOpenRouterKeys(append(append([]string{}, cfg.OpenRouterAPIKeys...), cfg.OpenRouterAPIKey)...),
-		llm.WithMistralKeys(append(append([]string{}, cfg.MistralAPIKeys...), cfg.MistralAPIKey)...),
-		llm.WithGeminiKeys(cfg.GeminiAPIKeys...),
-		llm.WithGroqKeys(append(append([]string{}, cfg.GroqAPIKeys...), cfg.GroqAPIKey)...),
-		llm.WithCohereKeys(append(append([]string{}, cfg.CohereAPIKeys...), cfg.CohereAPIKey)...),
-		llm.WithRequestyKeys(append(append([]string{}, cfg.RequestyAPIKeys...), cfg.RequestyAPIKey)...),
-		llm.WithCloudflareAI(cfg.CloudflareAIAccountID, append(append([]string{}, cfg.CloudflareAIAPITokens...), cfg.CloudflareAIAPIToken)...),
-		llm.WithNeonAIGateway(cfg.NeonAIGatewayBaseURL, cfg.NeonAIGatewayToken, cfg.NeonAIGatewayModel),
-	}
-	aiGateway := llm.NewGateway(cfg.AnthropicAPIKey, cfg.OpenAIAPIKey, cfg.GeminiAPIKey, cfg.LocalLLMEndpoint, serverAIOpts...)
+	aiGateway := apiservices.BuildLLMGatewayFromConfig(cfg)
 	evaluator, _ := rules.NewEvaluator(rules.DefaultCatalog())
 	orchestrator := review.NewOrchestrator(repo, aiGateway, artifactStorage, evaluator)
 	if cfSearchProv, cfErr := docdiscovery.NewCloudflareAISearchProvider(docdiscovery.CloudflareAISearchConfig{
@@ -195,12 +185,18 @@ func main() {
 	orchestrator.SetAgentRunnerFactory(review.NewSlotAgentRunnerFactory(aiGateway))
 
 	// Initialize Sandbox Subsystem & MicroVM Pool
-	sandboxProvider := sandbox.NewSandboxProviderFromConfig(cfg)
+	var semRedis redis.UniversalClient
+	if cacheClient != nil && cacheClient.Raw() != nil {
+		semRedis = cacheClient.Raw()
+	}
+	sandboxKillSwitch := e2b.NewKillSwitchController(semRedis, string(cfg.Environment))
+	sandboxProvider := sandbox.NewSandboxProviderFromConfigWithKillSwitch(cfg, sandboxKillSwitch)
 	// The repository takes the Client, not the raw Pool: sandbox lease work runs
 	// as a background job with no tenant, so every query must go through
 	// ExecAsSystem and carry the RLS system-worker flag.
 	sandboxRepo := lease.NewPgSandboxLeaseRepository(dbClient)
 	sandboxLeaseMgr := lease.NewSandboxLeaseManager(sandboxProvider, sandboxRepo, cfg)
+	sandboxLeaseMgr.SetSemaphore(lease.NewRedisSandboxSemaphore(semRedis, lease.SemaphoreConfigFromConfig(cfg)))
 	sandboxReaper := lease.NewSandboxLeaseReaper(sandboxRepo, cfg)
 	sandbox.AttachLeaseReaperHooks(sandboxReaper, sandboxProvider)
 	orchestrator.SetSandboxLeaseManager(sandboxLeaseMgr)
@@ -360,7 +356,8 @@ func main() {
 		BudgetLimiter:            budgetLimiter,
 		CacheClient:              cacheClient,
 		AvatarStorage:            avatarStorage,
-		AvatarBucket:             cfg.SupabaseAvatarBucket,
+		AvatarBucket:             cfg.AvatarBucket,
+		MediaStorage:             artifactStorage,
 		AppBaseURL:               cfg.AppBaseURL,
 		Environment:              string(cfg.Environment),
 		JWTSecret:                cfg.JWTSecret,
@@ -391,12 +388,25 @@ func main() {
 			AccountsURL:  cfg.ZohoDeskAccountsURL,
 			APIDomain:    cfg.ZohoDeskAPIDomain,
 		}),
-		JiraWebhookSecret:        cfg.JiraWebhookSecret,
-		LinearWebhookSecret:      cfg.LinearWebhookSecret,
-		SlackSigningSecret:       cfg.SlackSigningSecret,
-		TeamsWebhookSecret:       cfg.TeamsWebhookSecret,
-		SCMProviders:             scmProviders,
-		SandboxProvider:          sandboxProvider,
+		BillingWebhookSecret:             cfg.BillingWebhookSecret,
+		GitHubWebhookSecret:              cfg.GitHubWebhookSecret,
+		GitLabWebhookSecret:              cfg.GitLabWebhookSecret,
+		BitbucketWebhookSecret:           cfg.BitbucketWebhookSecret,
+		AzureDevOpsWebhookSecret:         cfg.AzureDevOpsWebhookSecret,
+		ForgejoWebhookSecret:             cfg.ForgejoWebhookSecret,
+		JiraWebhookSecret:                cfg.JiraWebhookSecret,
+		LinearWebhookSecret:              cfg.LinearWebhookSecret,
+		SlackSigningSecret:               cfg.SlackSigningSecret,
+		TeamsWebhookSecret:               cfg.TeamsWebhookSecret,
+		CodeManagementSecret:             cfg.CodeManagementSecret,
+		CodeManagementWebhookToken:       cfg.CodeManagementWebhookToken,
+		CloudflareWorkflowCallbackSecret: cfg.CloudflareWorkflowCallbackSecret,
+		QStashCurrentSigningKey:          cfg.QStashCurrentSigningKey,
+		QStashNextSigningKey:             cfg.QStashNextSigningKey,
+		QStashCallbackURL:                cfg.QStashCallbackURL,
+		WorkerQStashDispatchURL:          cfg.WorkerQStashDispatchURL,
+		SCMProviders:                     scmProviders,
+		SandboxProvider:                  sandboxProvider,
 		RegisterShutdown: func(hook func(context.Context) error) {
 			if hook != nil {
 				shutdownHooks = append(shutdownHooks, hook)
@@ -451,6 +461,9 @@ func main() {
 	cronScheduler.Register(lease.NewReaperCronJob(sandboxReaper))
 	cronScheduler.Register(lease.NewIdleKillCronJob(sandboxReaper))
 	cronScheduler.Start(ctx)
+
+	ideExecutor := ide.NewWorkerExecutor(repo, cacheClient, aiGateway, evaluator, ide.ConfigFromEnv())
+	go ideExecutor.StartLocalOutboxLoop(ctx)
 
 	// ═══════════════════════════════════════════════════════════════
 	// 8. GRACEFUL TERMINATION & TEARDOWN (Signal interceptor & clean stop)

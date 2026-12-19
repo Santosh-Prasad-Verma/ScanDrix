@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/sandbox"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
 	"github.com/scandrix/backend/internal/sandbox/e2b"
+	"github.com/scandrix/backend/internal/sandbox/instabox"
 	"github.com/scandrix/backend/internal/sandbox/lease"
+	"github.com/scandrix/backend/internal/sandbox/sandscale"
 	"github.com/scandrix/backend/internal/sandbox/vercel"
 )
 
@@ -24,19 +27,19 @@ type stubRemoteInstance struct {
 	repoDir      string
 }
 
-func (s *stubRemoteInstance) GetID() uuid.UUID                { return s.id }
-func (s *stubRemoteInstance) GetTier() contracts.SandboxTier  { return contracts.TierMicroVM }
-func (s *stubRemoteInstance) GetRepoDir() string              { return s.repoDir }
-func (s *stubRemoteInstance) GetBaseBranch() string           { return "main" }
-func (s *stubRemoteInstance) ProviderName() string            { return s.providerName }
-func (s *stubRemoteInstance) ExternalSandboxID() string       { return s.externalID }
+func (s *stubRemoteInstance) GetID() uuid.UUID               { return s.id }
+func (s *stubRemoteInstance) GetTier() contracts.SandboxTier { return contracts.TierMicroVM }
+func (s *stubRemoteInstance) GetRepoDir() string             { return s.repoDir }
+func (s *stubRemoteInstance) GetBaseBranch() string          { return "main" }
+func (s *stubRemoteInstance) ProviderName() string           { return s.providerName }
+func (s *stubRemoteInstance) ExternalSandboxID() string      { return s.externalID }
 func (s *stubRemoteInstance) RemoteCommands() contracts.RemoteCommands {
 	return nil
 }
 func (s *stubRemoteInstance) Run(context.Context, string, map[string]string, time.Duration) (*contracts.SandboxRunResult, error) {
 	return &contracts.SandboxRunResult{}, nil
 }
-func (s *stubRemoteInstance) ReadFile(string) ([]byte, error)   { return nil, nil }
+func (s *stubRemoteInstance) ReadFile(string) ([]byte, error) { return nil, nil }
 func (s *stubRemoteInstance) WriteFile(string, []byte) error  { return nil }
 func (s *stubRemoteInstance) Cleanup(context.Context) error   { return nil }
 func (s *stubRemoteInstance) Destroy(context.Context) error   { return nil }
@@ -122,6 +125,7 @@ func TestLeaseManager_PersistsProviderAndExternalIDAndReapsAfterRestart(t *testi
 }
 
 func TestCloudProviders_DestroyExternalEndpoints(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
 	ctx := context.Background()
 	var mu sync.Mutex
 	var hits []string
@@ -137,10 +141,12 @@ func TestCloudProviders_DestroyExternalEndpoints(t *testing.T) {
 
 	e2bProv := e2b.NewE2BProvider(e2b.Config{APIKey: "e2b-key", Endpoint: srv.URL, HTTPClient: srv.Client()})
 	vc := vercel.NewProvider(vercel.Config{Token: "vc-tok", Enabled: true, BaseURL: srv.URL, HTTPClient: srv.Client()})
+	ib := instabox.NewProvider(instabox.Config{APIKey: "ibk-tok", BaseURL: srv.URL, HTTPClient: srv.Client()})
+	sc := sandscale.NewProvider(sandscale.Config{APIKey: "nia-tok", BaseURL: srv.URL, HTTPClient: srv.Client()})
 
 	repo := lease.NewMemorySandboxLeaseRepository()
 	reaper := lease.NewSandboxLeaseReaper(repo, nil)
-	for _, d := range []contracts.RemoteSandboxDestroyer{e2bProv, vc} {
+	for _, d := range []contracts.RemoteSandboxDestroyer{e2bProv, vc, ib, sc} {
 		reaper.RegisterProviderDestroyer(d.ProviderName(), d.DestroyExternal)
 	}
 
@@ -152,6 +158,8 @@ func TestCloudProviders_DestroyExternalEndpoints(t *testing.T) {
 	}{
 		{1, "vercel", "sess-1"},
 		{2, "e2b", "sbx-2"},
+		{3, "instabox", "m_3"},
+		{4, "sandscale", "inst-4"},
 	}
 	for _, tc := range cases {
 		pk, _ := contracts.BuildPrKey(orgID, "r", tc.prNum)
@@ -169,9 +177,69 @@ func TestCloudProviders_DestroyExternalEndpoints(t *testing.T) {
 	for _, expected := range []string{
 		"POST /v2/sandboxes/sessions/sess-1/stop",
 		"DELETE /sandboxes/sbx-2",
+		"DELETE /v1/machines/m_3",
+		"DELETE /api/v1/sandbox/instances/inst-4",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Fatalf("expected reaper to hit %q; got:\n%s", expected, joined)
 		}
+	}
+}
+
+func TestReapOrphanedListedSandboxes_ReapsInstaboxAndSandscaleByEnv(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	ctx := context.Background()
+	var mu sync.Mutex
+	var deletedPaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/machines":
+			_, _ = w.Write([]byte(`{"machines":[
+				{"id":"m_orphan","state":"running","createdAt":"2020-01-01T00:00:00Z","metadata":{"env":"staging"}},
+				{"id":"m_paused","state":"suspended","createdAt":"2026-12-18T16:59:00Z","metadata":{"env":"staging"}}
+			],"nextCursor":null}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sandbox/instances":
+			_, _ = w.Write([]byte(`{"data":[
+				{"id":"sbx_orphan","status":"running","started_at":"2020-01-01T00:00:00Z","metadata":{"env":"staging"}},
+				{"id":"sbx_other_env","status":"running","started_at":"2020-01-01T00:00:00Z","metadata":{"env":"production"}}
+			],"has_more":false}`))
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{Environment: config.EnvStaging}
+	reaper := lease.NewSandboxLeaseReaper(nil, cfg)
+	reaper.SetOrphanGrace(10 * time.Second)
+
+	ib := instabox.NewProvider(instabox.Config{APIKey: "ibk_1", BaseURL: srv.URL, HTTPClient: srv.Client()})
+	sc := sandscale.NewProvider(sandscale.Config{APIKey: "nia_1", BaseURL: srv.URL, HTTPClient: srv.Client()})
+	for _, d := range []contracts.RemoteSandboxDestroyer{ib, sc} {
+		reaper.RegisterProviderDestroyer(d.ProviderName(), d.DestroyExternal)
+	}
+	reaper.RegisterProviderLister(ib)
+	reaper.RegisterProviderLister(sc)
+
+	if err := reaper.ReapOrphanedListedSandboxes(ctx); err != nil {
+		t.Fatalf("ReapOrphanedListedSandboxes failed: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(deletedPaths, "\n")
+	mu.Unlock()
+	for _, want := range []string{"/v1/machines/m_orphan", "/v1/machines/m_paused", "/api/v1/sandbox/instances/sbx_orphan"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s reaped, got:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "sbx_other_env") {
+		t.Fatalf("must NEVER reap sibling environment sandbox, got:\n%s", joined)
 	}
 }

@@ -35,19 +35,19 @@ const (
 
 // DeveloperCommentAnalysis records the classified intent and actionable followup for a PR reply.
 type DeveloperCommentAnalysis struct {
-	CommentID         string           `json:"comment_id"`
-	PullNumber        int              `json:"pull_number"`
-	Author            string           `json:"author"`
-	Body              string           `json:"body"`
-	TargetSuggestionID string          `json:"target_suggestion_id,omitempty"`
-	Intent            CommentIntent    `json:"intent"`
-	Sentiment         CommentSentiment `json:"sentiment"`
-	Confidence        float64          `json:"confidence"`
-	AutomatedReply    string           `json:"automated_reply,omitempty"`
-	ShouldResolve     bool             `json:"should_resolve"`
-	ShouldMuteRule    bool             `json:"should_mute_rule"`
-	ExtractedRuleDesc string           `json:"extracted_rule_desc,omitempty"`
-	CreatedAt         time.Time        `json:"created_at"`
+	CommentID          string           `json:"comment_id"`
+	PullNumber         int              `json:"pull_number"`
+	Author             string           `json:"author"`
+	Body               string           `json:"body"`
+	TargetSuggestionID string           `json:"target_suggestion_id,omitempty"`
+	Intent             CommentIntent    `json:"intent"`
+	Sentiment          CommentSentiment `json:"sentiment"`
+	Confidence         float64          `json:"confidence"`
+	AutomatedReply     string           `json:"automated_reply,omitempty"`
+	ShouldResolve      bool             `json:"should_resolve"`
+	ShouldMuteRule     bool             `json:"should_mute_rule"`
+	ExtractedRuleDesc  string           `json:"extracted_rule_desc,omitempty"`
+	CreatedAt          time.Time        `json:"created_at"`
 }
 
 // RuleCandidate represents a custom team rule synthesized from developer discussions.
@@ -416,4 +416,3 @@ func (e *CommentAnalysisEngine) SynthesizeCustomDrixyRules(candidates []RuleCand
 
 	return unique
 }
-

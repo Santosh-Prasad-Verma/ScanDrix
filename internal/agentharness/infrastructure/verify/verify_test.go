@@ -1,8 +1,6 @@
-// ═══════════════════════════════════════════════════════════════
-// ScanDrix AI - Enterprise Agent Harness Architecture
+// ScanDrix AI - Agent Harness Architecture
 // Copyright (c) 2026 ScanDrix AI.
 // Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
-// ═══════════════════════════════════════════════════════════════
 
 package verify_test
 
@@ -52,13 +50,14 @@ func TestExtractVerdict(t *testing.T) {
 		assert.Contains(t, v.Rationale, "Finding refuted")
 	})
 
-	t.Run("fail-open default: keep=true when no parseable verdict", func(t *testing.T) {
+	t.Run("fail-closed default: keep=false when no parseable verdict", func(t *testing.T) {
 		state := &contracts.RunState{
 			Artifacts: []contracts.Artifact{},
 		}
 
 		v := verify.ExtractVerdict(state)
-		assert.True(t, v.Keep, "must fail-open on absent or unparseable verdict")
-		assert.Contains(t, v.Rationale, "kept by default")
+		assert.False(t, v.Keep, "must fail-closed on absent or unparseable verdict")
+		assert.Equal(t, "unverified", v.Confidence)
+		assert.Contains(t, v.Rationale, "withheld from inline posting")
 	})
 }

@@ -62,12 +62,12 @@ func (m *mockCollector) Collect(_ context.Context, input CollectInput) (*Heartbe
 }
 
 type mockTransport struct {
-	mu        sync.Mutex
-	disabled  bool
-	sendCount int32
+	mu          sync.Mutex
+	disabled    bool
+	sendCount   int32
 	lastPayload map[string]interface{}
 	lastVersion string
-	returnOK  bool
+	returnOK    bool
 }
 
 func (m *mockTransport) IsDisabled() bool {

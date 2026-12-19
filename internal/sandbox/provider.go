@@ -54,8 +54,7 @@ var (
 	BuildAuthHeader = contracts.BuildAuthHeader
 	GetPRRefspec    = contracts.GetPRRefspec
 
-	BuildPrKey      = contracts.BuildPrKey
+	BuildPrKey       = contracts.BuildPrKey
 	AssertValidPrKey = contracts.AssertValidPrKey
 	DecomposePrKey   = contracts.DecomposePrKey
 )
-

@@ -2,6 +2,15 @@ package prompts
 
 import "strings"
 
+// FoundationPromptVersion identifies the current immutable version of the deliberation/foundation prompt kit
+// for evaluation provenance and regression telemetry (MISC-005).
+const FoundationPromptVersion = "2026.12.1"
+
+// PromptVersion returns the current foundation prompt bundle version string.
+func PromptVersion() string {
+	return FoundationPromptVersion
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 1. SYSTEM RULES & CANONICAL FINDING SCHEMA (Precedence layers & JSON finding contract)
 // ═══════════════════════════════════════════════════════════════
@@ -139,6 +148,45 @@ satisfied:
     - Report ONLY if the remaining evidence still establishes a
       meaningful, non-speculative risk.
     - Never fill gaps with assumptions presented as facts.`
+
+const FoundationFalsificationProtocol = `# ── FALSIFICATION BEFORE REPORTING ───────────────────────────────
+A finding is a claim, not an observation. Before reporting one,
+attempt to REFUTE it using only code you can see:
+
+  1. RESTATE the claim: "X happens because Y calls Z with W".
+  2. CHECK THE CITED LINES: does the evidence actually show Y?
+     A comment, test name, or PR description is not proof.
+  3. CHECK REACHABILITY: trace a real entry point to the sink.
+     If no path exists, drop it.
+  4. CHECK UPSTREAM GUARDS: nil checks, validation, authorization,
+     escaping, parameterization, bounds checks, locks, error
+     handling. If a guard prevents it, drop it.
+  5. CHECK INTENT: if the repository documents the behavior as
+     intended (comment, spec, test), drop it UNLESS it is a
+     security hole, data loss, or crash.
+  6. KEEP ONLY if the claim survives steps 1-5.
+
+  - Absence of evidence is NOT refutation: say "unverified"
+    instead of dropping or inventing.
+  - A unified diff is NOT proof of a defect.
+  - Never refute a memory-safety, concurrency, auth, injection, or
+    data-loss claim from a single token match or a guess about a
+    library you did not read.
+
+BUG-TYPE KNOWLEDGE (apply only the matching checks):
+  NULL DEREF: can the pointer's source return nil on this path?
+    is the nil check on the same value, before use?
+  OUT OF BOUNDS: what are the real length and index origin? is the
+    index validated on every path, including error paths?
+  DIVIDE BY ZERO: can the divisor be zero at runtime?
+  SQL INJECTION: is the query built by interpolation? A placeholder
+    next to a parameterized call is mitigation; a placeholder inside
+    a formatted string is not.
+  XSS: is output encoded for its sink context? one context's
+    escaping does not cover another.
+  PATH TRAVERSAL: is input cleaned AND confined to a base dir?
+  RACE: is shared state protected on every access path?
+  RESOURCE LEAK: is every acquisition released on error paths?`
 
 const FoundationSignalToNoise = `# ── SIGNAL-TO-NOISE RULE ──────────────────────────────────────────
 Be exhaustive during analysis, but report only findings with
@@ -309,6 +357,7 @@ const SharedDeliberationPreamble = `# ── SHARED DELIBERATION PROTOCOL ──
 {{FOUNDATION_SCOPE_HIERARCHY}}
 {{FOUNDATION_PROMPT_INJECTION_GUARDRAILS}}
 {{FOUNDATION_EVIDENCE_GATE}}
+{{FOUNDATION_FALSIFICATION}}
 {{FOUNDATION_CONFIDENCE_CALIBRATION}}
 {{FOUNDATION_BLOCKING_POLICY}}
 {{FOUNDATION_SIGNAL_TO_NOISE}}
@@ -350,6 +399,7 @@ func ApplyFoundations(tmpl string) string {
 		"{{FOUNDATION_CONFIDENCE_CALIBRATION}}", FoundationConfidenceCalibration,
 		"{{FOUNDATION_BLOCKING_POLICY}}", FoundationBlockingPolicy,
 		"{{FOUNDATION_EVIDENCE_GATE}}", FoundationEvidenceGate,
+		"{{FOUNDATION_FALSIFICATION}}", FoundationFalsificationProtocol,
 		"{{FOUNDATION_SIGNAL_TO_NOISE}}", FoundationSignalToNoise,
 		"{{FOUNDATION_ROOT_CAUSE_DEDUP}}", FoundationRootCauseDedup,
 		"{{FOUNDATION_CONTEXT_DISCIPLINE}}", FoundationContextDiscipline,

@@ -1,0 +1,200 @@
+name: "Deploy Backend to AWS EC2 (Staging)"
+
+on:
+  push:
+    branches: [ staging, develop ]
+    paths-ignore:
+      - 'ScanDrix-website/**'
+      - 'scandrix-dashboard/**'
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ec2-staging
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: "Pre-Deploy Staging Gate"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Run Contract, Migrate & Auth Tests
+        run: |
+          go test -race ./cmd/envcheck/...
+          go test -race ./cmd/migrate/...
+          go test -race ./internal/auth/... ./internal/api -run 'Test.*'
+          go build ./cmd/api ./cmd/server ./cmd/webhooks ./cmd/worker ./cmd/canary ./cmd/migrate
+
+  deploy-staging:
+    name: "Deploy to Isolated Staging EC2 Host"
+    needs: verify
+    environment: staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: "Download & Validate Staging .env from Doppler (scandrix/stg)"
+        env:
+          DOPPLER_STAGING_SERVICE_TOKEN: ${{ secrets.DOPPLER_STAGING_SERVICE_TOKEN }}
+          STAGING_COMPOSE_FILES: ${{ vars.STAGING_COMPOSE_FILES }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOPPLER_STAGING_SERVICE_TOKEN:-}" ]; then
+            echo "::error::DOPPLER_STAGING_SERVICE_TOKEN is required (scoped to Doppler scandrix/stg)."
+            exit 1
+          fi
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 25 \
+            -u "${DOPPLER_STAGING_SERVICE_TOKEN}:" \
+            "https://api.doppler.com/v3/configs/config/secrets/download?format=env" \
+            -o .env.doppler
+          chmod 600 .env.doppler
+
+          has_env_value() {
+            awk -v k="$1" -F= 'BEGIN{ok=1} $1==k {v=substr($0,length(k)+2); gsub(/\r/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); if(length(v)>0) ok=0} END{exit ok}' "$2"
+          }
+          for req_key in DATABASE_URL KMS_MASTER_KEY PROVENANCE_SIGNING_KEY; do
+            if ! has_env_value "${req_key}" .env.doppler; then
+              echo "::error::${req_key} is missing or empty in Doppler scandrix/stg."
+              rm -f .env.doppler
+              exit 1
+            fi
+          done
+
+          COMPOSE_FILES="${STAGING_COMPOSE_FILES:--f docker-compose.prod.yml}"
+          for tok in ${COMPOSE_FILES}; do
+            case "${tok}" in
+              -f|docker-compose.prod.yml|docker-compose.lb.yml|docker-compose.ha.yml) ;;
+              *)
+                echo "::error::Unsupported token in vars.STAGING_COMPOSE_FILES: ${tok}"
+                rm -f .env.doppler
+                exit 1
+                ;;
+            esac
+          done
+          if [[ " ${COMPOSE_FILES} " == *" docker-compose.ha.yml "* ]] && ! has_env_value REDIS_URL .env.doppler; then
+            echo "::error::REDIS_URL is required in Doppler scandrix/stg when docker-compose.ha.yml is enabled."
+            rm -f .env.doppler
+            exit 1
+          fi
+          printf '\n' >> .env.doppler
+          echo "Validated Doppler scandrix/stg secret contract (values never printed)."
+
+      - name: "Deploy to Staging EC2"
+        env:
+          STAGING_EC2_HOST: ${{ secrets.STAGING_EC2_HOST }}
+          PROD_EC2_HOST: ${{ secrets.EC2_HOST }}
+          STAGING_EC2_USER: ${{ secrets.STAGING_EC2_USER || 'ubuntu' }}
+          STAGING_EC2_SSH_KEY: ${{ secrets.STAGING_EC2_SSH_KEY }}
+          STAGING_EC2_SSH_KNOWN_HOSTS: ${{ secrets.STAGING_EC2_SSH_KNOWN_HOSTS }}
+          STAGING_COMPOSE_FILES: ${{ vars.STAGING_COMPOSE_FILES }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f .env.doppler ~/.ssh/ec2_key' EXIT
+
+          if [ -z "${STAGING_EC2_HOST:-}" ] || [ -z "${STAGING_EC2_SSH_KEY:-}" ]; then
+            echo "::error::STAGING_EC2_HOST and STAGING_EC2_SSH_KEY secrets are required."
+            exit 1
+          fi
+          if ! [[ "${STAGING_EC2_HOST}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid STAGING_EC2_HOST format."
+            exit 1
+          fi
+          if [ -n "${PROD_EC2_HOST:-}" ] && [ "${STAGING_EC2_HOST}" = "${PROD_EC2_HOST}" ]; then
+            echo "::error::STAGING_EC2_HOST matches production EC2_HOST. Refusing to deploy staging over production — provision a separate staging host."
+            exit 1
+          fi
+
+          COMPOSE_FILES="${STAGING_COMPOSE_FILES:--f docker-compose.prod.yml}"
+          for tok in ${COMPOSE_FILES}; do
+            case "${tok}" in
+              -f|docker-compose.prod.yml|docker-compose.lb.yml|docker-compose.ha.yml) ;;
+              *)
+                echo "::error::Unsupported token in vars.STAGING_COMPOSE_FILES: ${tok}"
+                exit 1
+                ;;
+            esac
+          done
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${STAGING_EC2_SSH_KEY}" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+
+          if [ -n "${STAGING_EC2_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "${STAGING_EC2_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 5 -H "${STAGING_EC2_HOST}" > ~/.ssh/known_hosts 2>/dev/null || true
+            echo "::warning::STAGING_EC2_SSH_KNOWN_HOSTS is not set; falling back to ssh-keyscan TOFU."
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+          if ! ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=10 "${STAGING_EC2_USER}@${STAGING_EC2_HOST}" "uptime" >/dev/null 2>&1; then
+            echo "::error::Staging EC2 host is unreachable on SSH port 22."
+            exit 1
+          fi
+
+          rsync -avz --delete \
+            --exclude '.git' \
+            --exclude '.env' \
+            --exclude '.env.prev' \
+            --exclude 'node_modules' \
+            --exclude '.github' \
+            --exclude 'ScanDrix-website' \
+            --exclude 'scandrix-dashboard' \
+            --exclude '.agents' \
+            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts" \
+            ./ "${STAGING_EC2_USER}@${STAGING_EC2_HOST}:/home/ubuntu/ScanDrix-staging/"
+
+          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${STAGING_EC2_USER}@${STAGING_EC2_HOST}" \
+            "umask 077 && ([ -f /home/ubuntu/ScanDrix-staging/.env ] && cp -p /home/ubuntu/ScanDrix-staging/.env /home/ubuntu/ScanDrix-staging/.env.prev || true) && cat > /home/ubuntu/ScanDrix-staging/.env.tmp && chmod 600 /home/ubuntu/ScanDrix-staging/.env.tmp && mv /home/ubuntu/ScanDrix-staging/.env.tmp /home/ubuntu/ScanDrix-staging/.env" < .env.doppler
+
+          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts "${STAGING_EC2_USER}@${STAGING_EC2_HOST}" \
+            COMPOSE_FILES="${COMPOSE_FILES}" bash -s << 'EOF'
+            set -euo pipefail
+            cd /home/ubuntu/ScanDrix-staging
+
+            docker compose ${COMPOSE_FILES} rm -sf scandrix-migrate 2>/dev/null || true
+            docker rm -f scandrix-migrate 2>/dev/null || true
+
+            if ! docker compose ${COMPOSE_FILES} up -d --build --remove-orphans; then
+              [ -f .env.prev ] && cp -p .env.prev .env && chmod 600 .env || true
+              docker compose ${COMPOSE_FILES} ps || true
+              exit 1
+            fi
+
+            docker image prune -f >/dev/null 2>&1 || true
+
+            healthy=false
+            for attempt in $(seq 1 12); do
+              if wget -qO- --timeout=5 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && \
+                 wget -qO- --timeout=5 http://127.0.0.1:8080/.well-known/jwks.json | grep -q '"EdDSA"'; then
+                healthy=true
+                break
+              fi
+              sleep 3
+            done
+
+            docker compose ${COMPOSE_FILES} ps
+            if [ "${healthy}" != "true" ]; then
+              echo "ERROR: staging healthz or EdDSA JWKS verification failed; restoring .env.prev."
+              [ -f .env.prev ] && cp -p .env.prev .env && chmod 600 .env || true
+              docker compose ${COMPOSE_FILES} logs --tail=80 || true
+              exit 1
+            fi
+            echo "Staging EC2 healthy: /healthz and EdDSA JWKS verified."
+          EOF

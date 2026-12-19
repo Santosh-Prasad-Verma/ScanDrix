@@ -28,8 +28,9 @@ type RulePack struct {
 	Version       string     `json:"version" yaml:"version"`
 	Author        string     `json:"author" yaml:"author"`
 	Verified      bool       `json:"verified" yaml:"verified"`
-	Downloads     int        `json:"downloads" yaml:"downloads"`
-	Stars         int        `json:"stars" yaml:"stars"`
+	Downloads     *int       `json:"downloads" yaml:"downloads,omitempty"`
+	Stars         *int       `json:"stars" yaml:"stars,omitempty"`
+	Unavailable   []string   `json:"unavailable,omitempty" yaml:"unavailable,omitempty"`
 	Icon          string     `json:"icon" yaml:"icon"`
 	Tags          []string   `json:"tags" yaml:"tags"`
 	RepositoryURL string     `json:"repositoryUrl,omitempty" yaml:"repositoryUrl,omitempty"`
@@ -48,8 +49,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "ScanDrix Security Team & OWASP",
 			Verified:    true,
-			Downloads:   14820,
-			Stars:       1240,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "🛡️",
 			Tags:        []string{"OWASP", "Injection", "XSS", "SSRF", "CWE-89"},
 			Rules: []RuleItem{
@@ -103,8 +103,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "ScanDrix Security Core",
 			Verified:    true,
-			Downloads:   22450,
-			Stars:       1890,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "🔑",
 			Tags:        []string{"Secrets", "Master Rule 1", "API Keys", "AWS", "Stripe"},
 			Rules: []RuleItem{
@@ -152,8 +151,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "Go Gophers Community",
 			Verified:    true,
-			Downloads:   9840,
-			Stars:       870,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "⚡",
 			Tags:        []string{"Go", "Concurrency", "Goroutines", "Deadlocks", "Channels"},
 			Rules: []RuleItem{
@@ -190,8 +188,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "Vercel Ecosystem Community",
 			Verified:    true,
-			Downloads:   18600,
-			Stars:       1530,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "⚛️",
 			Tags:        []string{"React 19", "Next.js 15", "Hydration", "Server Actions"},
 			Rules: []RuleItem{
@@ -228,8 +225,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "Rust Foundation Community",
 			Verified:    true,
-			Downloads:   7230,
-			Stars:       640,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "🦀",
 			Tags:        []string{"Rust", "Safety", "Memory", "Async", "Tokio"},
 			Rules: []RuleItem{
@@ -266,8 +262,7 @@ func CuratedPacks() []RulePack {
 			Version:     "2026.1",
 			Author:      "CNCF Security TAG",
 			Verified:    true,
-			Downloads:   11200,
-			Stars:       980,
+			Unavailable: []string{"downloads:no_data_source", "stars:no_data_source"},
 			Icon:        "☸️",
 			Tags:        []string{"Kubernetes", "Docker", "Containers", "DevSecOps", "CIS"},
 			Rules: []RuleItem{

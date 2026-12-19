@@ -210,7 +210,7 @@ resource "aws_security_group" "ecs" {
   }
 
   egress {
-    description = "Outbound PostgreSQL direct TLS (Supabase)"
+    description = "Outbound PostgreSQL direct TLS (Neon)"
     from_port   = 5432
     to_port     = 5432
     protocol    = "tcp"
@@ -218,7 +218,7 @@ resource "aws_security_group" "ecs" {
   }
 
   egress {
-    description = "Outbound PostgreSQL pooler TLS (Supabase)"
+    description = "Outbound PostgreSQL pooler TLS (Neon)"
     from_port   = 6543
     to_port     = 6543
     protocol    = "tcp"
@@ -281,6 +281,17 @@ resource "aws_security_group" "ecs" {
     cidr_blocks = [var.vpc_cidr]
   }
 
+  dynamic "egress" {
+    for_each = var.enable_clone_enclave ? [1] : []
+    content {
+      description = "Outbound TCP 8091 from ECS workers to isolated Git clone enclave within VPC"
+      from_port   = 8091
+      to_port     = 8091
+      protocol    = "tcp"
+      cidr_blocks = [var.vpc_cidr]
+    }
+  }
+
   tags = {
     Name = "${var.project_name}-${var.environment}-ecs-sg"
   }
@@ -310,6 +321,7 @@ resource "aws_security_group" "redis" {
 # VPC endpoints for NAT-less path (enable_nat_gateway=false).
 # Lets Fargate pull ECR, SecretsManager, CloudWatch without $33/mo NAT.
 resource "aws_security_group" "endpoints" {
+  #checkov:skip=CKV2_AWS_5:Attached to interface VPC endpoints (e.g. ecr_api) when enable_nat_gateway=false; Checkov does not resolve count-indexed [0] references across conditional endpoints.
   count       = var.enable_nat_gateway ? 0 : 1
   name        = "${var.project_name}-${var.environment}-endpoints-sg"
   description = "VPC endpoints HTTPS from VPC"

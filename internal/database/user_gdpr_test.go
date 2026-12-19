@@ -90,6 +90,14 @@ func TestDeleteUserAccountGDPR_PseudonymizesAllResidualPIITables(t *testing.T) {
 		"UPDATE user_referrals",
 		"UPDATE pull_request_reviews",
 		"INSERT INTO audit_logs",
+		"DELETE FROM public.user_scm_oauth_tokens",
+		"DELETE FROM public.user_slack_links",
+		"DELETE FROM public.email_verification_tokens",
+		"DELETE FROM public.email_change_tokens",
+		"DELETE FROM public.ide_oauth_codes",
+		"DELETE FROM public.in_app_notifications",
+		"UPDATE public.ide_reviews",
+		"UPDATE public.analytics_pull_request_events",
 	} {
 		assert.Contains(t, joinedSQL, tableCheck, "GDPR erasure must include %s in transaction", tableCheck)
 	}

@@ -1088,4 +1088,3 @@ func TestCommentAnalysisEngine_BotAndDenylistFilters(t *testing.T) {
 		t.Fatalf("unexpected synthesized rule: %+v", synthesizedRules[0])
 	}
 }
-

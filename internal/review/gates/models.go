@@ -54,18 +54,18 @@ func DefaultGatePolicyConfig() GatePolicyConfig {
 // GateInput carries measured PR facts evaluated by the pre-merge gate engine.
 // Absent metrics use nil pointers so skipped/unmeasured states remain explicit.
 type GateInput struct {
-	WorkspaceID             uuid.UUID            `json:"workspaceId"`
-	RepositoryID            string               `json:"repositoryId"`
-	RepoNamespace           string               `json:"repoNamespace"`
-	Provider                models.SCMProvider   `json:"provider"`
-	PullNumber              int                  `json:"pullNumber"`
-	HeadSHA                 string               `json:"headSha"`
-	Findings                []models.CodeFinding `json:"findings"`
-	UnresolvedThreadsCount  *int                 `json:"unresolvedThreadsCount,omitempty"`
-	BlastRadiusImpactScore  *float64             `json:"blastRadiusImpactScore,omitempty"`
-	LinkedTicketKeys        []string             `json:"linkedTicketKeys,omitempty"`
-	SandboxTestsExecuted    bool                 `json:"sandboxTestsExecuted"`
-	SandboxTestsPassed      *bool                `json:"sandboxTestsPassed,omitempty"`
+	WorkspaceID            uuid.UUID            `json:"workspaceId"`
+	RepositoryID           string               `json:"repositoryId"`
+	RepoNamespace          string               `json:"repoNamespace"`
+	Provider               models.SCMProvider   `json:"provider"`
+	PullNumber             int                  `json:"pullNumber"`
+	HeadSHA                string               `json:"headSha"`
+	Findings               []models.CodeFinding `json:"findings"`
+	UnresolvedThreadsCount *int                 `json:"unresolvedThreadsCount,omitempty"`
+	BlastRadiusImpactScore *float64             `json:"blastRadiusImpactScore,omitempty"`
+	LinkedTicketKeys       []string             `json:"linkedTicketKeys,omitempty"`
+	SandboxTestsExecuted   bool                 `json:"sandboxTestsExecuted"`
+	SandboxTestsPassed     *bool                `json:"sandboxTestsPassed,omitempty"`
 }
 
 // GateCheckResult records the deterministic outcome for one named pre-merge check.
@@ -85,13 +85,13 @@ type GateCheckResult struct {
 
 // GateEvaluationSummary aggregates all gate checks and derived SCM check conclusion.
 type GateEvaluationSummary struct {
-	Mode              GateMode          `json:"mode"`
-	OverallStatus     GateStatus        `json:"overallStatus"`
-	CheckConclusion   string            `json:"checkConclusion"` // "success", "neutral", "failure"
-	ShouldBlockMerge  bool              `json:"shouldBlockMerge"`
-	Checks            []GateCheckResult `json:"checks"`
-	Unavailable       []string          `json:"unavailable,omitempty"`
-	SecurityWarnings  []string          `json:"securityWarnings,omitempty"`
-	MarkdownSummary   string            `json:"markdownSummary"`
-	EvaluatedAt       time.Time         `json:"evaluatedAt"`
+	Mode             GateMode          `json:"mode"`
+	OverallStatus    GateStatus        `json:"overallStatus"`
+	CheckConclusion  string            `json:"checkConclusion"` // "success", "neutral", "failure"
+	ShouldBlockMerge bool              `json:"shouldBlockMerge"`
+	Checks           []GateCheckResult `json:"checks"`
+	Unavailable      []string          `json:"unavailable,omitempty"`
+	SecurityWarnings []string          `json:"securityWarnings,omitempty"`
+	MarkdownSummary  string            `json:"markdownSummary"`
+	EvaluatedAt      time.Time         `json:"evaluatedAt"`
 }

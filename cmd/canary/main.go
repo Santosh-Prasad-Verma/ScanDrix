@@ -16,6 +16,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/config"
+	"github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/sandbox/e2b"
+	"github.com/scandrix/backend/internal/sandbox/instabox"
+	"github.com/scandrix/backend/internal/sandbox/sandscale"
+	"github.com/scandrix/backend/internal/sandbox/vercel"
 )
 
 // Config defines target endpoints and credentials for a synthetic canary probe.
@@ -45,8 +51,165 @@ func main() {
 	apiURL := flag.String("api-url", firstNonEmpty(os.Getenv("CANARY_API_URL"), os.Getenv("SCANDRIX_API_URL"), "http://localhost:8080"), "ScanDrix Go API base URL")
 	dashURL := flag.String("dashboard-url", firstNonEmpty(os.Getenv("CANARY_DASHBOARD_URL"), ""), "Optional Next.js dashboard base URL")
 	webhookSecret := flag.String("webhook-secret", firstNonEmpty(os.Getenv("CANARY_WEBHOOK_SECRET"), os.Getenv("GITHUB_WEBHOOK_SECRET")), "Optional GitHub webhook HMAC secret")
+	probeTemplates := flag.Bool("probe-templates", false, "Run hardened sandbox template probe suite across VM-A & VM-B")
+	probeProvider := flag.String("provider", "e2b", "Target provider for -probe-templates: e2b, e2b-fallback, vercel, instabox, sandscale, or all")
 	timeout := flag.Duration("timeout", 15*time.Second, "Per-request timeout")
 	flag.Parse()
+
+	if *probeTemplates {
+		cfgLoaded, loadErr := config.Load()
+		if loadErr != nil {
+			fmt.Fprintf(os.Stderr, "canary config load failed: %v\n", loadErr)
+			os.Exit(1)
+		}
+		target := strings.ToLower(strings.TrimSpace(*probeProvider))
+		if target == "" {
+			target = "e2b"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+
+		var results []map[string]string
+		var probeErrs []string
+		runOne := func(name string, fn func() error) {
+			if err := fn(); err != nil {
+				probeErrs = append(probeErrs, fmt.Sprintf("%s: %v", name, err))
+				results = append(results, map[string]string{"provider": name, "status": "fail", "error": err.Error()})
+				return
+			}
+			results = append(results, map[string]string{"provider": name, "status": "pass"})
+		}
+
+		switch target {
+		case "e2b", "e2b-fallback", "vercel", "instabox", "sandscale", "all":
+		default:
+			fmt.Fprintf(os.Stderr, "unsupported -provider %q (want e2b, e2b-fallback, vercel, instabox, sandscale, or all)\n", target)
+			os.Exit(1)
+		}
+
+		if target == "e2b" || target == "all" {
+			prov := e2b.NewE2BProvider(e2b.Config{
+				APIKey:           cfgLoaded.E2BAPIKey,
+				Domain:           cfgLoaded.E2BDomain,
+				Endpoint:         cfgLoaded.E2BEndpoint,
+				Environment:      string(cfgLoaded.Environment),
+				TemplateID:       cfgLoaded.E2BTemplateID,
+				TemplateStaticID: cfgLoaded.E2BTemplateStaticID,
+				TemplateTestID:   cfgLoaded.E2BTemplateTestID,
+				TemplateGraphID:  cfgLoaded.E2BTemplateGraphID,
+			})
+			runOne("e2b", func() error {
+				return e2b.NewCanaryRunner(prov).RunTemplateProbeSuite(ctx)
+			})
+		}
+		if target == "e2b-fallback" || (target == "all" && strings.TrimSpace(cfgLoaded.E2BFallbackAPIKey) != "") {
+			fbEndpoint := strings.TrimSpace(cfgLoaded.E2BFallbackEndpoint)
+			if fbEndpoint == "" {
+				fbEndpoint = cfgLoaded.E2BEndpoint
+			}
+			prov := e2b.NewE2BProvider(e2b.Config{
+				APIKey:           cfgLoaded.E2BFallbackAPIKey,
+				Domain:           cfgLoaded.E2BDomain,
+				Endpoint:         fbEndpoint,
+				Environment:      string(cfgLoaded.Environment),
+				TemplateID:       firstNonEmpty(cfgLoaded.E2BFallbackTemplateID, cfgLoaded.E2BTemplateID),
+				TemplateStaticID: firstNonEmpty(cfgLoaded.E2BFallbackTemplateStaticID, cfgLoaded.E2BTemplateStaticID),
+				TemplateTestID:   firstNonEmpty(cfgLoaded.E2BFallbackTemplateTestID, cfgLoaded.E2BTemplateTestID),
+				TemplateGraphID:  firstNonEmpty(cfgLoaded.E2BFallbackTemplateGraphID, cfgLoaded.E2BTemplateGraphID),
+			})
+			runOne("e2b-fallback", func() error {
+				if contracts.IsProductionLikeEnv() {
+					if err := prov.ValidateProductionConfig(); err != nil {
+						return err
+					}
+				}
+				return e2b.NewCanaryRunner(prov).RunTemplateProbeSuite(ctx)
+			})
+		}
+		if target == "vercel" || (target == "all" && cfgLoaded.VercelSandboxEnabled && strings.TrimSpace(cfgLoaded.VercelToken) != "") {
+			vc := vercel.NewProvider(vercel.Config{
+				Token:                  cfgLoaded.VercelToken,
+				Enabled:                cfgLoaded.VercelSandboxEnabled,
+				AccountSlug:            cfgLoaded.VercelAccountSlug,
+				ProjectID:              cfgLoaded.VercelProjectID,
+				TeamID:                 cfgLoaded.VercelTeamID,
+				Environment:            string(cfgLoaded.Environment),
+				SnapshotID:             cfgLoaded.VercelSnapshotID,
+				SnapshotStaticID:       cfgLoaded.VercelSnapshotStaticID,
+				SnapshotTestID:         cfgLoaded.VercelSnapshotTestID,
+				SnapshotGraphID:        cfgLoaded.VercelSnapshotGraphID,
+				VCPUs:                  cfgLoaded.VercelSandboxVCPUs,
+				RequireHardenedRuntime: true,
+			})
+			runOne("vercel", func() error {
+				if contracts.IsProductionLikeEnv() {
+					if err := vc.ValidateProductionConfig(); err != nil {
+						return err
+					}
+				}
+				return vc.ProbeTemplates(ctx, true)
+			})
+		}
+		if target == "instabox" || target == "all" {
+			ib := instabox.NewProvider(instabox.Config{
+				BaseURL:                cfgLoaded.InstaboxAPIURL,
+				APIKey:                 cfgLoaded.InstaboxAPIKey,
+				Environment:            string(cfgLoaded.Environment),
+				TemplateID:             cfgLoaded.InstaboxTemplateID,
+				TemplateStaticID:       cfgLoaded.InstaboxTemplateStaticID,
+				TemplateTestID:         cfgLoaded.InstaboxTemplateTestID,
+				TemplateGraphID:        cfgLoaded.InstaboxTemplateGraphID,
+				GuestUser:              cfgLoaded.InstaboxGuestUser,
+				VCPUs:                  cfgLoaded.InstaboxVCPUs,
+				MemMiB:                 cfgLoaded.InstaboxMemMiB,
+				RequireHardenedRuntime: true,
+			})
+			runOne("instabox", func() error {
+				if contracts.IsProductionLikeEnv() {
+					if err := ib.ValidateProductionConfig(); err != nil {
+						return err
+					}
+				}
+				return ib.ProbeTemplates(ctx, true)
+			})
+		}
+		if target == "sandscale" || target == "all" {
+			sc := sandscale.NewProvider(sandscale.Config{
+				BaseURL:                cfgLoaded.SandscaleAPIURL,
+				APIKey:                 cfgLoaded.SandscaleAPIKey,
+				Environment:            string(cfgLoaded.Environment),
+				TemplateID:             cfgLoaded.SandscaleTemplateID,
+				TemplateStaticID:       cfgLoaded.SandscaleTemplateStaticID,
+				TemplateTestID:         cfgLoaded.SandscaleTemplateTestID,
+				TemplateGraphID:        cfgLoaded.SandscaleTemplateGraphID,
+				CPUCount:               cfgLoaded.SandscaleCPUCount,
+				MemMB:                  cfgLoaded.SandscaleMemMB,
+				DiskMB:                 cfgLoaded.SandscaleDiskMB,
+				EnvironmentID:          cfgLoaded.SandscaleEnvironmentID,
+				RequireHardenedRuntime: true,
+			})
+			runOne("sandscale", func() error {
+				if contracts.IsProductionLikeEnv() {
+					if err := sc.ValidateProductionConfig(); err != nil {
+						return err
+					}
+				}
+				return sc.ProbeTemplates(ctx, true)
+			})
+		}
+
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(map[string]any{
+			"status":  map[bool]string{true: "pass", false: "fail"}[len(probeErrs) == 0],
+			"probe":   "sandbox-templates",
+			"results": results,
+		})
+		if len(probeErrs) > 0 {
+			fmt.Fprintf(os.Stderr, "template probe failed: %s\n", strings.Join(probeErrs, "; "))
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg := Config{
 		APIURL:        strings.TrimRight(strings.TrimSpace(*apiURL), "/"),

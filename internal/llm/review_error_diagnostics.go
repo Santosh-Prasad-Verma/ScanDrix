@@ -19,34 +19,48 @@ var (
 	// Bearer / Basic authorization headers echoed back in an error body.
 	bearerPattern = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[\w\-._~+/]+=*`)
 
-	// Provider key prefixes: OpenAI, OpenRouter, Anthropic (sk-ant-), Google (AIza), AWS access keys, GitHub tokens.
-	skPattern   = regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{8,}`)
-	aizaPattern = regexp.MustCompile(`\bAIza[A-Za-z0-9\-_]{10,}`)
-	awsPattern  = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{12,}`)
-	ghPattern   = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}`)
+	// Provider key prefixes: OpenAI, OpenRouter, Anthropic (sk-ant-), Stripe, Google (AIza), AWS, GitHub, GitLab, Slack, HF, npm, PyPI.
+	skPattern     = regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{8,}`)
+	stripePattern = regexp.MustCompile(`\b(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}`)
+	aizaPattern   = regexp.MustCompile(`\bAIza[A-Za-z0-9\-_]{10,}`)
+	awsPattern    = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{12,}`)
+	ghPattern     = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}`)
+	gitlabPattern = regexp.MustCompile(`\bglpat-[A-Za-z0-9\-_]{10,}`)
+	slackPattern  = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{10,}`)
+	hfNpmPattern  = regexp.MustCompile(`\b(?:hf|npm)_[A-Za-z0-9]{16,}\b|\bpypi-[A-Za-z0-9\-_]{16,}\b`)
+	pemKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	jwtPattern    = regexp.MustCompile(`\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{8,}\b`)
+	urlCredsRegex = regexp.MustCompile(`(?i)(https?://)([^/\s:@]+):([^/\s@]+)@`)
 
 	// A key named in a JSON body or query parameter: {"api_key":"..."} / "authorization": "..."
-	namedKeyPattern = regexp.MustCompile(`(?i)("?(?:api[_-]?key|authorization|access[_-]?token|secret)"?\s*[:=]\s*"?)[^"\s,}{\[\]]+`)
+	// Stop before closing delimiters ()[]{} so Markdown URLs/code calls stay balanced.
+	namedKeyPattern = regexp.MustCompile(`(?i)("?(?:api[_-]?key|authorization|access[_-]?token|secret)"?\s*[:=]\s*"?)[^"\s,}{\[\]()]+`)
 
 	whitespaceRegex = regexp.MustCompile(`\s+`)
 	jsonPairRegex   = regexp.MustCompile(`"\s*:`)
 )
 
-// RedactSecrets strips credential shapes from text destined for public PR comments.
+// RedactSecrets strips credential shapes from text destined for public PR comments or external LLMs.
 // It preserves field names in JSON structures (e.g. "api_key":"[redacted]") while eliminating values.
 func RedactSecrets(text string) string {
 	out := text
-	// 1. Bearer / Basic headers
+	// 1. PEM private keys (multi-line) & URL basic auth credentials
+	out = pemKeyPattern.ReplaceAllString(out, "[redacted-private-key]")
+	out = urlCredsRegex.ReplaceAllString(out, "${1}[redacted]@")
+	// 2. Bearer / Basic headers
 	out = bearerPattern.ReplaceAllString(out, "[redacted]")
-	// 2. OpenAI / OpenRouter / Anthropic keys
+	// 3. OpenAI / OpenRouter / Anthropic / Stripe keys
 	out = skPattern.ReplaceAllString(out, "[redacted]")
-	// 3. Google AIza keys
+	out = stripePattern.ReplaceAllString(out, "[redacted]")
+	// 4. Google AIza / AWS / GitHub / GitLab / Slack / HF / npm / PyPI / JWT tokens
 	out = aizaPattern.ReplaceAllString(out, "[redacted]")
-	// 4. AWS access keys
 	out = awsPattern.ReplaceAllString(out, "[redacted]")
-	// 5. GitHub personal access tokens
 	out = ghPattern.ReplaceAllString(out, "[redacted]")
-	// 6. Named key / secret fields in JSON payloads or query strings
+	out = gitlabPattern.ReplaceAllString(out, "[redacted]")
+	out = slackPattern.ReplaceAllString(out, "[redacted]")
+	out = hfNpmPattern.ReplaceAllString(out, "[redacted]")
+	out = jwtPattern.ReplaceAllString(out, "[redacted]")
+	// 5. Named key / secret fields in JSON payloads or query strings
 	out = namedKeyPattern.ReplaceAllStringFunc(out, func(match string) string {
 		submatches := namedKeyPattern.FindStringSubmatch(match)
 		if len(submatches) > 1 {
@@ -139,10 +153,7 @@ func looksLikeProse(text string) bool {
 	}
 	// Multi-line output indicates a stack trace or log dump
 	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
-	if len(lines) > 2 {
-		return false
-	}
-	return true
+	return len(lines) <= 2
 }
 
 func isStandardHTTPStatus(text string) bool {

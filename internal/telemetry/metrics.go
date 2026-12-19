@@ -1,7 +1,9 @@
 package telemetry
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -14,22 +16,41 @@ import (
 
 // Metrics holds the registered Prometheus instrumentation collectors.
 type Metrics struct {
-	HTTPRequestsTotal          *prometheus.CounterVec
-	HTTPResponsesTotal         *prometheus.CounterVec
-	HTTPRequestDuration        *prometheus.HistogramVec
-	ReviewsProcessedTotal      *prometheus.CounterVec
-	ReviewDurationSeconds      *prometheus.HistogramVec
-	ActiveWorkerCount          prometheus.Gauge
-	FindingsDiscovered         *prometheus.CounterVec
-	AuthAttemptsTotal          *prometheus.CounterVec
-	OutboxRelayLagSeconds      prometheus.Gauge
-	OutboxPendingEvents        prometheus.Gauge
-	OutboxEventsProcessedTotal *prometheus.CounterVec
-	LLMAttemptsTotal           *prometheus.CounterVec
-	DBQueryDurationSeconds     *prometheus.HistogramVec
-	DBPoolAcquiredConns            prometheus.Gauge
-	DBPoolMaxConns                 prometheus.Gauge
-	WebhookReplayDuplicatesTotal   *prometheus.CounterVec
+	HTTPRequestsTotal                *prometheus.CounterVec
+	HTTPResponsesTotal               *prometheus.CounterVec
+	HTTPRequestDuration              *prometheus.HistogramVec
+	ReviewsProcessedTotal            *prometheus.CounterVec
+	ReviewDurationSeconds            *prometheus.HistogramVec
+	ActiveWorkerCount                prometheus.Gauge
+	FindingsDiscovered               *prometheus.CounterVec
+	AuthAttemptsTotal                *prometheus.CounterVec
+	OutboxRelayLagSeconds            prometheus.Gauge
+	OutboxPendingEvents              prometheus.Gauge
+	OutboxEventsProcessedTotal       *prometheus.CounterVec
+	LLMAttemptsTotal                 *prometheus.CounterVec
+	DBQueryDurationSeconds           *prometheus.HistogramVec
+	DBPoolAcquiredConns              prometheus.Gauge
+	DBPoolMaxConns                   prometheus.Gauge
+	WebhookReplayDuplicatesTotal     *prometheus.CounterVec
+	SandboxPreFlightFailuresTotal    *prometheus.CounterVec
+	SandboxPreFlightRetriesTotal     *prometheus.CounterVec
+	SandboxGlobalPaused              prometheus.Gauge
+	SandboxCanaryProbesTotal         *prometheus.CounterVec
+	SandboxHTTPGuardBlockedTotal     *prometheus.CounterVec
+	KMSDecryptCallsTotal             *prometheus.CounterVec
+	KMSDecryptAnomaliesTotal         *prometheus.CounterVec
+	GitTokenRevokeFailuresTotal      *prometheus.CounterVec
+	SandboxRedisSemaphoreErrorsTotal prometheus.Counter
+	SandboxSlotsInUse                prometheus.Gauge
+	SandboxSlotsMax                  prometheus.Gauge
+	SandboxE2BAPIRequestsTotal       *prometheus.CounterVec
+	SandboxE2BCreditUsedRatio        prometheus.Gauge
+	WebhookHMACInvalidTotal          *prometheus.CounterVec
+	WebhookRateLimitedTotal          *prometheus.CounterVec
+	SandboxEnclaveClonesTotal        *prometheus.CounterVec
+	SandboxEnclaveSkipsTotal         *prometheus.CounterVec
+	SandboxEnclaveArchiveBytes       prometheus.Histogram
+	SandboxOrphansReapedTotal        *prometheus.CounterVec
 }
 
 var (
@@ -151,6 +172,134 @@ func InitMetrics() *Metrics {
 				},
 				[]string{"provider"},
 			),
+			SandboxPreFlightFailuresTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_preflight_failures_total",
+					Help: "Total sandbox pre-flight and canary egress check failures by stage and classification",
+				},
+				[]string{"stage", "classification"},
+			),
+			SandboxPreFlightRetriesTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_preflight_retries_total",
+					Help: "Sandbox pre-flight failure retries by final outcome (recovered vs tripped_global_paused)",
+				},
+				[]string{"outcome"},
+			),
+			SandboxGlobalPaused: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_sandbox_global_paused",
+					Help: "1 when the global sandbox kill switch is engaged, 0 otherwise",
+				},
+			),
+			SandboxCanaryProbesTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_canary_probes_total",
+					Help: "Recurring multi-template E2B canary verification outcomes",
+				},
+				[]string{"template", "status"},
+			),
+			SandboxHTTPGuardBlockedTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_http_guard_blocked_total",
+					Help: "E2B HTTP client calls blocked by host/method/path/query/body PolicyGuardTransport",
+				},
+				[]string{"reason"},
+			),
+			KMSDecryptCallsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_kms_decrypt_calls_total",
+					Help: "Tenant KMS envelope decryption attempts by AAD purpose and status",
+				},
+				[]string{"purpose", "status"},
+			),
+			KMSDecryptAnomaliesTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_kms_decrypt_anomalies_total",
+					Help: "Tenant KMS decrypt anomalies (>20/min spike, revoked CMK, or context mismatch)",
+				},
+				[]string{"reason"},
+			),
+			GitTokenRevokeFailuresTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_git_token_revoke_failures_total",
+					Help: "Failed short-lived SCM clone token revocations (DELETE /installation/token)",
+				},
+				[]string{"provider"},
+			),
+			SandboxRedisSemaphoreErrorsTotal: prometheus.NewCounter(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_redis_semaphore_errors_total",
+					Help: "Fail-closed Redis concurrency semaphore errors preventing VM creation",
+				},
+			),
+			SandboxSlotsInUse: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_sandbox_slots_in_use",
+					Help: "Current active sandbox concurrency slots reserved in Redis semaphore",
+				},
+			),
+			SandboxSlotsMax: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_sandbox_slots_max",
+					Help: "Configured global sandbox concurrency slot ceiling (8 Hobby / 80 Pro)",
+				},
+			),
+			SandboxE2BAPIRequestsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_e2b_api_requests_total",
+					Help: "E2B management API request outcomes by operation and status class",
+				},
+				[]string{"operation", "status_class"},
+			),
+			SandboxE2BCreditUsedRatio: prometheus.NewGauge(
+				prometheus.GaugeOpts{
+					Name: "scandrix_sandbox_e2b_credit_used_ratio",
+					Help: "Configured E2B credit utilization ratio (0.0-1.0) for Hobby/Pro spend alerts",
+				},
+			),
+			WebhookHMACInvalidTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_webhook_hmac_invalid_total",
+					Help: "Inbound webhook requests rejected due to invalid HMAC or signature verification",
+				},
+				[]string{"provider"},
+			),
+			WebhookRateLimitedTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_webhook_rate_limited_total",
+					Help: "Inbound webhook requests throttled by per-IP or per-installation limiters",
+				},
+				[]string{"scope", "provider"},
+			),
+			SandboxEnclaveClonesTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_enclave_clones_total",
+					Help: "Isolated clone enclave outcomes by SCM provider and status",
+				},
+				[]string{"provider", "status"},
+			),
+			SandboxEnclaveSkipsTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_enclave_skips_total",
+					Help: "Isolated clone enclave skips partitioned by skip reason (including >16 MiB cap)",
+				},
+				[]string{"reason"},
+			),
+			SandboxEnclaveArchiveBytes: prometheus.NewHistogram(
+				prometheus.HistogramOpts{
+					Name:    "scandrix_sandbox_enclave_archive_bytes",
+					Help:    "Compressed opaque repository archive size (bytes) produced by clone enclave",
+					Buckets: []float64{64 << 10, 256 << 10, 1 << 20, 4 << 20, 8 << 20, 16 << 20},
+				},
+			),
+			SandboxOrphansReapedTotal: prometheus.NewCounterVec(
+				prometheus.CounterOpts{
+					Name: "scandrix_sandbox_orphans_reaped_total",
+					Help: "Env-scoped orphaned/paused E2B sandboxes reaped via GET /v2/sandboxes",
+				},
+				[]string{"env", "state"},
+			),
 		}
 
 		prometheus.MustRegister(
@@ -170,6 +319,25 @@ func InitMetrics() *Metrics {
 			m.DBPoolAcquiredConns,
 			m.DBPoolMaxConns,
 			m.WebhookReplayDuplicatesTotal,
+			m.SandboxPreFlightFailuresTotal,
+			m.SandboxPreFlightRetriesTotal,
+			m.SandboxGlobalPaused,
+			m.SandboxCanaryProbesTotal,
+			m.SandboxHTTPGuardBlockedTotal,
+			m.KMSDecryptCallsTotal,
+			m.KMSDecryptAnomaliesTotal,
+			m.GitTokenRevokeFailuresTotal,
+			m.SandboxRedisSemaphoreErrorsTotal,
+			m.SandboxSlotsInUse,
+			m.SandboxSlotsMax,
+			m.SandboxE2BAPIRequestsTotal,
+			m.SandboxE2BCreditUsedRatio,
+			m.WebhookHMACInvalidTotal,
+			m.WebhookRateLimitedTotal,
+			m.SandboxEnclaveClonesTotal,
+			m.SandboxEnclaveSkipsTotal,
+			m.SandboxEnclaveArchiveBytes,
+			m.SandboxOrphansReapedTotal,
 		)
 
 		globalMetrics = m
@@ -306,6 +474,14 @@ func (d *responseWriterDelegator) Flush() {
 	if flusher, ok := d.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// Hijack forwards WebSocket upgrades through the metrics delegator.
+func (d *responseWriterDelegator) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := d.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
 }
 
 // Unwrap exposes the underlying ResponseWriter for http.ResponseController.

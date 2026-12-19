@@ -22,17 +22,17 @@ const (
 
 // DiffGateResult encapsulates the outcome of gating a proposed code suggestion.
 type DiffGateResult struct {
-	FindingID          string                   `json:"finding_id"`
-	Decision           DiffGateDecision         `json:"decision"`
-	IsCommittable      bool                     `json:"is_committable"`
-	ConfidenceScore    float64                  `json:"confidence_score"`
-	RejectionReason    string                   `json:"rejection_reason,omitempty"`
-	AdvisoryReason     string                   `json:"advisory_reason,omitempty"`
+	FindingID          string                          `json:"finding_id"`
+	Decision           DiffGateDecision                `json:"decision"`
+	IsCommittable      bool                            `json:"is_committable"`
+	ConfidenceScore    float64                         `json:"confidence_score"`
+	RejectionReason    string                          `json:"rejection_reason,omitempty"`
+	AdvisoryReason     string                          `json:"advisory_reason,omitempty"`
 	SyntaxReport       *checker.SyntaxValidationReport `json:"syntax_report,omitempty"`
-	PatchedContent     string                   `json:"patched_content,omitempty"`
-	ValidatedStartLine int                      `json:"validated_start_line"`
-	ValidatedEndLine   int                      `json:"validated_end_line"`
-	EvaluatedAt        time.Time                `json:"evaluated_at"`
+	PatchedContent     string                          `json:"patched_content,omitempty"`
+	ValidatedStartLine int                             `json:"validated_start_line"`
+	ValidatedEndLine   int                             `json:"validated_end_line"`
+	EvaluatedAt        time.Time                       `json:"evaluated_at"`
 }
 
 // DiffGateOptions configures threshold limits and strictness for suggestion diff verification.

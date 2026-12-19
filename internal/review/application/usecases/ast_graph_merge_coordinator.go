@@ -72,16 +72,16 @@ type AstGraphMergeResult struct {
 
 // AstGraphJobPayload holds serializable job data for RabbitMQ / Outbox workers.
 type AstGraphJobPayload struct {
-	JobID        string             `json:"job_id"`
-	RepositoryID uuid.UUID          `json:"repository_id"`
-	WorkspaceID  uuid.UUID          `json:"workspace_id"`
-	FullName     string             `json:"full_name"`
-	Platform     models.SCMProvider `json:"platform"`
-	DefaultBranch string            `json:"default_branch"`
-	JobType      string             `json:"job_type"` // "incremental" or "full-rebuild"
-	ChangedFiles []string           `json:"changed_files,omitempty"`
-	NewSHA       string             `json:"new_sha,omitempty"`
-	EnqueuedAt   time.Time          `json:"enqueued_at"`
+	JobID         string             `json:"job_id"`
+	RepositoryID  uuid.UUID          `json:"repository_id"`
+	WorkspaceID   uuid.UUID          `json:"workspace_id"`
+	FullName      string             `json:"full_name"`
+	Platform      models.SCMProvider `json:"platform"`
+	DefaultBranch string             `json:"default_branch"`
+	JobType       string             `json:"job_type"` // "incremental" or "full-rebuild"
+	ChangedFiles  []string           `json:"changed_files,omitempty"`
+	NewSHA        string             `json:"new_sha,omitempty"`
+	EnqueuedAt    time.Time          `json:"enqueued_at"`
 }
 
 // AstGraphMergeCoordinator orchestrates updating the persisted baseline AST graph when PRs merge.

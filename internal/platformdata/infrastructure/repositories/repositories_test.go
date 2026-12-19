@@ -14,7 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/platformdata/domain/contracts"
 	"github.com/scandrix/backend/internal/platformdata/domain/enums"
 	"github.com/scandrix/backend/internal/platformdata/domain/models"
@@ -287,11 +287,8 @@ func TestMemoryPullRequestsRepository_CompleteLifecycle(t *testing.T) {
 }
 
 func TestPostgresPullRequestsRepository_Live(t *testing.T) {
-	_ = godotenv.Load("../../.env")
-	_ = godotenv.Load("../../../../.env")
-
-	// Never read DIRECT_URL / DATABASE_URL / SUPABASE_DATABASE_URL so local
-	// test runs cannot write synthetic fixtures to production Supabase.
+	// Never read DIRECT_URL / DATABASE_URL so local
+	// test runs cannot write synthetic fixtures to production Neon.
 	var dbURL string
 	for _, k := range []string{
 		"SCANDRIX_TEST_DATABASE_URL",
@@ -305,6 +302,9 @@ func TestPostgresPullRequestsRepository_Live(t *testing.T) {
 	}
 	if dbURL == "" {
 		t.Skip("SCANDRIX_TEST_DATABASE_URL not set; skipping live DB test")
+	}
+	if err := database.ValidateSafeTestDSN(dbURL); err != nil {
+		t.Skip(err.Error())
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

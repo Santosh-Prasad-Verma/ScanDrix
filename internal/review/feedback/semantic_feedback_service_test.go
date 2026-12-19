@@ -156,3 +156,18 @@ func TestSemanticFeedbackService_SemanticVectorSuppression(t *testing.T) {
 		t.Errorf("unrelated finding should NOT be suppressed")
 	}
 }
+
+func TestShouldSuppressNoisyCategory(t *testing.T) {
+	if feedback.ShouldSuppressNoisyCategory(models.SeverityMedium, feedback.CategoryTrustStats{Dismissed: 4, Addressed: 0}) {
+		t.Fatal("must not suppress below minimum sample count (5)")
+	}
+	if !feedback.ShouldSuppressNoisyCategory(models.SeverityMedium, feedback.CategoryTrustStats{Dismissed: 4, Addressed: 1}) {
+		t.Fatal("expected 80% dismissal rate across 5 samples to suppress MEDIUM category")
+	}
+	if feedback.ShouldSuppressNoisyCategory(models.SeverityHigh, feedback.CategoryTrustStats{Dismissed: 10, Addressed: 0}) {
+		t.Fatal("must never blanket-suppress HIGH severity findings via category ratio")
+	}
+	if feedback.ShouldSuppressNoisyCategory(models.SeverityCritical, feedback.CategoryTrustStats{Dismissed: 10, Addressed: 0}) {
+		t.Fatal("must never blanket-suppress CRITICAL severity findings via category ratio")
+	}
+}

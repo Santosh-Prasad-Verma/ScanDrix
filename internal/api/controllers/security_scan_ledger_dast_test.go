@@ -174,11 +174,11 @@ func TestSecurityScanController_LedgerAndDASTConfigEndpoints(t *testing.T) {
 
 type stubPRRepoWithBehavior struct {
 	PullRequestRepository
-	wsID      uuid.UUID
-	repoID    uuid.UUID
-	prNumber  int
-	reviewID  uuid.UUID
-	raw       json.RawMessage
+	wsID     uuid.UUID
+	repoID   uuid.UUID
+	prNumber int
+	reviewID uuid.UUID
+	raw      json.RawMessage
 }
 
 func (s *stubPRRepoWithBehavior) GetLatestPullRequestBehaviorAnalysis(_ context.Context, wsID, repoID uuid.UUID, pullNumber int) (uuid.UUID, json.RawMessage, error) {
@@ -234,6 +234,9 @@ func TestProofOfBugAndBehaviorPostgresPersistence(t *testing.T) {
 	dsn := os.Getenv("SCANDRIX_ANALYTICS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SCANDRIX_ANALYTICS_TEST_DATABASE_URL is not configured")
+	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		t.Skip(err.Error())
 	}
 	ctx := context.Background()
 	admin, err := pgxpool.New(ctx, dsn)

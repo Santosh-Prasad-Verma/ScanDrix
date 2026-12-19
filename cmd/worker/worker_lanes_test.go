@@ -20,6 +20,12 @@ func TestResolveExecutionLane_IsolatesFastCommandsFromHeavyReviews(t *testing.T)
 		{"scm.pull_request.comment_trigger", commands.CommandResolve},
 		{"scm.pull_request.comment_trigger", commands.CommandStatus},
 		{"scm.pull_request.comment_trigger", commands.CommandExplain},
+		{"scm.pull_request.comment_trigger", commands.CommandConfiguration},
+		{"scm.pull_request.comment_trigger", commands.CommandTrack},
+		{"scm.pull_request.comment_trigger", commands.CommandFixed},
+		{"scm.pull_request.comment_trigger", commands.CommandApprove},
+		{"scm.pull_request.comment_trigger", commands.CommandSkipPostMerge},
+		{"scm.pull_request.comment_trigger", commands.CommandRateLimit},
 		{"command.remember.requested", ""},
 		{"fast.comment.reply", ""},
 	}
@@ -38,6 +44,9 @@ func TestResolveExecutionLane_IsolatesFastCommandsFromHeavyReviews(t *testing.T)
 		{"scm.pull_request.comment_trigger", commands.CommandReview},
 		{"scm.pull_request.comment_trigger", commands.CommandGenerateTests},
 		{"scm.pull_request.comment_trigger", commands.CommandGenerateDiagram},
+		{"scm.pull_request.comment_trigger", commands.CommandGenerateConfiguration},
+		{"scm.pull_request.comment_trigger", commands.CommandAutofix},
+		{"scm.pull_request.comment_trigger", commands.CommandEvaluatePreMergeCheck},
 	}
 	for _, tc := range heavyCases {
 		q, lane := ResolveExecutionLane(tc.eventType, tc.cmdKind)

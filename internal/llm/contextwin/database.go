@@ -62,8 +62,8 @@ var (
 )
 
 type modelJSONEntry struct {
-	MaxInputTokens   int    `json:"max_input_tokens"`
-	LiteLLMProvider  string `json:"litellm_provider,omitempty"`
+	MaxInputTokens  int    `json:"max_input_tokens"`
+	LiteLLMProvider string `json:"litellm_provider,omitempty"`
 }
 
 func normalize(name string) string {

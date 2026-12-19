@@ -14,11 +14,13 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/auth/mailer"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/notifications/templates"
 	orgusecases "github.com/scandrix/backend/internal/organization/application/usecases/organization"
 	orgdomain "github.com/scandrix/backend/internal/organization/domain/organization"
 	orgparamdomain "github.com/scandrix/backend/internal/organization/domain/organizationparameters"
 	"github.com/scandrix/backend/internal/organization/infrastructure/repositories"
+	"github.com/scandrix/backend/internal/sandbox/e2b"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -43,6 +45,7 @@ type OrganizationController struct {
 	repo              OrganizationRepository
 	cache             *cache.Client
 	mailer            mailer.EmailSender
+	killSwitch        *e2b.KillSwitchController
 	getNameUC         *orgusecases.GetOrganizationNameUseCase
 	getLanguageUC     *orgusecases.GetOrganizationLanguageUseCase
 	getDomainUC       *orgusecases.GetOrganizationsByDomainUseCase
@@ -54,6 +57,14 @@ type OrganizationController struct {
 func (c *OrganizationController) WithMailer(sender mailer.EmailSender) *OrganizationController {
 	if c != nil {
 		c.mailer = sender
+	}
+	return c
+}
+
+// WithKillSwitch attaches the Redis sandbox kill switch synchronized with workspace security-policy toggles.
+func (c *OrganizationController) WithKillSwitch(ks *e2b.KillSwitchController) *OrganizationController {
+	if c != nil {
+		c.killSwitch = ks
 	}
 	return c
 }
@@ -234,6 +245,9 @@ func (c *OrganizationController) Routes() chi.Router {
 	r.Get("/language", c.handleGetLanguage)
 	r.Get("/domain", c.handleGetDomain)
 	r.Get("/release-track", c.handleGetReleaseTrack)
+	r.Get("/security-policy", c.handleGetSecurityPolicy)
+	r.Put("/security-policy", auth.RoleGuard(models.RoleOwner, c.handleUpdateSecurityPolicy))
+	r.Patch("/security-policy", auth.RoleGuard(models.RoleOwner, c.handleUpdateSecurityPolicy))
 	r.Post("/update-infos", c.handleUpdateInfos)
 	r.Patch("/update-infos", c.handleUpdateInfos)
 	r.Delete("/", auth.RoleGuard(models.RoleOwner, c.handleDeleteOrganization))
@@ -354,7 +368,7 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 	if strings.TrimSpace(newName) != "" {
 		cleanOrgName, nameErr := auth.SanitizeHumanName(newName, 120)
 		if nameErr != nil {
-			http.Error(w, `{"error":"organization name contains unsupported characters or exceeds allowed length"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "organization name contains unsupported characters or exceeds allowed length", nil)
 			return
 		}
 		newName = cleanOrgName
@@ -372,7 +386,7 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 
 	if c.updateInfosUC != nil && wsID != uuid.Nil && (newName != "" || phonePtr != nil) {
 		if err := c.updateInfosUC.ExecuteWithPhone(r.Context(), wsID, userID, newName, phonePtr); err != nil {
-			http.Error(w, `{"error":"failed updating organization profile"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating organization profile", nil)
 			return
 		}
 	}
@@ -394,7 +408,7 @@ func (c *OrganizationController) handleUpdateInfos(w http.ResponseWriter, r *htt
 func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -402,23 +416,23 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 		ConfirmName string `json:"confirmName"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"confirmName is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "confirmName is required", nil)
 		return
 	}
 
 	ws, wsErr := c.repo.GetWorkspaceByID(r.Context(), wsID)
 	if wsErr != nil || ws == nil {
-		http.Error(w, `{"error":"workspace not found"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "workspace not found", nil)
 		return
 	}
 	if strings.TrimSpace(req.ConfirmName) == "" || strings.TrimSpace(req.ConfirmName) != strings.TrimSpace(ws.Name) {
-		http.Error(w, `{"error":"workspace confirmation name does not match"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "workspace confirmation name does not match", nil)
 		return
 	}
 
 	deleter, ok := c.repo.(WorkspaceDeleter)
 	if !ok || deleter == nil {
-		http.Error(w, `{"error":"workspace deletion is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "workspace deletion is unavailable", nil)
 		return
 	}
 
@@ -430,7 +444,7 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 	}
 	ownerEmail, ownerName, _ := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 	if err := deleter.DeleteWorkspace(r.Context(), wsID, actorID); err != nil {
-		http.Error(w, `{"error":"failed deleting workspace"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed deleting workspace", nil)
 		return
 	}
 	if c.mailer != nil {
@@ -495,4 +509,131 @@ func (c *OrganizationController) handleGetReleaseTrack(w http.ResponseWriter, r 
 		"data":         trackStr,
 		"releaseTrack": trackStr,
 	})
+}
+
+func (c *OrganizationController) handleGetSecurityPolicy(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", err)
+		return
+	}
+	if c.repo == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "organization repository unavailable", nil)
+		return
+	}
+	ws, err := c.repo.GetWorkspaceByID(r.Context(), wsID)
+	if err != nil || ws == nil {
+		writeJSONError(w, r, http.StatusNotFound, "workspace not found", err)
+		return
+	}
+	glBbSandboxEnabled := ws.GLBBSandboxEnabled
+	sandboxPaused := ws.SandboxPaused
+	sandboxPausedReason := ws.SandboxPausedReason
+	if sReader, ok := c.repo.(interface {
+		GetWorkspaceSandboxPolicy(ctx context.Context, wsID uuid.UUID) (*database.WorkspaceSandboxPolicy, error)
+	}); ok {
+		if pol, pErr := sReader.GetWorkspaceSandboxPolicy(r.Context(), wsID); pErr == nil && pol != nil {
+			glBbSandboxEnabled = pol.GLBBSandboxEnabled
+			sandboxPaused = pol.SandboxPaused
+			sandboxPausedReason = pol.SandboxPausedReason
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"workspaceId":          ws.ID,
+		"enforceMfa":           ws.EnforceMFA,
+		"zeroRetentionEnabled": ws.ZeroRetentionEnabled,
+		"glBbSandboxEnabled":   glBbSandboxEnabled,
+		"sandboxPaused":        sandboxPaused,
+		"sandboxPausedReason":  sandboxPausedReason,
+	})
+}
+
+func (c *OrganizationController) handleUpdateSecurityPolicy(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", err)
+		return
+	}
+	if c.repo == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "organization repository unavailable", nil)
+		return
+	}
+	var req struct {
+		EnforceMFA           *bool   `json:"enforceMfa"`
+		ZeroRetentionEnabled *bool   `json:"zeroRetentionEnabled"`
+		GLBBSandboxEnabled   *bool   `json:"glBbSandboxEnabled"`
+		SandboxPaused        *bool   `json:"sandboxPaused"`
+		SandboxPausedReason  *string `json:"sandboxPausedReason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid security policy payload", err)
+		return
+	}
+	if req.EnforceMFA == nil && req.ZeroRetentionEnabled == nil && req.GLBBSandboxEnabled == nil && req.SandboxPaused == nil {
+		writeJSONError(w, r, http.StatusBadRequest, "at least one security policy field is required", nil)
+		return
+	}
+	if req.EnforceMFA != nil {
+		updater, ok := c.repo.(interface {
+			SetWorkspaceEnforceMFA(ctx context.Context, id uuid.UUID, enforce bool) error
+		})
+		if !ok {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "workspace MFA policy persistence is unavailable", nil)
+			return
+		}
+		if err := updater.SetWorkspaceEnforceMFA(r.Context(), wsID, *req.EnforceMFA); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating workspace MFA policy", err)
+			return
+		}
+	}
+	if req.ZeroRetentionEnabled != nil {
+		zdrUpdater, ok := c.repo.(interface {
+			SetWorkspaceZeroRetention(ctx context.Context, id uuid.UUID, enabled bool) error
+		})
+		if !ok {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "workspace ZDR policy persistence is unavailable", nil)
+			return
+		}
+		if err := zdrUpdater.SetWorkspaceZeroRetention(r.Context(), wsID, *req.ZeroRetentionEnabled); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating zero retention policy", err)
+			return
+		}
+	}
+	if req.GLBBSandboxEnabled != nil || req.SandboxPaused != nil {
+		sbxUpdater, ok := c.repo.(interface {
+			UpdateWorkspaceSandboxPolicy(ctx context.Context, wsID uuid.UUID, glBbEnabled *bool, sandboxPaused *bool, pausedReason *string) (*database.WorkspaceSandboxPolicy, error)
+		})
+		if !ok {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "workspace sandbox policy persistence is unavailable", nil)
+			return
+		}
+		if _, sErr := sbxUpdater.UpdateWorkspaceSandboxPolicy(r.Context(), wsID, req.GLBBSandboxEnabled, req.SandboxPaused, req.SandboxPausedReason); sErr != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "failed updating workspace sandbox security policy", sErr)
+			return
+		}
+		if req.SandboxPaused != nil && c.killSwitch != nil {
+			reason := "updated by workspace owner"
+			if req.SandboxPausedReason != nil && strings.TrimSpace(*req.SandboxPausedReason) != "" {
+				reason = strings.TrimSpace(*req.SandboxPausedReason)
+			}
+			_ = c.killSwitch.SetWorkspacePaused(r.Context(), wsID.String(), *req.SandboxPaused, reason)
+		}
+	}
+	if c.cache != nil {
+		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
+		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
+	}
+	if auditLogger, ok := c.repo.(interface {
+		InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
+	}); ok {
+		var actorID, actorEmail string
+		if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
+			actorID = profile.ID.String()
+			actorEmail = profile.Email
+		}
+		metaBytes, _ := json.Marshal(req)
+		_ = auditLogger.InsertAuditLog(r.Context(), wsID, actorID, actorEmail, r.RemoteAddr, "workspace.security_policy.updated", "workspace", wsID.String(), metaBytes)
+	}
+	c.handleGetSecurityPolicy(w, r)
 }

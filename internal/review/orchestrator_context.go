@@ -9,12 +9,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/codeanalysis/ast"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/integrations/github"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/priority"
 	"github.com/scandrix/backend/internal/review/rulesengine"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
+	"github.com/scandrix/backend/internal/sandbox/enclave"
+	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/pkg/crypto"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -89,6 +92,27 @@ func (o *Orchestrator) prepareReviewContext(ctx context.Context, task *Execution
 		}
 		if initialRawDiffEmpty {
 			return settings, false, o.failEmptyDiffReview(ctx, *task, "pull request diff is empty or could not be fetched from SCM")
+		}
+	}
+
+	if !task.Manual && o.repo != nil && task.WorkspaceID != uuid.Nil && task.RepositoryID != uuid.Nil && task.PullNumber > 0 {
+		since := time.Now().UTC().Add(-AutoReviewBurstWindow)
+		if recentCount, bErr := o.repo.CountRecentPRReviews(ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, since, task.ReviewID); bErr == nil && ShouldPauseReviewBurst(recentCount, task.Manual) {
+			slog.Info("Review auto-paused due to PR review burst threshold",
+				"review_id", task.ReviewID, "repo", task.RepoNamespace, "pr", task.PullNumber,
+				"recent_count", recentCount, "window", AutoReviewBurstWindow.String())
+			_ = o.repo.CreateReview(ctx, &models.PullRequestReview{
+				ID:             task.ReviewID,
+				WorkspaceID:    task.WorkspaceID,
+				RepositoryID:   task.RepositoryID,
+				PullNumber:     task.PullNumber,
+				Title:          task.Title,
+				HeadSHA:        task.HeadSHA,
+				BaseSHA:        task.BaseSHA,
+				AuthorUsername: task.Author,
+				State:          models.ReviewStateSkipped,
+			})
+			return settings, true, nil
 		}
 	}
 
@@ -244,37 +268,151 @@ func (o *Orchestrator) failDiffParse(ctx context.Context, task ExecutionTask, er
 	}
 }
 
+func (o *Orchestrator) readWorkspaceSandboxPolicy(ctx context.Context, wsID uuid.UUID) (*database.WorkspaceSandboxPolicy, error) {
+	if o == nil || wsID == uuid.Nil {
+		return nil, nil
+	}
+	if o.sandboxPolicyReader != nil {
+		return o.sandboxPolicyReader.GetWorkspaceSandboxPolicy(ctx, wsID)
+	}
+	if o.repo != nil && o.repo.Client() != nil {
+		return o.repo.GetWorkspaceSandboxPolicy(ctx, wsID)
+	}
+	return nil, nil
+}
+
+func (o *Orchestrator) readRepoReadOnlyCloneToken(ctx context.Context, wsID, repoID uuid.UUID) (models.SCMProvider, string, string, error) {
+	if o == nil || wsID == uuid.Nil || repoID == uuid.Nil {
+		return "", "", "", nil
+	}
+	if o.repoCloneTokenReader != nil {
+		return o.repoCloneTokenReader.GetDecryptedRepoReadOnlyCloneToken(ctx, wsID, repoID)
+	}
+	if o.repo != nil && o.repo.Client() != nil {
+		return o.repo.GetDecryptedRepoReadOnlyCloneToken(ctx, wsID, repoID)
+	}
+	return "", "", "", nil
+}
+
 func (o *Orchestrator) acquireSandboxLease(ctx context.Context, task ExecutionTask) (string, contracts.SandboxInstance) {
+	leaseID, inst, _ := o.acquireSandboxLeaseForStage(ctx, task, "static")
+	return leaseID, inst
+}
+
+func (o *Orchestrator) acquireSandboxLeaseForStage(ctx context.Context, task ExecutionTask, stage string) (string, contracts.SandboxInstance, *contracts.CreateSandboxParams) {
 	if o.sandboxLeaseMgr == nil || task.PullNumber <= 0 || task.RepoNamespace == "" {
-		return "", nil
+		return "", nil, nil
 	}
-	prKey, err := contracts.BuildPrKey(task.WorkspaceID.String(), task.RepositoryID.String(), task.PullNumber)
+	cleanProv := strings.ToLower(strings.TrimSpace(string(task.Provider)))
+	if cleanProv == string(models.ProviderBitbucket) && task.IsFork {
+		slog.Info("P0-05: skipping sandbox provisioning for Bitbucket Cloud fork PR (diff-only launch policy)",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+		)
+		return "", nil, nil
+	}
+
+	// P0-08 / P0-04: Enforce workspace sandbox pause switch and GL/BB sandbox allowlist.
+	// Fail closed to diff-only for ALL providers whenever policy state cannot be verified.
+	if pol, polErr := o.readWorkspaceSandboxPolicy(ctx, task.WorkspaceID); polErr != nil {
+		slog.Warn("P0-04/P0-08: unable to verify workspace sandbox policy; failing closed to diff-only",
+			"workspace_id", task.WorkspaceID,
+			"provider", cleanProv,
+			"error", polErr,
+		)
+		return "", nil, nil
+	} else if pol != nil {
+		if pol.SandboxPaused {
+			slog.Info("P0-04/P0-08: skipping sandbox provisioning — workspace sandboxes paused",
+				"workspace_id", task.WorkspaceID,
+				"reason", pol.SandboxPausedReason,
+			)
+			return "", nil, nil
+		}
+		if (cleanProv == string(models.ProviderGitLab) || cleanProv == string(models.ProviderBitbucket)) && !pol.GLBBSandboxEnabled {
+			slog.Info("P0-08: skipping GL/BB sandbox provisioning — workspace not allowlisted (gl_bb_sandbox_enabled=false)",
+				"workspace_id", task.WorkspaceID,
+				"provider", cleanProv,
+				"repo", task.RepoNamespace,
+			)
+			return "", nil, nil
+		}
+	}
+
+	jobID := strings.TrimSpace(task.ReviewID.String())
+	if task.ReviewID == uuid.Nil {
+		jobID = uuid.NewString()
+	}
+	prKey, err := contracts.BuildJobPrKey(task.WorkspaceID.String(), task.RepositoryID.String(), task.PullNumber, jobID)
 	if err != nil {
-		return "", nil
+		return "", nil, nil
 	}
-	cloneParams := contracts.CreateSandboxParams{
-		CloneURL:        scmCloneURL(task.Provider, task.RepoNamespace),
-		AuthToken:       o.resolveSandboxAuthToken(ctx, task),
-		Platform:        task.Provider,
-		PRNumber:        task.PullNumber,
-		CheckoutSHA:     task.HeadSHA,
-		UnifiedDiff:     task.RawDiff,
-		SandboxMetadata: map[string]string{"stage": "review"},
+	cleanStage := strings.TrimSpace(stage)
+	if cleanStage == "" {
+		cleanStage = "static"
+	}
+	sbxMeta := map[string]string{"stage": cleanStage}
+	if task.WorkspaceID != uuid.Nil {
+		sbxMeta["workspace_id"] = task.WorkspaceID.String()
+	}
+
+	var cloneParams contracts.CreateSandboxParams
+	var proxyHandle string
+	if o.cloneEnclaveClient != nil && o.cloneEnclaveClient.IsConfigured() {
+		opaqueArchive, ok := o.fetchOpaqueArchiveFromEnclave(ctx, task)
+		if !ok {
+			return "", nil, nil
+		}
+		cloneParams = contracts.CreateSandboxParams{
+			Platform:        task.Provider,
+			PRNumber:        task.PullNumber,
+			Branch:          task.SourceBranch,
+			BaseBranch:      task.BaseBranch,
+			CheckoutSHA:     strings.ToLower(strings.TrimSpace(task.HeadSHA)),
+			IsFork:          task.IsFork,
+			OpaqueArchive:   opaqueArchive,
+			SandboxMetadata: sbxMeta,
+		}
+	} else if contracts.IsProductionLikeEnv() {
+		// P0-05 fail-closed: production/staging MUST NEVER fall back to legacy GIT_AUTH_HEADER inside a microVM.
+		slog.Warn("P0-05: CLONE_ENCLAVE_URL unconfigured in production/staging — failing closed (no GIT_AUTH_HEADER fallback)",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+		)
+		return "", nil, nil
+	} else {
+		cloneParams = contracts.CreateSandboxParams{
+			CloneURL:        scmCloneURL(task.Provider, task.RepoNamespace),
+			AuthToken:       o.resolveSandboxAuthToken(ctx, task),
+			Platform:        task.Provider,
+			PRNumber:        task.PullNumber,
+			Branch:          task.SourceBranch,
+			BaseBranch:      task.BaseBranch,
+			CheckoutSHA:     task.HeadSHA,
+			IsFork:          task.IsFork,
+			UnifiedDiff:     task.RawDiff,
+			SandboxMetadata: sbxMeta,
+		}
+		proxyHandle = o.attachCredentialProxyGrant(task, &cloneParams)
 	}
 	acq, err := o.sandboxLeaseMgr.Acquire(ctx, prKey, "review", 0, &cloneParams)
 	if err != nil || acq == nil {
+		if proxyHandle != "" && o.credentialBroker != nil {
+			o.credentialBroker.RevokeHandle(proxyHandle)
+		}
 		if err != nil {
 			slog.Warn("Sandbox lease acquisition skipped or failed, continuing review self-contained", "pr_key", prKey, "error", err)
 		}
-		return "", nil
+		return "", nil, nil
 	}
-	slog.Info("Acquired sandbox lease for review", "pr_key", prKey, "lease_id", acq.LeaseID)
-	return acq.LeaseID, acq.Sandbox
+	slog.Info("Acquired sandbox lease for review", "pr_key", prKey, "lease_id", acq.LeaseID, "stage", cleanStage)
+	o.prepareCodingEnvironmentInSandbox(ctx, task, acq.Sandbox, cloneParams.SandboxMetadata)
+	return acq.LeaseID, acq.Sandbox, &cloneParams
 }
 
 const (
 	maxASTAnalysisTotalBytes = 2 * 1024 * 1024 // 2 MiB aggregate AST patch budget per review
-	maxASTPerFileBytes       = 512 * 1024     // 512 KiB per-file ceiling to skip bloated generated files
+	maxASTPerFileBytes       = 512 * 1024      // 512 KiB per-file ceiling to skip bloated generated files
 )
 
 func (o *Orchestrator) runStaticAndASTAnalysis(ctx context.Context, task ExecutionTask, patches []*diff.FilePatch, customDetectors []*rulesengine.DrixyRule) []models.CodeFinding {
@@ -284,6 +422,17 @@ func (o *Orchestrator) runStaticAndASTAnalysis(ctx context.Context, task Executi
 			o.streamHub.Broadcast(task.ReviewID, "stage_started", "EVALUATING_RULES", nil)
 		}
 		ruleFindings := o.rulesEvaluator.EvaluatePatches(task.ReviewID, task.WorkspaceID, patches)
+		for i := range ruleFindings {
+			if ruleFindings[i].Evidence == nil {
+				ruleFindings[i].Evidence = &models.FindingEvidence{}
+			}
+			if ruleFindings[i].Evidence.RuleID == "" {
+				ruleFindings[i].Evidence.RuleID = "analyzer:rule:" + ruleFindings[i].Category
+			} else if !strings.HasPrefix(strings.ToLower(ruleFindings[i].Evidence.RuleID), "analyzer:") {
+				ruleFindings[i].Evidence.RuleID = "analyzer:rule:" + ruleFindings[i].Evidence.RuleID
+			}
+			ruleFindings[i].Evidence.VerifierVerdict = "verified"
+		}
 		allFindings = append(allFindings, ruleFindings...)
 		slog.Info("Rule evaluation finished", "findings", len(ruleFindings))
 	}
@@ -291,6 +440,15 @@ func (o *Orchestrator) runStaticAndASTAnalysis(ctx context.Context, task Executi
 	if len(customDetectors) > 0 {
 		customEval := rulesengine.NewDetectorEvaluator()
 		customFindings := customEval.EvaluateRules(ctx, task.ReviewID, task.WorkspaceID, customDetectors, patches)
+		for i := range customFindings {
+			if customFindings[i].Evidence == nil {
+				customFindings[i].Evidence = &models.FindingEvidence{}
+			}
+			if !strings.HasPrefix(strings.ToLower(customFindings[i].Evidence.RuleID), "analyzer:") {
+				customFindings[i].Evidence.RuleID = "analyzer:t0:" + customFindings[i].Title
+			}
+			customFindings[i].Evidence.VerifierVerdict = "verified"
+		}
 		allFindings = append(allFindings, customFindings...)
 		slog.Info("Custom Drixy detector evaluation finished", "detectors", len(customDetectors), "findings", len(customFindings))
 	}
@@ -564,4 +722,133 @@ func (o *Orchestrator) resolveSandboxAuthToken(ctx context.Context, task Executi
 		}
 	}
 	return ""
+}
+
+func (o *Orchestrator) fetchOpaqueArchiveFromEnclave(ctx context.Context, task ExecutionTask) ([]byte, bool) {
+	if o == nil || o.cloneEnclaveClient == nil || !o.cloneEnclaveClient.IsConfigured() {
+		return nil, false
+	}
+	if err := contracts.ValidateStrict40HexSHA(task.HeadSHA); err != nil {
+		slog.Warn("P0-05: invalid 40-hex HeadSHA; skipping sandbox enclave clone",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+			"error", err,
+		)
+		return nil, false
+	}
+	cloneURL, err := contracts.BuildAllowlistedCloneURL(task.Provider, task.RepoNamespace)
+	if err != nil {
+		slog.Warn("P0-05: repository host not allowlisted for enclave clone; degrading to diff-only",
+			"repo", task.RepoNamespace,
+			"provider", task.Provider,
+			"error", err,
+		)
+		return nil, false
+	}
+
+	authToken, mintedScoped, tokErr := o.resolveEnclaveCloneToken(ctx, task)
+	if tokErr != nil {
+		slog.Warn("P0-05: failed minting single-repo scoped clone token; failing closed",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+			"error", tokErr,
+		)
+		return nil, false
+	}
+	if mintedScoped && authToken != "" && o.tokenRotator != nil {
+		defer func(tok string) {
+			revCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if rErr := o.tokenRotator.RevokeInstallationToken(revCtx, tok); rErr != nil {
+				telemetry.GetMetrics().RecordGitTokenRevokeFailure(string(task.Provider), task.RepoNamespace, rErr)
+				slog.Warn("P0-05: failed revoking scoped GitHub clone token",
+					"repo", task.RepoNamespace,
+					"error", rErr,
+				)
+			}
+		}(authToken)
+	}
+
+	res, cErr := o.cloneEnclaveClient.FetchOpaqueArchive(ctx, enclave.CloneRequest{
+		Provider:      task.Provider,
+		RepoNamespace: task.RepoNamespace,
+		RepoURL:       cloneURL,
+		PRNumber:      task.PullNumber,
+		SourceBranch:  task.SourceBranch,
+		BaseBranch:    task.BaseBranch,
+		HeadSHA:       task.HeadSHA,
+		AuthToken:     authToken,
+		IsFork:        task.IsFork,
+		UnifiedDiff:   task.RawDiff,
+	})
+	if cErr != nil {
+		telemetry.GetMetrics().RecordEnclaveArchive(string(task.Provider), "error", cErr.Error(), 0)
+		slog.Warn("P0-05: isolated clone enclave failed; failing closed to diff-only",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+			"error", cErr,
+		)
+		return nil, false
+	}
+	if res == nil || res.Status != "ok" || len(res.ArchiveTarGz) == 0 {
+		skipReason := "empty_archive"
+		if res != nil && res.SkipReason != "" {
+			skipReason = res.SkipReason
+		}
+		telemetry.GetMetrics().RecordEnclaveArchive(string(task.Provider), "skipped", skipReason, 0)
+		slog.Info("P0-05: clone enclave skipped sandbox provisioning (degrading cleanly)",
+			"repo", task.RepoNamespace,
+			"pr", task.PullNumber,
+			"reason", skipReason,
+		)
+		return nil, false
+	}
+	telemetry.GetMetrics().RecordEnclaveArchive(string(task.Provider), "ok", "", int64(len(res.ArchiveTarGz)))
+	return res.ArchiveTarGz, true
+}
+
+func (o *Orchestrator) resolveEnclaveCloneToken(ctx context.Context, task ExecutionTask) (token string, mintedScoped bool, err error) {
+	if strings.EqualFold(strings.TrimSpace(string(task.Provider)), string(models.ProviderGitHub)) {
+		var installID int64
+		if o.repo != nil && task.WorkspaceID != uuid.Nil {
+			if conn, cErr := o.repo.GetIntegrationConnection(ctx, task.WorkspaceID, task.Provider); cErr == nil && conn != nil && conn.IsConnected {
+				if conn.Provider == models.ProviderGitHub && conn.AuthType == "app" && conn.InstallationID > 0 {
+					installID = conn.InstallationID
+				}
+			}
+		}
+		if installID <= 0 {
+			installID = task.InstallationID
+		}
+		if installID > 0 && o.tokenRotator != nil {
+			tok, mErr := o.tokenRotator.MintScopedRepoReadToken(ctx, installID, task.RepoNamespace)
+			if mErr != nil {
+				return "", false, mErr
+			}
+			return tok, true, nil
+		}
+		if o.repo != nil && task.WorkspaceID != uuid.Nil {
+			if tok, dErr := o.repo.GetDecryptedIntegrationToken(ctx, task.WorkspaceID, task.Provider); dErr == nil && tok != "" {
+				return tok, false, nil
+			}
+		}
+		return "", false, nil
+	}
+	// P0-08: For GitLab/Bitbucket sandboxes, strictly resolve the per-repo RO clone token
+	// bound with {workspace_id, repo_id} KMS EncryptionContext. Never reuse workspace comment PATs.
+	cleanProv := strings.ToLower(strings.TrimSpace(string(task.Provider)))
+	if cleanProv == string(models.ProviderGitLab) || cleanProv == string(models.ProviderBitbucket) {
+		if task.WorkspaceID == uuid.Nil || task.RepositoryID == uuid.Nil {
+			return "", false, fmt.Errorf("P0-08: %s clone token requires workspace_id and repository_id", cleanProv)
+		}
+		_, tok, _, dErr := o.readRepoReadOnlyCloneToken(ctx, task.WorkspaceID, task.RepositoryID)
+		if dErr != nil {
+			return "", false, dErr
+		}
+		if strings.TrimSpace(tok) == "" {
+			return "", false, fmt.Errorf("P0-08: no per-repo read-only clone token configured for %s (%s)", task.RepoNamespace, task.RepositoryID)
+		}
+		return tok, false, nil
+	}
+	return "", false, nil
 }

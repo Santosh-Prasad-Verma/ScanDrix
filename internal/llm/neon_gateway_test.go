@@ -9,8 +9,8 @@ import (
 func TestNormalizeNeonAIGatewayBaseURL(t *testing.T) {
 	cases := map[string]string{
 		"": "",
-		"https://br-winter-tree.ai.c-5.aws.neon.tech":                    "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
-		"https://br-winter-tree.ai.c-5.aws.neon.tech/":                   "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
+		"https://br-winter-tree.ai.c-5.aws.neon.tech":                      "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
+		"https://br-winter-tree.ai.c-5.aws.neon.tech/":                     "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
 		"https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/openai/v1": "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
 		"https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1": "https://br-winter-tree.ai.c-5.aws.neon.tech/ai-gateway/mlflow/v1",
 	}

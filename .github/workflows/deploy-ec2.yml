@@ -1,4 +1,4 @@
-name: "Deploy Backend to AWS EC2"
+name: "Deploy Backend to AWS EC2 (Production)"
 
 on:
   push:
@@ -6,24 +6,29 @@ on:
     paths-ignore:
       # Directory names are case-sensitive in Git path patterns. The website
       # checkout is `ScanDrix-website` (capital S) and the dashboard checkout
-      # is `scandrix-dashboard` (lowercase s). The old `scandrix-website/**`
-      # pattern matched neither.
+      # is `scandrix-dashboard` (lowercase s).
       - 'ScanDrix-website/**'
       - 'scandrix-dashboard/**'
       - 'docs/**'
       - '**.md'
   workflow_dispatch:
+    inputs:
+      allow_skip_offline:
+        description: "Allow workflow to succeed if EC2 host is unreachable (e.g., scheduled stop)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-ec2-${{ github.ref }}
-  cancel-in-progress: true
+  group: deploy-ec2-production
+  cancel-in-progress: false
 
 jobs:
   verify:
-    name: "Pre-Deploy Contract, Auth & Env Gate"
+    name: "Pre-Deploy Contract, Auth, Migrate & Env Gate"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -35,192 +40,218 @@ jobs:
           go-version-file: "go.mod"
           cache: true
 
-      - name: Verify Env Contract, OpenAPI Parity, Auth & Canary Tests
+      - name: Verify Env Contract, OpenAPI Parity, Auth, Migrate & Canary Tests
         run: |
           go test -race ./cmd/envcheck/...
+          go test -race ./cmd/migrate/...
           go test -race ./internal/auth/... ./internal/api -run 'Test.*'
           go test -race ./internal/api/controllers -run TestDashboardContracts
           go test -race ./cmd/canary/...
           go build ./cmd/api ./cmd/server ./cmd/webhooks ./cmd/worker ./cmd/canary ./cmd/migrate
 
   deploy:
-    name: "Deploy to AWS EC2"
+    name: "Rolling Deploy to Production EC2 Hosts"
     needs: verify
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: "Checkout Code"
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: "Configure SSH Key"
-        env:
-          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
-          chmod 600 ~/.ssh/ec2_key
-          if [ -n "${EC2_SSH_KNOWN_HOSTS:-}" ]; then
-            printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            ssh-keyscan -T 5 -H "$EC2_HOST" > ~/.ssh/known_hosts 2>/dev/null || true
-          fi
-          chmod 600 ~/.ssh/known_hosts
-
-      - name: "Check EC2 Host Reachability"
-        id: check_host
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
-        run: |
-          if [ ! -s ~/.ssh/known_hosts ]; then
-            echo "reachable=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::EC2 host key unavailable (host may be offline/stopped). Skipping deployment."
-            exit 0
-          fi
-          echo "Checking EC2 host reachability..."
-          if ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=10 "${EC2_USER}@${EC2_HOST}" "uptime" >/dev/null 2>&1; then
-            echo "reachable=true" >> "$GITHUB_OUTPUT"
-            echo "✅ EC2 host is online and reachable."
-          else
-            echo "reachable=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::EC2 host is currently offline/stopped (wake-on-request idle). Deployment skipped until instance is started."
-          fi
-
-      - name: "Sync Codebase to EC2 via Rsync"
-        if: steps.check_host.outputs.reachable == 'true'
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
-        run: |
-          echo "📦 Syncing repository to EC2..."
-          rsync -avz --delete \
-            --exclude '.git' \
-            --exclude '.env' \
-            --exclude 'node_modules' \
-            --exclude '.github' \
-            --exclude 'ScanDrix-website' \
-            --exclude 'scandrix-dashboard' \
-            --exclude '.agents' \
-            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts" \
-            ./ "${EC2_USER}@${EC2_HOST}:/home/ubuntu/ScanDrix/"
-
-      - name: "Sync Production .env from Doppler"
-        if: steps.check_host.outputs.reachable == 'true'
+      - name: "Download & Validate Production .env from Doppler (scandrix/prd)"
         env:
           DOPPLER_SERVICE_TOKEN: ${{ secrets.DOPPLER_SERVICE_TOKEN }}
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
+          EC2_COMPOSE_FILES: ${{ vars.EC2_COMPOSE_FILES }}
         run: |
           set -euo pipefail
           if [ -z "${DOPPLER_SERVICE_TOKEN:-}" ]; then
-            echo "ℹ️ DOPPLER_SERVICE_TOKEN not configured; keeping existing EC2 .env."
-            exit 0
+            echo "::error::DOPPLER_SERVICE_TOKEN is required (scoped to Doppler scandrix/prd)."
+            exit 1
           fi
           curl --fail --silent --show-error --connect-timeout 10 --max-time 25 \
             -u "${DOPPLER_SERVICE_TOKEN}:" \
             "https://api.doppler.com/v3/configs/config/secrets/download?format=env" \
             -o .env.doppler
-          if [ ! -s .env.doppler ] || ! grep -q '^DATABASE_URL=' .env.doppler; then
-            echo "::error::Downloaded Doppler .env failed sanity check; refusing to overwrite EC2 .env"
-            rm -f .env.doppler
-            exit 1
-          fi
-          # Enforce/warn on ScanDrix Cloud runtime & registration guardrails without echoing secret values.
-          # Doppler's `format=env` wraps values in double quotes, so match both quoted and unquoted forms.
+          chmod 600 .env.doppler
+
           has_env_value() {
             awk -v k="$1" -F= 'BEGIN{ok=1} $1==k {v=substr($0,length(k)+2); gsub(/\r/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); if(length(v)>0) ok=0} END{exit ok}' "$2"
           }
-          if ! grep -Eq '^API_CLOUD_MODE="?true"?$' .env.doppler; then
-            echo "::warning::Doppler scandrix-backend/prd does not set API_CLOUD_MODE=true."
+
+          if [ ! -s .env.doppler ] || ! has_env_value DATABASE_URL .env.doppler; then
+            echo "::error::Downloaded Doppler scandrix/prd .env is empty or missing DATABASE_URL; refusing to deploy."
+            rm -f .env.doppler
+            exit 1
           fi
-          if grep -Eq '^REQUIRE_EMAIL_VERIFICATION="?(false|0|no)"?$' .env.doppler || ! grep -Eq '^REQUIRE_EMAIL_VERIFICATION="?true"?$' .env.doppler; then
-            echo "::warning::Doppler scandrix-backend/prd should explicitly set REQUIRE_EMAIL_VERIFICATION=true."
+          if ! grep -Eq '^API_CLOUD_MODE="?true"?$' .env.doppler; then
+            echo "::warning::Doppler scandrix/prd does not set API_CLOUD_MODE=true."
+          fi
+          if ! grep -Eq '^REQUIRE_EMAIL_VERIFICATION="?true"?$' .env.doppler; then
+            echo "::warning::Doppler scandrix/prd should explicitly set REQUIRE_EMAIL_VERIFICATION=true."
           fi
           if ! has_env_value TURNSTILE_SECRET_KEY .env.doppler; then
-            echo "::warning::TURNSTILE_SECRET_KEY is unset or empty in Doppler scandrix-backend/prd; Cloud signup bot verification will remain inactive."
+            echo "::warning::TURNSTILE_SECRET_KEY is unset or empty in Doppler scandrix/prd; Cloud signup bot verification will remain inactive."
           fi
-          if ! has_env_value PROVENANCE_SIGNING_KEY .env.doppler; then
-            echo "::error::PROVENANCE_SIGNING_KEY is unset or empty in Doppler scandrix-backend/prd. scandrix-api and scandrix-worker require a durable signing key in production."
-            rm -f .env.doppler
-            exit 1
-          fi
-          if ! has_env_value KMS_MASTER_KEY .env.doppler; then
-            echo "::error::KMS_MASTER_KEY is unset or empty in Doppler scandrix-backend/prd. scandrix-api and scandrix-worker require an encryption master key in production."
-            rm -f .env.doppler
-            exit 1
-          fi
+          for req_key in PROVENANCE_SIGNING_KEY KMS_MASTER_KEY; do
+            if ! has_env_value "${req_key}" .env.doppler; then
+              echo "::error::${req_key} is unset or empty in Doppler scandrix/prd. Production API and worker require a durable key."
+              rm -f .env.doppler
+              exit 1
+            fi
+          done
           if ! has_env_value GDPR_PSEUDONYM_SECRET .env.doppler; then
-            echo "::warning::GDPR_PSEUDONYM_SECRET is unset or empty in Doppler scandrix-backend/prd."
+            echo "::warning::GDPR_PSEUDONYM_SECRET is unset or empty in Doppler scandrix/prd."
+          fi
+          COMPOSE_FILES="${EC2_COMPOSE_FILES:--f docker-compose.prod.yml}"
+          for tok in ${COMPOSE_FILES}; do
+            case "${tok}" in
+              -f|docker-compose.prod.yml|docker-compose.lb.yml|docker-compose.ha.yml) ;;
+              *)
+                echo "::error::Unsupported token in vars.EC2_COMPOSE_FILES: ${tok}"
+                rm -f .env.doppler
+                exit 1
+                ;;
+            esac
+          done
+          if [[ " ${COMPOSE_FILES} " == *" docker-compose.ha.yml "* ]] && ! has_env_value REDIS_URL .env.doppler; then
+            echo "::error::REDIS_URL is required in Doppler scandrix/prd when docker-compose.ha.yml is enabled."
+            rm -f .env.doppler
+            exit 1
           fi
           printf '\n' >> .env.doppler
-          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
-            "${EC2_USER}@${EC2_HOST}" \
-            "umask 077 && cat > /home/ubuntu/ScanDrix/.env.tmp && chmod 600 /home/ubuntu/ScanDrix/.env.tmp && mv /home/ubuntu/ScanDrix/.env.tmp /home/ubuntu/ScanDrix/.env" < .env.doppler
-          rm -f .env.doppler
-          echo "✅ Synced production .env from Doppler scandrix-backend/prd to EC2."
+          echo "Validated Doppler scandrix/prd secret contract (values never printed)."
 
-      - name: "Rebuild & Restart Backend Containers"
-        if: steps.check_host.outputs.reachable == 'true'
+      - name: "Rolling Deploy Across Production EC2 Host(s)"
         env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOSTS: ${{ secrets.EC2_HOSTS }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER || 'ubuntu' }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+          EC2_COMPOSE_FILES: ${{ vars.EC2_COMPOSE_FILES }}
+          ALLOW_SKIP_OFFLINE: ${{ inputs.allow_skip_offline || false }}
         run: |
-          echo "🚀 Executing deployment on EC2..."
-          ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts "${EC2_USER}@${EC2_HOST}" << 'EOF'
-            set -e
-            cd /home/ubuntu/ScanDrix
+          set -euo pipefail
+          trap 'rm -f .env.doppler ~/.ssh/ec2_key' EXIT
 
-            # Create default .env from template if missing
-            if [ ! -f ".env" ]; then
-              if [ -f ".env.production.template" ]; then
-                echo "Notice: Creating initial .env from template..."
-                cp .env.production.template .env
-              elif [ -f ".env.prod" ]; then
-                cp .env.prod .env
-              else
-                echo "⚠️ Error: .env file missing in /home/ubuntu/ScanDrix!"
+          RAW_HOSTS="${EC2_HOSTS:-${EC2_HOST:-}}"
+          if [ -z "${RAW_HOSTS}" ]; then
+            echo "::error::Set EC2_HOSTS (recommended for multi-AZ HA) or EC2_HOST in GitHub secrets."
+            exit 1
+          fi
+          if [ -z "${EC2_SSH_KEY:-}" ]; then
+            echo "::error::EC2_SSH_KEY secret is required."
+            exit 1
+          fi
+
+          COMPOSE_FILES="${EC2_COMPOSE_FILES:--f docker-compose.prod.yml}"
+          for tok in ${COMPOSE_FILES}; do
+            case "${tok}" in
+              -f|docker-compose.prod.yml|docker-compose.lb.yml|docker-compose.ha.yml) ;;
+              *)
+                echo "::error::Unsupported token in vars.EC2_COMPOSE_FILES: ${tok}"
                 exit 1
-              fi
+                ;;
+            esac
+          done
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${EC2_SSH_KEY}" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+
+          if [ -n "${EC2_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "${EC2_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          else
+            : > ~/.ssh/known_hosts
+            echo "::warning::EC2_SSH_KNOWN_HOSTS is not set; falling back to ssh-keyscan TOFU. Pin host keys in GitHub secrets for stronger MITM protection."
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+          # Normalize comma/newline/space-separated host list.
+          HOSTS_LIST="$(printf '%s' "${RAW_HOSTS}" | tr ',\n\r' '   ')"
+          HOST_COUNT=0
+          for host in ${HOSTS_LIST}; do
+            HOST_COUNT=$((HOST_COUNT + 1))
+            if ! [[ "${host}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid EC2 host entry rejected."
+              exit 1
+            fi
+          done
+          if [ "${HOST_COUNT}" -lt 2 ]; then
+            echo "::warning::Deploying to only ${HOST_COUNT} production EC2 host. Configure 2+ AZ hosts in EC2_HOSTS with docker-compose.ha.yml for zero-downtime HA."
+          fi
+
+          for host in ${HOSTS_LIST}; do
+            echo "=== Deploying to production EC2 host (${host}) ==="
+            if [ -z "${EC2_SSH_KNOWN_HOSTS:-}" ]; then
+              ssh-keyscan -T 5 -H "${host}" >> ~/.ssh/known_hosts 2>/dev/null || true
             fi
 
-            has_env_value() {
-              awk -v k="$1" -F= 'BEGIN{ok=1} $1==k {v=substr($0,length(k)+2); gsub(/\r/,"",v); gsub(/^["'\'']|["'\'']$/,"",v); if(length(v)>0) ok=0} END{exit ok}' "$2"
-            }
-            for req_key in DATABASE_URL KMS_MASTER_KEY PROVENANCE_SIGNING_KEY; do
-              if ! has_env_value "${req_key}" .env; then
-                echo "❌ Required production key ${req_key} is missing or empty in EC2 .env (set it in Doppler scandrix-backend/prd)."
-                exit 1
+            if ! ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=10 "${EC2_USER}@${host}" "uptime" >/dev/null 2>&1; then
+              if [ "${ALLOW_SKIP_OFFLINE}" = "true" ]; then
+                echo "::notice::Host ${host} is unreachable and allow_skip_offline=true; skipping."
+                continue
               fi
-            done
-
-            echo "Building and launching containers..."
-            docker compose -f docker-compose.prod.yml rm -sf scandrix-migrate 2>/dev/null || true
-            docker rm -f scandrix-migrate 2>/dev/null || true
-            STALE_MIGRATORS=$(docker ps -aq --filter "name=scandrix-migrate" || true)
-            if [ -n "$STALE_MIGRATORS" ]; then
-              docker rm -f $STALE_MIGRATORS 2>/dev/null || true
-            fi
-            docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
-
-            echo "Pruning dangling build cache images..."
-            docker image prune -f
-
-            echo "Waiting for services to initialize..."
-            sleep 5
-            docker compose -f docker-compose.prod.yml ps
-
-            echo "Verifying API health and EdDSA JWKS endpoints..."
-            if wget -qO- --timeout=10 http://localhost:8080/healthz > /dev/null 2>&1 && wget -qO- --timeout=10 http://localhost:8080/.well-known/jwks.json | grep -q '"EdDSA"'; then
-              echo "✅ API healthz and EdDSA JWKS verified on port 8080!"
-            else
-              echo "⚠️ API healthz/JWKS verification failed. Dumping recent API/Worker logs:"
-              docker compose -f docker-compose.prod.yml ps || true
-              docker compose -f docker-compose.prod.yml logs --tail=80 scandrix-api scandrix-worker || true
+              echo "::error::Production EC2 host ${host} is unreachable on SSH port 22. Verify instance state, Security Group, or Elastic IP."
               exit 1
             fi
 
-            echo "🎉 Deployment finished successfully!"
+            rsync -avz --delete \
+              --exclude '.git' \
+              --exclude '.env' \
+              --exclude '.env.prev' \
+              --exclude 'node_modules' \
+              --exclude '.github' \
+              --exclude 'ScanDrix-website' \
+              --exclude 'scandrix-dashboard' \
+              --exclude '.agents' \
+              -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts" \
+              ./ "${EC2_USER}@${host}:/home/ubuntu/ScanDrix/"
+
+            ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+              "${EC2_USER}@${host}" \
+              "umask 077 && ([ -f /home/ubuntu/ScanDrix/.env ] && cp -p /home/ubuntu/ScanDrix/.env /home/ubuntu/ScanDrix/.env.prev || true) && cat > /home/ubuntu/ScanDrix/.env.tmp && chmod 600 /home/ubuntu/ScanDrix/.env.tmp && mv /home/ubuntu/ScanDrix/.env.tmp /home/ubuntu/ScanDrix/.env" < .env.doppler
+
+            ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts "${EC2_USER}@${host}" \
+              COMPOSE_FILES="${COMPOSE_FILES}" bash -s << 'EOF'
+              set -euo pipefail
+              cd /home/ubuntu/ScanDrix
+
+              docker compose ${COMPOSE_FILES} rm -sf scandrix-migrate 2>/dev/null || true
+              docker rm -f scandrix-migrate 2>/dev/null || true
+              STALE_MIGRATORS=$(docker ps -aq --filter "name=scandrix-migrate" || true)
+              if [ -n "${STALE_MIGRATORS}" ]; then
+                docker rm -f ${STALE_MIGRATORS} 2>/dev/null || true
+              fi
+
+              if ! docker compose ${COMPOSE_FILES} up -d --build --remove-orphans; then
+                echo "ERROR: compose up failed; restoring .env.prev if present."
+                [ -f .env.prev ] && cp -p .env.prev .env && chmod 600 .env || true
+                docker compose ${COMPOSE_FILES} ps || true
+                exit 1
+              fi
+
+              docker image prune -f >/dev/null 2>&1 || true
+
+              healthy=false
+              for attempt in $(seq 1 12); do
+                if wget -qO- --timeout=5 http://127.0.0.1:8080/healthz >/dev/null 2>&1 && \
+                   wget -qO- --timeout=5 http://127.0.0.1:8080/.well-known/jwks.json | grep -q '"EdDSA"'; then
+                  healthy=true
+                  break
+                fi
+                sleep 3
+              done
+
+              docker compose ${COMPOSE_FILES} ps
+              if [ "${healthy}" != "true" ]; then
+                echo "ERROR: healthz or EdDSA JWKS verification failed on port 8080; restoring .env.prev and halting rollout."
+                [ -f .env.prev ] && cp -p .env.prev .env && chmod 600 .env || true
+                docker compose ${COMPOSE_FILES} logs --tail=80 || true
+                exit 1
+              fi
+              echo "Host healthy: /healthz and EdDSA JWKS verified."
           EOF
+          done
+          echo "All production EC2 hosts deployed and verified."

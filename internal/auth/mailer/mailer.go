@@ -100,17 +100,21 @@ type SMTPSender struct {
 	deadLetterStore       DeadLetterStore
 }
 
+var defaultBoundedMailerTransport = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 20,
+	TLSHandshakeTimeout: 5 * time.Second,
+	IdleConnTimeout:     60 * time.Second,
+}
+
 func newBoundedMailerHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout: 5 * time.Second,
-			IdleConnTimeout:     60 * time.Second,
-		},
+		Timeout:   10 * time.Second,
+		Transport: defaultBoundedMailerTransport,
 	}
 }
 
@@ -144,7 +148,7 @@ func NewSMTPSender(cfg SMTPConfig) *SMTPSender {
 	}
 	return &SMTPSender{
 		cfg:        cfg,
-		httpClient: newBoundedMailerHTTPClient(),
+		httpClient: defaultBoundedMailerClient,
 	}
 }
 

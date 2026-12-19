@@ -11,7 +11,7 @@ _Updated December 8, 2026_
 ScanDrix is built with Go microservices (`cmd/server`, `cmd/webhooks`, `cmd/worker`, `cmd/mcp-manager`, `cmd/migrate`) and a Next.js web dashboard (`scandrix-dashboard`), designed for high-isolation multi-tenant Cloud SaaS and air-gapped self-hosted Enterprise deployments:
 - **Database Isolation:** PostgreSQL 16 + `pgvector` across migrations `001`–`095`, enforcing `FORCE ROW LEVEL SECURITY` on **105 tenant-scoped tables** running as non-superuser `scandrix_runtime` (`0` unguarded bypasses verified in `internal/database/rls_bypass_test.go`).
 - **Queue & Ephemeral State:** Redis 7.2 for distributed locks, token-bucket rate limiters, SSE review streams, and webhook replay protection; RabbitMQ 3.13 quorum queues with optional failover adapters.
-- **Artifact Storage:** Dual-rail zstd-compressed S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Supabase Storage), bypassed automatically when ZDR is enabled.
+- **Artifact Storage:** Dual-rail zstd-compressed S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Neon Object Storage), bypassed automatically when ZDR is enabled.
 
 ## 2. Cryptographic Key Management & Provenance
 - **Envelope Encryption (AES-256-GCM):** BYOK keys, SCM installation secrets, and tokens encrypt at rest via `SCANDRIX_ENCRYPTION_KEY`, `SCANDRIX_MASTER_ENCRYPTION_KEY`, `DATABASE_ENCRYPTION_KEY`, `INTEGRATION_ENCRYPTION_KEY`, or `KMS_MASTER_KEY`.

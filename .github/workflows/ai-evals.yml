@@ -1,0 +1,62 @@
+name: AI Quality & Evaluation Suite
+
+on:
+  pull_request:
+    paths:
+      - 'evals/**'
+      - 'internal/prompts/**'
+      - 'internal/review/**'
+      - 'internal/llm/**'
+      - '.github/workflows/ai-evals.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'evals/**'
+      - 'internal/prompts/**'
+      - 'internal/review/**'
+      - 'internal/llm/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evals:
+    name: "Run Deterministic & Blind AI Evals"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Verify tracked benchmark suite is present
+        run: |
+          test -f evals/benchmark/datasets/sdrx_golden_benchmark.json
+          if [ -d evals/investigation ]; then
+            test -d evals/investigation/quarantined
+          fi
+          echo "Tracked benchmark dataset present and quarantined investigation cases excluded."
+
+      - name: Run Deterministic & Blind AI Evals (-race)
+        run: go test -race -count=1 -v ./evals/...
+
+      - name: Run Precision Gate Unit Suites (-race)
+        run: |
+          go test -race -count=1 \
+            ./internal/review/noisefunnel/... \
+            ./internal/review/analyzers/... \
+            ./internal/review/grouping/... \
+            ./internal/review/agentcore/... \
+            ./internal/review/orchestrator/... \
+            ./internal/review/rulesengine/... \
+            ./internal/cron/...
+
+      - name: Note on External Live Benchmark Datasets
+        run: |
+          echo "Offline regression gates passed."
+          echo "External live evaluation requires CI secrets + datasets: cleaned 48-PR live LLM rerun, Martian Code-Review-Bench (50 PRs), AACR-Bench (200 PRs), and private held-out customer PRs."

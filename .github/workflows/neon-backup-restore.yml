@@ -1,0 +1,72 @@
+name: "Neon Primary Backup & Restore Drill"
+
+on:
+  schedule:
+    # Weekly full pg_dump from Neon primary -> pg_restore & integrity drill on ephemeral PostgreSQL.
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Operation to run"
+        required: true
+        default: "backup-restore"
+        type: choice
+        options:
+          - backup-restore
+          - verify-rls
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-backup-restore
+  cancel-in-progress: false
+
+jobs:
+  neon-backup-restore-drill:
+    name: "Neon pg_dump -> Ephemeral PG16 Restore & Integrity Drill"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      restore-pg:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: scandrix_restore
+          POSTGRES_PASSWORD: restore_test_password
+          POSTGRES_DB: scandrix_restore_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install PostgreSQL 18 Client (matches Neon PG 18)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-18
+
+      - name: Run Neon Backup & Restore Integrity Verification
+        env:
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          DRILL_MODE: ${{ inputs.mode || 'backup-restore' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATABASE_URL_UNPOOLED}${MIGRATION_DATABASE_URL}${DIRECT_URL}" ]; then
+            echo "::error::Neon source DSN (DATABASE_URL_UNPOOLED / MIGRATION_DATABASE_URL / DIRECT_URL) is missing; refusing silent backup pass."
+            exit 1
+          fi
+          if [ "${DRILL_MODE}" = "verify-rls" ]; then
+            bash scripts/db-backup-restore-drill.sh --verify-rls
+            exit 0
+          fi
+          export TARGET_DATABASE_URL="postgres://scandrix_restore:restore_test_password@localhost:5432/scandrix_restore_db?sslmode=disable"
+          bash scripts/db-backup-restore-drill.sh --no-log

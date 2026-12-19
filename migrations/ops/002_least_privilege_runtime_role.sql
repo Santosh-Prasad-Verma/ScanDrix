@@ -59,6 +59,9 @@ $$;
 CREATE SCHEMA IF NOT EXISTS extensions;
 GRANT USAGE ON SCHEMA extensions TO scandrix_runtime;
 ALTER ROLE scandrix_runtime SET search_path = "$user", public, extensions;
+ALTER ROLE scandrix_runtime SET statement_timeout = '15000';
+ALTER ROLE scandrix_runtime SET idle_in_transaction_session_timeout = '30000';
+ALTER ROLE scandrix_runtime SET lock_timeout = '5000';
 GRANT USAGE, CREATE ON SCHEMA public TO scandrix_runtime;
 GRANT USAGE ON SCHEMA "mcp-manager" TO scandrix_runtime;
 

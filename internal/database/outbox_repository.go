@@ -122,8 +122,13 @@ func (r *Repository) FetchPendingInProcessOutboxEvents(ctx context.Context, limi
 	return r.fetchPendingOutboxEventsWhere(
 		ctx,
 		limit,
-		` AND (event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.pull_request.%' OR event_type LIKE 'github.pull_request.%' OR event_type LIKE 'billing.%' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
+		` AND (event_type = 'ide.review.requested' OR event_type = 'sandbox.invalidate' OR event_type LIKE 'scm.pull_request.%' OR event_type LIKE 'github.pull_request.%' OR event_type LIKE 'billing.%' OR event_type LIKE 'scm.lifecycle.%' OR event_type LIKE 'notification.%' OR event_type LIKE 'spend_limit.alert.%' OR event_type = 'repo.digest.generated' OR event_type = 'rule.learning.candidate_synthesized')`,
 	)
+}
+
+// FetchPendingIDEOutboxEvents claims pending ide.review.requested outbox events atomically with SKIP LOCKED.
+func (r *Repository) FetchPendingIDEOutboxEvents(ctx context.Context, limit int) ([]models.OutboxRecord, error) {
+	return r.fetchPendingOutboxEventsWhere(ctx, limit, ` AND event_type = 'ide.review.requested'`)
 }
 
 func (r *Repository) fetchPendingOutboxEventsWhere(ctx context.Context, limit int, extraCondition string) ([]models.OutboxRecord, error) {
@@ -389,38 +394,49 @@ func (r *Repository) RetrySingleOutboxEvent(ctx context.Context, wsID, eventID u
 	return updated, err
 }
 
-// ClaimInboxMessage atomically claims a message in the database for processing.
+// ClaimInboxMessage atomically claims a message in the database for processing with a default 5-minute lease.
 func (r *Repository) ClaimInboxMessage(ctx context.Context, messageID, consumerID string) (bool, error) {
+	return r.ClaimInboxMessageWithLease(ctx, messageID, consumerID, 5*time.Minute)
+}
+
+// ClaimInboxMessageWithLease atomically claims an inbox record for processing with an expiring lease,
+// allowing another worker in the same logical consumer group to reclaim expired in-flight rows cleanly.
+func (r *Repository) ClaimInboxMessageWithLease(ctx context.Context, messageID, consumerID string, leaseTTL time.Duration) (bool, error) {
 	if r == nil || r.client == nil {
 		return true, nil
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
 	}
 
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	now := time.Now().UTC()
+	leaseExpiresAt := now.Add(leaseTTL)
 
 	var claimed bool
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
 		query := `
-			INSERT INTO inbox_records (id, message_id, consumer_id, status, attempt_count, processed_at)
-			VALUES ($1, $2, $3, 'PROCESSING', 0, $4)
+			INSERT INTO inbox_records (id, message_id, consumer_id, status, attempt_count, processed_at, lease_expires_at)
+			VALUES ($1, $2, $3, 'PROCESSING', 0, $4, $5)
 			ON CONFLICT (id) DO UPDATE
-			SET status = CASE
-				WHEN inbox_records.status IN ('COMPLETED', 'PROCESSING') THEN inbox_records.status
-				ELSE 'PROCESSING'
-			END,
-			processed_at = CASE
-				WHEN inbox_records.status IN ('COMPLETED', 'PROCESSING') THEN inbox_records.processed_at
-				ELSE $4
-			END
-			RETURNING (status = 'PROCESSING' AND xmax = 0) OR (status = 'PROCESSING' AND processed_at = $4);
+			SET status = 'PROCESSING',
+				attempt_count = CASE
+					WHEN inbox_records.status = 'PROCESSING' AND inbox_records.lease_expires_at IS NOT NULL AND inbox_records.lease_expires_at <= $4
+					THEN inbox_records.attempt_count + 1
+					ELSE inbox_records.attempt_count
+				END,
+				processed_at = $4,
+				lease_expires_at = $5
+			WHERE inbox_records.status <> 'COMPLETED'
+			  AND (inbox_records.status <> 'PROCESSING' OR (inbox_records.lease_expires_at IS NOT NULL AND inbox_records.lease_expires_at <= $4))
+			RETURNING TRUE;
 		`
-		var success bool
-		err := tx.QueryRow(ctx, query, key, messageID, consumerID, now).Scan(&success)
-		if err != nil {
-			return err
+		err := tx.QueryRow(ctx, query, key, messageID, consumerID, now, leaseExpiresAt).Scan(&claimed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			claimed = false
+			return nil
 		}
-		claimed = success
-		return nil
+		return err
 	})
 
 	return claimed, err
@@ -446,7 +462,7 @@ func (r *Repository) MarkInboxCompleted(ctx context.Context, messageID, consumer
 	}
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'COMPLETED', processed_at = NOW() WHERE id = $1", key)
+		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'COMPLETED', lease_expires_at = NULL, processed_at = NOW() WHERE id = $1", key)
 		return err
 	})
 }
@@ -462,7 +478,7 @@ func (r *Repository) MarkInboxFailed(ctx context.Context, messageID, consumerID 
 		errMsg = failErr.Error()
 	}
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'FAILED', last_error = $2, processed_at = NOW() WHERE id = $1", key, errMsg)
+		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'FAILED', lease_expires_at = NULL, last_error = $2, processed_at = NOW() WHERE id = $1", key, errMsg)
 		return err
 	})
 }
@@ -474,7 +490,43 @@ func (r *Repository) ReleaseInboxMessage(ctx context.Context, messageID, consume
 	}
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'RETRYING', attempt_count = $2, processed_at = NOW() WHERE id = $1", key, attemptCount)
+		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'RETRYING', lease_expires_at = NULL, attempt_count = $2, processed_at = NOW() WHERE id = $1", key, attemptCount)
+		return err
+	})
+}
+
+// RecordConsumerDeadLetter durably persists exhausted worker tasks for operator audit and replay.
+func (r *Repository) RecordConsumerDeadLetter(
+	ctx context.Context,
+	taskID uuid.UUID,
+	workspaceID uuid.UUID,
+	consumerGroupID string,
+	queueName string,
+	provider string,
+	repoNamespace string,
+	prNumber int,
+	attemptCount int,
+	errMsg string,
+	payloadJSON []byte,
+) error {
+	if r == nil || r.client == nil {
+		return nil
+	}
+	if len(payloadJSON) == 0 {
+		payloadJSON = []byte("{}")
+	}
+	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.consumer_dead_letters (
+				task_id, workspace_id, consumer_group_id, queue_name, provider,
+				repo_namespace, pull_request_number, attempt_count, error_message, payload
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+			ON CONFLICT (task_id, consumer_group_id) DO UPDATE
+			SET attempt_count = EXCLUDED.attempt_count,
+				error_message = EXCLUDED.error_message,
+				payload = EXCLUDED.payload,
+				dead_lettered_at = now()
+		`, taskID, workspaceID, consumerGroupID, queueName, provider, repoNamespace, prNumber, attemptCount, errMsg, string(payloadJSON))
 		return err
 	})
 }

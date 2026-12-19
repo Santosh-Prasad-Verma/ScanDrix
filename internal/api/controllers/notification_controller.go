@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/database"
@@ -71,6 +72,14 @@ func (c *NotificationController) WithDatabase(db *database.Repository) *Notifica
 	return c
 }
 
+// WithRedis attaches Redis Pub/Sub to SSE notification delivery so worker events reach connected API pods.
+func (c *NotificationController) WithRedis(rdb *redis.Client) *NotificationController {
+	if c != nil && c.sseSvc != nil && rdb != nil {
+		c.sseSvc.AttachRedis(context.Background(), rdb)
+	}
+	return c
+}
+
 // WithMailer attaches a transactional email sender for testing EMAIL alert channels.
 func (c *NotificationController) WithMailer(sender any) *NotificationController {
 	if c == nil || isNilInterface(sender) {
@@ -108,7 +117,7 @@ func (c *NotificationController) Routes() chi.Router {
 func (c *NotificationController) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	profile, _ := auth.AccountProfileFromContext(r.Context())
@@ -136,7 +145,7 @@ func (c *NotificationController) handleListNotifications(w http.ResponseWriter, 
 	}
 	items, total, qErr := c.db.ListInAppNotifications(r.Context(), wsID, userID, page, limit, unreadOnly)
 	if qErr != nil {
-		http.Error(w, `{"error":"failed listing notifications"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing notifications", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -151,7 +160,7 @@ func (c *NotificationController) handleListNotifications(w http.ResponseWriter, 
 func (c *NotificationController) handleUnreadCount(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	profile, _ := auth.AccountProfileFromContext(r.Context())
@@ -175,16 +184,22 @@ func (c *NotificationController) handleStream(w http.ResponseWriter, r *http.Req
 	if ok && profile != nil {
 		userKey = profile.ID.String()
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, canFlush := w.(http.Flusher)
 
 	ch := make(chan []byte, 16)
 	c.sseSvc.AddConnection(userKey, ch)
 	defer c.sseSvc.RemoveConnection(userKey, ch)
 
-	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"ok\":true}\n\n")
+	if _, err := fmt.Fprintf(w, "event: connected\ndata: {\"ok\":true}\n\n"); err != nil {
+		return
+	}
 	if canFlush {
 		flusher.Flush()
 	}
@@ -197,12 +212,16 @@ func (c *NotificationController) handleStream(w http.ResponseWriter, r *http.Req
 		case <-r.Context().Done():
 			return
 		case msg := <-ch:
-			_, _ = w.Write(msg)
+			if _, err := w.Write(msg); err != nil {
+				return
+			}
 			if canFlush {
 				flusher.Flush()
 			}
 		case <-ticker.C:
-			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			if canFlush {
 				flusher.Flush()
 			}
@@ -213,12 +232,12 @@ func (c *NotificationController) handleStream(w http.ResponseWriter, r *http.Req
 func (c *NotificationController) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	notifID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid notification id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid notification id", nil)
 		return
 	}
 	profile, _ := auth.AccountProfileFromContext(r.Context())
@@ -236,7 +255,7 @@ func (c *NotificationController) handleMarkRead(w http.ResponseWriter, r *http.R
 func (c *NotificationController) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	profile, _ := auth.AccountProfileFromContext(r.Context())
@@ -259,7 +278,7 @@ func (c *NotificationController) handleGetConfig(w http.ResponseWriter, r *http.
 func (c *NotificationController) handleListRoutingRules(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if c.db == nil {
@@ -269,7 +288,7 @@ func (c *NotificationController) handleListRoutingRules(w http.ResponseWriter, r
 	}
 	rules, qErr := c.db.ListNotificationRoutingRules(r.Context(), wsID)
 	if qErr != nil {
-		http.Error(w, `{"error":"failed listing routing rules"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed listing routing rules", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -279,7 +298,7 @@ func (c *NotificationController) handleListRoutingRules(w http.ResponseWriter, r
 func (c *NotificationController) handleUpsertRoutingRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	var req struct {
@@ -287,7 +306,7 @@ func (c *NotificationController) handleUpsertRoutingRule(w http.ResponseWriter, 
 		Rules []notifapp.UpsertRuleDto `json:"rules"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
@@ -296,12 +315,12 @@ func (c *NotificationController) handleUpsertRoutingRule(w http.ResponseWriter, 
 		rulesToApply = []notifapp.UpsertRuleDto{req.UpsertRuleDto}
 	}
 	if len(rulesToApply) == 0 {
-		http.Error(w, `{"error":"at least one routing rule with event and role is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "at least one routing rule with event and role is required", nil)
 		return
 	}
 	for _, rule := range rulesToApply {
 		if strings.TrimSpace(rule.Event) == "" || strings.TrimSpace(rule.Role) == "" {
-			http.Error(w, `{"error":"each routing rule requires event and role"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "each routing rule requires event and role", nil)
 			return
 		}
 	}
@@ -309,7 +328,7 @@ func (c *NotificationController) handleUpsertRoutingRule(w http.ResponseWriter, 
 	if c.db != nil {
 		for _, rule := range rulesToApply {
 			if err := c.db.UpsertNotificationRoutingRule(r.Context(), wsID, rule.Event, rule.Role, rule.Channels, rule.Delete); err != nil {
-				http.Error(w, `{"error":"failed saving routing rule"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed saving routing rule", nil)
 				return
 			}
 		}
@@ -321,7 +340,7 @@ func (c *NotificationController) handleUpsertRoutingRule(w http.ResponseWriter, 
 func (c *NotificationController) handleResetRoutingRules(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if c.db != nil {
@@ -334,7 +353,7 @@ func (c *NotificationController) handleResetRoutingRules(w http.ResponseWriter, 
 func (c *NotificationController) handleListChannels(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -343,7 +362,7 @@ func (c *NotificationController) handleListChannels(w http.ResponseWriter, r *ht
 		var err error
 		channels, err = c.repo.ListNotificationChannels(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed listing notification channels"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed listing notification channels", nil)
 			return
 		}
 	}
@@ -366,18 +385,18 @@ func (c *NotificationController) handleListChannels(w http.ResponseWriter, r *ht
 func (c *NotificationController) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
 	var req dtos.NotificationChannelDTO
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil || strings.TrimSpace(req.Target) == "" {
-		http.Error(w, `{"error":"target url/email is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "target url/email is required", nil)
 		return
 	}
 
@@ -395,7 +414,7 @@ func (c *NotificationController) handleCreateChannel(w http.ResponseWriter, r *h
 
 	ch, err := c.repo.CreateNotificationChannel(r.Context(), wsID, upperType, cleanTarget, cleanSeverity)
 	if err != nil {
-		http.Error(w, `{"error":"failed creating notification channel"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed creating notification channel", nil)
 		return
 	}
 
@@ -441,10 +460,10 @@ func (c *NotificationController) handleUpdateChannel(w http.ResponseWriter, r *h
 	}
 
 	var req struct {
-		Type     string  `json:"type"`
-		Target   string  `json:"target"`
-		Severity string  `json:"severity_filter"`
-		Enabled  *bool   `json:"enabled"`
+		Type     string `json:"type"`
+		Target   string `json:"target"`
+		Severity string `json:"severity_filter"`
+		Enabled  *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
 		writeNotificationJSONError(w, http.StatusBadRequest, "invalid channel update payload")
@@ -667,7 +686,5 @@ func normalizeAndValidateNotificationChannel(chType, target, severity string, re
 }
 
 func writeNotificationJSONError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	writeJSONError(w, nil, status, msg, nil)
 }

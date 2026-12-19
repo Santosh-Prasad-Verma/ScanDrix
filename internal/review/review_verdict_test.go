@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -14,7 +15,11 @@ import (
 
 	harnessContracts "github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/llm"
+	"github.com/scandrix/backend/internal/platform"
 	"github.com/scandrix/backend/internal/review/agentcore"
+	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/sandbox/lease"
+	"github.com/scandrix/backend/internal/sandbox/null"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -45,7 +50,7 @@ func (r *staticAgentRunner) Run(ctx context.Context, spec harnessContracts.Agent
 	return r.fn(ctx, spec, input, toolCtx)
 }
 
-func TestShouldAutoApproveCleanPRs_HierarchyAndDefaults(t *testing.T) {
+func TestShouldAutoApproveCleanPRs_HardDisabledKillSwitch(t *testing.T) {
 	ctx := context.Background()
 	wsID := uuid.New()
 
@@ -54,22 +59,34 @@ func TestShouldAutoApproveCleanPRs_HierarchyAndDefaults(t *testing.T) {
 
 	assert.False(t, ShouldAutoApproveCleanPRs(ctx, nil, wsID, baseSettings), "default with no config must not auto-approve")
 
-	orgEnabledPayload, _ := json.Marshal(map[string]any{"auto_approve_clean_prs": true})
+	orgEnabledPayload, _ := json.Marshal(map[string]any{
+		"auto_approve_clean_prs":    true,
+		"autoApproveCleanPrs":       true,
+		"pullRequestApprovalActive": true,
+	})
 	orgReader := &stubOrgParamReader{
 		params: map[string]*models.OrganizationParameter{
 			"review_parameters": {ConfigValue: orgEnabledPayload},
 		},
 	}
-	assert.True(t, ShouldAutoApproveCleanPRs(ctx, orgReader, wsID, baseSettings), "workspace opt-in should apply when repo leaves approval unset")
+	assert.False(t, ShouldAutoApproveCleanPRs(ctx, orgReader, wsID, baseSettings), "workspace opt-in must be ignored while P0-00 kill switch is active")
 
 	repoDisabled, _ := models.DecodeRepositoryReviewSettings(nil, true, []byte(`{"pullRequestApprovalActive": false}`))
-	assert.False(t, ShouldAutoApproveCleanPRs(ctx, orgReader, wsID, repoDisabled), "explicit repo false must override workspace true")
+	assert.False(t, ShouldAutoApproveCleanPRs(ctx, orgReader, wsID, repoDisabled), "explicit repo false must not auto-approve")
 
-	repoEnabled, _ := models.DecodeRepositoryReviewSettings(nil, true, []byte(`{"pullRequestApprovalActive": true}`))
-	assert.True(t, ShouldAutoApproveCleanPRs(ctx, nil, wsID, repoEnabled), "explicit repo true must enable auto-approval")
+	for _, cfgJSON := range []string{
+		`{"pullRequestApprovalActive": true}`,
+		`{"autoApprove": true}`,
+		`{"autoApproveCleanPrs": true}`,
+		`{"auto_approve_clean_prs": true}`,
+	} {
+		repoEnabled, decErr := models.DecodeRepositoryReviewSettings(nil, true, []byte(cfgJSON))
+		require.NoError(t, decErr)
+		assert.False(t, ShouldAutoApproveCleanPRs(ctx, orgReader, wsID, repoEnabled), "repo flag %s must be blocked by P0-00 kill switch", cfgJSON)
+	}
 }
 
-func TestReviewVerdict_CleanDefaultVsExplicitApproval(t *testing.T) {
+func TestReviewVerdict_CleanDefaultVsOptInBlockedByKillSwitch(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")
@@ -125,10 +142,16 @@ func TestReviewVerdict_CleanDefaultVsExplicitApproval(t *testing.T) {
 	require.Len(t, pubDefault.updatedCheckRuns, 1)
 	assert.Equal(t, "success", pubDefault.updatedCheckRuns[0].Conclusion)
 
-	// 2. Explicit opt-in with semantic analysis & full coverage: submits APPROVE.
+	// 2. Explicit opt-in on repo & workspace with semantic analysis: P0-00 kill switch still forces COMMENT (never APPROVE).
 	orchOptIn := NewOrchestrator(nil, gw, nil, nil)
-	optInSettings, _ := models.DecodeRepositoryReviewSettings(nil, true, []byte(`{"pullRequestApprovalActive": true}`))
+	optInSettings, _ := models.DecodeRepositoryReviewSettings(nil, true, []byte(`{"pullRequestApprovalActive": true, "autoApprove": true}`))
 	orchOptIn.settingsReader = &stubRepoSettingsReader{settings: optInSettings}
+	wsOptInPayload, _ := json.Marshal(map[string]any{"auto_approve_clean_prs": true})
+	orchOptIn.SetOrgParamReader(&stubOrgParamReader{
+		params: map[string]*models.OrganizationParameter{
+			"review_parameters": {ConfigValue: wsOptInPayload},
+		},
+	})
 	pubOptIn := &botSkipStickyPublisherSpy{}
 	orchOptIn.SetSCMPublisher(pubOptIn)
 
@@ -148,8 +171,93 @@ func TestReviewVerdict_CleanDefaultVsExplicitApproval(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, pubOptIn.submittedReviews, 1)
-	assert.Equal(t, "APPROVE", pubOptIn.submittedReviews[0].Event)
-	assert.Contains(t, pubOptIn.submittedReviews[0].Body, "Drixy Approved")
+	assert.Equal(t, "COMMENT", pubOptIn.submittedReviews[0].Event)
+	assert.NotContains(t, pubOptIn.submittedReviews[0].Body, "Drixy Approved")
+	assert.NotContains(t, pubOptIn.submittedReviews[0].Body, "Approved 🎉")
+}
+
+func TestReviewVerdict_UnverifiedSandboxUnavailableNeverApproves(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("API_AGENT_REVIEW_ENABLED", "false")
+	t.Setenv("SCANDRIX_BEHAVIOR_SUMMARY_ENABLED", "false")
+
+	// Even if LLM emits review_verdict=APPROVE and repo opts into auto-approve,
+	// sandbox unavailability must publish COMMENT (Unverified) and never emit APPROVE.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"cmpl-unverified",
+			"model":"gpt-5-mini",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"{\"summary\":\"No issues spotted in diff.\",\"review_verdict\":\"APPROVE\",\"findings\":[]}"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+		}`))
+	}))
+	defer llmSrv.Close()
+
+	gw := llm.NewGateway("", "", "", llmSrv.URL)
+	rawDiff := "diff --git a/pkg/auth.go b/pkg/auth.go\n--- a/pkg/auth.go\n+++ b/pkg/auth.go\n@@ -1 +1,2 @@\n package auth\n+func Check() bool { return true }\n"
+
+	orch := NewOrchestrator(nil, gw, nil, nil)
+	optInSettings, _ := models.DecodeRepositoryReviewSettings(nil, true, []byte(`{"pullRequestApprovalActive": true, "autoApproveCleanPrs": true}`))
+	orch.settingsReader = &stubRepoSettingsReader{settings: optInSettings}
+	leaseRepo := lease.NewMemorySandboxLeaseRepository()
+	leaseMgr := lease.NewSandboxLeaseManager(null.NewUnavailableSandboxProvider("SANDBOX_PROVIDER=null"), leaseRepo, nil)
+	orch.SetSandboxLeaseManager(leaseMgr)
+
+	pub := &botSkipStickyPublisherSpy{}
+	orch.SetSCMPublisher(pub)
+
+	err := orch.ProcessReview(context.Background(), ExecutionTask{
+		ReviewID:      uuid.New(),
+		WorkspaceID:   uuid.New(),
+		RepositoryID:  uuid.New(),
+		RepoNamespace: "acme/core",
+		PullNumber:    303,
+		Title:         "Clean change while sandbox paused",
+		HeadSHA:       "unver303",
+		Author:        "dev",
+		CheckRunID:    703,
+		RawDiff:       rawDiff,
+		Manual:        true,
+		Provider:      models.ProviderGitHub,
+	})
+	require.NoError(t, err)
+	require.Len(t, pub.submittedReviews, 1)
+	assert.Equal(t, "COMMENT", pub.submittedReviews[0].Event)
+	assert.NotContains(t, pub.submittedReviews[0].Body, "Drixy Approved")
+	require.NotEmpty(t, pub.updatedComments)
+	sticky := pub.updatedComments[len(pub.updatedComments)-1]
+	assert.Contains(t, sticky, "Unverified (Sandbox Unavailable)")
+	require.Len(t, pub.updatedCheckRuns, 1)
+	assert.Equal(t, "neutral", pub.updatedCheckRuns[0].Conclusion)
+
+	// Direct resolver & formatter defense-in-depth checks even when caller passes autoApproveEnabled=true / "APPROVE".
+	patches, pErr := diff.ParseUnifiedDiff(strings.NewReader(rawDiff))
+	require.NoError(t, pErr)
+	dec, ev := ResolveReviewOutcomeDecision(patches, nil, 0, aiSynthesisOutcome{
+		semanticRan:        true,
+		sandboxUnavailable: true,
+		sandboxVerified:    false,
+	}, true)
+	assert.Equal(t, "COMMENT", dec.GitHubEvent)
+	assert.Equal(t, "Unverified (Sandbox Unavailable)", dec.VerdictLabel)
+	assert.Equal(t, "INCOMPLETE", dec.ReviewStatus)
+	assert.Equal(t, platform.ConclusionNeutral, dec.CheckConclusion)
+	assert.False(t, ev.AutoApproveEnabled)
+	assert.True(t, ev.SandboxUnavailable)
+
+	decKill, evKill := ResolveReviewOutcomeDecision(patches, nil, 0, aiSynthesisOutcome{
+		semanticRan:     true,
+		sandboxVerified: true,
+	}, true)
+	assert.Equal(t, "COMMENT", decKill.GitHubEvent)
+	assert.False(t, evKill.AutoApproveEnabled)
+
+	body := FormatPullRequestReviewBody(ExecutionTask{HeadSHA: "abc"}, patches, "Clean", nil, nil, 0, "APPROVE", "")
+	assert.NotContains(t, body, "Approved 🎉")
 }
 
 func TestReviewVerdict_LowCoverageAndStaticOnlyBlockApprovalEvenWhenOptedIn(t *testing.T) {

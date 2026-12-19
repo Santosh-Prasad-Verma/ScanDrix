@@ -66,9 +66,9 @@ index 1111111..2222222 100644
 				ExecutiveSummary: "ChargeInvoice now requires an explicit idempotencyKey parameter.",
 				RuntimeChanges: []behavior.BehaviorDelta{
 					{
-						Area:                  "billing/charge.go",
-						Summary:               "Propagates idempotencyKey into dispatchPayment.",
-						EntryPoints:           []string{"ChargeInvoice"},
+						Area:                "billing/charge.go",
+						Summary:             "Propagates idempotencyKey into dispatchPayment.",
+						EntryPoints:         []string{"ChargeInvoice"},
 						CitedObservationIDs: []string{"obs-000001", "obs-999999"},
 					},
 				},

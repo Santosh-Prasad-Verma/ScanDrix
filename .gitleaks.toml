@@ -6,6 +6,8 @@ paths = [
   '''_test\.go$''',
   '''evals/.*''',
   '''test/.*''',
+  '''scandrix-vscode/test/.*''',
+  '''jetbrains-plugin/src/test/.*''',
 ]
 regexes = [
   '''(?i)secret-key-12345''',

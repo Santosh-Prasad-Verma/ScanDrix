@@ -5,6 +5,7 @@ package sso_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -178,8 +179,29 @@ func TestDomainVerification_DirectTokenConfirmation(t *testing.T) {
 		t.Fatalf("RequestVerification failed: %v", err)
 	}
 
-	// Confirm with token directly
-	confirmed, err := service.ConfirmToken(ctx, rec.Token)
+	// Cross-workspace token confirmation must fail closed
+	otherWS := uuid.New()
+	if _, err := service.ConfirmToken(ctx, otherWS, rec.Token); !errors.Is(err, sso.ErrTokenNotFoundOrExpired) {
+		t.Fatalf("Expected cross-workspace ConfirmToken to fail, got %v", err)
+	}
+
+	// DNS TXT token secret from TXTRecordExpected must NOT be accepted by ConfirmToken
+	txtSecret := strings.TrimPrefix(rec.TXTRecordExpected, sso.TXTRecordPrefix)
+	if txtSecret == rec.Token {
+		t.Fatal("DNS TXT secret and email confirmation token must be independent secrets")
+	}
+	if _, err := service.ConfirmToken(ctx, wsID, txtSecret); !errors.Is(err, sso.ErrTokenNotFoundOrExpired) {
+		t.Fatalf("Expected DNS TXT secret to be rejected by ConfirmToken, got %v", err)
+	}
+
+	// Serialized JSON must never leak the out-of-band confirmation token
+	rawJSON, _ := json.Marshal(rec)
+	if strings.Contains(string(rawJSON), rec.Token) || strings.Contains(string(rawJSON), `"token"`) {
+		t.Fatalf("JSON serialization leaked confirmation token: %s", string(rawJSON))
+	}
+
+	// Confirm with out-of-band token in owning workspace
+	confirmed, err := service.ConfirmToken(ctx, wsID, rec.Token)
 	if err != nil {
 		t.Fatalf("ConfirmToken failed: %v", err)
 	}
@@ -188,7 +210,7 @@ func TestDomainVerification_DirectTokenConfirmation(t *testing.T) {
 	}
 
 	// Re-confirming same token should fail (single-use)
-	if _, err := service.ConfirmToken(ctx, rec.Token); !errors.Is(err, sso.ErrTokenNotFoundOrExpired) {
+	if _, err := service.ConfirmToken(ctx, wsID, rec.Token); !errors.Is(err, sso.ErrTokenNotFoundOrExpired) {
 		t.Fatalf("Expected single-use token to fail on reuse, got %v", err)
 	}
 }

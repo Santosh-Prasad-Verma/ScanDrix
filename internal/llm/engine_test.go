@@ -20,11 +20,13 @@ type mockEngineProvider struct {
 	response *kernel.ExecutionResult
 }
 
-func (m *mockEngineProvider) ID() string                                                    { return "mock-engine-provider" }
-func (m *mockEngineProvider) Aliases() []string                                             { return []string{"mock"} }
-func (m *mockEngineProvider) Label() string                                                 { return "Mock" }
-func (m *mockEngineProvider) Doc() string                                                   { return "https://scandrix.dev" }
-func (m *mockEngineProvider) Capabilities(model string) kernel.ModelCapabilities           { return kernel.ModelCapabilities{} }
+func (m *mockEngineProvider) ID() string        { return "mock-engine-provider" }
+func (m *mockEngineProvider) Aliases() []string { return []string{"mock"} }
+func (m *mockEngineProvider) Label() string     { return "Mock" }
+func (m *mockEngineProvider) Doc() string       { return "https://scandrix.dev" }
+func (m *mockEngineProvider) Capabilities(model string) kernel.ModelCapabilities {
+	return kernel.ModelCapabilities{}
+}
 func (m *mockEngineProvider) ReasoningTraits(cfg byok.NormalizedModel) kernel.ModelReasoningTraits {
 	return kernel.ModelReasoningTraits{}
 }
@@ -34,7 +36,7 @@ func (m *mockEngineProvider) TemperaturePolicy(cfg byok.NormalizedModel) *kernel
 func (m *mockEngineProvider) SystemCacheControl(cfg byok.NormalizedModel) map[string]any {
 	return nil
 }
-func (m *mockEngineProvider) UIFields() []kernel.FieldDescriptor                 { return nil }
+func (m *mockEngineProvider) UIFields() []kernel.FieldDescriptor                  { return nil }
 func (m *mockEngineProvider) ModelListing(providerID string) *kernel.ModelListing { return nil }
 func (m *mockEngineProvider) Execute(ctx context.Context, cfg byok.NormalizedModel, req kernel.ExecutionRequest) (*kernel.ExecutionResult, error) {
 	return m.response, nil

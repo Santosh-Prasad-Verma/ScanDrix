@@ -21,10 +21,10 @@ type mockSandbox struct {
 	exitCode int
 }
 
-func (m *mockSandbox) GetID() uuid.UUID                    { return uuid.New() }
-func (m *mockSandbox) GetTier() contracts.SandboxTier      { return contracts.TierNull }
-func (m *mockSandbox) GetRepoDir() string                  { return m.repoDir }
-func (m *mockSandbox) GetBaseBranch() string               { return "main" }
+func (m *mockSandbox) GetID() uuid.UUID                         { return uuid.New() }
+func (m *mockSandbox) GetTier() contracts.SandboxTier           { return contracts.TierNull }
+func (m *mockSandbox) GetRepoDir() string                       { return m.repoDir }
+func (m *mockSandbox) GetBaseBranch() string                    { return "main" }
 func (m *mockSandbox) RemoteCommands() contracts.RemoteCommands { return nil }
 func (m *mockSandbox) Run(_ context.Context, _ string, _ map[string]string, _ time.Duration) (*contracts.SandboxRunResult, error) {
 	return &contracts.SandboxRunResult{ExitCode: m.exitCode}, nil

@@ -1,0 +1,36 @@
+meta {
+  name: 03 - Ad-Hoc OLAP CSV Report Execution
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{apiBaseUrl}}/api/v1/reports/run-adhoc
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+body:json {
+  {
+    "title": "Bruno Ad-Hoc Triage Digest",
+    "nl_prompt": "Group PRs by author and priority last 30 days",
+    "window_days": 30
+  }
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Returns CSV payload and run.row_count", function() {
+    const data = res.getBody();
+    expect(data.csv).to.be.a('string').and.not.empty;
+    expect(data.run).to.be.an('object');
+    expect(data.run.row_count).to.be.a('number');
+  });
+}

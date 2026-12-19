@@ -18,20 +18,25 @@ import (
 
 // ReviewAgentInput provides the review input context across stages.
 type ReviewAgentInput struct {
-	PRNumber         int
-	RepositoryName   string
-	AgentName        string // "generalist" | "bug" | "security" | "performance" | "drixy-rules"
-	SystemPrompt     string
-	UserPrompt       string
-	ChangedFiles     []ChangedFile
-	FS               RepositoryFS
-	MaxTokens        int
-	MaxSteps         int
-	HeavyMode        bool
-	EnableVerify     bool
-	OutlineFirst     bool
-	OutlineThreshold int
-	SkillsDir        string
+	PRNumber                int
+	RepositoryName          string
+	AgentName               string // "generalist" | "bug" | "security" | "performance" | "drixy-rules"
+	SystemPrompt            string
+	UserPrompt              string
+	ChangedFiles            []ChangedFile
+	FS                      RepositoryFS
+	MaxTokens               int
+	MaxSteps                int
+	HeavyMode               bool
+	EnableVerify            bool
+	ForceFullVerify         bool
+	VerifierRunner          contracts.AgentRunner
+	VerifierModel           string
+	OutlineFirst            bool
+	OutlineThreshold        int
+	SkillsDir               string
+	PreviousReviewDecisions []PreviousReviewDecision
+	LaneFocus               string
 }
 
 // ReviewAgentOutput aggregates verified findings and execution metrics.
@@ -117,12 +122,21 @@ func RunAgentLoopViaCore(
 		EnableCompressionGate: true,
 	}
 
-	// 6. Optional verifier agent setup
+	// 6. Optional cross-model verifier agent setup (uses distinct VerifierRunner when supplied).
+	var verifierRunner contracts.AgentRunner = recoveringRunner
+	if input.VerifierRunner != nil {
+		verifierRunner = NewOverflowRecoveringRunner(input.VerifierRunner, tightener)
+	}
+	finderParams.VerifierRunner = verifierRunner
 	var verifier contracts.Verifier[FinderSuggestion]
 	if input.EnableVerify {
-		verifier = NewSuggestionVerifier(runner, BuildVerifierSpecParams{
-			AgentName: fmt.Sprintf("%s-verifier", input.AgentName),
-			Tools:     toolRegistry,
+		verifier = NewSuggestionVerifier(verifierRunner, BuildVerifierSpecParams{
+			ModelID:                 input.VerifierModel,
+			AgentName:               fmt.Sprintf("%s-verifier", input.AgentName),
+			Tools:                   toolRegistry,
+			ForceFull:               input.ForceFullVerify,
+			PreviousReviewDecisions: input.PreviousReviewDecisions,
+			LaneFocus:               input.LaneFocus,
 		})
 	}
 

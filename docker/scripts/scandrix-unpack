@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Hostile-archive unprivileged extractor (mirrors internal/sandbox/contracts/unpack.go)."""
+import argparse
+import io
+import os
+import posixpath
+import stat
+import sys
+import tarfile
+
+MAX_COMPRESSED = 16 * 1024 * 1024
+MAX_EXTRACTED = 128 * 1024 * 1024
+MAX_ENTRIES = 25000
+
+
+def validate_rel_path(raw: str) -> str:
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError(f"UNSAFE_ARCHIVE_PATH: invalid path {raw!r}")
+    if raw.startswith("/") or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":"):
+        raise ValueError(f"UNSAFE_ARCHIVE_PATH: absolute path forbidden {raw!r}")
+    trimmed = raw.rstrip("/")
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    if not trimmed or trimmed == ".":
+        return ""
+    for seg in trimmed.split("/"):
+        if not seg or seg in (".", ".."):
+            raise ValueError(f"UNSAFE_ARCHIVE_PATH: traversal segment in {raw!r}")
+    clean = posixpath.normpath(trimmed)
+    if clean in (".", "..") or clean.startswith("../") or clean.startswith("/"):
+        raise ValueError(f"UNSAFE_ARCHIVE_PATH: escapes root {raw!r}")
+    return clean
+
+
+def ensure_no_symlink_ancestors(root: str, target_dir: str) -> None:
+    rel = os.path.relpath(target_dir, root)
+    if rel == ".":
+        return
+    if rel == ".." or rel.startswith(".." + os.sep):
+        raise ValueError(f"UNSAFE_ARCHIVE_PATH: outside root {target_dir!r}")
+    cur = root
+    for seg in rel.split(os.sep):
+        if not seg or seg == ".":
+            continue
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            raise ValueError(f"UNSAFE_ARCHIVE_LINK: symlink ancestor forbidden {cur!r}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-dest", "--dest", default="/workspace")
+    ap.add_argument("-file", "--file", default="")
+    args = ap.parse_args()
+
+    raw_bytes = (open(args.file, "rb").read(MAX_COMPRESSED + 1) if args.file else sys.stdin.buffer.read(MAX_COMPRESSED + 1))
+    if len(raw_bytes) > MAX_COMPRESSED:
+        sys.stderr.write(f"ARCHIVE_TOO_LARGE_SKIPPED: exceeds {MAX_COMPRESSED} bytes\n")
+        return 2
+
+    os.makedirs(args.dest, mode=0o750, exist_ok=True)
+    root = os.path.realpath(args.dest)
+    seen = set()
+    entries = 0
+    total_bytes = 0
+
+    with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
+        for member in tf:
+            if member.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+                continue
+            entries += 1
+            if entries > MAX_ENTRIES:
+                raise ValueError("ARCHIVE_ENTRY_LIMIT_EXCEEDED")
+            rel = validate_rel_path(member.name)
+            if not rel:
+                continue
+            if rel in seen:
+                raise ValueError(f"UNSAFE_ARCHIVE_PATH: duplicate entry {rel!r}")
+            seen.add(rel)
+
+            target = os.path.join(root, *rel.split("/"))
+            ensure_no_symlink_ancestors(root, os.path.dirname(target))
+
+            if member.isdir():
+                if os.path.islink(target):
+                    raise ValueError(f"UNSAFE_ARCHIVE_LINK: {rel!r}")
+                os.makedirs(target, mode=0o755, exist_ok=True)
+            elif member.isreg():
+                if member.size < 0 or total_bytes + member.size > MAX_EXTRACTED:
+                    raise ValueError("ARCHIVE_DECOMPRESSION_BOMB")
+                os.makedirs(os.path.dirname(target), mode=0o750, exist_ok=True)
+                if os.path.lexists(target):
+                    raise ValueError(f"UNSAFE_ARCHIVE_PATH: existing path {rel!r}")
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    raise ValueError(f"UNSAFE_ARCHIVE_PATH: missing stream {rel!r}")
+                mode = 0o755 if (member.mode & 0o111) else 0o644
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+                try:
+                    with os.fdopen(fd, "wb") as dst_f:
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_EXTRACTED:
+                                raise ValueError("ARCHIVE_DECOMPRESSION_BOMB")
+                            dst_f.write(chunk)
+                except Exception:
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
+                    raise
+            elif member.issym():
+                if not member.linkname or "\x00" in member.linkname or "\\" in member.linkname or member.linkname.startswith("/"):
+                    raise ValueError(f"UNSAFE_ARCHIVE_LINK: {member.linkname!r}")
+                joined = posixpath.normpath(posixpath.join(posixpath.dirname(rel), member.linkname))
+                if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+                    raise ValueError(f"UNSAFE_ARCHIVE_LINK: escapes root {member.linkname!r}")
+                os.makedirs(os.path.dirname(target), mode=0o750, exist_ok=True)
+                os.symlink(member.linkname, target)
+            elif member.islnk():
+                raise ValueError(f"UNSAFE_ARCHIVE_LINK: hardlink forbidden {rel!r}")
+            else:
+                raise ValueError(f"UNSAFE_ARCHIVE_LINK: unsupported entry type for {rel!r}")
+
+    print(f"ok entries={entries} bytes={total_bytes}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write(f"scandrix-unpack: {exc}\n")
+        sys.exit(1)

@@ -1,23 +1,25 @@
 # Evaluation Methodology
 
-This document describes how ScanDrix measures false-positive suppression, hallucination grounding, verifier precision, and security rule detection in CI.
+ScanDrix separates deterministic regression tests from model-quality measurement. A passing deterministic test demonstrates behavior under that test's inputs; it is not evidence that a model detects real defects or suppresses real false positives.
 
-## Current Verified CI Gate (`make eval`)
+## Deterministic evaluator regression suite
 
-Run the local and CI deterministic evaluation suite with:
+Run the evaluator regression tests locally with:
 
 ```bash
 make eval
-# Executes:
-# go test -race -count=1 ./evals/... ./tests/evals/... ./internal/review -run "TestEval|TestEngineGate|TestLoad|TestEvaluate|TestAggregate|TestShadow|TestRunCTF|TestEvals"
 ```
 
-### Active Datasets & Suites
-- **Golden Benchmark Corpus (`evals/benchmark/datasets/sdrx_golden_benchmark.json`):** **16 labeled cases** — **8 seeded vulnerability/bug cases** (`sdrx-case-001`..`008`) plus **8 clean zero-false-positive diffs** (`sdrx-clean-001`..`008`) verifying that parameterized SQL, escaped HTML/JSX, constant-time comparisons, and safe refactors produce zero false alarms.
-- **Security CTF Challenge Suite (`evals/security/datasets/sdrx_ctf_challenges.json`):** **5 adversarial security cases** (`sdrx-ctf-001`..`005`).
-- **Golden PR Regression Fixtures (`tests/evals/golden-prs/`):** **21 sample diffs** (`tests/evals/evals_benchmark_test.go`) validating suggestion grounding and anti-hallucination (no invented packages or functions).
-- **Pipeline Sub-Evaluators (`evals/`):** Preflighted by `evals/engine_gate.go` across `verifier-verdict`, `dedup`, `severity`, `anchoring`, `drixyrules`, `scorer`, `secondary`, `commands`, `format`, `parser`, `promotion`, `prsummary`, `reply-addressing`, `review-chain`, `structuredoutputs`, and `tracecontext`.
+CI runs the same target. It validates metric calculation, path/line matching, and gate mechanics against fixed fixtures. It does not call a live model or establish production precision, recall, or false-positive rates.
 
-## Targets vs. Current Ground Truth
-- **Verified Today:** Automated regression, zero-false-positive gating on the 16-case benchmark, anti-hallucination AST symbol/package checks, and verifier confirmation checks pass deterministically in CI on every commit (`ci.yml`).
-- **Future Benchmark Expansion (Target):** Scaling the curated multi-language human-labeled corpus beyond 300+ historical PRs for statistical production precision/recall baselines remains an ongoing benchmark expansion goal. In accordance with ScanDrix engineering standards, unmeasured population metrics are never presented as production measurements.
+## Synthetic benchmark fixtures
+
+`evals/benchmark/datasets/sdrx_golden_benchmark.json` contains 16 small synthetic examples: 8 with seeded defects and 8 intended clean examples. Repository names, PR numbers, diffs, and annotations are fixtures, not independently verified real pull requests. The corpus is useful for unit-testing path/line matching and regression wiring only.
+
+The benchmark evaluator tests supply predictions directly to the evaluator; they do not pass labels into a model or claim to measure model detection. Do not use the corpus to claim model-quality results or to tune production thresholds.
+
+## Model-quality measurement status
+
+There is currently no reproducible live-model benchmark in CI. A defensible quality report requires a representative, licensed public or sanitized dataset; independently human-adjudicated findings and clean examples; predictions captured from the exact production prompt/model/configuration without labels in model input; and a documented matching protocol. Report uncertainty intervals and dataset limitations when that corpus is large enough to support meaningful estimates.
+
+Until that work exists, production precision, recall, and false-positive rates are **not measured by this CI suite**.

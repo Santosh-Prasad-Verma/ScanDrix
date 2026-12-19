@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/issues"
+	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -49,7 +50,6 @@ func (r *Repository) CreateTrackedIssue(ctx context.Context, issue *issues.Track
 	})
 }
 
-
 // GetTrackedIssue retrieves an issue by its UUID scoped to tenant.
 func (r *Repository) GetTrackedIssue(ctx context.Context, workspaceID, issueID uuid.UUID) (*issues.TrackedIssue, error) {
 	if r == nil || r.client == nil {
@@ -81,7 +81,6 @@ func (r *Repository) GetTrackedIssue(ctx context.Context, workspaceID, issueID u
 	issue.Status = issues.IssueStatus(stat)
 	return &issue, nil
 }
-
 
 // NormalizeIssuePagination bounds tracked-issue pagination parameters cleanly.
 func NormalizeIssuePagination(limit, offset int) (int, int) {
@@ -153,7 +152,6 @@ func (r *Repository) ListTrackedIssues(ctx context.Context, workspaceID uuid.UUI
 	return result, total, nil
 }
 
-
 // CountTrackedIssues counts issues matching status filter.
 func (r *Repository) CountTrackedIssues(ctx context.Context, workspaceID uuid.UUID, status issues.IssueStatus) (int, error) {
 	if r == nil || r.client == nil {
@@ -171,7 +169,6 @@ func (r *Repository) CountTrackedIssues(ctx context.Context, workspaceID uuid.UU
 	})
 	return count, err
 }
-
 
 // UpdateTrackedIssueStatus updates the status and resolved_at timestamp of an issue.
 func (r *Repository) UpdateTrackedIssueStatus(ctx context.Context, workspaceID, issueID uuid.UUID, status issues.IssueStatus) error {
@@ -228,7 +225,6 @@ func (r *Repository) DeleteTrackedIssue(ctx context.Context, workspaceID, issueI
 	return deleted, err
 }
 
-
 // FindingTicketRecord models a ticket exported to Jira, Linear, or Azure Boards.
 type FindingTicketRecord struct {
 	ID          uuid.UUID `json:"id"`
@@ -239,7 +235,6 @@ type FindingTicketRecord struct {
 	TicketURL   string    `json:"ticket_url"`
 	CreatedAt   time.Time `json:"created_at"`
 }
-
 
 // InsertFindingTicket links a discovered security finding to an external PM ticket.
 func (r *Repository) InsertFindingTicket(ctx context.Context, wsID, findingID uuid.UUID, platform, ticketKey, ticketURL string) error {
@@ -258,7 +253,6 @@ func (r *Repository) InsertFindingTicket(ctx context.Context, wsID, findingID uu
 		return err
 	})
 }
-
 
 // GetTicketsForFinding retrieves external PM tickets linked to an individual finding.
 func (r *Repository) GetTicketsForFinding(ctx context.Context, wsID, findingID uuid.UUID) ([]FindingTicketRecord, error) {
@@ -292,7 +286,6 @@ func (r *Repository) GetTicketsForFinding(ctx context.Context, wsID, findingID u
 	return list, err
 }
 
-
 // GetTicketsForReview retrieves all external PM tickets linked to findings under a review.
 func (r *Repository) GetTicketsForReview(ctx context.Context, wsID, reviewID uuid.UUID) ([]FindingTicketRecord, error) {
 	if r == nil || r.client == nil {
@@ -325,7 +318,6 @@ func (r *Repository) GetTicketsForReview(ctx context.Context, wsID, reviewID uui
 	})
 	return list, err
 }
-
 
 // ResolveFindingByTicketKey updates findings and tracked issues associated with an external PM ticket key
 // strictly inside wsID under Postgres RLS.
@@ -386,7 +378,6 @@ func (r *Repository) ResolveFindingByTicketKey(ctx context.Context, wsID uuid.UU
 	return updatedCount, err
 }
 
-
 // PMAutoTicketConfig stores auto-ticketing preferences per repository or workspace.
 type PMAutoTicketConfig struct {
 	WorkspaceID  uuid.UUID `json:"workspace_id"`
@@ -397,7 +388,6 @@ type PMAutoTicketConfig struct {
 	IssueType    string    `json:"issue_type"`
 	MinSeverity  string    `json:"min_severity"`
 }
-
 
 // GetPMAutoTicketConfig retrieves auto-ticketing preferences for a repository.
 func (r *Repository) GetPMAutoTicketConfig(ctx context.Context, wsID, repoID uuid.UUID) (*PMAutoTicketConfig, error) {
@@ -437,7 +427,6 @@ func (r *Repository) GetPMAutoTicketConfig(ctx context.Context, wsID, repoID uui
 	return &cfg, nil
 }
 
-
 // SetPMAutoTicketConfig configures automatic issue generation for a repository.
 func (r *Repository) SetPMAutoTicketConfig(ctx context.Context, cfg PMAutoTicketConfig) error {
 	if r == nil || r.client == nil {
@@ -457,3 +446,54 @@ func (r *Repository) SetPMAutoTicketConfig(ctx context.Context, cfg PMAutoTicket
 	})
 }
 
+// GetWorkspacePMWebhookConfig verifies whether a workspace has an active PM integration (jira/linear)
+// and returns any workspace-specific webhook secret stored on integration_connections.
+func (r *Repository) GetWorkspacePMWebhookConfig(ctx context.Context, wsID uuid.UUID, platform string) (configured bool, webhookSecret string, err error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return false, "", nil
+	}
+	normPlatform := strings.ToLower(strings.TrimSpace(platform))
+	if normPlatform != "jira" && normPlatform != "linear" {
+		return false, "", fmt.Errorf("unsupported PM platform: %s", platform)
+	}
+
+	var icConnected, itConnected, pmAutoConnected bool
+	var secretEnc string
+	err = r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		var rowErr error
+		_ = tx.QueryRow(ctx, `
+			SELECT true, COALESCE(webhook_secret_enc, '')
+			FROM public.integration_connections
+			WHERE workspace_id = $1 AND LOWER(provider) = $2 AND is_connected = true
+			LIMIT 1
+		`, wsID, normPlatform).Scan(&icConnected, &secretEnc)
+
+		rowErr = tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM public.issue_tracker_connections
+				WHERE workspace_id = $1 AND LOWER(provider) = $2 AND status = 'active'
+			)
+		`, wsID, normPlatform).Scan(&itConnected)
+		if rowErr != nil {
+			return rowErr
+		}
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM public.pm_auto_ticket_configs
+				WHERE workspace_id = $1 AND LOWER(platform) = $2 AND enabled = true
+			)
+		`, wsID, normPlatform).Scan(&pmAutoConnected)
+	})
+	if err != nil {
+		return false, "", err
+	}
+	configured = icConnected || itConnected || pmAutoConnected
+	if secretEnc != "" {
+		dec, dErr := r.decryptStoredSecretStrict(ctx, wsID, kms.PurposeWebhookSecret, secretEnc)
+		if dErr != nil {
+			return false, "", dErr
+		}
+		webhookSecret = dec
+	}
+	return configured, webhookSecret, nil
+}

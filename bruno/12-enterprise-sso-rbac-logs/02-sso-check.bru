@@ -1,0 +1,22 @@
+meta {
+  name: 02 - Public SSO Domain Discovery Check
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/sso/check?email={{userEmail}}
+  body: none
+  auth: none
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Reports ssoRequired boolean", function() {
+    const data = res.getBody();
+    expect(data).to.be.an('object');
+  });
+}

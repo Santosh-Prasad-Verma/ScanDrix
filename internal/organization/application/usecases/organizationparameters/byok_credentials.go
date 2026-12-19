@@ -259,20 +259,14 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 
 func resolveEncryptionKey() ([]byte, error) {
 	var keyStr string
-	for _, envName := range []string{
-		"SCANDRIX_ENCRYPTION_KEY",
-		"APP_ENCRYPTION_KEY",
-		"SCANDRIX_MASTER_ENCRYPTION_KEY",
-		"INTEGRATION_ENCRYPTION_KEY",
-		"KMS_MASTER_KEY",
-	} {
+	for _, envName := range byok.CanonicalMasterKeyEnvOrder {
 		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			keyStr = v
 			break
 		}
 	}
 	if keyStr == "" {
-		return nil, errors.New("SCANDRIX_ENCRYPTION_KEY or APP_ENCRYPTION_KEY must be configured")
+		return nil, errors.New("KMS_MASTER_KEY or SCANDRIX_ENCRYPTION_KEY must be configured")
 	}
 	if len(keyStr) == 64 {
 		decoded, err := hex.DecodeString(keyStr)

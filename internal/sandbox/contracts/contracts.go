@@ -43,6 +43,8 @@ type CreateSandboxParams struct {
 	BaseBranch      string             `json:"base_branch,omitempty"`
 	CheckoutSHA     string             `json:"checkout_sha,omitempty"`
 	UnifiedDiff     string             `json:"unified_diff,omitempty"`
+	IsFork          bool               `json:"is_fork,omitempty"`
+	OpaqueArchive   []byte             `json:"-"`
 	SandboxMetadata map[string]string  `json:"sandbox_metadata,omitempty"`
 }
 
@@ -86,6 +88,12 @@ type ISandboxProvider interface {
 	CreateSandboxWithRepo(ctx context.Context, params CreateSandboxParams) (SandboxInstance, error)
 }
 
+// LoopbackSandboxProvider identifies local in-host sandbox providers that can reach API loopback addresses.
+// Remote sandbox providers (E2B, Vercel, InstaBox, Sandscale, failover) must NOT implement this returning true.
+type LoopbackSandboxProvider interface {
+	IsLoopbackReachable() bool
+}
+
 // RemoteSandboxIdentity exposes the underlying cloud provider name and provider-native
 // sandbox identifier for durable lease persistence and crash recovery reaping.
 type RemoteSandboxIdentity interface {
@@ -97,6 +105,20 @@ type RemoteSandboxIdentity interface {
 type RemoteSandboxDestroyer interface {
 	ProviderName() string
 	DestroyExternal(ctx context.Context, externalID string) error
+}
+
+var (
+	// ErrSnapshotUnsupported is returned when a sandbox provider or executor does not support pause/snapshot.
+	ErrSnapshotUnsupported = errors.New("sandbox snapshot/pause unsupported by provider")
+	// ErrSnapshotNotFound is returned when a snapshot or paused sandbox ID no longer exists or expired.
+	ErrSnapshotNotFound = errors.New("sandbox snapshot not found or expired")
+)
+
+// SnapshotCapableSandbox is optionally implemented by sandbox instances that support
+// pausing/snapshotting their state and restoring from a snapshot ID.
+type SnapshotCapableSandbox interface {
+	CaptureSnapshot(ctx context.Context) (string, error)
+	RestoreSnapshot(ctx context.Context, snapshotID string) error
 }
 
 // CommandRequest specifies an executable command to run inside a sandbox (compatibility).

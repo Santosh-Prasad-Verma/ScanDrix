@@ -270,12 +270,12 @@ func (p *PostgresConversationStore) LoadForWorkspace(ctx context.Context, wsID u
 		if errors.Is(err, pgx.ErrNoRows) {
 			return []contracts.ConversationMessage{}, nil
 		}
-		slog.Warn("PostgresConversationStore.Load failed; returning empty history",
+		slog.Error("PostgresConversationStore.Load failed",
 			"thread_id", threadID,
 			"workspace_id", verifiedWS.String(),
 			"error", err,
 		)
-		return []contracts.ConversationMessage{}, nil
+		return nil, fmt.Errorf("load conversation thread %s: %w", threadID, err)
 	}
 
 	if len(rawJSON) == 0 {
@@ -284,8 +284,8 @@ func (p *PostgresConversationStore) LoadForWorkspace(ctx context.Context, wsID u
 
 	var stored []PersistedTurn
 	if err := json.Unmarshal(rawJSON, &stored); err != nil {
-		slog.Warn("PostgresConversationStore.Load JSON decode failed", "thread_id", threadID, "error", err)
-		return []contracts.ConversationMessage{}, nil
+		slog.Error("PostgresConversationStore.Load JSON decode failed", "thread_id", threadID, "error", err)
+		return nil, fmt.Errorf("decode conversation thread %s: %w", threadID, err)
 	}
 
 	messages := make([]contracts.ConversationMessage, len(stored))

@@ -51,12 +51,12 @@ func (s *spyOAuthWelcomeMailer) SendTrialStartedEmail(_ context.Context, recipie
 }
 
 type oauthEmailFlowRepoStub struct {
-	mu               sync.Mutex
-	usersByEmail     map[string]*database.UserRecord
-	usersByID        map[uuid.UUID]*database.UserRecord
-	workspaces       map[uuid.UUID]*models.Workspace
-	ineligibleWS     map[uuid.UUID]bool
-	claimedEmailSent map[uuid.UUID]bool
+	mu                sync.Mutex
+	usersByEmail      map[string]*database.UserRecord
+	usersByID         map[uuid.UUID]*database.UserRecord
+	workspaces        map[uuid.UUID]*models.Workspace
+	ineligibleWS      map[uuid.UUID]bool
+	claimedEmailSent  map[uuid.UUID]bool
 	markSCMIneligible bool
 }
 
@@ -80,7 +80,9 @@ func (r *oauthEmailFlowRepoStub) GetUserByEmail(_ context.Context, email string)
 	cp := *u
 	return &cp, nil
 }
-func (r *oauthEmailFlowRepoStub) UpdateUserPassword(context.Context, string, string) error { return nil }
+func (r *oauthEmailFlowRepoStub) UpdateUserPassword(context.Context, string, string) error {
+	return nil
+}
 func (r *oauthEmailFlowRepoStub) TouchAccountActivity(context.Context, uuid.UUID, string) error {
 	return nil
 }

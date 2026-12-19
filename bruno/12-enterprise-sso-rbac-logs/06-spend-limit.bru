@@ -1,0 +1,21 @@
+meta {
+  name: 06 - Token Spend Limit Status
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/spend-limit/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

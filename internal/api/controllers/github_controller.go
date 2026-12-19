@@ -91,7 +91,7 @@ func (c *GitHubController) Routes() chi.Router {
 func (c *GitHubController) handleGetInstallationAuthorization(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	clientID := strings.TrimSpace(c.appClientID)
@@ -102,7 +102,7 @@ func (c *GitHubController) handleGetInstallationAuthorization(w http.ResponseWri
 		clientID = strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID"))
 	}
 	if clientID == "" {
-		http.Error(w, `{"error":"GitHub App OAuth client ID is not configured (set GITHUB_APP_CLIENT_ID)"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "GitHub App OAuth client ID is not configured (set GITHUB_APP_CLIENT_ID)", nil)
 		return
 	}
 
@@ -150,15 +150,15 @@ func (c *GitHubController) handleGetInstallationAuthorization(w http.ResponseWri
 func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 	if c.tokenRotator == nil {
-		http.Error(w, `{"error":"GitHub App integration is not configured on this server"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "GitHub App integration is not configured on this server", nil)
 		return
 	}
 
@@ -169,14 +169,14 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 		SetupAction    string          `json:"setup_action"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
 	installIDStr := strings.Trim(strings.TrimSpace(string(req.InstallationID)), `"`)
 	installationID, parseErr := strconv.ParseInt(installIDStr, 10, 64)
 	if parseErr != nil || installationID <= 0 {
-		http.Error(w, `{"error":"a valid positive installation_id is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "a valid positive installation_id is required", nil)
 		return
 	}
 
@@ -201,26 +201,26 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 		}
 		if oauthState != "" {
 			if err := validateInstallationOAuthState(oauthState, wsID, installationID); err != nil {
-				http.Error(w, `{"error":"invalid GitHub installation authorization state"}`, http.StatusForbidden)
+				writeJSONError(w, r, http.StatusForbidden, "invalid GitHub installation authorization state", nil)
 				return
 			}
 		}
 		if c.oauthService == nil || c.appClientID == "" || c.appClientSecret == "" {
-			http.Error(w, `{"error":"GitHub App OAuth credentials are not configured"}`, http.StatusServiceUnavailable)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "GitHub App OAuth credentials are not configured", nil)
 			return
 		}
 		userToken, exErr := c.oauthService.ExchangeGitHubAppCode(r.Context(), c.appClientID, c.appClientSecret, code)
 		if exErr != nil || userToken == "" {
-			http.Error(w, `{"error":"failed verifying GitHub authorization code"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "failed verifying GitHub authorization code", nil)
 			return
 		}
 		allowed, vErr := c.verifyUserInstallationAccess(r.Context(), userToken, installationID)
 		if vErr != nil {
-			http.Error(w, `{"error":"failed verifying installation ownership with GitHub"}`, http.StatusBadGateway)
+			writeJSONError(w, r, http.StatusBadGateway, "failed verifying installation ownership with GitHub", nil)
 			return
 		}
 		if !allowed {
-			http.Error(w, `{"error":"you do not have permission to link this GitHub App installation"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "you do not have permission to link this GitHub App installation", nil)
 			return
 		}
 		oauthGitHubUserID = c.fetchGitHubUserID(r.Context(), userToken)
@@ -229,22 +229,22 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 	// Query installation metadata using GitHub App JWT and installation token
 	appJWT, err := c.tokenRotator.GenerateAppJWT()
 	if err != nil {
-		http.Error(w, `{"error":"failed signing GitHub App JWT"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed signing GitHub App JWT", nil)
 		return
 	}
 	accountName, externalAccountID, suspended, err := c.fetchAppInstallationMeta(r.Context(), appJWT, installationID)
 	if err != nil {
-		http.Error(w, `{"error":"could not verify GitHub App installation metadata"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "could not verify GitHub App installation metadata", nil)
 		return
 	}
 	if suspended {
-		http.Error(w, `{"error":"this GitHub App installation is suspended"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "this GitHub App installation is suspended", nil)
 		return
 	}
 
 	installToken, err := c.tokenRotator.GetInstallationToken(r.Context(), installationID)
 	if err != nil {
-		http.Error(w, `{"error":"failed minting GitHub installation access token"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "failed minting GitHub installation access token", nil)
 		return
 	}
 	repoCount := c.fetchInstallationRepoCount(r.Context(), installToken)
@@ -268,7 +268,7 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 			})
 			return
 		}
-		http.Error(w, `{"error":"failed saving GitHub App installation"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed saving GitHub App installation", nil)
 		return
 	}
 

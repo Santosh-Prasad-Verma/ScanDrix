@@ -120,7 +120,11 @@ jobs:
 
       - name: Run Tests with Race Detector, Coverage & Generate JUnit Report
         run: |
-          gotestsum --junitfile junit.xml --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out ./...
+          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          gotestsum --junitfile junit.xml --format pkgname -- -race -covermode=atomic -coverprofile=coverage.out "${pkgs[@]}"
+
+      - name: Run Synthetic Benchmark Evaluator Regressions
+        run: make eval
 
       # Second coverage pass. `go test -coverprofile` only instruments the
       # package a test binary is built from, so a test in an external `_test`
@@ -175,11 +179,11 @@ jobs:
 
           mkdir -p covparts
           run_one() {
+            set -euo pipefail
             testdir="${1%%$'\t'*}"
             target="${1##*$'\t'}"
             out="covparts/$(echo "$testdir" | tr '/' '_').out"
-            go test -covermode=atomic -coverpkg="./$target" -coverprofile="$out" "./$testdir" \
-              || rm -f "$out"
+            go test -covermode=atomic -coverpkg="./$target" -coverprofile="$out" "./$testdir"
           }
           export -f run_one
           # shellcheck disable=SC2016
@@ -217,7 +221,9 @@ jobs:
       # it -- but nothing ran on the untracked file. `go build ./...` also covers
       # test-only and tooling packages that no cmd imports.
       - name: Compile All Packages
-        run: go build ./...
+        run: |
+          mapfile -t pkgs < <(go list -f '{{if or .GoFiles .CgoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v '/node_modules/')
+          go build "${pkgs[@]}"
 
       - name: Build All 8 Applications
         run: |
@@ -230,6 +236,8 @@ jobs:
           go build -o bin/scandrix-ast-cli ./cmd/ast-cli
           go build -o bin/scandrix-analytics-cli ./cmd/analytics-cli
           go build -o bin/scandrix-try ./cmd/try
+          go build -o bin/scandrix-clone-enclave ./cmd/clone-enclave
+          go build -o bin/scandrix-sandbox-forensics ./cmd/sandbox-forensics
           ls -lh bin/
 
   # The Next.js dashboard lives in its own repository (Santosh-Prasad-Verma/ScanDrix-Dashboard)

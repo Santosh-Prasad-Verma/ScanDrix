@@ -32,7 +32,9 @@ import (
 // Asserts 0% post-filter starvation (all 10 rows returned) and Recall@10 >= 0.95 vs exact scan.
 func TestFilteredHNSW_IterativeScanAndRecall(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
-	require.NotEmpty(t, dbURL, "Database URL must be present in .env")
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -211,6 +213,9 @@ func TestFilteredHNSW_IterativeScanAndRecall(t *testing.T) {
 // 5) Outbox polling
 func TestQueryPlan_ExplainAnalyzeRegressionGate(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -367,6 +372,9 @@ func TestQueryPlan_ExplainAnalyzeRegressionGate(t *testing.T) {
 // and asserts that the hybrid RRF query ranks the exact identifier match #1 in under 25ms.
 func TestHybridSearch_VectorAndFTSReciprocalRankFusion(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -503,6 +511,9 @@ func TestHybridSearch_VectorAndFTSReciprocalRankFusion(t *testing.T) {
 // Asserts that deterministic sorting by unique key prevents 40P01 deadlocks.
 func TestConcurrentBatchUpsert_DeadlockPrevention(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -602,6 +613,9 @@ func TestConcurrentBatchUpsert_DeadlockPrevention(t *testing.T) {
 // Asserts all 30 reviews succeed with 0 idle-in-transaction timeout errors (57P05) and 0 pool timeout errors.
 func TestLLM_TransactionHoldTimeAndPoolExhaustionGuard(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -710,6 +724,9 @@ func TestLLM_TransactionHoldTimeAndPoolExhaustionGuard(t *testing.T) {
 // Fuzzes vector search raw helpers with SQL injection payloads, asserting 100% parameterization.
 func TestMultiTenantRLS_ConnectionPoolBleedingAndSQLiFuzzing(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -850,6 +867,9 @@ func TestMultiTenantRLS_ConnectionPoolBleedingAndSQLiFuzzing(t *testing.T) {
 // and concurrent reads/writes proceed without blocking.
 func TestZeroDowntimeMigration_LockTimeoutVerification(t *testing.T) {
 	dbURL := testenv.DatabaseURL()
+	if dbURL == "" {
+		t.Skip("no safe test database URL configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 

@@ -105,8 +105,14 @@ scratch/
 /ScanDrix-website/
 /scandrix-cli/
 /kodus-ai/
+/open-code-review/
+/pr-af/
+/code-review-graph/
+/arXiv-*/
+/strix/
 /infra/
 /email_previews/
+/review_previews/
 /evals/
 /bruno/
 /assets/

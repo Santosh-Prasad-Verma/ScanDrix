@@ -80,3 +80,22 @@ func TestFilterByLanguage(t *testing.T) {
 		t.Error("expected Docker rules")
 	}
 }
+
+func TestGolangNilContextRuleAvoidsMockReturnFalsePositives(t *testing.T) {
+	var nilCtxRx *regexp.Regexp
+	for _, r := range catalog.GetAllCatalogRules() {
+		if r.Code == "GOLANG-NIL-CONTEXT-PASSED" {
+			nilCtxRx = regexp.MustCompile(r.RegexRule)
+			break
+		}
+	}
+	if nilCtxRx == nil {
+		t.Fatal("missing GOLANG-NIL-CONTEXT-PASSED rule")
+	}
+	if nilCtxRx.MatchString(`m.On("Create", mock.Anything, failingObj).Return(nil, errors.New("error"))`) {
+		t.Fatal("GOLANG-NIL-CONTEXT-PASSED must not match testify .Return(nil, err) mocks")
+	}
+	if !nilCtxRx.MatchString(`req, err := http.NewRequestWithContext(nil, "GET", rawURL, nil)`) {
+		t.Fatal("GOLANG-NIL-CONTEXT-PASSED should match http.NewRequestWithContext(nil, ...)")
+	}
+}

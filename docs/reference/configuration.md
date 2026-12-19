@@ -24,10 +24,10 @@ Conventions: **Required** = boot fails without it (in the stated env). **Rotatio
 
 | Variable | Required | Purpose | Rotation | Air-gap |
 |---|---|---|---|---|
-| `DATABASE_URL` | Yes | PostgreSQL 16 (pgx pool). Neon pooler primary (`NEON_DATABASE_URL`) and Supabase pooler fallback supported (`sslmode=require`) | Rotate DB password → update secret → rolling restart (pool drains) | Must point at in-perimeter PG |
+| `DATABASE_URL` | Yes | PostgreSQL (pgx pool). Neon pooler primary (`NEON_DATABASE_URL` fallback supported, `sslmode=require`) | Rotate DB password → update secret → rolling restart (pool drains) | Must point at in-perimeter PG |
 | `RABBITMQ_URL` | Yes | RabbitMQ (quorum queues, DLQ, delayed exchange) | Same as DB | In-perimeter broker |
 | `REDIS_URL` | Yes | Redis (locks, idempotency, rate limit, cache) | Same as DB | In-perimeter Redis |
-| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` | Yes (artifacts) | Object storage for review artifacts (Backblaze B2 / AWS S3 / Cloudflare R2 with zstd compression); avatars use Neon Object Storage (`NEON_STORAGE_*`) primary with Supabase Storage (`SUPABASE_URL`) fallback | Rotate IAM/S3 credentials → update secret → restart | Point to S3 / B2 / R2 / MinIO in-perimeter |
+| `S3_BUCKET` / `S3_REGION` / `S3_ENDPOINT` | Yes (artifacts) | Object storage for review artifacts (Backblaze B2 / AWS S3 / Cloudflare R2 with zstd compression); avatars use Neon Object Storage (`NEON_STORAGE_*`, bucket `AVATAR_BUCKET`) | Rotate IAM/S3 credentials → update secret → restart | Point to S3 / B2 / R2 / MinIO in-perimeter |
 | `DOPPLER_TOKEN` / `DOPPLER_PROJECT` / `DOPPLER_CONFIG` | No | Secret-manager source (preferred in staging/prod over flat `.env`; AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault supported for tenant CMEK) | Per Doppler policy | Replace with customer Vault / KMS |
 
 ## Auth & sessions

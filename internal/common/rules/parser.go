@@ -159,7 +159,7 @@ func ParseRuleFile(content string) *ParsedRuleFile {
 	}
 
 	loc := frontmatterRegex.FindStringSubmatchIndex(content)
-	if loc == nil || len(loc) < 4 {
+	if len(loc) < 4 {
 		// Fallback: try parsing direct YAML
 		var rawMap map[string]any
 		if err := yaml.Unmarshal([]byte(content), &rawMap); err == nil && len(rawMap) > 0 {

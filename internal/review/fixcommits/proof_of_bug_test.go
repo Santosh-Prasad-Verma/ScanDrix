@@ -44,13 +44,15 @@ type realWorkspaceSandboxInstance struct {
 	dir string
 }
 
-func (s *realWorkspaceSandboxInstance) GetID() uuid.UUID                              { return s.id }
-func (s *realWorkspaceSandboxInstance) GetTier() sandboxContracts.SandboxTier         { return sandboxContracts.TierMicroVM }
-func (s *realWorkspaceSandboxInstance) GetRepoDir() string                            { return s.dir }
-func (s *realWorkspaceSandboxInstance) GetBaseBranch() string                         { return "main" }
+func (s *realWorkspaceSandboxInstance) GetID() uuid.UUID { return s.id }
+func (s *realWorkspaceSandboxInstance) GetTier() sandboxContracts.SandboxTier {
+	return sandboxContracts.TierMicroVM
+}
+func (s *realWorkspaceSandboxInstance) GetRepoDir() string                              { return s.dir }
+func (s *realWorkspaceSandboxInstance) GetBaseBranch() string                           { return "main" }
 func (s *realWorkspaceSandboxInstance) RemoteCommands() sandboxContracts.RemoteCommands { return nil }
-func (s *realWorkspaceSandboxInstance) Cleanup(_ context.Context) error               { return os.RemoveAll(s.dir) }
-func (s *realWorkspaceSandboxInstance) Destroy(_ context.Context) error               { return os.RemoveAll(s.dir) }
+func (s *realWorkspaceSandboxInstance) Cleanup(_ context.Context) error                 { return os.RemoveAll(s.dir) }
+func (s *realWorkspaceSandboxInstance) Destroy(_ context.Context) error                 { return os.RemoveAll(s.dir) }
 func (s *realWorkspaceSandboxInstance) ReadFile(relPath string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(s.dir, relPath))
 }

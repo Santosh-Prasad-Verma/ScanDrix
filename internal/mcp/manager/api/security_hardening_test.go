@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/mcp/manager/models"
 )
 
@@ -55,5 +56,40 @@ func TestNewRouter_RejectsOversizedRequestBody(t *testing.T) {
 	r.ServeHTTP(limitRec, limitReq)
 	if limitRec.Code != http.StatusRequestEntityTooLarge && limitRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 413 or 405, got %d", limitRec.Code)
+	}
+}
+
+func TestNewRouter_SecurityHeadersAndRateLimit(t *testing.T) {
+	rl := limiter.NewTokenBucketLimiter(limiter.RateLimitConfig{
+		Capacity:         1,
+		RefillRatePerSec: 0.001,
+	})
+	defer rl.Stop()
+
+	r := NewRouter(RouterConfig{
+		JWTSecret:   "test-secret-key",
+		CORSOrigins: []string{"https://app.scandrix.dev"},
+		RateLimiter: rl,
+	})
+
+	req1 := httptest.NewRequest(http.MethodGet, "/mcp/connections", nil)
+	req1.RemoteAddr = "203.0.113.10:12345"
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+
+	if rec1.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff header")
+	}
+	if rec1.Header().Get("Permissions-Policy") == "" {
+		t.Fatalf("missing Permissions-Policy header")
+	}
+
+	// Second immediate request from same IP exhausts 1-token bucket -> 429
+	req2 := httptest.NewRequest(http.MethodGet, "/mcp/connections", nil)
+	req2.RemoteAddr = "203.0.113.10:12345"
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests from rate limiter, got %d", rec2.Code)
 	}
 }

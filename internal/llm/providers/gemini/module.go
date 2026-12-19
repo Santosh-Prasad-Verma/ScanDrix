@@ -217,6 +217,7 @@ type geminiGenerateRequestWire struct {
 	Contents          []geminiContentWire `json:"contents"`
 	SystemInstruction *geminiContentWire  `json:"systemInstruction,omitempty"`
 	Tools             []geminiToolWire    `json:"tools,omitempty"`
+	ToolConfig        map[string]any      `json:"toolConfig,omitempty"`
 	GenerationConfig  map[string]any      `json:"generationConfig,omitempty"`
 }
 
@@ -308,6 +309,9 @@ func (m *Module) Execute(ctx context.Context, cfg byok.NormalizedModel, req kern
 		wireReq.Tools = append(wireReq.Tools, geminiToolWire{
 			FunctionDeclarations: decls,
 		})
+		if tc, ok := req.ToolChoice.(map[string]any); ok && len(tc) > 0 {
+			wireReq.ToolConfig = tc
+		}
 	}
 
 	if req.ResponseSchema != nil {

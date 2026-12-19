@@ -36,6 +36,10 @@ func initSharedTestDB() {
 		sharedInitErr = fmt.Errorf("no explicit test database configured (set SCANDRIX_ANALYTICS_TEST_DATABASE_URL or SCANDRIX_TEST_DATABASE_URL)")
 		return
 	}
+	if err := database.ValidateSafeTestDSN(dsn); err != nil {
+		sharedInitErr = err
+		return
+	}
 
 	ctx := context.Background()
 	adminConfig, err := pgxpool.ParseConfig(dsn)

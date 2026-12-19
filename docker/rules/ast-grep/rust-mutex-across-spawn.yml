@@ -1,0 +1,21 @@
+id: scandrix.rust.mutex-across-thread-spawn
+language: rust
+severity: error
+message: "MutexGuard held across thread::spawn boundary can stall locks or deadlock; drop the guard before spawning."
+rule:
+  any:
+    - pattern: "std::thread::spawn($$$ARGS);"
+    - pattern: "let $HANDLE = std::thread::spawn($$$ARGS);"
+  follows:
+    stopBy: end
+    any:
+      - pattern: "let $GUARD = $LOCK.lock().unwrap();"
+      - pattern: "let mut $GUARD = $LOCK.lock().unwrap();"
+      - pattern: "let $GUARD = $LOCK.lock().expect($MSG);"
+      - pattern: "let mut $GUARD = $LOCK.lock().expect($MSG);"
+      - pattern: "let $GUARD = $LOCK.lock()?;"
+      - pattern: "let mut $GUARD = $LOCK.lock()?;"
+  not:
+    follows:
+      pattern: "drop($GUARD);"
+      stopBy: end

@@ -169,6 +169,22 @@ func TestCapabilitiesEndpointReportsExpiredPlan(t *testing.T) {
 	}
 }
 
+func TestCapabilitiesEndpointExposesProviderRegistry(t *testing.T) {
+	caps := decodeCaps(t, getCapabilities(t, nil, true))
+	for _, provider := range []string{"github", "gitlab", "bitbucket", "azure", "forgejo"} {
+		entry, ok := caps.Providers[provider]
+		if !ok {
+			t.Fatalf("missing provider %q from capabilities.Providers", provider)
+		}
+		if !entry.InlineComments || !entry.CommitStatus || !entry.WebhookSignatureVerified {
+			t.Fatalf("expected core capabilities enabled for %q, got %+v", provider, entry)
+		}
+	}
+	if !caps.Providers["github"].CheckRuns || caps.Providers["gitlab"].CheckRuns {
+		t.Fatalf("unexpected checkRuns capability split: github=%v gitlab=%v", caps.Providers["github"].CheckRuns, caps.Providers["gitlab"].CheckRuns)
+	}
+}
+
 type expiredPlanStore struct {
 	expires time.Time
 }

@@ -32,6 +32,7 @@ type ContextKey string
 const (
 	WorkspaceContextKey ContextKey = "scandrix.workspace_id"
 	AccountContextKey   ContextKey = "scandrix.account_profile"
+	ClaimsContextKey    ContextKey = "scandrix.token_claims"
 )
 
 var (
@@ -39,12 +40,24 @@ var (
 	ErrTokenExpired = errors.New("token has expired")
 )
 
+const (
+	// DefaultAccessTokenTTL defines the recommended 15-minute lifetime for JWT access tokens (OWASP ASVS V3.2.1).
+	DefaultAccessTokenTTL = 15 * time.Minute
+	// DefaultJWTIssuer identifies tokens minted by the ScanDrix authentication service (SEC-014).
+	DefaultJWTIssuer = "scandrix"
+	// DefaultJWTAudience restricts session JWT acceptance strictly to the ScanDrix API audience (SEC-014).
+	DefaultJWTAudience = "scandrix-api"
+)
+
 // TokenClaims represents decoded claims from a verified JWT.
 type TokenClaims struct {
 	UserID      uuid.UUID       `json:"sub"`
 	WorkspaceID uuid.UUID       `json:"ws"`
 	Role        models.UserRole `json:"role"`
+	Issuer      string          `json:"iss,omitempty"`
+	Audience    string          `json:"aud,omitempty"`
 	Email       string          `json:"email,omitempty"`
+	Scopes      []string        `json:"scp,omitempty"`
 	JTI         string          `json:"jti,omitempty"`
 	IssuedAt    int64           `json:"iat"`
 	ExpiresAt   int64           `json:"exp"`
@@ -59,6 +72,17 @@ func WithAccountContext(ctx context.Context, profile *models.AccountProfile) con
 // AccountProfileFromContext extracts the account profile from request context.
 func AccountProfileFromContext(ctx context.Context) (*models.AccountProfile, bool) {
 	val, ok := ctx.Value(AccountContextKey).(*models.AccountProfile)
+	return val, ok
+}
+
+// WithClaimsContext stores verified JWT TokenClaims in request context.
+func WithClaimsContext(ctx context.Context, claims *TokenClaims) context.Context {
+	return context.WithValue(ctx, ClaimsContextKey, claims)
+}
+
+// ClaimsFromContext retrieves verified JWT TokenClaims from request context.
+func ClaimsFromContext(ctx context.Context) (*TokenClaims, bool) {
+	val, ok := ctx.Value(ClaimsContextKey).(*TokenClaims)
 	return val, ok
 }
 
@@ -78,11 +102,6 @@ func CallerEmail(ctx context.Context) (string, error) {
 	}
 	return email, nil
 }
-
-const (
-	// DefaultAccessTokenTTL defines the recommended 15-minute lifetime for JWT access tokens (OWASP ASVS V3.2.1).
-	DefaultAccessTokenTTL = 15 * time.Minute
-)
 
 // ═══════════════════════════════════════════════════════════════
 // 2. AUTHENTICATOR INITIALIZATION & CONFIGURATION (JWT lifetime & verifiers)
@@ -462,6 +481,14 @@ func (a *Authenticator) VerifyToken(tokenString string) (*TokenClaims, error) {
 		return nil, ErrInvalidToken
 	}
 
+	// Issuer and Audience must match ScanDrix API expectations (SEC-014).
+	if claims.Issuer != DefaultJWTIssuer {
+		return nil, ErrInvalidToken
+	}
+	if claims.Audience != DefaultJWTAudience {
+		return nil, ErrInvalidToken
+	}
+
 	// Subject (user ID) cannot be nil
 	if claims.UserID == uuid.Nil {
 		return nil, ErrInvalidToken
@@ -532,6 +559,7 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 
 		ctx := WithWorkspaceContext(r.Context(), profile.WorkspaceID)
 		ctx = WithAccountContext(ctx, profile)
+		ctx = WithClaimsContext(ctx, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -633,6 +661,11 @@ func (a *Authenticator) GenerateToken(userID, wsID uuid.UUID, role models.UserRo
 
 // GenerateTokenWithEmail issues an Ed25519 (EdDSA) signed access token embedding the user's verified email.
 func (a *Authenticator) GenerateTokenWithEmail(userID, wsID uuid.UUID, role models.UserRole, email string) (string, error) {
+	return a.GenerateTokenWithScopes(userID, wsID, role, email, nil)
+}
+
+// GenerateTokenWithScopes issues an Ed25519 (EdDSA) signed access token embedding optional OAuth scopes (`scp`).
+func (a *Authenticator) GenerateTokenWithScopes(userID, wsID uuid.UUID, role models.UserRole, email string, scopes []string) (string, error) {
 	if a == nil || len(a.signingKey) != ed25519.PrivateKeySize {
 		return "", errors.New("auth: signing key not initialized")
 	}
@@ -653,11 +686,19 @@ func (a *Authenticator) GenerateTokenWithEmail(userID, wsID uuid.UUID, role mode
 	ttl := a.AccessTokenTTL()
 	now := time.Now().UTC()
 
+	var scp []string
+	if len(scopes) > 0 {
+		scp = make([]string, len(scopes))
+		copy(scp, scopes)
+	}
 	claims := TokenClaims{
 		UserID:      userID,
 		WorkspaceID: wsID,
 		Role:        role,
+		Issuer:      DefaultJWTIssuer,
+		Audience:    DefaultJWTAudience,
 		Email:       email,
+		Scopes:      scp,
 		IssuedAt:    now.Unix(),
 		ExpiresAt:   now.Add(ttl).Unix(),
 	}

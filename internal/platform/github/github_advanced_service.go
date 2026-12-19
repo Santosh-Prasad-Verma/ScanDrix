@@ -14,12 +14,12 @@ import (
 
 // ReviewThread represents a discussion thread on a pull request.
 type ReviewThread struct {
-	ID         string           `json:"id"`
-	IsResolved bool             `json:"isResolved"`
-	Path       string           `json:"path"`
-	Line       int              `json:"line"`
-	StartLine  int              `json:"startLine,omitempty"`
-	Comments   []ThreadComment  `json:"comments"`
+	ID         string          `json:"id"`
+	IsResolved bool            `json:"isResolved"`
+	Path       string          `json:"path"`
+	Line       int             `json:"line"`
+	StartLine  int             `json:"startLine,omitempty"`
+	Comments   []ThreadComment `json:"comments"`
 }
 
 // ThreadComment represents an individual comment within a review thread.
@@ -32,13 +32,13 @@ type ThreadComment struct {
 
 // BatchReviewParams contains parameters for submitting a bulk code review.
 type BatchReviewParams struct {
-	Owner       string               `json:"owner"`
-	Repo        string               `json:"repo"`
-	PullNumber  int                  `json:"pullNumber"`
-	CommitSHA   string               `json:"commitSha"`
-	Body        string               `json:"body"`
-	Event       string               `json:"event"` // "APPROVE", "REQUEST_CHANGES", "COMMENT"
-	Comments    []BatchReviewComment `json:"comments"`
+	Owner      string               `json:"owner"`
+	Repo       string               `json:"repo"`
+	PullNumber int                  `json:"pullNumber"`
+	CommitSHA  string               `json:"commitSha"`
+	Body       string               `json:"body"`
+	Event      string               `json:"event"` // "APPROVE", "REQUEST_CHANGES", "COMMENT"
+	Comments   []BatchReviewComment `json:"comments"`
 }
 
 // BatchReviewComment represents an inline comment submitted as part of a batch review.
@@ -84,12 +84,12 @@ type ReactionItem struct {
 
 // BranchProtectionRules models required reviews and status checks.
 type BranchProtectionRules struct {
-	Enabled               bool     `json:"enabled"`
-	RequiredReviews       int      `json:"requiredReviews"`
-	DismissStaleReviews   bool     `json:"dismissStaleReviews"`
-	RequireCodeOwnerReview bool    `json:"requireCodeOwnerReview"`
-	RequiredStatusChecks  []string `json:"requiredStatusChecks"`
-	EnforceAdmins         bool     `json:"enforceAdmins"`
+	Enabled                bool     `json:"enabled"`
+	RequiredReviews        int      `json:"requiredReviews"`
+	DismissStaleReviews    bool     `json:"dismissStaleReviews"`
+	RequireCodeOwnerReview bool     `json:"requireCodeOwnerReview"`
+	RequiredStatusChecks   []string `json:"requiredStatusChecks"`
+	EnforceAdmins          bool     `json:"enforceAdmins"`
 }
 
 // DiffRange represents line boundaries within a unified diff hunk.
@@ -377,12 +377,12 @@ func (s *GitHubAdvancedService) GetBranchProtection(
 	}
 
 	return &BranchProtectionRules{
-		Enabled:               true,
-		RequiredReviews:       raw.RequiredPullRequestReviews.RequiredApprovingReviewCount,
-		DismissStaleReviews:   raw.RequiredPullRequestReviews.DismissStaleReviews,
+		Enabled:                true,
+		RequiredReviews:        raw.RequiredPullRequestReviews.RequiredApprovingReviewCount,
+		DismissStaleReviews:    raw.RequiredPullRequestReviews.DismissStaleReviews,
 		RequireCodeOwnerReview: raw.RequiredPullRequestReviews.RequireCodeOwnerReviews,
-		RequiredStatusChecks:  raw.RequiredStatusChecks.Contexts,
-		EnforceAdmins:         raw.EnforceAdmins.Enabled,
+		RequiredStatusChecks:   raw.RequiredStatusChecks.Contexts,
+		EnforceAdmins:          raw.EnforceAdmins.Enabled,
 	}, nil
 }
 

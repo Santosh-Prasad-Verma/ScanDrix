@@ -247,3 +247,140 @@ func TestCommandExecutor_RateLimitingAndAdminRememberToggle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusTooManyRequests, resThrottled.StatusCode)
 }
+
+type stubConfigIntrospector struct{}
+
+func (s *stubConfigIntrospector) ShowConfiguration(_ context.Context, _ uuid.UUID, repoNS string, _ int) (string, error) {
+	return "Active configuration for `" + repoNS + "`: 7-step cascade.", nil
+}
+
+func (s *stubConfigIntrospector) GenerateConfiguration(_ context.Context, _ uuid.UUID, repoNS, _, _ string) (string, error) {
+	return "```yaml\nversion: 1\nrepo: " + repoNS + "\n```", nil
+}
+
+func (s *stubConfigIntrospector) EmitPathInstructions(_ context.Context, _ uuid.UUID, _, pathArg string) (string, error) {
+	return "Instructions for `" + pathArg + "`", nil
+}
+
+func (s *stubConfigIntrospector) GenerateProjectVocabulary(_ context.Context, _ uuid.UUID, repoNS, _, _ string) (string, error) {
+	return "Vocabulary generated for `" + repoNS + "`", nil
+}
+
+type stubApprovalDispatcher struct{}
+
+func (s *stubApprovalDispatcher) ApprovePullRequest(_ context.Context, _ uuid.UUID, repoNS string, pr int, actor, _ string) (string, error) {
+	return "Approved " + repoNS + "#" + string(rune('0'+pr)) + " by @" + actor, nil
+}
+
+type stubPreMergeEvaluator struct{}
+
+func (s *stubPreMergeEvaluator) EvaluateCustomChecks(_ context.Context, _ uuid.UUID, _ string, _ int, name, _ string) (string, error) {
+	return "Pre-merge check `" + name + "`: `passed`", nil
+}
+
+func TestCommandExecutor_ExtendedSuiteTrackFixedRateLimitAndStrictUnavailable(t *testing.T) {
+	ctx := context.Background()
+	tracked := commands.NewMemTrackedFindingsStore()
+	exec := commands.NewCommandExecutor(commands.ExecutorDependencies{
+		TrackedStore:   tracked,
+		Permissions:    &stubPermChecker{role: commands.RoleWriter},
+		ConfigService:  &stubConfigIntrospector{},
+		Approvals:      &stubApprovalDispatcher{},
+		PreMergeChecks: &stubPreMergeEvaluator{},
+	})
+	wsID := uuid.New()
+
+	// 1. Track & mark fixed persisted in TrackedFindingsStore
+	rTrack, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix track fp-sql-1",
+		Context:       commands.CommentContext{Scope: commands.ScopeInline, FilePath: "db.go", Line: 42},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rTrack.StatusCode)
+	items, err := tracked.ListTracked(ctx, wsID, "acme/api", 5)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "tracked", items[0].Status)
+
+	rFixed, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix fixed fp-sql-1",
+		Context:       commands.CommentContext{Scope: commands.ScopePRThread},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rFixed.StatusCode)
+	items, _ = tracked.ListTracked(ctx, wsID, "acme/api", 5)
+	require.Len(t, items, 1)
+	assert.Equal(t, "fixed", items[0].Status)
+
+	// 2. Skip post-merge actions persisted
+	rSkip, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix skip post-merge actions",
+		Context:       commands.CommentContext{Scope: commands.ScopePRThread},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rSkip.StatusCode)
+	skip, err := tracked.ShouldSkipPostMerge(ctx, wsID, "acme/api", 5)
+	require.NoError(t, err)
+	assert.True(t, skip)
+
+	// 3. Rate limit inspection returns real buckets
+	rRate, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix rate limit",
+		Context:       commands.CommentContext{Scope: commands.ScopePRThread},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rRate.StatusCode)
+	assert.Contains(t, rRate.ReplyMarkdown, "ScanDrix Command Rate Limits")
+
+	// 4. Configuration / PreMerge / Approve execute real dependencies; missing Autofix returns 503 honestly
+	rCfg, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix configuration",
+		Context:       commands.CommentContext{Scope: commands.ScopePRThread},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rCfg.StatusCode)
+
+	rPM, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix evaluate custom pre-merge check SOC2",
+		Context:       commands.CommentContext{Scope: commands.ScopePRThread},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rPM.StatusCode)
+	assert.Contains(t, rPM.ReplyMarkdown, "passed")
+
+	rFix, err := exec.Execute(ctx, commands.ExecutionInput{
+		WorkspaceID:   wsID,
+		RepoNamespace: "acme/api",
+		PullNumber:    5,
+		Sender:        "alice",
+		Body:          "@scandrix autofix",
+		Context:       commands.CommentContext{Scope: commands.ScopeInline},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, rFix.StatusCode)
+	assert.Equal(t, "autofix_dispatcher_unavailable", rFix.RejectionReason)
+}

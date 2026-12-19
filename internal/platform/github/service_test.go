@@ -23,17 +23,17 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
-					"number": 42,
-					"title":  "Test Pull Request",
-					"body":   "Review this change",
-					"state":  "open",
-					"draft":  false,
-					"user":   map[string]any{"login": "test-dev", "id": 100},
-					"head":   map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
-					"base":   map[string]any{"ref": "main", "sha": "basesha1234"},
+					"number":     42,
+					"title":      "Test Pull Request",
+					"body":       "Review this change",
+					"state":      "open",
+					"draft":      false,
+					"user":       map[string]any{"login": "test-dev", "id": 100},
+					"head":       map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
+					"base":       map[string]any{"ref": "main", "sha": "basesha1234"},
 					"created_at": time.Now().Add(-1 * time.Hour),
 					"updated_at": time.Now(),
-					"html_url": "https://github.com/test-org/test-repo/pull/42",
+					"html_url":   "https://github.com/test-org/test-repo/pull/42",
 				},
 			})
 			return
@@ -41,13 +41,13 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 		if r.Method == http.MethodPost {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number": 99,
-				"title":  "New PR",
-				"body":   "Automated PR",
-				"state":  "open",
-				"html_url": "https://github.com/test-org/test-repo/pull/99",
-				"head":   map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
-				"base":   map[string]any{"ref": "main", "sha": "basesha1234"},
+				"number":     99,
+				"title":      "New PR",
+				"body":       "Automated PR",
+				"state":      "open",
+				"html_url":   "https://github.com/test-org/test-repo/pull/99",
+				"head":       map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
+				"base":       map[string]any{"ref": "main", "sha": "basesha1234"},
 				"created_at": time.Now(),
 			})
 			return
@@ -59,17 +59,17 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 	mux.HandleFunc("/repos/test-org/test-repo/pulls/42", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"number": 42,
-			"title":  "Test Pull Request",
-			"body":   "Review this change",
-			"state":  "open",
-			"draft":  false,
-			"user":   map[string]any{"login": "test-dev", "id": 100},
-			"head":   map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
-			"base":   map[string]any{"ref": "main", "sha": "basesha1234"},
+			"number":     42,
+			"title":      "Test Pull Request",
+			"body":       "Review this change",
+			"state":      "open",
+			"draft":      false,
+			"user":       map[string]any{"login": "test-dev", "id": 100},
+			"head":       map[string]any{"ref": "feat-branch", "sha": "headsha1234"},
+			"base":       map[string]any{"ref": "main", "sha": "basesha1234"},
 			"created_at": time.Now().Add(-1 * time.Hour),
 			"updated_at": time.Now(),
-			"html_url": "https://github.com/test-org/test-repo/pull/42",
+			"html_url":   "https://github.com/test-org/test-repo/pull/42",
 		})
 	})
 
@@ -78,13 +78,13 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode([]map[string]any{
 			{
-				"sha": "filesha1234",
-				"filename": "main.go",
-				"status": "modified",
+				"sha":       "filesha1234",
+				"filename":  "main.go",
+				"status":    "modified",
 				"additions": 10,
 				"deletions": 2,
-				"changes": 12,
-				"patch": "@@ -1,3 +1,11 @@",
+				"changes":   12,
+				"patch":     "@@ -1,3 +1,11 @@",
 			},
 		})
 	})
@@ -93,15 +93,15 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 	mux.HandleFunc("/repos/test-org/test-repo", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": 12345,
-			"name": "test-repo",
-			"full_name": "test-org/test-repo",
-			"private": true,
-			"owner": map[string]any{"login": "test-org"},
+			"id":             12345,
+			"name":           "test-repo",
+			"full_name":      "test-org/test-repo",
+			"private":        true,
+			"owner":          map[string]any{"login": "test-org"},
 			"default_branch": "main",
-			"html_url": "https://github.com/test-org/test-repo",
-			"clone_url": "https://github.com/test-org/test-repo.git",
-			"language": "Go",
+			"html_url":       "https://github.com/test-org/test-repo",
+			"clone_url":      "https://github.com/test-org/test-repo.git",
+			"language":       "Go",
 		})
 	})
 
@@ -115,13 +115,13 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 		if r.Method == http.MethodPost {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 555,
-				"body": "ScanDrix inline review comment",
-				"path": "main.go",
-				"line": 10,
-				"commit_id": "headsha1234",
+				"id":         555,
+				"body":       "ScanDrix inline review comment",
+				"path":       "main.go",
+				"line":       10,
+				"commit_id":  "headsha1234",
 				"created_at": time.Now(),
-				"user": map[string]any{"login": "drixy-bot"},
+				"user":       map[string]any{"login": "drixy-bot"},
 			})
 			return
 		}
@@ -133,10 +133,10 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 		if r.Method == http.MethodPost {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": 888,
-				"body": "<!-- drixy-codereview -->\nReview Completed",
+				"id":         888,
+				"body":       "<!-- drixy-codereview -->\nReview Completed",
 				"created_at": time.Now(),
-				"user": map[string]any{"login": "drixy-bot"},
+				"user":       map[string]any{"login": "drixy-bot"},
 			})
 			return
 		}
@@ -160,9 +160,9 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": 1,
+			"id":    1,
 			"login": "scandrix-admin",
-			"name": "ScanDrix Admin",
+			"name":  "ScanDrix Admin",
 		})
 	})
 
@@ -173,10 +173,10 @@ func setupMockGitHubServer(t *testing.T) (*httptest.Server, *github.GitHubServic
 			"data": map[string]any{
 				"repository": map[string]any{
 					"f0": map[string]any{
-						"text": "package main\nfunc main() {}\n",
+						"text":     "package main\nfunc main() {}\n",
 						"isBinary": false,
 						"byteSize": 28,
-						"oid": "bloboid1234",
+						"oid":      "bloboid1234",
 					},
 				},
 			},

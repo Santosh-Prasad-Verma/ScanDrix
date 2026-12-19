@@ -1,37 +1,41 @@
 package mcp_manager_test
 
 import (
-	"os"
 	"testing"
 
 	"github.com/scandrix/backend/internal/mcp/manager/config"
 )
 
 func TestConfigDefaultsAndOverrides(t *testing.T) {
+	// Clear higher-precedence env vars if inherited from developer shell / .env
+	// so fallback keys under test are exercised deterministically.
+	for _, k := range []string{
+		"API_MCP_MANAGER_PORT",
+		"API_MCP_MANAGER_ENCRYPTION_SECRET",
+		"API_MCP_MANAGER_JWT_SECRET",
+		"API_DOCS_ENABLED",
+		"API_DOCS_BASIC_USER",
+		"API_DOCS_BASIC_PASS",
+		"SCANDRIX_SERVER_URL",
+		"API_SCANDRIX_MCP_SERVER_URL",
+	} {
+		t.Setenv(k, "")
+	}
+
 	// Set custom environment variables
-	os.Setenv("MCP_MANAGER_PORT", "4500")
+	t.Setenv("MCP_MANAGER_PORT", "4500")
 	// AUDIT_REMEDIATION.md F-46: Load() no longer invents a DATABASE_URL. It
 	// used to fall back to postgres://postgres:postgres@..., a superuser that
 	// bypasses row-level security, so this test has to supply a real
 	// least-privilege DSN of its own.
-	os.Setenv("DATABASE_URL", "postgres://scandrix_runtime:test@127.0.0.1:5432/scandrix?sslmode=disable")
+	t.Setenv("DATABASE_URL", "postgres://scandrix_runtime:test@127.0.0.1:5432/scandrix?sslmode=disable")
 	testSecret := generateRandomTestKey()
-	os.Setenv("MCP_MANAGER_SECRET", testSecret)
-	os.Setenv("JWT_SECRET", generateRandomTestKey())
-	os.Setenv("API_MCP_MANAGER_CORS_ORIGINS", "http://localhost:3000, https://app.scandrix.io")
-	os.Setenv("MCP_DOCS_USER", "secureuser")
-	os.Setenv("MCP_DOCS_PASSWORD", "securepass")
-	os.Setenv("SCANDRIX_MCP_SERVER_URL", "https://custom-mcp.scandrix.io")
-	defer func() {
-		os.Unsetenv("DATABASE_URL")
-		os.Unsetenv("MCP_MANAGER_PORT")
-		os.Unsetenv("MCP_MANAGER_SECRET")
-		os.Unsetenv("JWT_SECRET")
-		os.Unsetenv("API_MCP_MANAGER_CORS_ORIGINS")
-		os.Unsetenv("MCP_DOCS_USER")
-		os.Unsetenv("MCP_DOCS_PASSWORD")
-		os.Unsetenv("SCANDRIX_MCP_SERVER_URL")
-	}()
+	t.Setenv("MCP_MANAGER_SECRET", testSecret)
+	t.Setenv("JWT_SECRET", generateRandomTestKey())
+	t.Setenv("API_MCP_MANAGER_CORS_ORIGINS", "http://localhost:3000, https://app.scandrix.io")
+	t.Setenv("MCP_DOCS_USER", "secureuser")
+	t.Setenv("MCP_DOCS_PASSWORD", "securepass")
+	t.Setenv("SCANDRIX_MCP_SERVER_URL", "https://custom-mcp.scandrix.io")
 
 	cfg, err := config.Load()
 	if err != nil {

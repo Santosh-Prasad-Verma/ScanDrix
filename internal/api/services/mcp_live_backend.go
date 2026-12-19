@@ -11,22 +11,36 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/scandrix/backend/internal/analytics/olap"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/explain"
 	"github.com/scandrix/backend/internal/issues"
 	mcptools "github.com/scandrix/backend/internal/mcp/tools"
+	"github.com/scandrix/backend/internal/planning"
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	drixycontracts "github.com/scandrix/backend/internal/rules/drixy/domain/contracts"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/entities"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/interfaces"
+	"github.com/scandrix/backend/internal/triage"
+	"github.com/scandrix/backend/internal/verify"
 	"github.com/scandrix/backend/pkg/models"
 )
 
 // MCPLiveBackend adapts tenant-scoped PostgreSQL repositories and live SCM adapters
 // for multi-tenant HTTP MCP tool calls (never reading server CWD or RAM globals).
 type MCPLiveBackend struct {
-	repo        *database.Repository
-	scmResolver *SCMContextResolver
-	drixyRepo   drixycontracts.IDrixyRulesRepository
+	repo           *database.Repository
+	scmResolver    *SCMContextResolver
+	drixyRepo      drixycontracts.IDrixyRulesRepository
+	scanDispatcher *DeepScanDispatcher
+}
+
+// SetScanDispatcher attaches the bounded deep-scan execution queue for MCP-triggered scans.
+func (b *MCPLiveBackend) SetScanDispatcher(d *DeepScanDispatcher) *MCPLiveBackend {
+	if b != nil {
+		b.scanDispatcher = d
+	}
+	return b
 }
 
 // NewMCPLiveBackend constructs the live multi-tenant MCP backend bridge.
@@ -730,4 +744,253 @@ func (b *MCPLiveBackend) FindMemories(ctx context.Context, wsID uuid.UUID, query
 		})
 	}
 	return out, nil
+}
+
+func (b *MCPLiveBackend) ListSecurityFindings(ctx context.Context, wsID uuid.UUID, repoID *uuid.UUID, statusFilter string, focusMode bool, limit int) ([]mcptools.SecurityFindingSummary, error) {
+	if b == nil || b.repo == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	items, err := b.repo.ListSecurityFindings(ctx, wsID, repoID, statusFilter, focusMode, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcptools.SecurityFindingSummary, 0, len(items))
+	for _, it := range items {
+		out = append(out, mcptools.SecurityFindingSummary{
+			ID:                 it.ID,
+			RepositoryID:       it.RepositoryID,
+			SecurityScanID:     it.SecurityScanID,
+			Title:              it.Title,
+			Description:        it.Description,
+			FilePath:           it.FilePath,
+			StartLine:          it.StartLine,
+			EndLine:            it.EndLine,
+			Severity:           it.Severity,
+			Status:             it.Status,
+			Remediation:        it.Remediation,
+			VulnerabilityClass: it.VulnerabilityClass,
+			CWE:                it.CWE,
+			VEXStatus:          it.VEXStatus,
+			Fingerprint:        it.Fingerprint,
+		})
+	}
+	return out, nil
+}
+
+func (b *MCPLiveBackend) UpdateSecurityFinding(ctx context.Context, wsID, findingID uuid.UUID, status, vexStatus, note string) (*mcptools.SecurityFindingSummary, error) {
+	if b == nil || b.repo == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	it, err := b.repo.UpdateSecurityFindingStatus(ctx, wsID, findingID, status, vexStatus, note)
+	if err != nil {
+		return nil, err
+	}
+	return &mcptools.SecurityFindingSummary{
+		ID:                 it.ID,
+		RepositoryID:       it.RepositoryID,
+		SecurityScanID:     it.SecurityScanID,
+		Title:              it.Title,
+		Description:        it.Description,
+		FilePath:           it.FilePath,
+		StartLine:          it.StartLine,
+		EndLine:            it.EndLine,
+		Severity:           it.Severity,
+		Status:             it.Status,
+		Remediation:        it.Remediation,
+		VulnerabilityClass: it.VulnerabilityClass,
+		CWE:                it.CWE,
+		VEXStatus:          it.VEXStatus,
+		Fingerprint:        it.Fingerprint,
+	}, nil
+}
+
+func (b *MCPLiveBackend) ListSecurityScans(ctx context.Context, wsID uuid.UUID, limit int) ([]mcptools.SecurityScanSummary, error) {
+	if b == nil || b.repo == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	items, err := b.repo.ListSecurityScans(ctx, wsID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcptools.SecurityScanSummary, 0, len(items))
+	for _, s := range items {
+		out = append(out, mcptools.SecurityScanSummary{
+			UUID:         s.UUID,
+			RepositoryID: s.Repository.ID,
+			Repository:   s.Repository.FullName,
+			Status:       s.Status,
+			Mode:         s.Mode,
+			MaxUsd:       s.Budget.MaxUsd,
+			MaxTokens:    s.Budget.MaxTokens,
+			SpendUsd:     s.Spend.Usd,
+			CreatedAt:    s.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (b *MCPLiveBackend) StartSecurityScan(ctx context.Context, wsID, repoID uuid.UUID, mode string, maxUsd *float64, maxTokens *int64) (*mcptools.SecurityScanSummary, error) {
+	if b == nil || b.repo == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	rec, err := b.repo.CreateSecurityScan(ctx, wsID, nil, repoID, mode, nil, maxUsd, maxTokens)
+	if err != nil {
+		return nil, err
+	}
+	if b.scmResolver != nil {
+		scanUUID, _ := uuid.Parse(rec.UUID)
+		if b.scanDispatcher != nil {
+			if submitErr := b.scanDispatcher.Submit(wsID, repoID, scanUUID, rec.Mode, nil, maxUsd, maxTokens); submitErr != nil {
+				return nil, submitErr
+			}
+		} else {
+			_ = EnqueueDeepSecurityScan(ctx, b.repo, b.scmResolver, nil, wsID, repoID, scanUUID, rec.Mode, nil, maxUsd, maxTokens)
+		}
+	}
+	return &mcptools.SecurityScanSummary{
+		UUID:         rec.UUID,
+		RepositoryID: rec.Repository.ID,
+		Repository:   rec.Repository.FullName,
+		Status:       rec.Status,
+		Mode:         rec.Mode,
+		MaxUsd:       rec.Budget.MaxUsd,
+		MaxTokens:    rec.Budget.MaxTokens,
+		SpendUsd:     rec.Spend.Usd,
+		CreatedAt:    rec.CreatedAt,
+	}, nil
+}
+
+func (b *MCPLiveBackend) ListCodingPlans(ctx context.Context, wsID uuid.UUID, limit int) ([]mcptools.CodingPlanSummary, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	pStore := planning.NewPostgresStore(b.repo.Client())
+	plans, err := pStore.ListPlans(ctx, wsID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcptools.CodingPlanSummary, 0, len(plans))
+	for _, p := range plans {
+		var repoIDStr, actVerStr *string
+		if p.RepositoryID != nil {
+			s := p.RepositoryID.String()
+			repoIDStr = &s
+		}
+		if p.ActiveVersionID != nil {
+			s := p.ActiveVersionID.String()
+			actVerStr = &s
+		}
+		out = append(out, mcptools.CodingPlanSummary{
+			ID:              p.ID.String(),
+			RepositoryID:    repoIDStr,
+			SourceKind:      p.SourceKind,
+			Title:           p.Title,
+			Status:          string(p.Status),
+			ActiveVersionID: actVerStr,
+			UpdatedAt:       p.UpdatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+func (b *MCPLiveBackend) GetCodingPlan(ctx context.Context, wsID, planID uuid.UUID) (*mcptools.CodingPlanDetail, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	pStore := planning.NewPostgresStore(b.repo.Client())
+	plan, versions, _, err := pStore.GetPlanBundle(ctx, wsID, planID)
+	if err != nil {
+		return nil, err
+	}
+	var repoIDStr, actVerStr *string
+	if plan.RepositoryID != nil {
+		s := plan.RepositoryID.String()
+		repoIDStr = &s
+	}
+	if plan.ActiveVersionID != nil {
+		s := plan.ActiveVersionID.String()
+		actVerStr = &s
+	}
+	detail := &mcptools.CodingPlanDetail{
+		Plan: mcptools.CodingPlanSummary{
+			ID:              plan.ID.String(),
+			RepositoryID:    repoIDStr,
+			SourceKind:      plan.SourceKind,
+			Title:           plan.Title,
+			Status:          string(plan.Status),
+			ActiveVersionID: actVerStr,
+			UpdatedAt:       plan.UpdatedAt.UTC().Format(time.RFC3339),
+		},
+	}
+	var activeVer *planning.CodingPlanVersion
+	for i := range versions {
+		if plan.ActiveVersionID != nil && versions[i].ID == *plan.ActiveVersionID {
+			activeVer = &versions[i]
+			break
+		}
+	}
+	if activeVer == nil && len(versions) > 0 {
+		activeVer = &versions[len(versions)-1]
+	}
+	if activeVer != nil {
+		detail.ActiveVersionID = activeVer.ID.String()
+		detail.VersionNum = activeVer.VersionNum
+		detail.BaseCommitSHA = activeVer.BaseCommitSHA
+		detail.ContentMarkdown = activeVer.SummaryMD + "\n\n" + activeVer.CombinedAgentPrompt
+		detail.PhasesJSON = activeVer.Phases
+	}
+	return detail, nil
+}
+
+func (b *MCPLiveBackend) ListTriagePRsMCP(ctx context.Context, wsID uuid.UUID, stateFilter string, limit int) (any, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	ts := triage.NewPostgresStore(b.repo.Client())
+	prs, err := ts.ListPRs(ctx, wsID, uuid.Nil, triage.ListPRFilter{State: stateFilter, Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"pull_requests": prs}, nil
+}
+
+func (b *MCPLiveBackend) GetTriageFocusMCP(ctx context.Context, wsID, userID uuid.UUID) (any, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	return triage.NewPostgresStore(b.repo.Client()).GetFocusView(ctx, wsID, userID, nil)
+}
+
+func (b *MCPLiveBackend) ListExplainSnapshotsMCP(ctx context.Context, wsID, repoID uuid.UUID, pullNumber int) (any, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	snaps, err := explain.NewPostgresStore(b.repo.Client()).ListSnapshots(ctx, wsID, repoID, pullNumber)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"snapshots": snaps}, nil
+}
+
+func (b *MCPLiveBackend) ListVerifyRunsMCP(ctx context.Context, wsID uuid.UUID, limit int) (any, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	runs, err := verify.NewPostgresStore(b.repo.Client()).ListRuns(ctx, wsID, nil, nil, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"runs": runs}, nil
+}
+
+func (b *MCPLiveBackend) RunNLReportMCP(ctx context.Context, wsID uuid.UUID, nlPrompt string) (any, error) {
+	if b == nil || b.repo == nil || b.repo.Client() == nil {
+		return nil, errors.New("database repository unavailable")
+	}
+	gb, sb, win := olap.CompileNLPrompt(nlPrompt)
+	run, csvOut, err := olap.NewReportsStore(b.repo.Client()).ExecuteNLReportQueryWithWindow(ctx, wsID, nil, gb, sb, win, "")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"run": run, "csv": csvOut}, nil
 }

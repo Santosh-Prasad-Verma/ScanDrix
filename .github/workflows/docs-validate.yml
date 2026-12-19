@@ -40,7 +40,7 @@ jobs:
           node-version: "22"
 
       - name: Validate Mintlify Configuration & OpenAPI
-        run: npx --yes mint@latest validate
+        run: npx --yes mint@4.3.196 validate
 
       - name: Check Broken Documentation Links
-        run: npx --yes mint@latest broken-links
+        run: npx --yes mint@4.3.196 broken-links

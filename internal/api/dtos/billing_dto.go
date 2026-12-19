@@ -100,5 +100,3 @@ type CancelCheckoutDTO struct {
 	BillingInterval string `json:"billing_interval,omitempty"`
 	Quantity        int    `json:"quantity,omitempty"`
 }
-
-

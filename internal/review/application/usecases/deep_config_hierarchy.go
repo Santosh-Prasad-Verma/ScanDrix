@@ -39,15 +39,15 @@ const (
 
 // ModelSlotSpec defines parameters for a dedicated model slot in the review pipeline.
 type ModelSlotSpec struct {
-	Kind           ModelSlotKind `json:"kind"`
-	Provider       string        `json:"provider"` // anthropic, openai, gemini, novita, byok
-	ModelID        string        `json:"model_id"`
-	Temperature    float64       `json:"temperature"`
-	MaxInputTokens int           `json:"max_input_tokens"`
-	MaxOutputTokens int          `json:"max_output_tokens"`
-	SupportsTools  bool          `json:"supports_tools"`
-	ReasoningEffort string       `json:"reasoning_effort,omitempty"`
-	TimeoutSeconds int           `json:"timeout_seconds"`
+	Kind            ModelSlotKind `json:"kind"`
+	Provider        string        `json:"provider"` // anthropic, openai, gemini, novita, byok
+	ModelID         string        `json:"model_id"`
+	Temperature     float64       `json:"temperature"`
+	MaxInputTokens  int           `json:"max_input_tokens"`
+	MaxOutputTokens int           `json:"max_output_tokens"`
+	SupportsTools   bool          `json:"supports_tools"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+	TimeoutSeconds  int           `json:"timeout_seconds"`
 }
 
 // EnterprisePolicyGuardrail prevents repository or team configs from bypassing org security standards.
@@ -61,34 +61,34 @@ type EnterprisePolicyGuardrail struct {
 
 // EnterpriseCodeReviewConfig extends domain.CodeReviewConfig with multi-tier inheritance and slot mapping.
 type EnterpriseCodeReviewConfig struct {
-	ID                     uuid.UUID                  `json:"id"`
-	Tier                   ConfigTier                 `json:"tier"`
-	OrganizationID         string                     `json:"organization_id"`
-	TeamID                 string                     `json:"team_id,omitempty"`
-	RepositoryID           string                     `json:"repository_id,omitempty"`
-	PathPattern            string                     `json:"path_pattern,omitempty"` // Glob pattern for directory-tier rules
-	BranchPattern          string                     `json:"branch_pattern,omitempty"`
-	BaselineConfig         domain.CodeReviewConfig    `json:"baseline_config"`
+	ID                     uuid.UUID                       `json:"id"`
+	Tier                   ConfigTier                      `json:"tier"`
+	OrganizationID         string                          `json:"organization_id"`
+	TeamID                 string                          `json:"team_id,omitempty"`
+	RepositoryID           string                          `json:"repository_id,omitempty"`
+	PathPattern            string                          `json:"path_pattern,omitempty"` // Glob pattern for directory-tier rules
+	BranchPattern          string                          `json:"branch_pattern,omitempty"`
+	BaselineConfig         domain.CodeReviewConfig         `json:"baseline_config"`
 	ModelSlots             map[ModelSlotKind]ModelSlotSpec `json:"model_slots"`
-	PolicyGuardrail        EnterprisePolicyGuardrail  `json:"policy_guardrail"`
-	AllowedFileExtensions  []string                   `json:"allowed_file_extensions,omitempty"`
-	ExcludedFileGlobs      []string                   `json:"excluded_file_globs,omitempty"`
-	Cadence                string                     `json:"cadence"` // continuous, nightly, manual
-	MaxTokensPerReview     int                        `json:"max_tokens_per_review"`
-	ConcurrencyLimit       int                        `json:"concurrency_limit"`
-	AutoApproveCleanPRs    bool                       `json:"auto_approve_clean_prs"`
-	RequireCommittableOnly bool                       `json:"require_committable_only"`
-	Version                int                        `json:"version"`
-	UpdatedAt              time.Time                  `json:"updated_at"`
+	PolicyGuardrail        EnterprisePolicyGuardrail       `json:"policy_guardrail"`
+	AllowedFileExtensions  []string                        `json:"allowed_file_extensions,omitempty"`
+	ExcludedFileGlobs      []string                        `json:"excluded_file_globs,omitempty"`
+	Cadence                string                          `json:"cadence"` // continuous, nightly, manual
+	MaxTokensPerReview     int                             `json:"max_tokens_per_review"`
+	ConcurrencyLimit       int                             `json:"concurrency_limit"`
+	AutoApproveCleanPRs    bool                            `json:"auto_approve_clean_prs"`
+	RequireCommittableOnly bool                            `json:"require_committable_only"`
+	Version                int                             `json:"version"`
+	UpdatedAt              time.Time                       `json:"updated_at"`
 }
 
 // DeepConfigHierarchyService resolves multi-tier enterprise configurations with strict policy inheritance.
 type DeepConfigHierarchyService struct {
-	mu         sync.RWMutex
-	configs    map[string]EnterpriseCodeReviewConfig // key: tier:org:team:repo:path
-	ruleRepo   IConfigRepository
-	cache      map[string]*EnterpriseCodeReviewConfig
-	cacheTTL   time.Duration
+	mu       sync.RWMutex
+	configs  map[string]EnterpriseCodeReviewConfig // key: tier:org:team:repo:path
+	ruleRepo IConfigRepository
+	cache    map[string]*EnterpriseCodeReviewConfig
+	cacheTTL time.Duration
 }
 
 // NewDeepConfigHierarchyService creates the enterprise configuration hierarchy coordinator.
@@ -196,35 +196,35 @@ func (s *DeepConfigHierarchyService) ResolveEffectiveConfig(
 func (s *DeepConfigHierarchyService) getSystemDefaultConfig() EnterpriseCodeReviewConfig {
 	slots := make(map[ModelSlotKind]ModelSlotSpec)
 	slots[SlotPrimaryTriage] = ModelSlotSpec{
-		Kind:           SlotPrimaryTriage,
-		Provider:       "anthropic",
-		ModelID:        "claude-3-7-sonnet",
-		Temperature:    0.2,
-		MaxInputTokens: 120_000,
+		Kind:            SlotPrimaryTriage,
+		Provider:        "anthropic",
+		ModelID:         "claude-3-7-sonnet",
+		Temperature:     0.2,
+		MaxInputTokens:  120_000,
 		MaxOutputTokens: 4096,
-		SupportsTools:  true,
-		TimeoutSeconds: 60,
+		SupportsTools:   true,
+		TimeoutSeconds:  60,
 	}
 	slots[SlotFastAnalysis] = ModelSlotSpec{
-		Kind:           SlotFastAnalysis,
-		Provider:       "google",
-		ModelID:        "gemini-2.5-flash",
-		Temperature:    0.1,
-		MaxInputTokens: 64_000,
+		Kind:            SlotFastAnalysis,
+		Provider:        "google",
+		ModelID:         "gemini-2.5-flash",
+		Temperature:     0.1,
+		MaxInputTokens:  64_000,
 		MaxOutputTokens: 2048,
-		SupportsTools:  true,
-		TimeoutSeconds: 30,
+		SupportsTools:   true,
+		TimeoutSeconds:  30,
 	}
 	slots[SlotDeepReasoning] = ModelSlotSpec{
-		Kind:           SlotDeepReasoning,
-		Provider:       "openai",
-		ModelID:        "o3-mini",
-		Temperature:    0.0,
-		MaxInputTokens: 100_000,
+		Kind:            SlotDeepReasoning,
+		Provider:        "openai",
+		ModelID:         "o3-mini",
+		Temperature:     0.0,
+		MaxInputTokens:  100_000,
 		MaxOutputTokens: 8192,
-		SupportsTools:  false,
+		SupportsTools:   false,
 		ReasoningEffort: "high",
-		TimeoutSeconds: 90,
+		TimeoutSeconds:  90,
 	}
 
 	return EnterpriseCodeReviewConfig{
@@ -297,15 +297,16 @@ func (s *DeepConfigHierarchyService) mergeConfig(target *EnterpriseCodeReviewCon
 	if src.Cadence != "" {
 		target.Cadence = src.Cadence
 	}
-	if src.AutoApproveCleanPRs {
-		target.AutoApproveCleanPRs = true
-	}
+	// AutoApproveCleanPRs is hard-disabled under P0-07 kill switch; never escalate from org/team/repo layers.
+	target.AutoApproveCleanPRs = false
 	if src.RequireCommittableOnly {
 		target.RequireCommittableOnly = true
 	}
 }
 
 func (s *DeepConfigHierarchyService) enforceGuardrails(cfg *EnterpriseCodeReviewConfig) {
+	// Guardrail 0: Global P0-07 clean-PR auto-approve kill switch
+	cfg.AutoApproveCleanPRs = false
 	// Guardrail 1: Organization requires critical rule protection
 	if cfg.PolicyGuardrail.DisallowDisablingCriticalRules {
 		cfg.BaselineConfig.Enabled = true // Cannot turn off platform entirely if guardrail active

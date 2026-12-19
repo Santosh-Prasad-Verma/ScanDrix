@@ -15,6 +15,7 @@ import (
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/enterprise/license"
+	"github.com/scandrix/backend/internal/platform"
 )
 
 // EntitlementResolver resolves the entitlement for a workspace.
@@ -60,38 +61,68 @@ func (c *CapabilitiesController) Routes() chi.Router {
 // that cannot reach a feature for any other reason gets a 403 from that route.
 func (c *CapabilitiesController) loadCapabilities(ctx context.Context, wsID uuid.UUID) *license.Capabilities {
 	experimental := config.LoadExperimentalFlags().AsMap()
-	withExperimental := func(src *license.Capabilities) *license.Capabilities {
+	providers := convertProviderCapabilities(platform.AllProviderCapabilities())
+	withRuntimeMetadata := func(src *license.Capabilities) *license.Capabilities {
 		cloned := *src
 		cloned.Experimental = experimental
+		cloned.Providers = providers
 		return &cloned
 	}
 
 	if c == nil || c.resolver == nil {
-		return withExperimental(license.NewCommunityCapabilities())
+		return withRuntimeMetadata(license.NewCommunityCapabilities())
 	}
 
 	cKey := ""
 	if wsID != uuid.Nil {
 		cKey = "scandrix:v1:ws:" + wsID.String() + ":capabilities"
 		if cached, ok := cache.GetJSON[license.Capabilities](ctx, c.cache, cKey); ok {
-			return withExperimental(&cached)
+			return withRuntimeMetadata(&cached)
 		}
 	}
 
 	caps := c.resolver.BuildCapabilities(ctx, wsID)
 	if caps == nil {
-		return withExperimental(license.NewCommunityCapabilities())
+		return withRuntimeMetadata(license.NewCommunityCapabilities())
 	}
 	if cKey != "" {
 		cache.SetJSON(ctx, c.cache, cKey, caps, 30*time.Second)
 	}
-	return withExperimental(caps)
+	return withRuntimeMetadata(caps)
+}
+
+func convertProviderCapabilities(in map[string]platform.ProviderCapabilities) map[string]license.ProviderCapabilities {
+	out := make(map[string]license.ProviderCapabilities, len(in))
+	for k, v := range in {
+		out[k] = license.ProviderCapabilities{
+			Provider:                    v.Provider,
+			DisplayName:                 v.DisplayName,
+			InlineComments:              v.InlineComments,
+			MultiLineComments:           v.MultiLineComments,
+			InlineSuggestions:           v.InlineSuggestions,
+			BatchReviews:                v.BatchReviews,
+			ThreadResolution:            v.ThreadResolution,
+			CommitStatus:                v.CommitStatus,
+			CheckRuns:                   v.CheckRuns,
+			PullRequestApproval:         v.PullRequestApproval,
+			PullRequestMerge:            v.PullRequestMerge,
+			WebhookSignatureVerified:    v.WebhookSignatureVerified,
+			SelfHostedSupported:         v.SelfHostedSupported,
+			SupportsMergeQueue:          v.SupportsMergeQueue,
+			SupportsRefreshBranch:       v.SupportsRefreshBranch,
+			SupportsTeamFilter:          v.SupportsTeamFilter,
+			SupportsAutoClose:           v.SupportsAutoClose,
+			SupportsLabelAutomation:     v.SupportsLabelAutomation,
+			SupportsWalkthroughCheckbox: v.SupportsWalkthroughCheckbox,
+		}
+	}
+	return out
 }
 
 func (c *CapabilitiesController) handleGetCapabilities(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 

@@ -12,7 +12,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/scandrix/backend/tests/testenv"
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/billing/razorpay"
@@ -23,7 +22,6 @@ import (
 // This test uses real Razorpay sandbox credentials and disposable
 // PostgreSQL. It never accepts a live key or replaces the payment transport.
 func TestBillingSandbox(t *testing.T) {
-	testenv.Load()
 	keyID, keySecret := os.Getenv("RAZORPAY_KEY_ID"), os.Getenv("RAZORPAY_KEY_SECRET")
 	if !strings.HasPrefix(keyID, "rzp_test_") || keySecret == "" {
 		t.Skip("RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be configured for sandbox")

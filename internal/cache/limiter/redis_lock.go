@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -88,11 +89,17 @@ type RedisLockOptions struct {
 }
 
 // NewRedisDistributedLock constructs a Redis-backed cross-pod distributed lock coordinator.
+// Security (REL-003): In distributed environments (production/staging), AllowLocalFallback is ignored
+// so a missing Redis connection fails closed instead of causing cross-pod split-brain mutations.
 func NewRedisDistributedLock(rdb redis.UniversalClient, opts ...RedisLockOptions) *RedisDistributedLock {
 	allowLocal := false
 	for _, opt := range opts {
 		if opt.AllowLocalFallback {
-			allowLocal = true
+			if DistributedRequired() {
+				slog.Error("AllowLocalFallback ignored in distributed environment; Redis is required for distributed locks")
+			} else {
+				allowLocal = true
+			}
 		}
 	}
 	var fb *DistributedLockManager

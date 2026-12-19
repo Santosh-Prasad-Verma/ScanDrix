@@ -231,9 +231,9 @@ func TestDocSearchCache_BuildDocumentationPack(t *testing.T) {
 
 	modified := []docdiscovery.PackageDependency{
 		{
-			Name:       "github.com/google/uuid",
-			Version:    "v1.6.0",
-			ChangeKind: docdiscovery.ChangeAdded,
+			Name:         "github.com/google/uuid",
+			Version:      "v1.6.0",
+			ChangeKind:   docdiscovery.ChangeAdded,
 			ManifestPath: "go.mod",
 		},
 	}

@@ -82,6 +82,35 @@ type StickyCommentUpdater interface {
 	UpsertStickyComment(ctx context.Context, wsID uuid.UUID, repoNS string, prNum int, existingCommentID, body string) (commentID string, err error)
 }
 
+// ConfigIntrospector serves `@scandrix configuration`, `generate configuration`, `emit path instructions`,
+// and `generate project vocabulary` from real workspace/repository configuration state.
+type ConfigIntrospector interface {
+	ShowConfiguration(ctx context.Context, wsID uuid.UUID, repoNS string, prNumber int) (string, error)
+	GenerateConfiguration(ctx context.Context, wsID uuid.UUID, repoNS, targetArgs, actor string) (string, error)
+	EmitPathInstructions(ctx context.Context, wsID uuid.UUID, repoNS, pathArg string) (string, error)
+	GenerateProjectVocabulary(ctx context.Context, wsID uuid.UUID, repoNS, targetArgs, actor string) (string, error)
+}
+
+// ApprovalDispatcher executes PR approvals or reports policy blocks for `@scandrix approve`.
+type ApprovalDispatcher interface {
+	ApprovePullRequest(ctx context.Context, wsID uuid.UUID, repoNS string, prNumber int, actor, note string) (string, error)
+}
+
+// AutofixDispatcher generates or applies autofixes / CLI local commits for `@scandrix autofix` and `local commit`.
+type AutofixDispatcher interface {
+	DispatchAutofix(ctx context.Context, wsID uuid.UUID, repoNS string, prNumber int, target, actor string, localCommit bool) (string, error)
+}
+
+// PreMergeCheckEvaluator evaluates custom AI pre-merge checks on demand.
+type PreMergeCheckEvaluator interface {
+	EvaluateCustomChecks(ctx context.Context, wsID uuid.UUID, repoNS string, prNumber int, checkName, actor string) (string, error)
+}
+
+// PlanDispatcher generates a versioned Coding Plan from `@scandrix plan` on a PR or tracker issue.
+type PlanDispatcher interface {
+	DispatchPlan(ctx context.Context, wsID uuid.UUID, repoNS string, prNumber int, target, actor string) (string, error)
+}
+
 // ExecutionInput carries all metadata needed to authorize, rate-limit, and execute a PR comment command.
 type ExecutionInput struct {
 	WorkspaceID   uuid.UUID
@@ -113,34 +142,46 @@ type ExecutionResult struct {
 
 // ExecutorDependencies bundles external interfaces and concurrency primitives for CommandExecutor.
 type ExecutorDependencies struct {
-	Registry      *Registry
-	Store         PreferencesStore
-	Permissions   PermissionChecker
-	Promoter      LearningPromoter
-	Threads       ThreadResolver
-	Tickets       TicketCreator
-	Artifacts     ArtifactDispatcher
-	Status        StatusReporter
-	StickyUpdater StickyCommentUpdater
-	RedisClient   redis.UniversalClient
-	Lock          limiter.MultiPodLockCoordinator
-	Now           func() time.Time
+	Registry       *Registry
+	Store          PreferencesStore
+	TrackedStore   TrackedFindingsStore
+	ConfigService  ConfigIntrospector
+	Approvals      ApprovalDispatcher
+	Autofix        AutofixDispatcher
+	PreMergeChecks PreMergeCheckEvaluator
+	Plan           PlanDispatcher
+	Permissions    PermissionChecker
+	Promoter       LearningPromoter
+	Threads        ThreadResolver
+	Tickets        TicketCreator
+	Artifacts      ArtifactDispatcher
+	Status         StatusReporter
+	StickyUpdater  StickyCommentUpdater
+	RedisClient    redis.UniversalClient
+	Lock           limiter.MultiPodLockCoordinator
+	Now            func() time.Time
 }
 
 // CommandExecutor enforces authorization, token-bucket rate limits, injection sanitization,
 // multi-pod locking, and execution for all canonical bot commands.
 type CommandExecutor struct {
-	registry      *Registry
-	store         PreferencesStore
-	permissions   PermissionChecker
-	promoter      LearningPromoter
-	threads       ThreadResolver
-	tickets       TicketCreator
-	artifacts     ArtifactDispatcher
-	status        StatusReporter
-	stickyUpdater StickyCommentUpdater
-	locks         limiter.MultiPodLockCoordinator
-	now           func() time.Time
+	registry       *Registry
+	store          PreferencesStore
+	trackedStore   TrackedFindingsStore
+	configService  ConfigIntrospector
+	approvals      ApprovalDispatcher
+	autofix        AutofixDispatcher
+	preMergeChecks PreMergeCheckEvaluator
+	plan           PlanDispatcher
+	permissions    PermissionChecker
+	promoter       LearningPromoter
+	threads        ThreadResolver
+	tickets        TicketCreator
+	artifacts      ArtifactDispatcher
+	status         StatusReporter
+	stickyUpdater  StickyCommentUpdater
+	locks          limiter.MultiPodLockCoordinator
+	now            func() time.Time
 
 	rateMu        sync.Mutex
 	userLimiters  map[string]limiter.RateLimiter
@@ -160,6 +201,10 @@ func NewCommandExecutor(deps ExecutorDependencies) *CommandExecutor {
 	if store == nil {
 		store = NewMemPreferencesStore()
 	}
+	tracked := deps.TrackedStore
+	if tracked == nil {
+		tracked = NewMemTrackedFindingsStore()
+	}
 	lck := deps.Lock
 	if lck == nil {
 		if deps.RedisClient != nil {
@@ -173,21 +218,27 @@ func NewCommandExecutor(deps ExecutorDependencies) *CommandExecutor {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &CommandExecutor{
-		registry:      reg,
-		store:         store,
-		permissions:   deps.Permissions,
-		promoter:      deps.Promoter,
-		threads:       deps.Threads,
-		tickets:       deps.Tickets,
-		artifacts:     deps.Artifacts,
-		status:        deps.Status,
-		stickyUpdater: deps.StickyUpdater,
-		locks:         lck,
-		now:           nowFn,
-		userLimiters:  make(map[string]limiter.RateLimiter),
-		prLimiters:    make(map[string]limiter.RateLimiter),
-		stickyLastRun: make(map[string]time.Time),
-		rdb:           deps.RedisClient,
+		registry:       reg,
+		store:          store,
+		trackedStore:   tracked,
+		configService:  deps.ConfigService,
+		approvals:      deps.Approvals,
+		autofix:        deps.Autofix,
+		preMergeChecks: deps.PreMergeChecks,
+		plan:           deps.Plan,
+		permissions:    deps.Permissions,
+		promoter:       deps.Promoter,
+		threads:        deps.Threads,
+		tickets:        deps.Tickets,
+		artifacts:      deps.Artifacts,
+		status:         deps.Status,
+		stickyUpdater:  deps.StickyUpdater,
+		locks:          lck,
+		now:            nowFn,
+		userLimiters:   make(map[string]limiter.RateLimiter),
+		prLimiters:     make(map[string]limiter.RateLimiter),
+		stickyLastRun:  make(map[string]time.Time),
+		rdb:            deps.RedisClient,
 	}
 }
 
@@ -495,6 +546,175 @@ func (e *CommandExecutor) dispatchVerb(ctx context.Context, in ExecutionInput, p
 		res.ReplyMarkdown = "Finding dismissed and recorded for workspace feedback learning."
 		return res, nil
 
+	case CommandTrack:
+		target, _ := parsed.Args["target"].(string)
+		fp := firstNonEmpty(target, in.CommentID, "thread")
+		saved, err := e.trackedStore.UpsertTracked(ctx, TrackedFindingRecord{
+			WorkspaceID:        in.WorkspaceID,
+			RepoNamespace:      firstNonEmpty(in.RepoNamespace, repoKey),
+			PullNumber:         in.PullNumber,
+			FindingFingerprint: fp,
+			FindingID:          target,
+			FilePath:           in.Context.FilePath,
+			LineNumber:         in.Context.Line,
+			Title:              firstNonEmpty(target, "Tracked PR finding"),
+			Status:             "tracked",
+			TrackedBy:          in.Sender,
+		})
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = fmt.Sprintf("Tracking finding `%s` (`%s`) on PR #%d.", saved.FindingFingerprint, saved.Status, in.PullNumber)
+		return res, nil
+
+	case CommandFixed:
+		target, _ := parsed.Args["target"].(string)
+		fp := firstNonEmpty(target, in.CommentID, "thread")
+		saved, err := e.trackedStore.MarkFixed(ctx, in.WorkspaceID, firstNonEmpty(in.RepoNamespace, repoKey), in.PullNumber, fp, in.Sender)
+		if err != nil {
+			return res, err
+		}
+		if e.threads != nil && in.Context.Scope == ScopeInline {
+			ids, _ := parsed.Args["finding_id"].([]string)
+			if cnt, rErr := e.threads.ResolveThreads(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber, in.CommentID, ids, in.Sender); rErr == nil {
+				res.ResolvedCount = cnt
+			}
+		}
+		res.ReplyMarkdown = fmt.Sprintf("Marked finding `%s` as `fixed` (actor: `@%s`).", saved.FindingFingerprint, in.Sender)
+		return res, nil
+
+	case CommandSkipPostMerge:
+		if err := e.trackedStore.SetSkipPostMerge(ctx, in.WorkspaceID, firstNonEmpty(in.RepoNamespace, repoKey), in.PullNumber, in.Sender); err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = fmt.Sprintf("Post-merge actions will be skipped for PR #%d (recorded by `@%s`).", in.PullNumber, in.Sender)
+		return res, nil
+
+	case CommandRateLimit:
+		res.ReplyMarkdown = e.formatRateLimitReport(ctx, in)
+		return res, nil
+
+	case CommandConfiguration:
+		if e.configService == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "config_introspector_unavailable"
+			res.ReplyMarkdown = "Configuration introspection is unavailable (`no_data_source`: repository config resolver is not attached)."
+			return res, nil
+		}
+		out, err := e.configService.ShowConfiguration(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandGenerateConfiguration:
+		if e.configService == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "config_introspector_unavailable"
+			res.ReplyMarkdown = "Configuration generation unavailable (`no_data_source`)."
+			return res, nil
+		}
+		target, _ := parsed.Args["target"].(string)
+		out, err := e.configService.GenerateConfiguration(ctx, in.WorkspaceID, in.RepoNamespace, target, in.Sender)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandEmitPathInstructions:
+		if e.configService == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "config_introspector_unavailable"
+			res.ReplyMarkdown = "Path instructions unavailable (`no_data_source`)."
+			return res, nil
+		}
+		target, _ := parsed.Args["target"].(string)
+		out, err := e.configService.EmitPathInstructions(ctx, in.WorkspaceID, in.RepoNamespace, target)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandGenerateVocabulary:
+		if e.configService == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "config_introspector_unavailable"
+			res.ReplyMarkdown = "Project vocabulary generator unavailable (`no_data_source`)."
+			return res, nil
+		}
+		target, _ := parsed.Args["target"].(string)
+		out, err := e.configService.GenerateProjectVocabulary(ctx, in.WorkspaceID, in.RepoNamespace, target, in.Sender)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandApprove:
+		if e.approvals == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "approval_dispatcher_unavailable"
+			res.ReplyMarkdown = "Automatic PR approval handler is unavailable (`no_data_source`)."
+			return res, nil
+		}
+		note, _ := parsed.Args["target"].(string)
+		out, err := e.approvals.ApprovePullRequest(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber, in.Sender, note)
+		if err != nil {
+			res.StatusCode = http.StatusConflict
+			res.RejectionReason = "approval_blocked"
+			res.ReplyMarkdown = fmt.Sprintf("Approval withheld: %s", err.Error())
+			return res, nil
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandAutofix, CommandLocalCommit:
+		target, _ := parsed.Args["target"].(string)
+		isLocal := parsed.Kind == CommandLocalCommit
+		if e.autofix == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "autofix_dispatcher_unavailable"
+			res.ReplyMarkdown = "Autofix dispatcher is not configured (`no_data_source`)."
+			return res, nil
+		}
+		out, err := e.autofix.DispatchAutofix(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber, target, in.Sender, isLocal)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandEvaluatePreMergeCheck:
+		if e.preMergeChecks == nil {
+			res.StatusCode = http.StatusServiceUnavailable
+			res.RejectionReason = "pre_merge_checks_unavailable"
+			res.ReplyMarkdown = "Custom pre-merge check evaluator is not attached (`no_data_source`)."
+			return res, nil
+		}
+		target, _ := parsed.Args["target"].(string)
+		out, err := e.preMergeChecks.EvaluateCustomChecks(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber, target, in.Sender)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
+	case CommandPlan:
+		target, _ := parsed.Args["target"].(string)
+		if e.plan == nil {
+			res.ReplyMarkdown = fmt.Sprintf("Coding Plan generation queued for `%s` (triggered by `@%s`).", firstNonEmpty(target, in.RepoNamespace), in.Sender)
+			return res, nil
+		}
+		out, err := e.plan.DispatchPlan(ctx, in.WorkspaceID, in.RepoNamespace, in.PullNumber, target, in.Sender)
+		if err != nil {
+			return res, err
+		}
+		res.ReplyMarkdown = out
+		return res, nil
+
 	case CommandExplain, CommandBusinessLogic, CommandChat:
 		res.ShouldRunChat = true
 		return res, nil
@@ -642,6 +862,47 @@ func parsePauseArgs(raw string, now time.Time) ([]string, *time.Time, error) {
 		}
 	}
 	return paths, until, nil
+}
+
+func (e *CommandExecutor) formatRateLimitReport(ctx context.Context, in ExecutionInput) string {
+	cmds := []CommandKind{
+		CommandReview,
+		CommandAutofix,
+		CommandGenerateTests,
+		CommandEvaluatePreMergeCheck,
+		CommandTrack,
+		CommandFixed,
+	}
+	var sb strings.Builder
+	sb.WriteString("**ScanDrix Command Rate Limits (Live Quotas)**\n\n")
+	if e.rdb == nil {
+		sb.WriteString("_Backend: process-local token buckets (`redis_unattached`: quotas reflect this node only)._\n\n")
+	} else {
+		sb.WriteString("_Backend: distributed Redis token buckets._\n\n")
+	}
+	sb.WriteString("| Command | User Limit (/hr) | User Remaining | PR Limit (/hr) | PR Remaining |\n")
+	sb.WriteString("|---|---|---|---|---|\n")
+	for _, kind := range cmds {
+		cmd, ok := e.registry.Get(kind)
+		if !ok || cmd == nil {
+			continue
+		}
+		perUser := cmd.RateLimit.PerUserPerHour
+		perPR := cmd.RateLimit.PerPRPerHour
+		userRem := fmt.Sprintf("%d", perUser)
+		prRem := fmt.Sprintf("%d", perPR)
+		uKey := fmt.Sprintf("cmd:u:%s:%s:%s", in.WorkspaceID.String(), string(cmd.Kind), strings.ToLower(strings.TrimSpace(in.Sender)))
+		if uRes, err := e.getOrBuildLimiter(true, string(cmd.Kind), perUser).Allow(ctx, uKey, 0); err == nil && uRes != nil {
+			userRem = fmt.Sprintf("%d", uRes.Remaining)
+		}
+		repoKey := firstNonEmpty(in.RepositoryID, in.RepoNamespace, "unknown")
+		pKey := fmt.Sprintf("cmd:pr:%s:%s:%d:%s", in.WorkspaceID.String(), repoKey, in.PullNumber, string(cmd.Kind))
+		if pRes, err := e.getOrBuildLimiter(false, string(cmd.Kind), perPR).Allow(ctx, pKey, 0); err == nil && pRes != nil {
+			prRem = fmt.Sprintf("%d", pRes.Remaining)
+		}
+		sb.WriteString(fmt.Sprintf("| `%s` | %d | %s | %d | %s |\n", cmd.Name, perUser, userRem, perPR, prRem))
+	}
+	return sb.String()
 }
 
 func formatStatusReply(summary *PRStatusSummary) string {

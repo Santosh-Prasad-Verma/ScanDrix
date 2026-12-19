@@ -15,7 +15,7 @@ This registry lists third-party infrastructure, sandbox, AI inference, observabi
 | Subprocessor | Role | Location | Scope |
 | :--- | :--- | :--- | :--- |
 | **Amazon Web Services (AWS)** | Cloud compute, managed PostgreSQL/Redis, S3 artifact storage, AWS KMS CMEK, AWS Bedrock routing | US / EU / APAC (Configurable) | Cloud SaaS |
-| **Neon / Supabase** | Neon primary managed PostgreSQL (`main`) & Neon Object Storage (avatars); Supabase secondary backup/test PostgreSQL & fallback Storage when configured | US / EU | Cloud SaaS |
+| **Neon** | Primary managed PostgreSQL (`pgvector`) and Neon Object Storage (avatars/media) | US / EU / AP | Cloud SaaS |
 | **Cloudflare Inc.** | DNS, WAF, Cloudflare Turnstile bot protection, Cloudflare R2 storage rail, Cloudflare Queues failover | Global Edge | Cloud SaaS |
 | **Vercel Inc.** | Next.js web dashboard hosting & edge delivery | Global / US | Cloud SaaS |
 | **Backblaze Inc. (B2)** | S3-compatible zstd review artifact storage rail when configured | US / EU | Cloud SaaS (Optional Rail) |

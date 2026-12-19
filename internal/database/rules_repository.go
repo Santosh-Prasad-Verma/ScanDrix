@@ -45,7 +45,6 @@ func (r *Repository) CreateAutomationRule(ctx context.Context, rule *automation.
 	})
 }
 
-
 // ListAutomationRules retrieves all configured automation rules for a workspace.
 func (r *Repository) ListAutomationRules(ctx context.Context, workspaceID uuid.UUID) ([]automation.AutomationRule, error) {
 	if r == nil || r.client == nil {
@@ -89,7 +88,6 @@ func (r *Repository) ListAutomationRules(ctx context.Context, workspaceID uuid.U
 	return list, nil
 }
 
-
 // DeleteAutomationRule removes an automation rule.
 func (r *Repository) DeleteAutomationRule(ctx context.Context, workspaceID, ruleID uuid.UUID) error {
 	if r == nil || r.client == nil {
@@ -124,7 +122,6 @@ func (r *Repository) ToggleAutomationRule(ctx context.Context, workspaceID, rule
 	})
 }
 
-
 // CreateReviewRule registers a new custom Drixy review rule in PostgreSQL.
 func (r *Repository) CreateReviewRule(ctx context.Context, rule *models.ReviewRule) error {
 	if r == nil || r.client == nil {
@@ -157,7 +154,6 @@ func (r *Repository) CreateReviewRule(ctx context.Context, rule *models.ReviewRu
 		return err
 	})
 }
-
 
 // ListReviewRules retrieves all custom review rules for a workspace.
 func (r *Repository) ListReviewRules(ctx context.Context, workspaceID uuid.UUID) ([]models.ReviewRule, error) {
@@ -200,7 +196,6 @@ func (r *Repository) ListReviewRules(ctx context.Context, workspaceID uuid.UUID)
 	return list, nil
 }
 
-
 // DeleteReviewRule removes a custom review rule from PostgreSQL.
 func (r *Repository) DeleteReviewRule(ctx context.Context, workspaceID, ruleID uuid.UUID) error {
 	if r == nil || r.client == nil {
@@ -216,7 +211,6 @@ func (r *Repository) DeleteReviewRule(ctx context.Context, workspaceID, ruleID u
 		return err
 	})
 }
-
 
 // SyncRulesWithPlanLimit enforces plan rule quotas by disabling oldest excess active rules.
 // If maxAllowedRules <= 0 (e.g. Enterprise tier), all active rules remain untouched.
@@ -271,4 +265,3 @@ func (r *Repository) SyncRulesWithPlanLimit(ctx context.Context, workspaceID uui
 
 	return disabledCount, err
 }
-

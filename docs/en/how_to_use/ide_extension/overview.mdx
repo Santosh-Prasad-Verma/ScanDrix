@@ -1,0 +1,85 @@
+---
+title: "IDE Extension Overview & Install"
+description: "Run pre-PR AI code and security reviews directly inside VS Code, Cursor, Windsurf, Antigravity, Kiro, and VSCodium with scandrix-vscode."
+---
+
+The **ScanDrix AI Code Review** extension (`scandrix-vscode`) brings pre-PR static analysis, repository rules enforcement, and AI code reviews into your local editor—catching bugs, security issues, and anti-patterns **before** you push or open a pull request.
+
+## Supported Editors
+
+One compiled extension works across VS Code and VS Code-compatible forks (`engines.vscode: ^1.93.0`):
+
+| Editor | URI Callback Scheme | Marketplace / Registry |
+| --- | --- | --- |
+| **VS Code** / **VS Code Insiders** | `vscode://`, `vscode-insiders://` | VS Code Marketplace |
+| **Cursor** | `cursor://` | Open VSX Registry |
+| **Windsurf** | `windsurf://` | Open VSX Registry |
+| **Antigravity** | `antigravity://` | Open VSX Registry |
+| **Kiro** | `kiro://` | Open VSX Registry |
+| **VSCodium** / **Trae** | `vscodium://`, `trae://` | Open VSX Registry |
+
+## What You Get in the Sidebar
+
+Clicking the **ScanDrix** shield icon in the Activity Bar opens four coordinated views:
+
+1. **Review** (`scandrix.reviewPanel`) — Shows your signed-in workspace, plan tier, and hourly IDE review usage; multi-repository & Git worktree selectors; base branch picker; scope toggle (`All changes`, `Committed changes`, `Uncommitted changes`); file filter + per-file checkboxes; and the **Review Changes** / **Cancel** controls.
+2. **Findings** (`scandrix.findingsView`) — Live-streamed issues grouped by file with severity badges (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`) and inline actions (`Fix with AI`, `Open Reviewed Diff`, `Apply Suggestion`, `Ignore`, `Provide Feedback`).
+3. **Nitpicks** (`scandrix.nitpicksView`) — Low-severity polish items streamed separately so they stay out of your inline editor threads unless you click into them or run **Fix All Nitpicks with AI**.
+4. **History** (`scandrix.historyView`) — Branch-scoped session history (up to 20 sessions per repository) so you can reload past review findings into the workspace without re-running a scan.
+
+## Installation
+
+<Tabs>
+  <Tab title="From Marketplace / Open VSX">
+    <Steps>
+      <Step title="Open Extensions">
+        Press `Ctrl+Shift+X` (or `Cmd+Shift+X` on macOS) in your editor.
+      </Step>
+      <Step title="Search for ScanDrix">
+        Search for `scandrix.scandrix-vscode` (**ScanDrix AI Code Review**) and click **Install**.
+      </Step>
+      <Step title="Verify Git dependency">
+        Ensure the built-in `vscode.git` extension is enabled so ScanDrix can detect repositories, branches, and local diffs.
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="Install Local .vsix (Development / Air-Gapped)">
+    <Steps>
+      <Step title="Build and package the extension">
+        From the repository's `scandrix-vscode/` directory:
+
+        ```bash
+        npm install
+        npm run typecheck
+        npm run build
+        npx @vscode/vsce package
+        ```
+
+        This produces `scandrix-vscode-0.1.0.vsix`.
+      </Step>
+      <Step title="Install in your editor">
+        Run the CLI for your editor (or use **Extensions → `...` → Install from VSIX...**):
+
+        ```bash
+        code --install-extension scandrix-vscode-0.1.0.vsix
+        # or: cursor / antigravity / codium --install-extension scandrix-vscode-0.1.0.vsix
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Next Steps
+
+<CardGroup cols={3}>
+  <Card title="IDE Authentication (PKCE)" icon="shield-check" href="/en/how_to_use/ide_extension/authentication">
+    Sign in securely with browser PKCE, multi-workspace switching, or self-hosted URLs.
+  </Card>
+  <Card title="Local Reviews & Fix with AI" icon="code-pull-request" href="/en/how_to_use/ide_extension/reviews_and_findings">
+    Stream inline findings, apply drift-checked suggestions, and hand off fixes to AI agents.
+  </Card>
+  <Card title="Settings, Safety & CLI" icon="terminal" href="/en/how_to_use/ide_extension/settings_and_cli">
+    Configure secret redaction, Restricted Mode, and the headless scandrix CLI.
+  </Card>
+</CardGroup>

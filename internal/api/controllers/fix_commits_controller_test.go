@@ -55,8 +55,10 @@ type fakeFixSandboxInstance struct {
 	p  *fakeFixSandboxProvider
 }
 
-func (s *fakeFixSandboxInstance) GetID() uuid.UUID                                { return s.id }
-func (s *fakeFixSandboxInstance) GetTier() sandboxContracts.SandboxTier           { return sandboxContracts.TierMicroVM }
+func (s *fakeFixSandboxInstance) GetID() uuid.UUID { return s.id }
+func (s *fakeFixSandboxInstance) GetTier() sandboxContracts.SandboxTier {
+	return sandboxContracts.TierMicroVM
+}
 func (s *fakeFixSandboxInstance) GetRepoDir() string                              { return "/workspace/repo" }
 func (s *fakeFixSandboxInstance) GetBaseBranch() string                           { return "main" }
 func (s *fakeFixSandboxInstance) RemoteCommands() sandboxContracts.RemoteCommands { return nil }

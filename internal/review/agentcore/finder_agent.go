@@ -71,7 +71,17 @@ var SubmitResultSchema = contracts.JSONSchema{
 					"confidence":         {Type: "number"},
 					"ruleUuid":           {Type: "string"},
 				},
-				Required: []string{"relevantFile", "suggestionContent", "existingCode", "improvedCode"},
+				Required: []string{
+					"relevantFile",
+					"label",
+					"severity",
+					"oneSentenceSummary",
+					"relevantLinesStart",
+					"relevantLinesEnd",
+					"suggestionContent",
+					"existingCode",
+					"improvedCode",
+				},
 			},
 		},
 	},
@@ -98,6 +108,7 @@ type FinderAgentParams struct {
 	SkipSynthesisRescue   bool
 	RecoverProse          ProseRecoverer
 	MakeResampleSpec      func() contracts.AgentSpec
+	VerifierRunner        contracts.AgentRunner
 }
 
 // BuildFinderAgentSpec constructs the production AgentSpec assembled on agent-harness.
@@ -613,20 +624,20 @@ func RunFinderWithVerification(
 		return findings, state, nil
 	}
 
-	// 1. Initial verification pass across all candidate findings
+	// 1. Initial verification pass across all candidate findings (fail-closed on pass error).
 	verificationResults, verErr := orchestration.RunVerificationPass(ctx, orchestration.VerificationPassParams[FinderSuggestion]{
 		Candidates:  findings,
 		Verifier:    verifier,
 		Concurrency: 4,
 	}, toolCtx)
 	if verErr != nil {
-		return findings, state, nil
+		return nil, state, fmt.Errorf("verification pass failed: %w", verErr)
 	}
 
 	kept := verificationResults.Kept
 
 	// 2. EVIDENCE GATE: a finding kept WITHOUT the finder having investigated its file
-	// is not trusted blindly — it gets a thorough FULL re-verify
+	// is not trusted blindly — it gets a thorough FULL re-verify (using cross-family VerifierRunner when set).
 	investigated := StrongFilesFromRun(state)
 	var unevidenced []FinderSuggestion
 	for _, f := range kept {
@@ -636,19 +647,17 @@ func RunFinderWithVerification(
 	}
 
 	if len(unevidenced) > 0 {
-		fullVerifierSpec := BuildVerifierAgentSpec(BuildVerifierSpecParams{
+		gateRunner := params.VerifierRunner
+		if gateRunner == nil {
+			gateRunner = runner
+		}
+		gateVerifier := NewSuggestionVerifier(gateRunner, BuildVerifierSpecParams{
 			ModelID:   "verified-evidence-gate",
 			AgentName: "evidence-gate-verifier",
 			Tools:     params.Tools,
 			MaxSteps:  10,
 			ForceFull: true,
 		})
-		gateVerifier := NewSuggestionVerifier(runner, BuildVerifierSpecParams{
-			Tools:     params.Tools,
-			MaxSteps:  10,
-			ForceFull: true,
-		})
-		_ = fullVerifierSpec
 
 		gateResults, gateErr := orchestration.RunVerificationPass(ctx, orchestration.VerificationPassParams[FinderSuggestion]{
 			Candidates:  unevidenced,
@@ -656,7 +665,20 @@ func RunFinderWithVerification(
 			Concurrency: 4,
 		}, toolCtx)
 
-		if gateErr == nil {
+		if gateErr != nil {
+			// Fail closed for unevidenced findings when evidence gate cannot execute.
+			unevidencedSet := make(map[string]struct{}, len(unevidenced))
+			for _, u := range unevidenced {
+				unevidencedSet[u.RelevantFile+"::"+u.SuggestionContent] = struct{}{}
+			}
+			var evidencedOnly []FinderSuggestion
+			for _, f := range kept {
+				if _, un := unevidencedSet[f.RelevantFile+"::"+f.SuggestionContent]; !un {
+					evidencedOnly = append(evidencedOnly, f)
+				}
+			}
+			kept = evidencedOnly
+		} else {
 			droppedSet := make(map[string]struct{})
 			for _, d := range gateResults.Dropped {
 				droppedSet[d.Candidate.RelevantFile+"::"+d.Candidate.SuggestionContent] = struct{}{}

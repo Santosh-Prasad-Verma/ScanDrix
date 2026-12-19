@@ -157,4 +157,3 @@ func StripNullProps(val any) any {
 		return v
 	}
 }
-

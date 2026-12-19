@@ -141,3 +141,49 @@ func TestNonOwnerStillDeniedManageOnRules(t *testing.T) {
 		t.Error("a viewer must not be allowed to manage members")
 	}
 }
+
+func TestSecurityThreeTierRBAC(t *testing.T) {
+	pe := rbac.NewPolicyEngine()
+
+	// Security Read tier: Viewer, Member, Admin, Owner can all read security findings/scans
+	for _, role := range []models.UserRole{models.RoleViewer, models.RoleMember, models.RoleAdmin, models.RoleOwner} {
+		if !pe.Can(role, rbac.ActionRead, rbac.ResourceSecurity) {
+			t.Errorf("role %q must have security read access", role)
+		}
+		if err := pe.CheckPermission(role, rbac.PermSecurityRead); err != nil {
+			t.Errorf("role %q failed PermSecurityRead: %v", role, err)
+		}
+	}
+
+	// Security Write tier: Viewer denied; Member, Admin, Owner allowed
+	if pe.Can(models.RoleViewer, rbac.ActionCreate, rbac.ResourceSecurity) || pe.Can(models.RoleViewer, rbac.ActionUpdate, rbac.ResourceSecurity) {
+		t.Error("viewer must be denied security write access")
+	}
+	if err := pe.CheckPermission(models.RoleViewer, rbac.PermSecurityWrite); err == nil {
+		t.Error("viewer must fail PermSecurityWrite")
+	}
+	for _, role := range []models.UserRole{models.RoleMember, models.RoleAdmin, models.RoleOwner} {
+		if !pe.Can(role, rbac.ActionUpdate, rbac.ResourceSecurity) {
+			t.Errorf("role %q must have security write access", role)
+		}
+		if err := pe.CheckPermission(role, rbac.PermSecurityWrite); err != nil {
+			t.Errorf("role %q failed PermSecurityWrite: %v", role, err)
+		}
+	}
+
+	// Security Admin tier: Viewer & Member denied; Admin & Owner allowed
+	if pe.Can(models.RoleMember, rbac.ActionManage, rbac.ResourceSecurity) {
+		t.Error("member must be denied security admin manage access")
+	}
+	if err := pe.CheckPermission(models.RoleMember, rbac.PermSecurityAdmin); err == nil {
+		t.Error("member must fail PermSecurityAdmin")
+	}
+	for _, role := range []models.UserRole{models.RoleAdmin, models.RoleOwner} {
+		if !pe.Can(role, rbac.ActionManage, rbac.ResourceSecurity) {
+			t.Errorf("role %q must have security admin manage access", role)
+		}
+		if err := pe.CheckPermission(role, rbac.PermSecurityAdmin); err != nil {
+			t.Errorf("role %q failed PermSecurityAdmin: %v", role, err)
+		}
+	}
+}

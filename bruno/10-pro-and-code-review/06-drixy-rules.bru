@@ -1,0 +1,21 @@
+meta {
+  name: 06 - Drixy Rules List
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/drixy-rules/find-by-organization-id
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

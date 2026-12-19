@@ -13,6 +13,15 @@ This document is the authoritative compliance register for quarterly database di
 
 ## Historical Drill Log
 
+### Pre-Release Local PG16 Schema & RLS Verification: 2026-12-16 (Dev Container)
+- **Timestamp (UTC):** 2026-12-16
+- **Operator:** Engineering Audit Remediation (`scandrix-audit-test-pg`, `pgvector/pgvector:pg16` local container — NOT a live Neon/Supabase production drill)
+- **Migration Level Verified:** `119_workspace_enforce_mfa.sql` (including `117_concurrent_indexes_and_trgm.notx.sql` and `002_least_privilege_runtime_role.sql`)
+- **Integrity Checks:**
+  - `FORCE ROW LEVEL SECURITY` verified across all multi-tenant tables under non-superuser `scandrix_runtime`
+  - `analytics_pull_request_events` 2027–2028 partitions verified
+  - Live production Neon → ephemeral PG16 weekly CI drill automated in `.github/workflows/supabase-keepalive-and-neon-backup.yml` (pending scheduled run with live repository secrets)
+
 ### Drill Record: 2026-10-15 11:15:00 UTC
 - **Timestamp (UTC):** 2026-10-15 11:15:00 UTC
 - **Operator:** Security & Infrastructure Engineering (`ci-automation`)

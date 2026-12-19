@@ -130,11 +130,21 @@ func (a *ProvenanceAttestor) GenerateSLSAStatement(pred ReviewAttestationPredica
 				"pull_number":     pred.PullRequestNumber,
 				"rules_evaluated": pred.EvaluatedRules,
 			},
-			InternalParameters: map[string]any{
-				"workspace_id":    pred.WorkspaceID.String(),
-				"review_id":       reviewID.String(),
-				"consensus_score": pred.ConsensusScore,
-			},
+			InternalParameters: func() map[string]any {
+				m := map[string]any{
+					"workspace_id": pred.WorkspaceID.String(),
+					"review_id":    reviewID.String(),
+				}
+				if pred.ConsensusScore != nil {
+					m["consensus_score"] = *pred.ConsensusScore
+				} else {
+					m["consensus_score"] = nil
+				}
+				if len(pred.Unavailable) > 0 {
+					m["unavailable"] = pred.Unavailable
+				}
+				return m
+			}(),
 			ResolvedDependencies: []ResourceDescriptor{
 				{
 					Name: pred.RepoNamespace,
@@ -195,6 +205,14 @@ func (a *ProvenanceAttestor) AttestAndSign(pred ReviewAttestationPredicate) (*DS
 func (a *ProvenanceAttestor) AttestAndSignSLSA(pred ReviewAttestationPredicate, reviewID uuid.UUID, startTime time.Time) (*DSSEEnvelope, error) {
 	stmt := a.GenerateSLSAStatement(pred, reviewID, startTime)
 	return a.signStatement(stmt)
+}
+
+// KeyID returns the attestor's active key identifier.
+func (a *ProvenanceAttestor) KeyID() string {
+	if a == nil {
+		return ""
+	}
+	return a.keyID
 }
 
 func (a *ProvenanceAttestor) signStatement(stmt any) (*DSSEEnvelope, error) {
@@ -306,7 +324,7 @@ func (a *ProvenanceAttestor) verifyEnvelopeRaw(env *DSSEEnvelope, pubKey ed25519
 // "DSSEv1" + " " + len(type) + " " + type + " " + len(body) + " " + body
 func ComputeDSSEPAE(payloadType string, payload []byte) []byte {
 	header := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	pae := make([]byte, 0, len(header)+len(payload))
+	pae := make([]byte, 0)
 	pae = append(pae, []byte(header)...)
 	pae = append(pae, payload...)
 	return pae

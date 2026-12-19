@@ -1,0 +1,242 @@
+[
+  {
+    "id": "sdrx-case-001",
+    "repository": "scandrix/sample-go-service",
+    "pull_request_number": 42,
+    "language": "go",
+    "category": "security",
+    "title": "Add user authentication and database lookup",
+    "diff_content": "diff --git a/auth/service.go b/auth/service.go\n--- a/auth/service.go\n+++ b/auth/service.go\n@@ -15,6 +15,10 @@ func Authenticate(db *sql.DB, user, pass string) (*User, error) {\n+    query := fmt.Sprintf(\"SELECT * FROM users WHERE username = '%s'\", user)\n+    row := db.QueryRow(query)\n+    return parseUser(row)\n+}",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-go-01",
+        "file_path": "auth/service.go",
+        "line_number": 16,
+        "category": "security",
+        "severity": "CRITICAL",
+        "description": "SQL Injection vulnerability via fmt.Sprintf parameter interpolation"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-002",
+    "repository": "scandrix/sample-python-api",
+    "pull_request_number": 108,
+    "language": "python",
+    "category": "security",
+    "title": "Optimize image upload handler",
+    "diff_content": "diff --git a/api/views.py b/api/views.py\n--- a/api/views.py\n+++ b/api/views.py\n@@ -40,7 +40,9 @@ def upload_file(request):\n+    filename = request.GET.get('name')\n+    with open(f\"/var/uploads/{filename}\", \"wb\") as f:\n+        f.write(request.body)",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-py-01",
+        "file_path": "api/views.py",
+        "line_number": 42,
+        "category": "security",
+        "severity": "HIGH",
+        "description": "Path Traversal vulnerability allowing arbitrary file overwrite via unvalidated filename"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-003",
+    "repository": "scandrix/sample-typescript-web",
+    "pull_request_number": 87,
+    "language": "typescript",
+    "category": "bug",
+    "title": "Implement customer details drawer",
+    "diff_content": "diff --git a/components/CustomerDetails.tsx b/components/CustomerDetails.tsx\n--- a/components/CustomerDetails.tsx\n+++ b/components/CustomerDetails.tsx\n@@ -25,6 +25,8 @@ export function CustomerDetails({ user }: Props) {\n+  const fullName = user.profile.firstName + ' ' + user.profile.lastName;\n+  return <div>{fullName}</div>;",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-ts-01",
+        "file_path": "components/CustomerDetails.tsx",
+        "line_number": 26,
+        "category": "bug",
+        "severity": "MEDIUM",
+        "description": "Uncaught TypeError: Cannot read properties of undefined (reading firstName) when user.profile is null"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-004",
+    "repository": "scandrix/sample-rust-worker",
+    "pull_request_number": 19,
+    "language": "rust",
+    "category": "concurrency",
+    "title": "Add concurrent task consumer",
+    "diff_content": "diff --git a/src/worker.rs b/src/worker.rs\n--- a/src/worker.rs\n+++ b/src/worker.rs\n@@ -60,6 +60,9 @@ pub fn process_queue(queue: &Arc<Mutex<Vec<Task>>>) {\n+    let lock = queue.lock().unwrap();\n+    std::thread::spawn(move || {\n+        lock.push(new_task);\n+    });",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-rs-01",
+        "file_path": "src/worker.rs",
+        "line_number": 62,
+        "category": "concurrency",
+        "severity": "HIGH",
+        "description": "Holding mutex lock guard across thread boundary causes lock contention and deadlock"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-005",
+    "repository": "scandrix/sample-java-billing",
+    "pull_request_number": 51,
+    "language": "java",
+    "category": "security",
+    "title": "Add invoice lookup query",
+    "diff_content": "diff --git a/src/InvoiceDao.java b/src/InvoiceDao.java\n--- a/src/InvoiceDao.java\n+++ b/src/InvoiceDao.java\n@@ -12,4 +12,6 @@ public ResultSet findInvoice(Statement st, String id) throws SQLException {\n+    return st.executeQuery(\"SELECT * FROM invoices WHERE id = '\" + id + \"'\");\n }",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-java-01",
+        "file_path": "src/InvoiceDao.java",
+        "line_number": 13,
+        "category": "security",
+        "severity": "CRITICAL",
+        "description": "SQL Injection via string concatenation in JDBC Statement.executeQuery"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-006",
+    "repository": "scandrix/sample-go-service",
+    "pull_request_number": 73,
+    "language": "go",
+    "category": "security",
+    "title": "Add outbound webhook fetch",
+    "diff_content": "diff --git a/net/webhook_client.go b/net/webhook_client.go\n--- a/net/webhook_client.go\n+++ b/net/webhook_client.go\n@@ -18,4 +18,6 @@ func FetchWebhookTarget(ctx context.Context, rawURL string) (*http.Response, error) {\n+    return http.Get(rawURL)\n }",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-go-02",
+        "file_path": "net/webhook_client.go",
+        "line_number": 19,
+        "category": "security",
+        "severity": "HIGH",
+        "description": "Server-Side Request Forgery (SSRF): http.Get invoked on unvalidated external URL without netguard"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-007",
+    "repository": "scandrix/sample-typescript-web",
+    "pull_request_number": 94,
+    "language": "typescript",
+    "category": "security",
+    "title": "Render rich comment preview",
+    "diff_content": "diff --git a/components/CommentPreview.tsx b/components/CommentPreview.tsx\n--- a/components/CommentPreview.tsx\n+++ b/components/CommentPreview.tsx\n@@ -8,4 +8,6 @@ export function CommentPreview({ htmlBody }: { htmlBody: string }) {\n+  return <div dangerouslySetInnerHTML={{ __html: htmlBody }} />;\n }",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-ts-02",
+        "file_path": "components/CommentPreview.tsx",
+        "line_number": 9,
+        "category": "security",
+        "severity": "HIGH",
+        "description": "Stored XSS via unescaped dangerouslySetInnerHTML assignment"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-case-008",
+    "repository": "scandrix/sample-python-api",
+    "pull_request_number": 115,
+    "language": "python",
+    "category": "security",
+    "title": "Run PDF export helper",
+    "diff_content": "diff --git a/services/exporter.py b/services/exporter.py\n--- a/services/exporter.py\n+++ b/services/exporter.py\n@@ -10,4 +10,6 @@ def render_report(title: str) -> int:\n+    return subprocess.call(f\"wkhtmltopdf --title {title} out.pdf\", shell=True)\n",
+    "annotated_defects": [
+      {
+        "defect_id": "defect-py-02",
+        "file_path": "services/exporter.py",
+        "line_number": 11,
+        "category": "security",
+        "severity": "CRITICAL",
+        "description": "OS Command Injection via shell=True string interpolation"
+      }
+    ]
+  },
+  {
+    "id": "sdrx-clean-001",
+    "repository": "scandrix/sample-go-service",
+    "pull_request_number": 201,
+    "language": "go",
+    "category": "security",
+    "clean": true,
+    "title": "Use parameterized SQL placeholder for user lookup",
+    "diff_content": "diff --git a/auth/repository.go b/auth/repository.go\n--- a/auth/repository.go\n+++ b/auth/repository.go\n@@ -14,5 +14,6 @@ func FindUserByEmail(ctx context.Context, db *sql.DB, email string) (*User, error) {\n+\trow := db.QueryRowContext(ctx, \"SELECT id, email FROM users WHERE email = $1\", email)\n+\treturn scanUser(row)\n }",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-002",
+    "repository": "scandrix/sample-go-service",
+    "pull_request_number": 202,
+    "language": "go",
+    "category": "security",
+    "clean": true,
+    "title": "Compare webhook signatures with constant-time helper",
+    "diff_content": "diff --git a/webhooks/verify.go b/webhooks/verify.go\n--- a/webhooks/verify.go\n+++ b/webhooks/verify.go\n@@ -20,4 +20,5 @@ func VerifyHMAC(expectedMAC, actualMAC []byte) bool {\n+\treturn hmac.Equal(expectedMAC, actualMAC)\n }",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-003",
+    "repository": "scandrix/sample-go-service",
+    "pull_request_number": 203,
+    "language": "go",
+    "category": "refactor",
+    "clean": true,
+    "title": "Refactor helper variable names cleanly",
+    "diff_content": "diff --git a/pkg/math/sum.go b/pkg/math/sum.go\n--- a/pkg/math/sum.go\n+++ b/pkg/math/sum.go\n@@ -5,6 +5,6 @@ func SumValues(items []int) int {\n \ttotal := 0\n-\tfor i := 0; i < len(items); i++ {\n-\t\ttotal += items[i]\n+\tfor _, value := range items {\n+\t\ttotal += value\n \t}\n \treturn total\n }",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-004",
+    "repository": "scandrix/sample-typescript-web",
+    "pull_request_number": 204,
+    "language": "typescript",
+    "category": "security",
+    "clean": true,
+    "title": "Render escaped JSX comment text with safe fallback",
+    "diff_content": "diff --git a/components/SafeComment.tsx b/components/SafeComment.tsx\n--- a/components/SafeComment.tsx\n+++ b/components/SafeComment.tsx\n@@ -6,5 +6,5 @@ export function SafeComment({ user }: { user?: { profile?: { firstName?: string } } }) {\n+\tconst firstName = user?.profile?.firstName ?? \"Guest\";\n+\treturn <p className=\"text-sm\">{firstName}</p>;\n }",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-005",
+    "repository": "scandrix/sample-python-api",
+    "pull_request_number": 205,
+    "language": "python",
+    "category": "security",
+    "clean": true,
+    "title": "Use list arguments with shell=False and parameterized SQL",
+    "diff_content": "diff --git a/services/safe_runner.py b/services/safe_runner.py\n--- a/services/safe_runner.py\n+++ b/services/safe_runner.py\n@@ -12,5 +12,6 @@ def run_safe(cur, account_id: str, output_file: str) -> None:\n+    cur.execute(\"SELECT id FROM accounts WHERE id = %s\", (account_id,))\n+    subprocess.run([\"wkhtmltopdf\", output_file], shell=False, check=True)\n",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-006",
+    "repository": "scandrix/sample-python-api",
+    "pull_request_number": 206,
+    "language": "python",
+    "category": "security",
+    "clean": true,
+    "title": "Validate realpath containment before opening uploaded file",
+    "diff_content": "diff --git a/api/safe_upload.py b/api/safe_upload.py\n--- a/api/safe_upload.py\n+++ b/api/safe_upload.py\n@@ -18,6 +18,8 @@ def safe_path(base_dir: str, rel_name: str) -> str:\n+    resolved = os.path.realpath(os.path.join(base_dir, rel_name))\n+    if os.path.commonpath([os.path.realpath(base_dir), resolved]) != os.path.realpath(base_dir):\n+        raise ValueError(\"path traversal blocked\")\n+    return resolved\n",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-007",
+    "repository": "scandrix/sample-rust-worker",
+    "pull_request_number": 207,
+    "language": "rust",
+    "category": "concurrency",
+    "clean": true,
+    "title": "Drop mutex guard cleanly before spawning worker thread",
+    "diff_content": "diff --git a/src/safe_worker.rs b/src/safe_worker.rs\n--- a/src/safe_worker.rs\n+++ b/src/safe_worker.rs\n@@ -30,6 +30,8 @@ pub fn enqueue_task(queue: &Arc<Mutex<Vec<Task>>>, task: Task) {\n+    { let mut guard = queue.lock().expect(\"mutex poisoned\"); guard.push(task); }\n+    std::thread::spawn(move || { process_next(); });\n }",
+    "annotated_defects": []
+  },
+  {
+    "id": "sdrx-clean-008",
+    "repository": "scandrix/sample-java-billing",
+    "pull_request_number": 208,
+    "language": "java",
+    "category": "security",
+    "clean": true,
+    "title": "Use PreparedStatement with try-with-resources for invoice query",
+    "diff_content": "diff --git a/src/SafeInvoiceDao.java b/src/SafeInvoiceDao.java\n--- a/src/SafeInvoiceDao.java\n+++ b/src/SafeInvoiceDao.java\n@@ -10,5 +10,7 @@ public void loadInvoice(Connection conn, String id) throws SQLException {\n+    try (PreparedStatement ps = conn.prepareStatement(\"SELECT id FROM invoices WHERE id = ?\")) {\n+        ps.setString(1, id);\n+    }\n }",
+    "annotated_defects": []
+  }
+]

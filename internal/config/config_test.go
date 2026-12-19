@@ -64,7 +64,6 @@ func TestProductionBootsWithoutObjectStorage(t *testing.T) {
 		"S3_BUCKET":               "",
 		"S3_ACCESS_KEY_ID":        "",
 		"S3_SECRET_ACCESS_KEY":    "",
-		"SUPABASE_STORAGE_BUCKET": "",
 	} {
 		t.Setenv(k, v)
 	}
@@ -234,7 +233,7 @@ func TestConfigS3PrimaryAndAvatarBucket(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "legacy-aws-key")
 	t.Setenv("S3_SECRET_ACCESS_KEY", "b2-secret")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "legacy-aws-secret")
-	t.Setenv("SUPABASE_AVATAR_BUCKET", "custom-avatars")
+	t.Setenv("AVATAR_BUCKET", "custom-avatars")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -243,8 +242,8 @@ func TestConfigS3PrimaryAndAvatarBucket(t *testing.T) {
 	if cfg.S3AccessKeyID != "b2-key-id" || cfg.S3SecretAccessKey != "b2-secret" {
 		t.Fatalf("expected S3_* keys to override AWS_* fallbacks, got accessKey=%q", cfg.S3AccessKeyID)
 	}
-	if cfg.SupabaseAvatarBucket != "custom-avatars" {
-		t.Fatalf("expected SUPABASE_AVATAR_BUCKET=custom-avatars, got %q", cfg.SupabaseAvatarBucket)
+	if cfg.AvatarBucket != "custom-avatars" {
+		t.Fatalf("expected AVATAR_BUCKET=custom-avatars, got %q", cfg.AvatarBucket)
 	}
 }
 
@@ -297,9 +296,6 @@ func TestConfigNoUnsafeProductionFallbacks(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
 	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "prod-test-encryption-key-32-bytes!!")
 	t.Setenv("REDIS_URL", "")
-	t.Setenv("SUPABASE_SERVICE_ROLE_KEY", "")
-	t.Setenv("SUPABASE_SECRET_KEY", "")
-	t.Setenv("SUPABASE_ANON_KEY", "public-anon-key-must-never-become-service-key")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -307,9 +303,6 @@ func TestConfigNoUnsafeProductionFallbacks(t *testing.T) {
 	}
 	if cfg.RedisURL != "" {
 		t.Fatalf("production must not fall back to %q when REDIS_URL is unset", cfg.RedisURL)
-	}
-	if cfg.SupabaseServiceKey != "" {
-		t.Fatalf("SupabaseServiceKey must not fall back to SUPABASE_ANON_KEY")
 	}
 
 	t.Setenv("APP_ENV", "development")
@@ -446,10 +439,8 @@ func TestConfigProductionFailClosedVLLMAndURLs(t *testing.T) {
 
 func TestNeonPrimaryDatabasePrecedence(t *testing.T) {
 	t.Setenv("APP_ENV", "development")
-	t.Setenv("SUPABASE_POOLER_URL", "postgres://sb:pw@aws-0.pooler.supabase.com:6543/postgres")
-	t.Setenv("SUPABASE_DIRECT_URL", "postgres://sb:pw@aws-0.pooler.supabase.com:5432/postgres")
-	t.Setenv("NEON_DATABASE_URL", "postgres://neon:pw@ep-main-pooler.aws.neon.tech/neondb?sslmode=require")
-	t.Setenv("DATABASE_URL_UNPOOLED", "postgres://neon:pw@ep-main.aws.neon.tech/neondb?sslmode=require")
+	t.Setenv("NEON_DATABASE_URL", "postgres://neon-fallback:pw@ep-fallback-pooler.aws.neon.tech/neondb?sslmode=require")
+	t.Setenv("DATABASE_URL_UNPOOLED", "postgres://neon-unpooled:pw@ep-unpooled.aws.neon.tech/neondb?sslmode=require")
 	t.Setenv("DATABASE_URL", "postgres://neon:pw@ep-main-pooler.aws.neon.tech/neondb?sslmode=require")
 	t.Setenv("MIGRATION_DATABASE_URL", "postgres://neon:pw@ep-main.aws.neon.tech/neondb?sslmode=require")
 
@@ -458,12 +449,9 @@ func TestNeonPrimaryDatabasePrecedence(t *testing.T) {
 		t.Fatalf("config.Load failed: %v", err)
 	}
 	if cfg.DatabaseURL != "postgres://neon:pw@ep-main-pooler.aws.neon.tech/neondb?sslmode=require" {
-		t.Fatalf("expected DATABASE_URL (Neon primary) to take precedence over SUPABASE_POOLER_URL, got %q", cfg.DatabaseURL)
+		t.Fatalf("expected DATABASE_URL (Neon primary) to take precedence over NEON_DATABASE_URL, got %q", cfg.DatabaseURL)
 	}
-	if cfg.SupabaseDirectURL != "postgres://neon:pw@ep-main.aws.neon.tech/neondb?sslmode=require" {
-		t.Fatalf("expected MIGRATION_DATABASE_URL (Neon unpooled) to take precedence over SUPABASE_DIRECT_URL, got %q", cfg.SupabaseDirectURL)
+	if cfg.DatabaseDirectURL != "postgres://neon:pw@ep-main.aws.neon.tech/neondb?sslmode=require" {
+		t.Fatalf("expected MIGRATION_DATABASE_URL (Neon unpooled) to take precedence over DATABASE_URL_UNPOOLED, got %q", cfg.DatabaseDirectURL)
 	}
 }
-
-
-

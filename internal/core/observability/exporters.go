@@ -32,9 +32,7 @@ func NewMemoryExporter() *MemoryExporter {
 func (m *MemoryExporter) Export(ctx context.Context, spans []*SpanData) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, s := range spans {
-		m.spans = append(m.spans, s)
-	}
+	m.spans = append(m.spans, spans...)
 	return nil
 }
 
@@ -278,7 +276,7 @@ func (e *OTLPExporter) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// PostgresTelemetryExporter persists span telemetry into Supabase PostgreSQL JSONB tables.
+// PostgresTelemetryExporter persists span telemetry into PostgreSQL JSONB tables.
 type PostgresTelemetryExporter struct {
 	db *sql.DB
 }

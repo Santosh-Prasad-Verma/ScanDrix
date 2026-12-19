@@ -455,6 +455,13 @@ func (h *AzureReposRequestHelper) CompletePullRequest(ctx context.Context, orgNa
 	return &pr, nil
 }
 
+// AbandonPullRequest closes an Azure DevOps pull request by setting its status to "abandoned".
+func (h *AzureReposRequestHelper) AbandonPullRequest(ctx context.Context, orgName, token, projectID, repoID string, prID int) error {
+	apiPath := fmt.Sprintf("/%s/_apis/git/repositories/%s/pullrequests/%d", url.PathEscape(projectID), url.PathEscape(repoID), prID)
+	_, _, err := h.doRequest(ctx, orgName, token, http.MethodPatch, apiPath, map[string]any{"status": "abandoned"})
+	return err
+}
+
 func (h *AzureReposRequestHelper) UpdatePullRequestDescription(ctx context.Context, orgName, token, projectID, repoID string, prID int, description string) error {
 	apiPath := fmt.Sprintf("/%s/_apis/git/repositories/%s/pullrequests/%d", url.PathEscape(projectID), url.PathEscape(repoID), prID)
 	body := map[string]any{

@@ -1,6 +1,8 @@
 package notifications
 
 import (
+	"context"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/internal/database"
@@ -120,6 +122,9 @@ func NewEngineWithClient(
 	// 3. Application Services
 	rateLimiter := application.NewNotificationRateLimiter(rdb)
 	sseService := application.NewNotificationSseService()
+	if rdb != nil {
+		sseService.AttachRedis(context.Background(), rdb)
+	}
 
 	dispatcher := application.NewNotificationDispatcherService(
 		adapters,
@@ -153,6 +158,13 @@ func NewEngineWithClient(
 		EmailRegistry:   emailRegistry,
 		InAppRegistry:   inAppRegistry,
 		emailAdapter:    emailAdapter,
+	}
+}
+
+// Close releases background Redis subscription resources held by the notification engine.
+func (e *Engine) Close() {
+	if e != nil && e.SSE != nil {
+		e.SSE.Close()
 	}
 }
 

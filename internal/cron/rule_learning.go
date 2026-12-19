@@ -52,7 +52,7 @@ func (r *RuleLearningCron) Run(ctx context.Context) error {
 		return nil
 	}
 
-	start := time.Now()
+	start := time.Now().UTC()
 	workspaces, err := r.repo.ListWorkspaces(ctx)
 	if err != nil {
 		slog.Error("RuleLearningCron failed listing workspaces", "error", err)
@@ -63,7 +63,7 @@ func (r *RuleLearningCron) Run(ctx context.Context) error {
 		return nil
 	}
 
-	reports, err := r.repo.GetRepositoryReportsData(ctx, time.Now().AddDate(0, 0, -14))
+	reports, err := r.repo.GetRepositoryReportsData(ctx, start.AddDate(0, 0, -14))
 	if err != nil {
 		slog.Error("RuleLearningCron failed querying repository reports", "error", err)
 		return err

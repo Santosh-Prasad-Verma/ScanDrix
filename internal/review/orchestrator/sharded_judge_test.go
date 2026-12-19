@@ -208,4 +208,3 @@ func TestBuildPRShardUserPrompt_DiffBudgetCapping(t *testing.T) {
 	assert.Contains(t, prompt, "diff omitted — PR diff budget exceeded")
 	assert.Contains(t, prompt, "Respond in Portuguese (Brazil)")
 }
-

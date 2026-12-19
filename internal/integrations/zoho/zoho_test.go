@@ -8,7 +8,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/joho/godotenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -17,8 +16,6 @@ func TestLiveZohoConnection(t *testing.T) {
 	if os.Getenv("RUN_LIVE_TEST") == "" {
 		t.Skip("skipping live Zoho CRM test; set RUN_LIVE_TEST=1 to run")
 	}
-	_ = godotenv.Load("../../../.env")
-	_ = godotenv.Load(".env")
 	client := NewClientFromEnv()
 	require.True(t, client.IsEnabled())
 

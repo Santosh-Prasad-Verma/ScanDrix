@@ -51,7 +51,7 @@ func (c *WebhookHealthController) Routes() chi.Router {
 func (c *WebhookHealthController) handleGetWebhookHealth(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -61,7 +61,7 @@ func (c *WebhookHealthController) handleGetWebhookHealth(w http.ResponseWriter, 
 		var err error
 		delivered, pending, retrying, dlq, lastEventAt, err = c.repo.GetOutboxMetrics(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying webhook health"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying webhook health", nil)
 			return
 		}
 	}
@@ -97,7 +97,7 @@ type oldestPendingOutboxProvider interface {
 func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -108,7 +108,7 @@ func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *h
 		var err error
 		_, pending, retrying, dlq, lastEventAt, err = c.repo.GetOutboxMetrics(r.Context(), wsID)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying outbox lag"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying outbox lag", nil)
 			return
 		}
 		if provider, ok := c.repo.(oldestPendingOutboxProvider); ok {
@@ -137,7 +137,7 @@ func (c *WebhookHealthController) handleGetOutboxLag(w http.ResponseWriter, r *h
 func (c *WebhookHealthController) handleRetryDLQ(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -145,7 +145,7 @@ func (c *WebhookHealthController) handleRetryDLQ(w http.ResponseWriter, r *http.
 	if c.repo != nil {
 		count, err := c.repo.RetryDeadLetterOutboxEvents(r.Context(), wsID, 100)
 		if err != nil {
-			http.Error(w, `{"error":"failed retrying dead-letter events"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed retrying dead-letter events", nil)
 			return
 		}
 		requeued = count
@@ -161,7 +161,7 @@ func (c *WebhookHealthController) handleRetryDLQ(w http.ResponseWriter, r *http.
 func (c *WebhookHealthController) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -178,7 +178,7 @@ func (c *WebhookHealthController) handleListOutboxEvents(w http.ResponseWriter, 
 		var err error
 		records, err = c.repo.ListOutboxEvents(r.Context(), wsID, limit, status)
 		if err != nil {
-			http.Error(w, `{"error":"failed querying outbox events"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying outbox events", nil)
 			return
 		}
 	}
@@ -193,14 +193,14 @@ func (c *WebhookHealthController) handleListOutboxEvents(w http.ResponseWriter, 
 func (c *WebhookHealthController) handleRetrySingleEvent(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	eventIDStr := chi.URLParam(r, "id")
 	eventID, err := uuid.Parse(eventIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid event id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid event id", nil)
 		return
 	}
 
@@ -209,7 +209,7 @@ func (c *WebhookHealthController) handleRetrySingleEvent(w http.ResponseWriter, 
 		var err error
 		success, err = c.repo.RetrySingleOutboxEvent(r.Context(), wsID, eventID)
 		if err != nil {
-			http.Error(w, `{"error":"failed scheduling event redelivery"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed scheduling event redelivery", nil)
 			return
 		}
 	}

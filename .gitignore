@@ -56,10 +56,14 @@ build/
 # nested checkouts.
 /scandrix-dashboard/
 /ScanDrix-website/
+/arXiv-2601.18844v1/
+/kodus-ai/
 /open-code-review/
-/strix/
+/pr-af/
+/code-review-graph/
 
 # 2. Test Coverage, CI Outputs & Go Profiling Artifacts
+*.vsix
 coverage/
 *.out
 *.prof
@@ -99,11 +103,14 @@ test/legacy-bruno/
 test/legacy/
 
 # Eval suites & run artifacts (import evals/benchmark)
-/evals/
+/evals/*
+!/evals/benchmark/
 /tests/evals/
 /internal/review/eval_scenarios_test.go
 evals/**/results/
 evals/**/runs/
+**/benchmark-results*.json
+**/eval-results*.json
 
 # 3. Environment Variables & Secret Credentials (Master Rule 1.5)
 .env
@@ -137,6 +144,9 @@ Thumbs.db
 .cursor/
 *.swp
 *.swo
+*.bak
+*.orig
+*.rej
 *~
 *.sublime-workspace
 *.sublime-project
@@ -154,6 +164,8 @@ prompt.md
 SCANDRIX_ENGINEERING_MASTERCLASS.md
 SCANDRIX_ARCHITECTURE_TECH_STACK.md
 MARKETING_LAUNCH_PACK.md
+/N8N_CODESPACES_SETUP.md
+extension.md
 
 # Scratch, draft & local temporary markdown files
 *.draft.md
@@ -199,5 +211,9 @@ zap_report.md
 /scandrix-cli
 skills-lock.json
 .opencode
-CODE.md
-cta.md
+launch.md
+
+# JetBrains Gradle / IntelliJ Platform build caches
+.gradle/
+.kotlin/
+.intellijPlatform/

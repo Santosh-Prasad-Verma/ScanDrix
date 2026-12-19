@@ -25,6 +25,8 @@ import (
 	"github.com/scandrix/backend/internal/platform/domain/types"
 	"github.com/scandrix/backend/internal/sandbox/previewdast"
 	"github.com/scandrix/backend/internal/scan"
+	"github.com/scandrix/backend/internal/security/sbom"
+	"github.com/scandrix/backend/internal/security/surface"
 	"github.com/scandrix/backend/internal/security/threatmodel"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -124,12 +126,52 @@ func executeDeepSecurityScanWithContext(
 		maxFiles = 200
 	}
 
-	plan, langSet := planDeepScanCandidates(treeItems, ledger, maxFiles, isFullMode)
+	plan, langSet, allCandidates := planDeepScanCandidates(treeItems, ledger, maxFiles, isFullMode)
 	selectedPaths := make([]string, 0, len(plan.Selected))
 	candByPath := make(map[string]scan.RepoFileCandidate, len(plan.Selected))
 	for _, c := range plan.Selected {
 		selectedPaths = append(selectedPaths, c.Path)
+	}
+	for _, c := range allCandidates {
 		candByPath[c.Path] = c
+	}
+	// Prioritize remainingPaths and preserve prior checkpoint stats when resuming a parent scan
+	var prevCP scan.ScanCheckpointState
+	var parentScanRef string
+	if curScan, sErr := store.GetSecurityScan(runCtx, wsID, scanID); sErr == nil && curScan != nil {
+		if curScan.ParentScanID != nil {
+			parentScanRef = *curScan.ParentScanID
+		}
+		if len(curScan.CheckpointState) > 0 {
+			if uErr := json.Unmarshal(curScan.CheckpointState, &prevCP); uErr == nil && len(prevCP.RemainingPaths) > 0 {
+				seenSel := make(map[string]bool)
+				for _, ep := range prevCP.ExaminedFiles {
+					seenSel[ep] = true
+				}
+				var resumed []string
+				for _, p := range prevCP.RemainingPaths {
+					if len(resumed) >= maxFiles {
+						break
+					}
+					if !seenSel[p] {
+						seenSel[p] = true
+						resumed = append(resumed, p)
+					}
+				}
+				for _, p := range selectedPaths {
+					if len(resumed) >= maxFiles {
+						break
+					}
+					if !seenSel[p] {
+						seenSel[p] = true
+						resumed = append(resumed, p)
+					}
+				}
+				if len(resumed) > 0 {
+					selectedPaths = resumed
+				}
+			}
+		}
 	}
 
 	ref := "main"
@@ -140,7 +182,30 @@ func executeDeepSecurityScanWithContext(
 	examinedFiles, scannedFiles, fileContents := fetchDeepScanFiles(runCtx, scmCtx, ref, selectedPaths, repoID)
 	recordUnfetchedCandidates(ledger, selectedPaths, fileContents, candByPath, scanID.String())
 
+	var activeLearningsByFP map[string]scan.SecurityLearning
+	var activeLearningsByRule map[string]scan.SecurityLearning
+	if dbRepo, ok := store.(*database.Repository); ok && dbRepo != nil && dbRepo.Client() != nil {
+		if surfStore := surface.NewStore(dbRepo.Client()); surfStore != nil {
+			if ls, lErr := surfStore.ListLearnings(runCtx, wsID, repoID); lErr == nil && len(ls) > 0 {
+				activeLearningsByFP = make(map[string]scan.SecurityLearning, len(ls))
+				activeLearningsByRule = make(map[string]scan.SecurityLearning, len(ls))
+				for _, l := range ls {
+					if l.Status != "active" {
+						continue
+					}
+					if l.FindingFingerprint != "" {
+						activeLearningsByFP[l.FindingFingerprint] = l
+					}
+					if l.FilePath != "" && l.RuleID != "" {
+						activeLearningsByRule[l.FilePath+"::"+l.RuleID] = l
+					}
+				}
+			}
+		}
+	}
+
 	findingsCountBySev := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0}
+	suppressedByLearnings := 0
 	fileFindings := make(map[string][]string)
 	upsertFinding := func(filePath, title, description, remediation, sev, cwe, vulnClass string, startLine, endLine int) {
 		sevLower := strings.ToLower(strings.TrimSpace(sev))
@@ -149,6 +214,33 @@ func executeDeepSecurityScanWithContext(
 		default:
 			sevLower = "medium"
 		}
+		stableTag := strings.TrimSpace(vulnClass)
+		if stableTag == "" {
+			stableTag = strings.TrimSpace(cwe)
+		}
+		if stableTag == "" {
+			stableTag = strings.TrimSpace(sevLower)
+		}
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%s:%s", repoID.String(), filePath, stableTag, strings.TrimSpace(title))))
+		fp := hex.EncodeToString(sum[:16])
+
+		// Check isolated security_learnings suppression before re-opening (suppressed only when ast_hash unchanged)
+		if len(activeLearningsByFP) > 0 || len(activeLearningsByRule) > 0 {
+			fileBody := fileContents[filePath]
+			curASTHash := ""
+			if fileBody != "" {
+				curASTHash = scan.NormalizedASTHash(filePath, fileBody)
+			}
+			if lr, ok := activeLearningsByFP[fp]; ok && (lr.ASTHash == "" || curASTHash == "" || lr.ASTHash == curASTHash) {
+				suppressedByLearnings++
+				return
+			}
+			if lr, ok := activeLearningsByRule[filePath+"::"+cwe]; ok && (lr.ASTHash == "" || curASTHash == "" || lr.ASTHash == curASTHash) {
+				suppressedByLearnings++
+				return
+			}
+		}
+
 		findingsCountBySev[sevLower]++
 		if filePath != "" {
 			tag := strings.TrimSpace(cwe)
@@ -160,8 +252,6 @@ func executeDeepSecurityScanWithContext(
 			}
 			fileFindings[filePath] = append(fileFindings[filePath], fmt.Sprintf("%s (%s:%d)", title, tag, startLine))
 		}
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d:%s", repoID.String(), filePath, startLine, title)))
-		fp := hex.EncodeToString(sum[:16])
 		metaBytes, _ := json.Marshal(map[string]any{
 			"cwe":                cwe,
 			"vulnerabilityClass": vulnClass,
@@ -173,13 +263,13 @@ func executeDeepSecurityScanWithContext(
 		)
 	}
 
-	// 1. Static whole-file scanner checks via internal/scan
-	scanner := scan.NewRepositoryScanner()
+	// 1. Sandboxed Deterministic Scanners (Semgrep, Gitleaks, Trivy when installed) + Native Rules + Source-to-Sink Taint Agents
 	staticMode := scan.ModeSecurity
 	if isFullMode {
 		staticMode = scan.ModeDeep
 	}
-	for _, f := range scanner.AnalyzeScannedFiles(scannedFiles, staticMode) {
+	detFindings, engineTelemetry := scan.RunDeterministicEngines(runCtx, scannedFiles, staticMode, nil)
+	for _, f := range detFindings {
 		upsertFinding(
 			f.FilePath, f.Title, f.Description, f.Remediation,
 			string(f.Severity), f.RuleID, f.Category,
@@ -223,13 +313,17 @@ func executeDeepSecurityScanWithContext(
 	coverageBytes, _ := json.Marshal(ledger.BuildTelemetrySummary(plan, examinedFiles, languages, threatReport))
 
 	outcomePayload := map[string]any{
-		"critical": findingsCountBySev["critical"],
-		"high":     findingsCountBySev["high"],
-		"medium":   findingsCountBySev["medium"],
-		"low":      findingsCountBySev["low"],
+		"critical":              findingsCountBySev["critical"],
+		"high":                  findingsCountBySev["high"],
+		"medium":                findingsCountBySev["medium"],
+		"low":                   findingsCountBySev["low"],
+		"suppressedByLearnings": suppressedByLearnings,
 	}
 	if llmUnavailableReason != "" {
 		outcomePayload["llmAuditUnavailableReason"] = llmUnavailableReason
+	}
+	if len(engineTelemetry) > 0 {
+		outcomePayload["engineTelemetry"] = engineTelemetry
 	}
 	if dastRes != nil {
 		outcomePayload["dastStatus"] = dastRes.Status
@@ -247,6 +341,68 @@ func executeDeepSecurityScanWithContext(
 		coverageBytes, threatModelBytes, outcomeBytes,
 		llmStats.totalSpendUSD, llmStats.totalInTok, llmStats.totalOutTok, llmStats.totalReqs, nil,
 	)
+	if cpStore, ok := store.(interface {
+		SaveScanCheckpoint(ctx context.Context, wsID, scanID uuid.UUID, checkpointJSON, telemetryJSON []byte) error
+	}); ok {
+		mergedSeen := make(map[string]bool, len(prevCP.ExaminedFiles)+len(examinedFiles))
+		mergedExamined := make([]string, 0, len(prevCP.ExaminedFiles)+len(examinedFiles))
+		for _, p := range prevCP.ExaminedFiles {
+			if p != "" && !mergedSeen[p] {
+				mergedSeen[p] = true
+				mergedExamined = append(mergedExamined, p)
+			}
+		}
+		for _, p := range examinedFiles {
+			if p != "" && !mergedSeen[p] {
+				mergedSeen[p] = true
+				mergedExamined = append(mergedExamined, p)
+			}
+		}
+		remaining := scan.ComputeRemainingPaths(allCandidates, mergedExamined)
+		totalFound := findingsCountBySev["critical"] + findingsCountBySev["high"] + findingsCountBySev["medium"] + findingsCountBySev["low"]
+		cpState := scan.ScanCheckpointState{
+			ResumedFromScanID: parentScanRef,
+			ExaminedFiles:     mergedExamined,
+			RemainingPaths:    remaining,
+			FindingsRecorded:  prevCP.FindingsRecorded + totalFound,
+			CanContinue:       len(remaining) > 0 && llmStats.finalStatus != "cancelled",
+			Reason:            llmStats.finalStatus,
+			UpdatedAt:         time.Now().UTC(),
+		}
+		cpRaw, _ := json.Marshal(cpState)
+		engRaw, _ := json.Marshal(engineTelemetry)
+		_ = cpStore.SaveScanCheckpoint(runCtx, wsID, scanID, cpRaw, engRaw)
+	}
+	if dbRepo, ok := store.(*database.Repository); ok && dbRepo != nil && dbRepo.Client() != nil {
+		nodes, edges := scan.BuildAttackSurfaceGraph(scannedFiles, detFindings)
+		surfStore := surface.NewStore(dbRepo.Client())
+		if surfStore != nil && len(nodes) > 0 {
+			sid := scanID
+			if uErr := surfStore.UpsertGraph(runCtx, wsID, repoID, &sid, nodes, edges); uErr != nil {
+				slog.Warn("Failed persisting 5-lane attack surface map", "repo_id", repoID, "scan_id", scanID, "error", uErr)
+			}
+		}
+		sbomFiles := CollectManifestFilesForSBOM(runCtx, scmCtx, ref, treeItems, fileContents)
+		if len(sbomFiles) > 0 {
+			sid := scanID
+			sbomStore := sbom.NewStore(dbRepo.Client())
+			if snap, sErr := sbom.GenerateSnapshot(runCtx, sbom.GenerateInput{
+				WorkspaceID:   wsID,
+				RepositoryID:  repoID,
+				ScanID:        &sid,
+				RepoNamespace: scmCtx.Descriptor.FullName,
+				CommitSHA:     ref,
+				Format:        sbom.FormatCycloneDX16,
+				HeadFiles:     sbomFiles,
+			}); sErr == nil && snap != nil && sbomStore != nil {
+				if savedSnap, pErr := sbomStore.SaveSnapshot(runCtx, *snap); pErr == nil && savedSnap != nil {
+					if advs, _, aErr := sbom.AnalyzeDependencies(runCtx, wsID, repoID, savedSnap, fileContents, nil); aErr == nil && len(advs) > 0 {
+						_ = sbomStore.UpsertAdvisories(runCtx, advs)
+					}
+				}
+			}
+		}
+	}
 	if err := store.UpsertRepositorySecurityLedger(
 		runCtx, wsID, repoID, scanID, ledger.TargetKey, threatModelBytes, coverageLedgerBytes,
 	); err != nil {
@@ -295,7 +451,7 @@ func planDeepScanCandidates(
 	ledger *scan.RepoCoverageLedger,
 	maxFiles int,
 	full bool,
-) (scan.CandidateSelectionPlan, map[string]struct{}) {
+) (scan.CandidateSelectionPlan, map[string]struct{}, []scan.RepoFileCandidate) {
 	langSet := make(map[string]struct{})
 	allEligible := make([]scan.RepoFileCandidate, 0, len(treeItems))
 	seen := make(map[string]bool, len(treeItems))
@@ -318,7 +474,7 @@ func planDeepScanCandidates(
 	}
 
 	plan := ledger.SelectNextScanCandidates(allEligible, maxFiles, full)
-	return plan, langSet
+	return plan, langSet, allEligible
 }
 
 func fetchDeepScanFiles(
@@ -821,4 +977,49 @@ func IsDeepScanCodeFile(path string) bool {
 	default:
 		return false
 	}
+}
+
+func CollectManifestFilesForSBOM(
+	ctx context.Context,
+	scmCtx *ResolvedSCMContext,
+	ref string,
+	treeItems []*types.TreeItem,
+	alreadyFetched map[string]string,
+) map[string]string {
+	out := make(map[string]string)
+	var toFetch []string
+	for _, it := range treeItems {
+		if it == nil || it.Type == "tree" || it.Type == "dir" {
+			continue
+		}
+		if strings.Contains(it.Path, "node_modules/") || strings.Contains(it.Path, "vendor/") {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(it.Path))
+		isManifest := base == "go.mod" || base == "go.sum" || base == "package.json" ||
+			base == "package-lock.json" || base == "pnpm-lock.yaml" || base == "yarn.lock" ||
+			base == "requirements.txt" || base == "pyproject.toml" || base == "poetry.lock" ||
+			base == "uv.lock" || base == "pipfile.lock" || base == "cargo.lock" || base == "gemfile.lock" ||
+			strings.HasSuffix(base, ".cdx.json") || strings.HasSuffix(base, ".spdx.json")
+		if !isManifest {
+			continue
+		}
+		if existing, ok := alreadyFetched[it.Path]; ok && existing != "" {
+			out[it.Path] = existing
+			continue
+		}
+		if len(toFetch) < 25 {
+			toFetch = append(toFetch, it.Path)
+		}
+	}
+	if len(toFetch) > 0 && scmCtx != nil && scmCtx.Adapter != nil {
+		if batch, err := scmCtx.Adapter.GetRepositoryContentBatch(ctx, scmCtx.OrgData, scmCtx.Descriptor, toFetch, ref); err == nil {
+			for p, rf := range batch {
+				if rf != nil && rf.Content != "" {
+					out[p] = rf.Content
+				}
+			}
+		}
+	}
+	return out
 }

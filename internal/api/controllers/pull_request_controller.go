@@ -141,29 +141,18 @@ func parseExecutionFilter(r *http.Request, defaultLimit int) models.PullRequestE
 		AuthorPolicy:     q.Get("authorPolicy"),
 	}
 
-	if limitStr := q.Get("limit"); limitStr != "" {
-		if limit, err := strconv.Atoi(limitStr); err == nil && limit > 0 {
-			filter.Limit = limit
-		}
-	}
-	if filter.Limit == 0 {
-		if defaultLimit > 0 {
-			filter.Limit = defaultLimit
+	resolvedDefaultLimit := defaultLimit
+	if resolvedDefaultLimit <= 0 {
+		envLimit, _ := strconv.Atoi(os.Getenv("SCANDRIX_PR_PAGE_LIMIT"))
+		if envLimit > 0 {
+			resolvedDefaultLimit = envLimit
 		} else {
-			envLimit, _ := strconv.Atoi(os.Getenv("SCANDRIX_PR_PAGE_LIMIT"))
-			if envLimit > 0 {
-				filter.Limit = envLimit
-			} else {
-				filter.Limit = 20
-			}
+			resolvedDefaultLimit = 20
 		}
 	}
-
-	if pageStr := q.Get("page"); pageStr != "" {
-		if page, err := strconv.Atoi(pageStr); err == nil && page > 0 {
-			filter.Page = page
-		}
-	}
+	pageParams := ParsePagination(r, PaginationOptions{DefaultLimit: resolvedDefaultLimit, MaxLimit: 200})
+	filter.Limit = pageParams.Limit
+	filter.Page = pageParams.Page
 
 	if teamIDStr := q.Get("teamId"); teamIDStr != "" {
 		if tid, err := uuid.Parse(teamIDStr); err == nil {
@@ -231,21 +220,21 @@ func parseExecutionFilter(r *http.Request, defaultLimit int) models.PullRequestE
 func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	filter := parseExecutionFilter(r, 0)
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pull requests unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pull requests unavailable: no data source", nil)
 		return
 	}
 
 	resp, err := c.repo.ListPullRequestExecutions(r.Context(), wsID, filter)
 	if err != nil {
 		slog.Error("Failed querying pull requests", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying pull requests"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying pull requests", nil)
 		return
 	}
 
@@ -256,12 +245,12 @@ func (c *PullRequestController) handleGetExecutions(w http.ResponseWriter, r *ht
 func (c *PullRequestController) handleGetExecutionsTotals(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pull request totals unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pull request totals unavailable: no data source", nil)
 		return
 	}
 
@@ -275,14 +264,14 @@ func (c *PullRequestController) handleGetExecutionsTotals(w http.ResponseWriter,
 		totalItems, distinctPrTotal, err = totalsReader.GetPullRequestExecutionTotals(r.Context(), wsID, filter)
 		if err != nil {
 			slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", err)
-			http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying pull request totals", nil)
 			return
 		}
 	} else {
 		resp, listErr := c.repo.ListPullRequestExecutions(r.Context(), wsID, filter)
 		if listErr != nil {
 			slog.Error("Failed querying pull request totals", "workspace_id", wsID, "error", listErr)
-			http.Error(w, `{"error":"failed querying pull request totals"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed querying pull request totals", nil)
 			return
 		}
 		totalItems = resp.Total
@@ -310,7 +299,7 @@ func (c *PullRequestController) handleGetExecutionsTotals(w http.ResponseWriter,
 func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -322,7 +311,7 @@ func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *h
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pull request digest unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pull request digest unavailable: no data source", nil)
 		return
 	}
 
@@ -336,7 +325,7 @@ func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *h
 	digest, err := c.repo.GetPullRequestDailyDigest(r.Context(), wsID, teamID)
 	if err != nil {
 		slog.Error("Failed querying daily digest", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying daily digest"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying daily digest", nil)
 		return
 	}
 	cache.SetJSON(r.Context(), c.cache, digestCacheKey, digest, 20*time.Second)
@@ -348,7 +337,7 @@ func (c *PullRequestController) handleGetDailyDigest(w http.ResponseWriter, r *h
 func (c *PullRequestController) handleGetFacets(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -366,14 +355,14 @@ func (c *PullRequestController) handleGetFacets(w http.ResponseWriter, r *http.R
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"pull request facets unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "pull request facets unavailable: no data source", nil)
 		return
 	}
 
 	facets, err := c.repo.GetPullRequestFacets(r.Context(), wsID, teamID, scope, userEmail)
 	if err != nil {
 		slog.Error("Failed querying facets", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying facets"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying facets", nil)
 		return
 	}
 
@@ -384,7 +373,7 @@ func (c *PullRequestController) handleGetFacets(w http.ResponseWriter, r *http.R
 func (c *PullRequestController) handleGetAwaiting(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -396,7 +385,7 @@ func (c *PullRequestController) handleGetAwaiting(w http.ResponseWriter, r *http
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"awaiting pull requests unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "awaiting pull requests unavailable: no data source", nil)
 		return
 	}
 
@@ -410,7 +399,7 @@ func (c *PullRequestController) handleGetAwaiting(w http.ResponseWriter, r *http
 	awaiting, err := c.repo.GetAwaitingPullRequests(r.Context(), wsID, teamID)
 	if err != nil {
 		slog.Error("Failed querying awaiting pull requests", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying awaiting pull requests"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying awaiting pull requests", nil)
 		return
 	}
 	cache.SetJSON(r.Context(), c.cache, awaitCacheKey, awaiting, 20*time.Second)
@@ -429,7 +418,7 @@ func uuidPtrKey(id *uuid.UUID) string {
 func (c *PullRequestController) handleGetAuthors(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -449,14 +438,14 @@ func (c *PullRequestController) handleGetAuthors(w http.ResponseWriter, r *http.
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"author suggestions unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "author suggestions unavailable: no data source", nil)
 		return
 	}
 
 	authors, err := c.repo.GetPullRequestAuthors(r.Context(), wsID, teamID, search, limit)
 	if err != nil {
 		slog.Error("Failed querying authors", "workspace_id", wsID, "error", err)
-		http.Error(w, `{"error":"failed querying authors"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying authors", nil)
 		return
 	}
 
@@ -467,7 +456,7 @@ func (c *PullRequestController) handleGetAuthors(w http.ResponseWriter, r *http.
 func (c *PullRequestController) handleExecutionEvents(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -481,6 +470,9 @@ func (c *PullRequestController) handleExecutionEvents(w http.ResponseWriter, r *
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	// Send initial connection ACK
 	_, _ = fmt.Fprintf(w, "data: {\"type\":\"connected\",\"workspaceId\":\"%s\"}\n\n", wsID.String())
@@ -521,7 +513,7 @@ func (c *PullRequestController) handleGetSuggestions(w http.ResponseWriter, r *h
 			}
 		}
 		if teamKey == "" {
-			http.Error(w, `{"error":"unauthorized: x-team-key or Bearer token required"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: x-team-key or Bearer token required", nil)
 			return
 		}
 	}
@@ -583,25 +575,25 @@ func (c *PullRequestController) handleGetSuggestions(w http.ResponseWriter, r *h
 func (c *PullRequestController) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	repoIDStr := r.URL.Query().Get("repositoryId")
 	repoID, err := uuid.Parse(repoIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid repositoryId parameter"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid repositoryId parameter", nil)
 		return
 	}
 
 	prNum, err := strconv.Atoi(r.URL.Query().Get("prNumber"))
 	if err != nil || prNum <= 0 {
-		http.Error(w, `{"error":"invalid or missing prNumber parameter"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid or missing prNumber parameter", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"changed files unavailable: no data source"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "changed files unavailable: no data source", nil)
 		return
 	}
 
@@ -656,12 +648,12 @@ func writeChangedFilesFromProvider(w http.ResponseWriter, files []*domainTypes.P
 func (c *PullRequestController) handleGetPullRequestBehavior(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	repoID, err := uuid.Parse(strings.TrimSpace(r.URL.Query().Get("repositoryId")))
 	if err != nil {
-		http.Error(w, `{"error":"invalid repositoryId parameter"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid repositoryId parameter", nil)
 		return
 	}
 	rawPR := strings.TrimSpace(r.URL.Query().Get("prNumber"))
@@ -670,7 +662,7 @@ func (c *PullRequestController) handleGetPullRequestBehavior(w http.ResponseWrit
 	}
 	prNum, err := strconv.Atoi(rawPR)
 	if err != nil || prNum <= 0 {
-		http.Error(w, `{"error":"invalid or missing prNumber parameter"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid or missing prNumber parameter", nil)
 		return
 	}
 
@@ -689,7 +681,7 @@ func (c *PullRequestController) handleGetPullRequestBehavior(w http.ResponseWrit
 	reviewID, rawBehavior, qErr := reader.GetLatestPullRequestBehaviorAnalysis(r.Context(), wsID, repoID, prNum)
 	if qErr != nil {
 		slog.WarnContext(r.Context(), "Failed loading PR behavior analysis", "repositoryId", repoID, "prNumber", prNum, "error", qErr)
-		http.Error(w, `{"error":"failed retrieving behavior analysis"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed retrieving behavior analysis", nil)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -777,7 +769,7 @@ func enrichFindingsWithEvidence(findings []models.CodeFinding) []models.CodeFind
 func (c *PullRequestController) handleBackfillHistoricalPRs(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -788,7 +780,7 @@ func (c *PullRequestController) handleBackfillHistoricalPRs(w http.ResponseWrite
 		EndDate       string   `json:"endDate"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid backfill request JSON"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid backfill request JSON", nil)
 		return
 	}
 

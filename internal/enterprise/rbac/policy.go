@@ -31,6 +31,7 @@ const (
 	ResourceAuditLogs    Resource = "audit_logs"
 	ResourceIntegrations Resource = "integrations"
 	ResourceMembers      Resource = "members"
+	ResourceSecurity     Resource = "security"
 )
 
 // Permission represents legacy discrete securable action in Scandrix.
@@ -50,6 +51,9 @@ const (
 	PermIntegrationAdmin Permission = "integration:manage"
 	PermAuditRead        Permission = "audit:read"
 	PermBillingManage    Permission = "billing:manage"
+	PermSecurityRead     Permission = "security:read"
+	PermSecurityWrite    Permission = "security:write"
+	PermSecurityAdmin    Permission = "security:admin"
 )
 
 // PolicyRule defines an allowed action on a domain resource.
@@ -68,6 +72,7 @@ var roleMatrix = map[models.UserRole][]PolicyRule{
 		{Action: ActionManage, Resource: ResourceRepository},
 		{Action: ActionManage, Resource: ResourceIntegrations},
 		{Action: ActionManage, Resource: ResourceMembers},
+		{Action: ActionManage, Resource: ResourceSecurity},
 		{Action: ActionRead, Resource: ResourceAuditLogs},
 		{Action: ActionRead, Resource: ResourceWorkspace},
 		{Action: ActionUpdate, Resource: ResourceWorkspace},
@@ -77,12 +82,16 @@ var roleMatrix = map[models.UserRole][]PolicyRule{
 		{Action: ActionCreate, Resource: ResourceReviews},
 		{Action: ActionRead, Resource: ResourceReviews},
 		{Action: ActionUpdate, Resource: ResourceReviews},
+		{Action: ActionCreate, Resource: ResourceSecurity},
+		{Action: ActionRead, Resource: ResourceSecurity},
+		{Action: ActionUpdate, Resource: ResourceSecurity},
 		{Action: ActionRead, Resource: ResourceRules},
 		{Action: ActionRead, Resource: ResourceRepository},
 		{Action: ActionRead, Resource: ResourceWorkspace},
 	},
 	models.RoleViewer: {
 		{Action: ActionRead, Resource: ResourceReviews},
+		{Action: ActionRead, Resource: ResourceSecurity},
 		{Action: ActionRead, Resource: ResourceRules},
 		{Action: ActionRead, Resource: ResourceRepository},
 		{Action: ActionRead, Resource: ResourceWorkspace},
@@ -104,6 +113,9 @@ var rolePermissions = map[models.UserRole]map[Permission]bool{
 		PermIntegrationAdmin: true,
 		PermAuditRead:        true,
 		PermBillingManage:    true,
+		PermSecurityRead:     true,
+		PermSecurityWrite:    true,
+		PermSecurityAdmin:    true,
 	},
 	models.RoleAdmin: {
 		PermWorkspaceRead:    true,
@@ -117,17 +129,23 @@ var rolePermissions = map[models.UserRole]map[Permission]bool{
 		PermRuleDelete:       true,
 		PermIntegrationAdmin: true,
 		PermAuditRead:        true,
+		PermSecurityRead:     true,
+		PermSecurityWrite:    true,
+		PermSecurityAdmin:    true,
 	},
 	models.RoleMember: {
 		PermWorkspaceRead: true,
 		PermReviewCreate:  true,
 		PermReviewRead:    true,
 		PermReviewApprove: true,
+		PermSecurityRead:  true,
+		PermSecurityWrite: true,
 		PermRuleCreate:    false,
 	},
 	models.RoleViewer: {
 		PermWorkspaceRead: true,
 		PermReviewRead:    true,
+		PermSecurityRead:  true,
 	},
 }
 
@@ -159,6 +177,23 @@ func NormalizeRole(role models.UserRole) models.UserRole {
 		return models.RoleViewer
 	default:
 		return models.UserRole(strings.ToUpper(strings.TrimSpace(string(role))))
+	}
+}
+
+// MapDatabaseRole translates Postgres users_role_enum values (owner, repo_admin,
+// billing_manager, contributor) and uppercase RBAC roles onto canonical JWT roles.
+func MapDatabaseRole(raw string) models.UserRole {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "owner":
+		return models.RoleOwner
+	case "admin", "repo_admin", "billing_manager":
+		return models.RoleAdmin
+	case "member", "contributor":
+		return models.RoleMember
+	case "viewer":
+		return models.RoleViewer
+	default:
+		return models.RoleViewer
 	}
 }
 

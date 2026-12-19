@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -270,26 +271,67 @@ func NewCloudProviderFromEnv(b TenantKMSBinding) (MasterKeyProvider, error) {
 		if endpoint == "" {
 			endpoint = strings.TrimSpace(os.Getenv("VAULT_ADDR"))
 		}
-		return NewVaultTransitProvider(CloudKMSConfig{
-			Provider:    b.Provider,
-			KeyURI:      b.KeyURI,
-			Endpoint:    endpoint,
-			BearerToken: os.Getenv("VAULT_TOKEN"),
-		})
+		cfg, err := vaultConfigFromEnv(endpoint, b.KeyURI)
+		if err != nil {
+			return nil, err
+		}
+		return NewVaultTransitProvider(cfg)
 	default:
 		return nil, fmt.Errorf("unsupported cloud CMEK provider %q", b.Provider)
 	}
 }
 
-// NewFallbackMasterKeyFromEnv builds the platform envelope fallback provider from KMS_MASTER_KEY
-// or platform encryption key environment variables, or an ephemeral in-memory key in non-production.
+func vaultConfigFromEnv(endpoint, keyURI string) (CloudKMSConfig, error) {
+	derived := false
+	if raw := strings.TrimSpace(os.Getenv("VAULT_TRANSIT_DERIVED")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return CloudKMSConfig{}, errors.New("VAULT_TRANSIT_DERIVED must be a boolean")
+		}
+		derived = parsed
+	}
+	return CloudKMSConfig{
+		Provider:        "vault_transit",
+		KeyURI:          strings.TrimSpace(keyURI),
+		Endpoint:        strings.TrimSpace(endpoint),
+		BearerToken:     os.Getenv("VAULT_TOKEN"),
+		Namespace:       os.Getenv("VAULT_NAMESPACE"),
+		MountPath:       os.Getenv("VAULT_TRANSIT_MOUNT"),
+		AuthMountPath:   os.Getenv("VAULT_APPROLE_MOUNT"),
+		AppRoleID:       os.Getenv("VAULT_ROLE_ID"),
+		AppRoleSecretID: os.Getenv("VAULT_SECRET_ID"),
+		DerivedContext:  derived,
+	}, nil
+}
+
+// NewFallbackMasterKeyFromEnv builds the platform envelope fallback provider.
+// When VAULT_ADDR is configured, HashiCorp Vault / OpenBao Transit is used as the platform KEK
+// (failing closed on missing/invalid credentials rather than downgrading to a static key).
+// Otherwise falls back to KMS_MASTER_KEY env vars, or an ephemeral in-memory key in non-production.
 func NewFallbackMasterKeyFromEnv(env string) (MasterKeyProvider, error) {
+	if vaultAddr := strings.TrimSpace(os.Getenv("VAULT_ADDR")); vaultAddr != "" {
+		keyName := strings.TrimSpace(os.Getenv("VAULT_TRANSIT_KEY"))
+		if keyName == "" {
+			keyName = PlatformFallbackKeyID
+		}
+		cfg, err := vaultConfigFromEnv(vaultAddr, keyName)
+		if err != nil {
+			return nil, err
+		}
+		hasStaticToken := strings.TrimSpace(cfg.BearerToken) != ""
+		hasAppRole := strings.TrimSpace(cfg.AppRoleID) != "" && strings.TrimSpace(cfg.AppRoleSecretID) != ""
+		if !hasStaticToken && !hasAppRole {
+			return nil, errors.New("VAULT_ADDR is set but neither VAULT_TOKEN nor VAULT_ROLE_ID+VAULT_SECRET_ID is configured")
+		}
+		return NewVaultTransitProvider(cfg)
+	}
 	for _, envName := range []string{
 		"KMS_MASTER_KEY",
 		"SCANDRIX_MASTER_ENCRYPTION_KEY",
 		"SCANDRIX_ENCRYPTION_KEY",
 		"INTEGRATION_ENCRYPTION_KEY",
 		"DATABASE_ENCRYPTION_KEY",
+		"APP_ENCRYPTION_KEY",
 	} {
 		if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
 			sum := sha256.Sum256([]byte(raw))

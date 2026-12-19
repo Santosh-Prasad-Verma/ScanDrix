@@ -112,3 +112,13 @@ func TestRedisDistributedLock_HighConcurrencyContention(t *testing.T) {
 		t.Fatalf("expected exactly 1 concurrent winner, got %d", winners.Load())
 	}
 }
+
+func TestRedisDistributedLock_IgnoresLocalFallbackWhenDistributedRequired(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+
+	coord := NewRedisDistributedLock(nil, RedisLockOptions{AllowLocalFallback: true})
+	_, err := coord.Acquire(context.Background(), "release:repo:tag", "pod-1", 5*time.Second)
+	if !errors.Is(err, ErrRedisLockUnavailable) {
+		t.Fatalf("expected fail-closed ErrRedisLockUnavailable when APP_ENV=production and rdb is nil, got %v", err)
+	}
+}

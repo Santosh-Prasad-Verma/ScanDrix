@@ -20,12 +20,12 @@ import (
 type ThreadStatus string
 
 const (
-	ThreadStatusActive    ThreadStatus = "ACTIVE"
-	ThreadStatusFixed     ThreadStatus = "FIXED"
-	ThreadStatusWontFix   ThreadStatus = "WONTFIX"
-	ThreadStatusClosed    ThreadStatus = "CLOSED"
-	ThreadStatusByDesign  ThreadStatus = "BY_DESIGN"
-	ThreadStatusPending   ThreadStatus = "PENDING"
+	ThreadStatusActive   ThreadStatus = "ACTIVE"
+	ThreadStatusFixed    ThreadStatus = "FIXED"
+	ThreadStatusWontFix  ThreadStatus = "WONTFIX"
+	ThreadStatusClosed   ThreadStatus = "CLOSED"
+	ThreadStatusByDesign ThreadStatus = "BY_DESIGN"
+	ThreadStatusPending  ThreadStatus = "PENDING"
 )
 
 // MinimizationReason defines why a comment was collapsed or hidden on the SCM.
@@ -52,20 +52,20 @@ type SCMCommentAnchor struct {
 
 // SCMReviewComment represents an inline suggestion or remark ready for SCM submission.
 type SCMReviewComment struct {
-	ID             string            `json:"id"`
-	SuggestionID   string            `json:"suggestion_id"`
-	RuleID         string            `json:"rule_id,omitempty"`
-	Anchor         SCMCommentAnchor  `json:"anchor"`
-	Body           string            `json:"body"`
-	InReplyToID    string            `json:"in_reply_to_id,omitempty"`
-	IsDraft        bool              `json:"is_draft"`
-	Severity       string            `json:"severity"`
-	Category       string            `json:"category"`
-	Fingerprint    string            `json:"fingerprint"`
-	ThreadID       string            `json:"thread_id,omitempty"`
-	Status         ThreadStatus      `json:"status"`
-	CreatedAt      time.Time         `json:"created_at"`
-	Metadata       map[string]string `json:"metadata,omitempty"`
+	ID           string            `json:"id"`
+	SuggestionID string            `json:"suggestion_id"`
+	RuleID       string            `json:"rule_id,omitempty"`
+	Anchor       SCMCommentAnchor  `json:"anchor"`
+	Body         string            `json:"body"`
+	InReplyToID  string            `json:"in_reply_to_id,omitempty"`
+	IsDraft      bool              `json:"is_draft"`
+	Severity     string            `json:"severity"`
+	Category     string            `json:"category"`
+	Fingerprint  string            `json:"fingerprint"`
+	ThreadID     string            `json:"thread_id,omitempty"`
+	Status       ThreadStatus      `json:"status"`
+	CreatedAt    time.Time         `json:"created_at"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
 // SCMReviewBatch defines a grouped review payload submitted atomically to SCM providers.
@@ -283,8 +283,8 @@ func (m *DeepCommentManager) BuildReviewSummaryMarkdown(
 		statusBadge = "🟡 WARNINGS DETECTED"
 	}
 
-	b.WriteString(fmt.Sprintf("| Status | Total Findings | 🚨 Critical | ⚠️ Major | ℹ️ Minor | 🔍 Info |\n"))
-	b.WriteString(fmt.Sprintf("| :---: | :---: | :---: | :---: | :---: | :---: |\n"))
+	b.WriteString("| Status | Total Findings | 🚨 Critical | ⚠️ Major | ℹ️ Minor | 🔍 Info |\n")
+	b.WriteString("| :---: | :---: | :---: | :---: | :---: | :---: |\n")
 	b.WriteString(fmt.Sprintf("| %s | %d | %d | %d | %d | %d |\n\n", statusBadge, total, critCount, majCount, minCount, infoCount))
 
 	if total == 0 {
@@ -561,28 +561,28 @@ type ChangedFileInfo struct {
 
 // PRSummaryParams defines the payload for generating comprehensive PR summaries.
 type PRSummaryParams struct {
-	ReviewID        uuid.UUID               `json:"review_id"`
-	Title           string                  `json:"title"`
-	PullNumber      int                     `json:"pull_number"`
-	Author          string                  `json:"author"`
-	HeadSHA         string                  `json:"head_sha"`
-	BaseSHA         string                  `json:"base_sha"`
-	ChangedFiles    []ChangedFileInfo       `json:"changed_files"`
-	Suggestions     []domain.CodeSuggestion `json:"suggestions"`
-	Config          domain.CodeReviewConfig `json:"config"`
-	StartTime       time.Time               `json:"start_time"`
-	Duration        time.Duration           `json:"duration"`
-	CustomNotes     []string                `json:"custom_notes,omitempty"`
-	AttestationURL  string                  `json:"attestation_url,omitempty"`
+	ReviewID       uuid.UUID               `json:"review_id"`
+	Title          string                  `json:"title"`
+	PullNumber     int                     `json:"pull_number"`
+	Author         string                  `json:"author"`
+	HeadSHA        string                  `json:"head_sha"`
+	BaseSHA        string                  `json:"base_sha"`
+	ChangedFiles   []ChangedFileInfo       `json:"changed_files"`
+	Suggestions    []domain.CodeSuggestion `json:"suggestions"`
+	Config         domain.CodeReviewConfig `json:"config"`
+	StartTime      time.Time               `json:"start_time"`
+	Duration       time.Duration           `json:"duration"`
+	CustomNotes    []string                `json:"custom_notes,omitempty"`
+	AttestationURL string                  `json:"attestation_url,omitempty"`
 }
 
 // InitialCommentParams specifies metadata for the initial progress comment.
 type InitialCommentParams struct {
-	ReviewID    uuid.UUID `json:"review_id"`
-	PullNumber  int       `json:"pull_number"`
-	Author      string    `json:"author"`
-	HeadSHA     string    `json:"head_sha"`
-	TotalFiles  int       `json:"total_files"`
+	ReviewID          uuid.UUID     `json:"review_id"`
+	PullNumber        int           `json:"pull_number"`
+	Author            string        `json:"author"`
+	HeadSHA           string        `json:"head_sha"`
+	TotalFiles        int           `json:"total_files"`
 	EstimatedDuration time.Duration `json:"estimated_duration"`
 }
 
@@ -1042,11 +1042,11 @@ func (m *DeepCommentManager) FindLastReviewComment(
 		if t.UpdatedAt.After(latestTime) {
 			latestTime = t.UpdatedAt
 			latest = &SCMReviewComment{
-				ID:           t.RootCommentID,
-				ThreadID:     t.ThreadID,
-				Fingerprint:  t.Fingerprint,
-				Status:       t.Status,
-				CreatedAt:    t.UpdatedAt,
+				ID:          t.RootCommentID,
+				ThreadID:    t.ThreadID,
+				Fingerprint: t.Fingerprint,
+				Status:      t.Status,
+				CreatedAt:   t.UpdatedAt,
 			}
 		}
 	}

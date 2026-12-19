@@ -40,7 +40,8 @@ type ReviewAttestationPredicate struct {
 	TotalFindings         int            `json:"total_findings"`
 	CriticalCount         int            `json:"critical_count"`
 	HighCount             int            `json:"high_count"`
-	ConsensusScore        float64        `json:"consensus_score"`
+	ConsensusScore        *float64       `json:"consensus_score"`
+	Unavailable           []string       `json:"unavailable,omitempty"`
 	EvaluatedRules        []string       `json:"evaluated_rules"`
 	AttestedAt            time.Time      `json:"attested_at"`
 	ReviewerAgentIdentity string         `json:"reviewer_agent_identity"`

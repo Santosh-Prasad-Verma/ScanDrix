@@ -62,6 +62,8 @@ func (c *SystemController) Routes() chi.Router {
 		if c.authCtrl != nil {
 			pr.Use(c.authCtrl.AuthMiddleware())
 		}
+		// handleGetInfo also checks AccountProfileFromContext and RoleAdmin directly,
+		// failing closed with 401/403 even if authCtrl is nil in unit tests.
 		pr.Get("/info", c.handleGetInfo)
 	})
 	r.Get("/version", c.handleGetVersion)
@@ -313,11 +315,11 @@ func resolveBuildSHA() string {
 func (c *SystemController) handleGetInfo(w http.ResponseWriter, r *http.Request) {
 	profile, ok := r.Context().Value(auth.AccountContextKey).(*models.AccountProfile)
 	if !ok || profile == nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	if profile.Role != models.RoleOwner && profile.Role != models.RoleAdmin {
-		http.Error(w, `{"error":"forbidden: owner or admin role required"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "forbidden: owner or admin role required", nil)
 		return
 	}
 

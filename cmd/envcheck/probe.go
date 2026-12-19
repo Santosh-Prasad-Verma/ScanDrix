@@ -40,16 +40,16 @@ func runFailoverProbe() error {
 		samplePNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 'P', 'R', 'O', 'B', 'E'}
 		key := fmt.Sprintf("probe-avatar-%d.png", time.Now().UnixNano())
 
-		uploadedID, upErr := neonPrimary.UploadArtifact(ctx, cfg.SupabaseAvatarBucket, key, "avatar.png", bytes.NewReader(samplePNG))
+		uploadedID, upErr := neonPrimary.UploadArtifact(ctx, cfg.AvatarBucket, key, "avatar.png", bytes.NewReader(samplePNG))
 		if upErr != nil {
 			return fmt.Errorf("neon avatar storage upload failed: %w", upErr)
 		}
-		got, dlErr := neonPrimary.DownloadArtifact(ctx, cfg.SupabaseAvatarBucket, key)
+		got, dlErr := neonPrimary.DownloadArtifact(ctx, cfg.AvatarBucket, key)
 		if dlErr != nil || !bytes.Equal(got, samplePNG) {
-			_ = neonPrimary.DeleteArtifact(ctx, cfg.SupabaseAvatarBucket, key)
+			_ = neonPrimary.DeleteArtifact(ctx, cfg.AvatarBucket, key)
 			return fmt.Errorf("neon avatar storage download verification failed: err=%v bytes=%d", dlErr, len(got))
 		}
-		if delErr := neonPrimary.DeleteArtifact(ctx, cfg.SupabaseAvatarBucket, key); delErr != nil {
+		if delErr := neonPrimary.DeleteArtifact(ctx, cfg.AvatarBucket, key); delErr != nil {
 			return fmt.Errorf("neon avatar storage delete failed: %w", delErr)
 		}
 		fmt.Printf("  OK: Primary upload (%s) -> Neon bucket=%q -> download (%dB exact match) -> deleted cleanly.\n",
@@ -114,6 +114,27 @@ func runFailoverProbe() error {
 			vercelURL += "?" + strings.Join(qp, "&")
 		}
 		checkGet("vercel-sandbox", vercelURL, map[string]string{"Authorization": "Bearer " + cfg.VercelToken})
+	}
+	if cfg.InstaboxAPIKey == "" {
+		fmt.Printf("  INFO: instabox standby (INSTABOX_API_KEY not set)\n")
+	} else {
+		ibURL := strings.TrimRight(cfg.InstaboxAPIURL, "/")
+		ibURL = strings.TrimSuffix(ibURL, "/v1")
+		if ibURL == "" {
+			ibURL = "https://api.instabox.sh"
+		}
+		checkGet("instabox", ibURL+"/v1/machines?limit=1", map[string]string{"Authorization": "Bearer " + cfg.InstaboxAPIKey})
+	}
+	if cfg.SandscaleAPIKey == "" {
+		fmt.Printf("  INFO: sandscale standby (SANDSCALE_API_KEY not set)\n")
+	} else {
+		scURL := strings.TrimRight(cfg.SandscaleAPIURL, "/")
+		scURL = strings.TrimSuffix(scURL, "/api/v1/sandbox")
+		scURL = strings.TrimSuffix(scURL, "/api/v1")
+		if scURL == "" {
+			scURL = "https://api.sandscale.dev"
+		}
+		checkGet("sandscale", scURL+"/api/v1/sandbox/instances?limit=1", map[string]string{"Authorization": "Bearer " + cfg.SandscaleAPIKey})
 	}
 
 	return nil

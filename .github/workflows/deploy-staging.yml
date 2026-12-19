@@ -19,18 +19,57 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: scandrix_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: scandrix_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      MIGRATION_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_ANALYTICS_TEST_DATABASE_URL: postgres://scandrix_test:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      SCANDRIX_E2E_RUNTIME_DSN: postgres://scandrix_runtime:test_password@localhost:5432/scandrix_test_db?sslmode=disable
+      JWT_SECRET: staging-ci-ephemeral-jwt-secret-key-min-32b
+      GITHUB_WEBHOOK_SECRET: staging-ci-ephemeral-webhook-secret-32b
+      SCANDRIX_CI_SIGNING_KEY: staging-ci-ephemeral-signing-key-32b
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Install PostgreSQL Client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
       - name: Setup Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25'
+          go-version-file: 'go.mod'
           cache: true
 
+      - name: Apply Test DB Migrations & Provision Runtime Role
+        env:
+          PGPASSWORD: test_password
+        run: |
+          go run ./cmd/migrate migrations
+          psql -h localhost -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 \
+            -f migrations/ops/002_least_privilege_runtime_role.sql
+          psql -h localhost -U scandrix_test -d scandrix_test_db -v ON_ERROR_STOP=1 \
+            -c "ALTER ROLE scandrix_runtime WITH LOGIN PASSWORD 'test_password'"
+
       - name: Run Tests
-        run: go test -v ./...
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -v '/node_modules/')
+          go test -race "${pkgs[@]}"
 
   migrate:
     name: "Run Pre-Deploy Staging DB Migrations"
@@ -122,3 +161,65 @@ jobs:
             --service ${{ matrix.service.ecs_service }} \
             --force-new-deployment \
             --region ${{ env.AWS_REGION }}
+
+  deploy-enclave:
+    name: "Build, Push & Roll Staging Clone Enclave + Proxy"
+    needs: migrate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - name: "clone-enclave"
+            dockerfile: "docker/clone-enclave.Dockerfile"
+            ecs_service: "scandrix-staging-clone-enclave"
+          - name: "clone-egress-proxy"
+            dockerfile: "docker/clone-egress-proxy.Dockerfile"
+            ecs_service: "scandrix-staging-clone-egress-proxy"
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+
+      - name: Set Image Tag
+        id: vars
+        run: echo "SHA_SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and Push Staging Enclave Image to ECR
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:staging-${{ steps.vars.outputs.SHA_SHORT }}
+            ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+
+      - name: Update Enclave ECS Service When Provisioned
+        env:
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
+        run: |
+          set -euo pipefail
+          SVC_STATUS=$(aws ecs describe-services --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}" --query 'services[0].status' --output text 2>/dev/null || true)
+          if [ "$SVC_STATUS" != "ACTIVE" ]; then
+            echo "Service ${ECS_SERVICE} status=${SVC_STATUS}; pushed ECR image and skipped ECS rollout until enable_clone_enclave=true."
+            exit 0
+          fi
+          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --force-new-deployment --region "${AWS_REGION}"

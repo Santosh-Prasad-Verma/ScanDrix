@@ -37,6 +37,12 @@ func (e *KMSEnvelopeEngine) Encrypt(ctx context.Context, keyID string, plaintext
 // EncryptWithAAD generates an ephemeral DEK, encrypts plaintext bound to AAD using AES-256-GCM,
 // and seals the DEK under the configured KMS MasterKeyProvider.
 func (e *KMSEnvelopeEngine) EncryptWithAAD(ctx context.Context, keyID string, plaintext, aad []byte) (*EncryptedEnvelope, error) {
+	return e.EncryptWithAADAndContext(ctx, keyID, plaintext, aad, nil)
+}
+
+// EncryptWithAADAndContext generates an ephemeral DEK, encrypts plaintext bound to AES-GCM AAD,
+// and seals the DEK using KMS EncryptionContext when supported by the MasterKeyProvider.
+func (e *KMSEnvelopeEngine) EncryptWithAADAndContext(ctx context.Context, keyID string, plaintext, aad []byte, encCtx map[string]string) (*EncryptedEnvelope, error) {
 	// 1. Generate 256-bit ephemeral Data Encryption Key (DEK)
 	dek := make([]byte, 32)
 	defer zeroBytes(dek)
@@ -62,8 +68,14 @@ func (e *KMSEnvelopeEngine) EncryptWithAAD(ctx context.Context, keyID string, pl
 
 	ciphertext := gcm.Seal(nil, nonce, plaintext, aad)
 
-	// 3. Encrypt the DEK using the KMS Master Key (KEK)
-	encryptedDEK, version, err := e.provider.Encrypt(ctx, keyID, dek)
+	// 3. Encrypt the DEK using the KMS Master Key (KEK), binding EncryptionContext when available
+	var encryptedDEK []byte
+	var version int
+	if ctxProv, ok := e.provider.(ContextualMasterKeyProvider); ok && len(encCtx) > 0 {
+		encryptedDEK, version, err = ctxProv.EncryptWithContext(ctx, keyID, dek, encCtx)
+	} else {
+		encryptedDEK, version, err = e.provider.Encrypt(ctx, keyID, dek)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed encrypting DEK under master key: %w", err)
 	}
@@ -86,12 +98,24 @@ func (e *KMSEnvelopeEngine) Decrypt(ctx context.Context, env *EncryptedEnvelope)
 
 // DecryptWithAAD opens the envelope by decrypting the DEK with KMS and verifying AES-GCM AAD.
 func (e *KMSEnvelopeEngine) DecryptWithAAD(ctx context.Context, env *EncryptedEnvelope, aad []byte) ([]byte, error) {
+	return e.DecryptWithAADAndContext(ctx, env, aad, nil)
+}
+
+// DecryptWithAADAndContext opens the envelope by decrypting the DEK with KMS EncryptionContext
+// (when supported) and verifying AES-GCM AAD.
+func (e *KMSEnvelopeEngine) DecryptWithAADAndContext(ctx context.Context, env *EncryptedEnvelope, aad []byte, encCtx map[string]string) ([]byte, error) {
 	if env == nil {
 		return nil, fmt.Errorf("envelope is nil")
 	}
 
-	// 1. Recover ephemeral DEK by decrypting under specified master key version
-	dek, err := e.provider.Decrypt(ctx, env.KeyID, env.KeyVersion, env.EncryptedDEK)
+	// 1. Recover ephemeral DEK by decrypting under specified master key version + EncryptionContext
+	var dek []byte
+	var err error
+	if ctxProv, ok := e.provider.(ContextualMasterKeyProvider); ok && len(encCtx) > 0 {
+		dek, err = ctxProv.DecryptWithContext(ctx, env.KeyID, env.KeyVersion, env.EncryptedDEK, encCtx)
+	} else {
+		dek, err = e.provider.Decrypt(ctx, env.KeyID, env.KeyVersion, env.EncryptedDEK)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed decrypting DEK with KMS: %w", err)
 	}
@@ -143,6 +167,7 @@ func (e *KMSEnvelopeEngine) ReEncrypt(ctx context.Context, env *EncryptedEnvelop
 	upgraded := &EncryptedEnvelope{
 		Format:       env.Format,
 		WorkspaceID:  env.WorkspaceID,
+		RepositoryID: env.RepositoryID,
 		Purpose:      env.Purpose,
 		Provider:     env.Provider,
 		KeyID:        env.KeyID,

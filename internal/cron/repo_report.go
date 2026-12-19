@@ -47,8 +47,8 @@ func (r *RepoReportCron) Run(ctx context.Context) error {
 		return nil
 	}
 
-	start := time.Now()
-	since := time.Now().AddDate(0, 0, -r.windowDays)
+	start := time.Now().UTC()
+	since := start.AddDate(0, 0, -r.windowDays)
 
 	reports, err := r.repo.GetRepositoryReportsData(ctx, since)
 	if err != nil {

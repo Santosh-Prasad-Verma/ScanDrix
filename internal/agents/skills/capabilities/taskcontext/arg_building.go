@@ -295,7 +295,7 @@ func resolveEnumParamCandidates(
 }
 
 func supportsStringParam(paramSchema map[string]any) bool {
-	if paramSchema == nil || len(paramSchema) == 0 {
+	if len(paramSchema) == 0 {
 		return true
 	}
 	t, ok := paramSchema["type"].(string)

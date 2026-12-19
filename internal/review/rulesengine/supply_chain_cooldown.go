@@ -75,10 +75,10 @@ type CooldownEvaluationReport struct {
 // HTTPPackageMetadataFetcher queries Go module proxy, npm registry, and PyPI JSON APIs
 // using an SSRF-hardened bounded HTTP client.
 type HTTPPackageMetadataFetcher struct {
-	client       *http.Client
-	goProxyURL   string
-	npmURL       string
-	pypiURL      string
+	client     *http.Client
+	goProxyURL string
+	npmURL     string
+	pypiURL    string
 }
 
 // HTTPFetcherOption customizes base registry endpoints or HTTP client (primarily for tests/mirrors).
@@ -451,15 +451,15 @@ func buildCooldownFinding(
 }
 
 var (
-	goModRequireSingleRe  = regexp.MustCompile(`^require\s+([^\s]+)\s+(v[^\s/]+)(?:\s*//.*)?$`)
-	goModRequireEntryRe   = regexp.MustCompile(`^([^\s/][^\s]*\.[^\s]+)\s+(v[^\s/]+)(?:\s*//.*)?$`)
-	npmLockPkgHeaderRe    = regexp.MustCompile(`^"(?:.*node_modules/)?([^"]+)":\s*\{`)
-	npmJSONVersionLineRe  = regexp.MustCompile(`^"version":\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"`)
-	packageJSONDepLineRe  = regexp.MustCompile(`^"([@a-zA-Z0-9._/-]+)":\s*"[\^~]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"`)
-	pnpmPackageKeyRe      = regexp.MustCompile(`^['"]?/?((?:@[^/\s]+/)?[^@\s:'"]+)@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\([^)]*\))?['"]?:`)
-	uvLockNameRe          = regexp.MustCompile(`^name\s*=\s*"([^"]+)"`)
-	uvLockVersionRe       = regexp.MustCompile(`^version\s*=\s*"([^"]+)"`)
-	reqTxtExactPinRe      = regexp.MustCompile(`^([A-Za-z0-9._-]+)==([0-9A-Za-z._+-]+)`)
+	goModRequireSingleRe = regexp.MustCompile(`^require\s+([^\s]+)\s+(v[^\s/]+)(?:\s*//.*)?$`)
+	goModRequireEntryRe  = regexp.MustCompile(`^([^\s/][^\s]*\.[^\s]+)\s+(v[^\s/]+)(?:\s*//.*)?$`)
+	npmLockPkgHeaderRe   = regexp.MustCompile(`^"(?:.*node_modules/)?([^"]+)":\s*\{`)
+	npmJSONVersionLineRe = regexp.MustCompile(`^"version":\s*"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"`)
+	packageJSONDepLineRe = regexp.MustCompile(`^"([@a-zA-Z0-9._/-]+)":\s*"[\^~]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"`)
+	pnpmPackageKeyRe     = regexp.MustCompile(`^['"]?/?((?:@[^/\s]+/)?[^@\s:'"]+)@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\([^)]*\))?['"]?:`)
+	uvLockNameRe         = regexp.MustCompile(`^name\s*=\s*"([^"]+)"`)
+	uvLockVersionRe      = regexp.MustCompile(`^version\s*=\s*"([^"]+)"`)
+	reqTxtExactPinRe     = regexp.MustCompile(`^([A-Za-z0-9._-]+)==([0-9A-Za-z._+-]+)`)
 )
 
 var ignoredPackageJSONKeys = map[string]bool{

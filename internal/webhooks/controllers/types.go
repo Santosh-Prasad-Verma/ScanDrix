@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/sandbox/contracts"
@@ -23,7 +23,6 @@ import (
 type repoMetaCacheEntry struct {
 	workspaceID uuid.UUID
 	repoID      uuid.UUID
-	expiresAt   time.Time
 }
 
 type webhookRepository interface {
@@ -45,7 +44,7 @@ type WebhookEnqueueService struct {
 	parser        *ingestion.WebhookParser
 	resolver      ingestion.SecretResolver
 	rdb           *redis.Client
-	repoMetaCache sync.Map
+	repoMetaCache *cache.BoundedTTLCache[repoMetaCacheEntry]
 }
 
 // NewWebhookEnqueueService creates a new shared enqueue service for webhook controllers.
@@ -59,11 +58,12 @@ func NewWebhookEnqueueService(
 		r = repo
 	}
 	return &WebhookEnqueueService{
-		repo:     r,
-		outbox:   outbox,
-		verifier: ingestion.NewWebhookVerifier(),
-		parser:   ingestion.NewWebhookParser(),
-		resolver: resolver,
+		repo:          r,
+		outbox:        outbox,
+		verifier:      ingestion.NewWebhookVerifier(),
+		parser:        ingestion.NewWebhookParser(),
+		resolver:      resolver,
+		repoMetaCache: cache.NewBoundedTTLCache[repoMetaCacheEntry](4096),
 	}
 }
 
@@ -99,7 +99,7 @@ func ReadPayload(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 
 // EnqueueOptions carries optional metadata for enqueuing an event.
 type EnqueueOptions struct {
-	DeliveryID string
+	DeliveryID       string
 	SkipActionFilter bool
 }
 
@@ -146,23 +146,19 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 	// away from the newly installed workspace.
 	if s.repo != nil && event.WorkspaceID == uuid.Nil && event.InstallationID > 0 && provider == models.ProviderGitHub {
 		instKey := fmt.Sprintf("inst:%s:%d", provider, event.InstallationID)
-		now := time.Now()
 		var instCached bool
-		if val, ok := s.repoMetaCache.Load(instKey); ok {
-			if entry, ok := val.(repoMetaCacheEntry); ok && now.Before(entry.expiresAt) && entry.workspaceID != uuid.Nil {
-				event.WorkspaceID = entry.workspaceID
-				instCached = true
-			}
+		if entry, ok := s.repoMetaCache.Get(instKey); ok && entry.workspaceID != uuid.Nil {
+			event.WorkspaceID = entry.workspaceID
+			instCached = true
 		}
 		if !instCached {
 			instCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			if conn, err := s.repo.GetIntegrationConnectionByInstallationID(instCtx, event.InstallationID); err == nil && conn != nil && conn.WorkspaceID != uuid.Nil {
 				event.WorkspaceID = conn.WorkspaceID
-				s.repoMetaCache.Store(instKey, repoMetaCacheEntry{
+				s.repoMetaCache.Set(instKey, repoMetaCacheEntry{
 					workspaceID: conn.WorkspaceID,
 					repoID:      uuid.Nil,
-					expiresAt:   now.Add(60 * time.Second),
-				})
+				}, 60*time.Second)
 			}
 			cancel()
 		}
@@ -176,16 +172,13 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 			cacheScope = event.WorkspaceID.String()
 		}
 		cacheKey := string(provider) + ":" + cacheScope + ":" + event.RepoNamespace
-		now := time.Now()
 		var found bool
-		if val, ok := s.repoMetaCache.Load(cacheKey); ok {
-			if entry, ok := val.(repoMetaCacheEntry); ok && now.Before(entry.expiresAt) {
-				if event.WorkspaceID == uuid.Nil {
-					event.WorkspaceID = entry.workspaceID
-				}
-				repoID = entry.repoID
-				found = true
+		if entry, ok := s.repoMetaCache.Get(cacheKey); ok {
+			if event.WorkspaceID == uuid.Nil {
+				event.WorkspaceID = entry.workspaceID
 			}
+			repoID = entry.repoID
+			found = true
 		}
 
 		if !found {
@@ -193,33 +186,29 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 			if event.WorkspaceID != uuid.Nil {
 				if tr, err := s.repo.GetTrackedRepositoryByWorkspaceAndNamespace(metaCtx, event.WorkspaceID, provider, event.RepoNamespace); err == nil && tr != nil {
 					repoID = tr.ID
-					s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+					s.repoMetaCache.Set(cacheKey, repoMetaCacheEntry{
 						workspaceID: event.WorkspaceID,
 						repoID:      repoID,
-						expiresAt:   now.Add(60 * time.Second),
-					})
+					}, 60*time.Second)
 				}
 			} else if tr, err := s.repo.GetTrackedRepositoryByNamespace(metaCtx, provider, event.RepoNamespace); err == nil && tr != nil {
 				event.WorkspaceID = tr.WorkspaceID
 				repoID = tr.ID
-				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+				s.repoMetaCache.Set(cacheKey, repoMetaCacheEntry{
 					workspaceID: event.WorkspaceID,
 					repoID:      repoID,
-					expiresAt:   now.Add(60 * time.Second),
-				})
+				}, 60*time.Second)
 			} else if wsID, err := s.repo.GetWorkspaceIDByRepoNamespace(metaCtx, string(provider), event.RepoNamespace); err == nil && wsID != uuid.Nil {
 				event.WorkspaceID = wsID
-				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+				s.repoMetaCache.Set(cacheKey, repoMetaCacheEntry{
 					workspaceID: wsID,
 					repoID:      uuid.Nil,
-					expiresAt:   now.Add(60 * time.Second),
-				})
+				}, 60*time.Second)
 			} else {
-				s.repoMetaCache.Store(cacheKey, repoMetaCacheEntry{
+				s.repoMetaCache.Set(cacheKey, repoMetaCacheEntry{
 					workspaceID: uuid.Nil,
 					repoID:      uuid.Nil,
-					expiresAt:   now.Add(15 * time.Second),
-				})
+				}, 15*time.Second)
 			}
 			cancel()
 		}
@@ -233,11 +222,10 @@ func (s *WebhookEnqueueService) EnqueueEvent(
 		trackCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if tracked, err := s.repo.TrackRepository(trackCtx, event.WorkspaceID, provider, event.RepoNamespace, event.RepoNamespace, "main"); err == nil && tracked != nil {
 			repoID = tracked.ID
-			s.repoMetaCache.Store(string(provider)+":"+event.WorkspaceID.String()+":"+event.RepoNamespace, repoMetaCacheEntry{
+			s.repoMetaCache.Set(string(provider)+":"+event.WorkspaceID.String()+":"+event.RepoNamespace, repoMetaCacheEntry{
 				workspaceID: event.WorkspaceID,
 				repoID:      repoID,
-				expiresAt:   time.Now().Add(60 * time.Second),
-			})
+			}, 60*time.Second)
 		}
 		cancel()
 	}

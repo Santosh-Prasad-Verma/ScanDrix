@@ -101,8 +101,10 @@ type testSCMFixSandboxInst struct {
 	s  *testSCMFixSandbox
 }
 
-func (i *testSCMFixSandboxInst) GetID() uuid.UUID                                { return i.id }
-func (i *testSCMFixSandboxInst) GetTier() sandboxContracts.SandboxTier           { return sandboxContracts.TierMicroVM }
+func (i *testSCMFixSandboxInst) GetID() uuid.UUID { return i.id }
+func (i *testSCMFixSandboxInst) GetTier() sandboxContracts.SandboxTier {
+	return sandboxContracts.TierMicroVM
+}
 func (i *testSCMFixSandboxInst) GetRepoDir() string                              { return "/workspace/repo" }
 func (i *testSCMFixSandboxInst) GetBaseBranch() string                           { return "main" }
 func (i *testSCMFixSandboxInst) RemoteCommands() sandboxContracts.RemoteCommands { return nil }

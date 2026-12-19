@@ -190,6 +190,61 @@ func (o *RuleHealthOptimizer) SynthesizeNegativePattern(snippets []string, curre
 	return synthesized
 }
 
+// AutoPauseInput captures 30-day rule/category telemetry for Kodus's exact auto-pause formula.
+type AutoPauseInput struct {
+	Triggers           int
+	ThumbsUp           int
+	ThumbsDown         int
+	AddressedCount     int
+	Severity           string // "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "INFO"
+	IsLockedConfigRule bool
+}
+
+// AutoPauseDecision reports whether a rule or category should be auto-paused and why.
+type AutoPauseDecision struct {
+	ShouldPause   bool
+	Reason        string // "noisy" | "ignored" | ""
+	DownRate      float64
+	AddressedRate float64
+}
+
+// EvaluateKodusAutoPause applies the exact 30-day auto-pause rule:
+//
+//	triggers >= 5 AND (
+//	  (thumbsDown >= 3 && thumbsDown > thumbsUp && thumbsDown/triggers >= 0.10)  -> "noisy"
+//	  OR addressedRate <= 0.20                                                   -> "ignored"
+//	)
+//
+// Never auto-pauses CRITICAL/HIGH severity rules or locked centralized-config rules without PR.
+func EvaluateKodusAutoPause(in AutoPauseInput) AutoPauseDecision {
+	var out AutoPauseDecision
+	if in.Triggers > 0 {
+		out.DownRate = float64(in.ThumbsDown) / float64(in.Triggers)
+		out.AddressedRate = float64(in.AddressedCount) / float64(in.Triggers)
+	}
+	if in.IsLockedConfigRule {
+		return out
+	}
+	sev := strings.ToUpper(strings.TrimSpace(in.Severity))
+	if sev == "CRITICAL" || sev == "HIGH" {
+		return out
+	}
+	if in.Triggers < 5 {
+		return out
+	}
+	if in.ThumbsDown >= 3 && in.ThumbsDown > in.ThumbsUp && out.DownRate >= 0.10 {
+		out.ShouldPause = true
+		out.Reason = "noisy"
+		return out
+	}
+	if out.AddressedRate <= 0.20 {
+		out.ShouldPause = true
+		out.Reason = "ignored"
+		return out
+	}
+	return out
+}
+
 func isCommonKeyword(kw string) bool {
 	switch kw {
 	case "func", "return", "error", "nil", "string", "true", "false", "type", "struct",

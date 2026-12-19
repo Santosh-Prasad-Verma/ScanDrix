@@ -9,13 +9,13 @@ import (
 
 // LineCommentRequest parameters for posting inline comments to SCM platforms.
 type LineCommentRequest struct {
-	FilePath            string         `json:"filePath"`
-	LineNumber          int            `json:"lineNumber"`
-	StartLineNumber     int            `json:"startLineNumber,omitempty"`
-	Side                string         `json:"side"` // "RIGHT", "LEFT"
-	Body                string         `json:"body"`
-	Suggestion          *CodeSuggestion `json:"suggestion,omitempty"`
-	SuggestionCopyPrompt bool           `json:"suggestionCopyPrompt"`
+	FilePath             string          `json:"filePath"`
+	LineNumber           int             `json:"lineNumber"`
+	StartLineNumber      int             `json:"startLineNumber,omitempty"`
+	Side                 string          `json:"side"` // "RIGHT", "LEFT"
+	Body                 string          `json:"body"`
+	Suggestion           *CodeSuggestion `json:"suggestion,omitempty"`
+	SuggestionCopyPrompt bool            `json:"suggestionCopyPrompt"`
 }
 
 // LineCommentResult output from posting inline comments to SCM.

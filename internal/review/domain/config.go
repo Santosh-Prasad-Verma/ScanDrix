@@ -95,8 +95,8 @@ const (
 
 // SummaryConfig controls whether top-level PR summarization is enabled and its incremental behavior.
 type SummaryConfig struct {
-	GeneratePRSummary       bool                   `json:"generatePRSummary"`
-	BehaviourForNewCommits  BehaviourForNewCommits `json:"behaviourForNewCommits"`
+	GeneratePRSummary      bool                   `json:"generatePRSummary"`
+	BehaviourForNewCommits BehaviourForNewCommits `json:"behaviourForNewCommits"`
 }
 
 // ResolvedModelSlotInfo captures the AI provider model routing resolution.
@@ -153,6 +153,7 @@ type CodeReviewConfig struct {
 	LanguageResultPrompt         string                    `json:"languageResultPrompt,omitempty"`
 	ReviewOptions                ReviewOptions             `json:"reviewOptions"`
 	EnableCommittableSuggestions bool                      `json:"enableCommittableSuggestions"`
+	SecurityRiskInstructions     string                    `json:"securityRiskInstructions,omitempty"`
 	ReviewMode                   string                    `json:"reviewMode,omitempty"`
 	Sensitivity                  string                    `json:"sensitivity,omitempty"`
 }
@@ -186,8 +187,8 @@ func DefaultCodeReviewConfig() CodeReviewConfig {
 			GeneratePRSummary:      true,
 			BehaviourForNewCommits: CommitBehaviourReplace,
 		},
-		MaxSuggestions:       25,
-		MaxFilesPerReview:    100,
+		MaxSuggestions:    25,
+		MaxFilesPerReview: 100,
 		FileSizeLimits: FileSizeLimits{
 			MaxLines: 1500,
 			MaxBytes: 250 * 1024,

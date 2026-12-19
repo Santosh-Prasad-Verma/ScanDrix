@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -23,7 +22,6 @@ import (
 // ═══════════════════════════════════════════════════════════════
 
 func setupTestRedis(t *testing.T) *redis.Client {
-	_ = godotenv.Load("../../../.env")
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		redisURL = "redis://localhost:6379/0"

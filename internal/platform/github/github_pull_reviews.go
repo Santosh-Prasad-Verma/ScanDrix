@@ -28,19 +28,19 @@ type PullRequestReviewItem struct {
 
 // ReviewCommentItem represents an inline review comment.
 type ReviewCommentItem struct {
-	ID             int64     `json:"id"`
-	ReviewID       int64     `json:"pull_request_review_id"`
-	Path           string    `json:"path"`
-	Line           int       `json:"line"`
-	StartLine      int       `json:"start_line,omitempty"`
-	Side           string    `json:"side"`
-	Body           string    `json:"body"`
-	CommitID       string    `json:"commit_id"`
-	User           string    `json:"user"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	HTMLURL        string    `json:"html_url"`
-	InReplyToID    int64     `json:"in_reply_to_id,omitempty"`
+	ID          int64     `json:"id"`
+	ReviewID    int64     `json:"pull_request_review_id"`
+	Path        string    `json:"path"`
+	Line        int       `json:"line"`
+	StartLine   int       `json:"start_line,omitempty"`
+	Side        string    `json:"side"`
+	Body        string    `json:"body"`
+	CommitID    string    `json:"commit_id"`
+	User        string    `json:"user"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	HTMLURL     string    `json:"html_url"`
+	InReplyToID int64     `json:"in_reply_to_id,omitempty"`
 }
 
 // RequestedReviewersResult models users and teams requested for review.
@@ -51,9 +51,9 @@ type RequestedReviewersResult struct {
 
 // MergeabilityStatus models whether a PR can be merged without conflicts.
 type MergeabilityStatus struct {
-	Mergeable     *bool  `json:"mergeable"`
+	Mergeable      *bool  `json:"mergeable"`
 	MergeableState string `json:"mergeable_state"` // clean, dirty, blocked, unstable, draft, behind
-	Rebaseable    *bool  `json:"rebaseable"`
+	Rebaseable     *bool  `json:"rebaseable"`
 }
 
 // MergePullRequestInput defines parameters for merging a PR.

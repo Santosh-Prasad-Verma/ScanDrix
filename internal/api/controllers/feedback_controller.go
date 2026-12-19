@@ -3,7 +3,6 @@ package controllers
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -12,11 +11,13 @@ import (
 	"github.com/scandrix/backend/internal/api/dtos"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/pkg/models"
 )
 
 // FeedbackRepository defines the data contract for finding feedback and security memory (Clean Architecture).
 type FeedbackRepository interface {
 	RecordFindingFeedback(ctx context.Context, wsID, findingID uuid.UUID, sentiment, comments string) error
+	GetFindingByID(ctx context.Context, wsID, findingID uuid.UUID) (*models.CodeFinding, error)
 	SaveSecurityMemory(ctx context.Context, wsID uuid.UUID, mem *database.SecurityMemoryRecord) error
 }
 
@@ -45,43 +46,48 @@ func (c *FeedbackController) Routes() chi.Router {
 func (c *FeedbackController) handleSubmitFeedback(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	idStr := chi.URLParam(r, "id")
 	findingID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid finding id"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid finding id", nil)
 		return
 	}
 
 	var req dtos.FindingFeedbackRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Sentiment == "" {
-		http.Error(w, `{"error":"sentiment is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "sentiment is required", nil)
 		return
 	}
 
 	if c.repo != nil {
 		if err := c.repo.RecordFindingFeedback(r.Context(), wsID, findingID, req.Sentiment, req.Comments); err != nil {
-			http.Error(w, `{"error":"failed recording feedback"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed recording feedback", nil)
 			return
 		}
 
-		// Master Rule 2.1 & Area 5 Parity: Index dismissed / false positive findings into pgvector semantic memory
+		// Master Rule 2.1 & Area 5 Parity: Index dismissed / false positive findings into pgvector semantic memory.
+		// The memory must carry the finding's own fingerprint, because suppression
+		// looks findings up by that value. A synthetic "fp_<finding id>" can never
+		// match, so it is not stored when the finding cannot be read.
 		upperSentiment := strings.ToUpper(req.Sentiment)
 		if upperSentiment == "FALSE_POSITIVE" || upperSentiment == "DISMISSED" || upperSentiment == "THUMBS_DOWN" {
-			mem := &database.SecurityMemoryRecord{
-				ID:                 uuid.New(),
-				WorkspaceID:        wsID,
-				FindingFingerprint: fmt.Sprintf("fp_%s", findingID.String()),
-				Category:           "false_positive",
-				RuleID:             req.Sentiment,
-				CodeSnippet:        req.Comments,
-				Justification:      req.Comments,
-				DismissalReason:    req.Sentiment,
+			if finding, err := c.repo.GetFindingByID(r.Context(), wsID, findingID); err == nil && finding != nil && finding.Fingerprint != "" {
+				mem := &database.SecurityMemoryRecord{
+					ID:                 uuid.New(),
+					WorkspaceID:        wsID,
+					FindingFingerprint: finding.Fingerprint,
+					Category:           "false_positive",
+					RuleID:             req.Sentiment,
+					CodeSnippet:        req.Comments,
+					Justification:      req.Comments,
+					DismissalReason:    req.Sentiment,
+				}
+				_ = c.repo.SaveSecurityMemory(r.Context(), wsID, mem)
 			}
-			_ = c.repo.SaveSecurityMemory(r.Context(), wsID, mem)
 		}
 	}
 

@@ -205,9 +205,40 @@ resource "aws_ecs_task_definition" "api" {
         { name = "OPENROUTER_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:OPENROUTER_API_KEY::" },
         { name = "GITHUB_APP_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_APP_ID::" },
         { name = "GITHUB_APP_PRIVATE_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_APP_PRIVATE_KEY::" },
+        { name = "GITHUB_OAUTH_CLIENT_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_OAUTH_CLIENT_ID::" },
+        { name = "GITHUB_OAUTH_CLIENT_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_OAUTH_CLIENT_SECRET::" },
+        { name = "GOOGLE_OAUTH_CLIENT_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GOOGLE_OAUTH_CLIENT_ID::" },
+        { name = "GOOGLE_OAUTH_CLIENT_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GOOGLE_OAUTH_CLIENT_SECRET::" },
+        { name = "GITLAB_OAUTH_CLIENT_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITLAB_OAUTH_CLIENT_ID::" },
+        { name = "GITLAB_OAUTH_CLIENT_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITLAB_OAUTH_CLIENT_SECRET::" },
+        { name = "SCIM_BEARER_TOKEN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SCIM_BEARER_TOKEN::" },
+        { name = "STRIPE_SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_SECRET_KEY::" },
+        { name = "STRIPE_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_WEBHOOK_SECRET::" },
+        { name = "STRIPE_PRICE_ID_TEAM_USD", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_PRICE_ID_TEAM_USD::" },
+        { name = "STRIPE_PRICE_ID_ENTERPRISE_ANNUAL_USD", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_PRICE_ID_ENTERPRISE_ANNUAL_USD::" },
+        { name = "S3_BUCKET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_BUCKET::" },
+        { name = "S3_REGION", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_REGION::" },
+        { name = "S3_ENDPOINT", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ENDPOINT::" },
+        { name = "S3_ACCESS_KEY_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ACCESS_KEY_ID::" },
+        { name = "S3_SECRET_ACCESS_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_SECRET_ACCESS_KEY::" },
+        { name = "S3_FORCE_PATH_STYLE", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_FORCE_PATH_STYLE::" },
+        { name = "NEON_REALTIME_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_URL::" },
+        { name = "NEON_REALTIME_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_SECRET::" },
+        { name = "CLOUDFLARE_WORKFLOW_CALLBACK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:CLOUDFLARE_WORKFLOW_CALLBACK_SECRET::" },
+        { name = "QSTASH_TOKEN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_TOKEN::" },
+        { name = "QSTASH_CURRENT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_CURRENT_SIGNING_KEY::" },
+        { name = "QSTASH_NEXT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_NEXT_SIGNING_KEY::" },
+        { name = "WORKER_QSTASH_DISPATCH_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:WORKER_QSTASH_DISPATCH_URL::" },
         { name = "GITHUB_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_WEBHOOK_SECRET::" },
         { name = "GITLAB_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITLAB_WEBHOOK_SECRET::" },
         { name = "BITBUCKET_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:BITBUCKET_WEBHOOK_SECRET::" },
+        { name = "AZURE_DEVOPS_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:AZURE_DEVOPS_WEBHOOK_SECRET::" },
+        { name = "FORGEJO_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:FORGEJO_WEBHOOK_SECRET::" },
+        { name = "JIRA_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:JIRA_WEBHOOK_SECRET::" },
+        { name = "LINEAR_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:LINEAR_WEBHOOK_SECRET::" },
+        { name = "SLACK_SIGNING_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SLACK_SIGNING_SECRET::" },
+        { name = "TEAMS_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:TEAMS_WEBHOOK_SECRET::" },
+        { name = "DISCORD_PUBLIC_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DISCORD_PUBLIC_KEY::" },
         { name = "RAZORPAY_KEY_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:RAZORPAY_KEY_ID::" },
         { name = "RAZORPAY_KEY_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:RAZORPAY_KEY_SECRET::" },
         { name = "RAZORPAY_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:RAZORPAY_WEBHOOK_SECRET::" },
@@ -216,6 +247,18 @@ resource "aws_ecs_task_definition" "api" {
         { name = "MAILGUN_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:MAILGUN_API_KEY::" },
         { name = "MAILGUN_DOMAIN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:MAILGUN_DOMAIN::" },
         { name = "BREVO_SMTP_PASSWORD", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:BREVO_SMTP_PASSWORD::" },
+        { name = "S3_BUCKET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_BUCKET::" },
+        { name = "S3_REGION", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_REGION::" },
+        { name = "S3_ENDPOINT", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ENDPOINT::" },
+        { name = "S3_ACCESS_KEY_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ACCESS_KEY_ID::" },
+        { name = "S3_SECRET_ACCESS_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_SECRET_ACCESS_KEY::" },
+        { name = "S3_FORCE_PATH_STYLE", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_FORCE_PATH_STYLE::" },
+        { name = "NEON_REALTIME_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_URL::" },
+        { name = "NEON_REALTIME_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_SECRET::" },
+        { name = "STRIPE_SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_SECRET_KEY::" },
+        { name = "QSTASH_TOKEN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_TOKEN::" },
+        { name = "QSTASH_CURRENT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_CURRENT_SIGNING_KEY::" },
+        { name = "QSTASH_NEXT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_NEXT_SIGNING_KEY::" },
         { name = "E2B_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:E2B_API_KEY::" },
         { name = "E2B_FALLBACK_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:E2B_FALLBACK_API_KEY::" }
       ]
@@ -300,7 +343,18 @@ resource "aws_ecs_task_definition" "webhooks" {
         { name = "GITHUB_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITHUB_WEBHOOK_SECRET::" },
         { name = "GITLAB_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:GITLAB_WEBHOOK_SECRET::" },
         { name = "BITBUCKET_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:BITBUCKET_WEBHOOK_SECRET::" },
+        { name = "AZURE_DEVOPS_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:AZURE_DEVOPS_WEBHOOK_SECRET::" },
+        { name = "FORGEJO_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:FORGEJO_WEBHOOK_SECRET::" },
+        { name = "JIRA_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:JIRA_WEBHOOK_SECRET::" },
+        { name = "LINEAR_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:LINEAR_WEBHOOK_SECRET::" },
+        { name = "SLACK_SIGNING_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SLACK_SIGNING_SECRET::" },
+        { name = "TEAMS_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:TEAMS_WEBHOOK_SECRET::" },
+        { name = "STRIPE_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_WEBHOOK_SECRET::" },
         { name = "RAZORPAY_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:RAZORPAY_WEBHOOK_SECRET::" },
+        { name = "CLOUDFLARE_WORKFLOW_CALLBACK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:CLOUDFLARE_WORKFLOW_CALLBACK_SECRET::" },
+        { name = "QSTASH_CURRENT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_CURRENT_SIGNING_KEY::" },
+        { name = "QSTASH_NEXT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_NEXT_SIGNING_KEY::" },
+        { name = "WORKER_QSTASH_DISPATCH_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:WORKER_QSTASH_DISPATCH_URL::" },
         { name = "SENTRY_DSN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SENTRY_DSN::" },
         { name = "AXIOM_INGEST_TOKEN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:AXIOM_INGEST_TOKEN::" },
         { name = "AXIOM_ENDPOINT", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:AXIOM_ENDPOINT::" },
@@ -366,15 +420,17 @@ resource "aws_ecs_task_definition" "worker" {
         }
       ]
 
-      environment = [
+      environment = concat([
         { name = "ENVIRONMENT", value = var.environment },
         { name = "WORKER_HEALTH_PORT", value = "8082" },
         { name = "HEALTH_PROBE_PORT", value = "8082" },
         { name = "API_CLOUD_MODE", value = "true" },
         { name = "SCANDRIX_CLOUD_MODE", value = "true" }
-      ]
+        ], var.enable_clone_enclave ? [
+        { name = "CLONE_ENCLAVE_URL", value = "http://clone-enclave.${var.project_name}-${var.environment}.local:8091" }
+      ] : [])
 
-      secrets = [
+      secrets = concat([
         { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DATABASE_URL::" },
         { name = "RABBITMQ_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:RABBITMQ_URL::" },
         { name = "REDIS_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:REDIS_URL::" },
@@ -416,9 +472,23 @@ resource "aws_ecs_task_definition" "worker" {
         { name = "MAILGUN_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:MAILGUN_API_KEY::" },
         { name = "MAILGUN_DOMAIN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:MAILGUN_DOMAIN::" },
         { name = "BREVO_SMTP_PASSWORD", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:BREVO_SMTP_PASSWORD::" },
+        { name = "S3_BUCKET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_BUCKET::" },
+        { name = "S3_REGION", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_REGION::" },
+        { name = "S3_ENDPOINT", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ENDPOINT::" },
+        { name = "S3_ACCESS_KEY_ID", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_ACCESS_KEY_ID::" },
+        { name = "S3_SECRET_ACCESS_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_SECRET_ACCESS_KEY::" },
+        { name = "S3_FORCE_PATH_STYLE", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:S3_FORCE_PATH_STYLE::" },
+        { name = "NEON_REALTIME_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_URL::" },
+        { name = "NEON_REALTIME_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:NEON_REALTIME_SECRET::" },
+        { name = "STRIPE_SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_SECRET_KEY::" },
+        { name = "QSTASH_TOKEN", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_TOKEN::" },
+        { name = "QSTASH_CURRENT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_CURRENT_SIGNING_KEY::" },
+        { name = "QSTASH_NEXT_SIGNING_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:QSTASH_NEXT_SIGNING_KEY::" },
         { name = "E2B_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:E2B_API_KEY::" },
         { name = "E2B_FALLBACK_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:E2B_FALLBACK_API_KEY::" }
-      ]
+        ], var.enable_clone_enclave ? [
+        { name = "CLONE_ENCLAVE_SHARED_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:CLONE_ENCLAVE_SHARED_SECRET::" }
+      ] : [])
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -443,7 +513,7 @@ resource "aws_ecs_service" "api" {
   launch_type     = "FARGATE"
 
   # NAT-less $100 path: public subnets + public IP, outbound direct to
-  # Supabase/CloudAMQP. NAT path: private subnets, no public IP.
+  # Neon/CloudAMQP. NAT path: private subnets, no public IP.
   network_configuration {
     subnets          = var.enable_nat_gateway ? aws_subnet.private[*].id : aws_subnet.public[*].id
     security_groups  = [aws_security_group.ecs.id]

@@ -147,10 +147,10 @@ func RunStructuredReviewCall(ctx context.Context, params StructuredReviewCallPar
 
 	// Execution request
 	execReq := kernel.ExecutionRequest{
-		Messages:    messages,
-		Temperature: inv.CallOptions.Temperature,
-		MaxTokens:       inv.CallOptions.MaxOutputTokens,
-		ZeroRetention:   params.Sovereignty != nil && params.Sovereignty.ZeroDiffRetention,
+		Messages:      messages,
+		Temperature:   inv.CallOptions.Temperature,
+		MaxTokens:     inv.CallOptions.MaxOutputTokens,
+		ZeroRetention: params.Sovereignty != nil && params.Sovereignty.ZeroDiffRetention,
 		SystemCacheHint: systemcache.SystemCacheControl(systemcache.SystemCacheControlInput{
 			Provider: providerID,
 			Model:    slot.Model,

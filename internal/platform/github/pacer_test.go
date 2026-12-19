@@ -10,12 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 )
 
 func setupPacerRedis(t *testing.T) *redis.Client {
-	_ = godotenv.Load("../../../.env")
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		redisURL = "redis://localhost:6379/0"

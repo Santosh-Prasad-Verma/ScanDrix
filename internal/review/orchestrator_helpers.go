@@ -13,6 +13,7 @@ import (
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/tokens"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	revieworchestrator "github.com/scandrix/backend/internal/review/orchestrator"
 	"github.com/scandrix/backend/internal/review/orchestrator/specialists"
 	"github.com/scandrix/backend/internal/review/suggestdiff"
@@ -21,6 +22,10 @@ import (
 )
 
 const stickyProgressMarker = "<!-- scandrix-review-progress -->"
+
+// maxInlineReviewComments bounds how many CRITICAL/HIGH/MEDIUM findings are posted
+// as inline comments. Persisted findings and check-run annotations are not capped.
+const maxInlineReviewComments = 5
 
 // StickyCommentPublisher supports creating and editing top-level PR comments in-place
 // so progress updates become the final summary without spamming the PR thread.
@@ -164,6 +169,7 @@ func filterInlineCommentsToDiff(patches []*diff.FilePatch, findings []models.Cod
 	if len(findings) == 0 {
 		return nil
 	}
+	findings, _ = noisefunnel.PartitionForPrecisionTiers(findings, maxInlineReviewComments)
 	patchByPath, intervalsByFile := indexPatchesAndIntervals(patches)
 
 	var comments []github.ReviewCommentPayload
@@ -263,13 +269,8 @@ func resolveFindingToHunk(
 		}
 	}
 
-	// Preserve legacy first-hunk snapping only when neither line coordinates nor snippet existed.
-	if existingCode == "" && f.StartLine <= 0 && f.EndLine <= 0 && len(intervals) > 0 {
-		_, snappedEnd, ok := diff.SnapFindingCoordinates(0, 0, intervals)
-		if ok && snappedEnd > 0 {
-			return f, snappedEnd, true
-		}
-	}
+	// No coordinates and no snippet: never invent a location. The finding stays
+	// in the stored set as advisory and is not posted inline.
 	return f, 0, false
 }
 
@@ -488,13 +489,13 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 			}
 		}
 		changedFiles = append(changedFiles, revieworchestrator.ChangedFile{
-			Filename:  path,
+			Filename:    path,
 			OldFilename: p.OldPath,
-			Additions: p.Additions,
-			Deletions: p.Deletions,
-			Changes:   p.Additions + p.Deletions,
-			Patch:     patchBuf.String(),
-			IsBinary:  p.IsBinary,
+			Additions:   p.Additions,
+			Deletions:   p.Deletions,
+			Changes:     p.Additions + p.Deletions,
+			Patch:       patchBuf.String(),
+			IsBinary:    p.IsBinary,
 		})
 	}
 
@@ -551,19 +552,25 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 		Model:         llmReq.Model,
 	}
 	for _, f := range out.Findings {
+		verVerdict := "unverified"
+		if strings.EqualFold(f.ArbiterVerdict, "CONFIRMED") || strings.EqualFold(f.ArbiterVerdict, "ENHANCED") ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.AgentName)), "analyzer") {
+			verVerdict = "verified"
+		}
 		resp.Findings = append(resp.Findings, llm.CandidateFindingJSON{
-			FilePath:      f.FilePath,
-			StartLine:     f.StartLine,
-			EndLine:       f.EndLine,
-			Severity:      string(f.Severity),
-			Category:      f.Category,
-			Title:         f.Title,
-			Description:   f.Description,
-			Remediation:   f.Remediation,
-			SuggestedDiff: f.SuggestedDiff,
-			ExistingCode:  f.ExistingCode,
-			Confidence:    f.Confidence,
-			Blocking:      f.Blocking,
+			FilePath:        f.FilePath,
+			StartLine:       f.StartLine,
+			EndLine:         f.EndLine,
+			Severity:        string(f.Severity),
+			Category:        f.Category,
+			Title:           f.Title,
+			Description:     f.Description,
+			Remediation:     f.Remediation,
+			SuggestedDiff:   f.SuggestedDiff,
+			ExistingCode:    f.ExistingCode,
+			Confidence:      f.Confidence,
+			Blocking:        f.Blocking,
+			VerifierVerdict: verVerdict,
 		})
 	}
 	return resp, nil
@@ -587,6 +594,19 @@ func candidateFindingsToModels(task ExecutionTask, candidates []llm.CandidateFin
 		if suggestedDiff == "" && f.Remediation != "" {
 			suggestedDiff = suggestdiff.RenderUnifiedDiff(f.Description, f.Remediation, f.FilePath)
 		}
+		verdict := strings.ToLower(strings.TrimSpace(f.VerifierVerdict))
+		if verdict == "" {
+			verdict = "unverified"
+		}
+		evidence := &models.FindingEvidence{
+			RuleID:          f.RuleID,
+			VerifierVerdict: verdict,
+		}
+		if score := confidenceFromCandidate(f); score != nil {
+			evidence.Confidence = score
+		} else {
+			evidence.Unavailable = append(evidence.Unavailable, "confidence")
+		}
 		out = append(out, models.CodeFinding{
 			ID:            uuid.New(),
 			ReviewID:      task.ReviewID,
@@ -601,8 +621,19 @@ func candidateFindingsToModels(task ExecutionTask, candidates []llm.CandidateFin
 			Remediation:   f.Remediation,
 			SuggestedDiff: suggestedDiff,
 			ExistingCode:  f.ExistingCode,
+			Evidence:      evidence,
 			Fingerprint:   crypto.FingerprintSHA256(f.FilePath + ":" + f.Title + ":" + f.Category),
 		})
 	}
 	return out
+}
+
+// confidenceFromCandidate uses only the numeric confidence the model actually
+// reported. A categorical label is not converted into an invented number.
+func confidenceFromCandidate(f llm.CandidateFindingJSON) *float64 {
+	if f.ConfidenceScore <= 0 || f.ConfidenceScore > 1 {
+		return nil
+	}
+	score := f.ConfidenceScore
+	return &score
 }

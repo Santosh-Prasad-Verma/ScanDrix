@@ -45,12 +45,13 @@ const (
 
 // InboxRecord enforces idempotency across asynchronous consumers.
 type InboxRecord struct {
-	MessageID    string      `json:"message_id"`
-	ConsumerID   string      `json:"consumer_id"`
-	Status       InboxStatus `json:"status"`
-	AttemptCount int         `json:"attempt_count"`
-	LastError    string      `json:"last_error,omitempty"`
-	ProcessedAt  time.Time   `json:"processed_at"`
+	MessageID      string      `json:"message_id"`
+	ConsumerID     string      `json:"consumer_id"`
+	Status         InboxStatus `json:"status"`
+	AttemptCount   int         `json:"attempt_count"`
+	LastError      string      `json:"last_error,omitempty"`
+	ProcessedAt    time.Time   `json:"processed_at"`
+	LeaseExpiresAt time.Time   `json:"lease_expires_at,omitempty"`
 }
 
 // OutboxLagStats reports queue health and outbox latency metrics.

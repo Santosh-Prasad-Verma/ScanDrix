@@ -568,7 +568,7 @@ func TestSuggestionLifecycle_SeverityQuotasPartitioning(t *testing.T) {
 		makeSug("critical", 90.0),
 		makeSug("critical", 85.0), // Will be discarded (quota 2)
 		makeSug("high", 80.0),
-		makeSug("high", 75.0),     // Will be discarded (quota 1)
+		makeSug("high", 75.0), // Will be discarded (quota 1)
 		makeSug("medium", 60.0),
 		makeSug("low", 40.0),
 	}

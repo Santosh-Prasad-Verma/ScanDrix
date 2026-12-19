@@ -25,7 +25,7 @@ type SafeguardFeatureSet struct {
 	HasRedundantWorkInLoop  bool `json:"has_redundant_work_in_loop"`
 	HasUnsafeDataFlow       bool `json:"has_unsafe_data_flow"`
 	RequiresAssumedInput    bool `json:"requires_assumed_input"`
-	RequiresAssumedWorkload  bool `json:"requires_assumed_workload"`
+	RequiresAssumedWorkload bool `json:"requires_assumed_workload"`
 	IsQualityOpinion        bool `json:"is_quality_opinion"`
 	IsAntiPatternOnly       bool `json:"is_anti_pattern_only"`
 	TargetsUnchangedCode    bool `json:"targets_unchanged_code"`
@@ -63,9 +63,9 @@ type SafeguardEvaluation struct {
 
 // SafeguardPipelineEngine performs multi-tier validation, speculation triage, and AST boundary checks.
 type SafeguardPipelineEngine struct {
-	mu           sync.RWMutex
-	syntaxCheck  *SandboxSyntaxValidator
-	builtins     map[string]map[string]bool // language -> builtin identifier set
+	mu          sync.RWMutex
+	syntaxCheck *SandboxSyntaxValidator
+	builtins    map[string]map[string]bool // language -> builtin identifier set
 }
 
 // NewSafeguardPipelineEngine creates the safeguard engine.
@@ -707,4 +707,3 @@ func (e *SafeguardPipelineEngine) VerifyWithSandboxRunner(
 
 	return true, "sandbox compiler check passed"
 }
-

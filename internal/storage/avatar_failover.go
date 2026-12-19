@@ -26,8 +26,8 @@ const (
 	maxFallbackHintEntries      = 10000
 )
 
-// AvatarObjectStore matches controllers.AvatarObjectStore so primary Supabase Storage and
-// Neon Object Storage fallback can be swapped transparently without changing handlers.
+// AvatarObjectStore matches controllers.AvatarObjectStore so Neon Object Storage
+// (or any compatible S3 driver) can be swapped transparently without changing handlers.
 type AvatarObjectStore interface {
 	UploadArtifact(ctx context.Context, bucketID, fileID, filename string, data io.Reader) (string, error)
 	DownloadArtifact(ctx context.Context, bucketID, fileID string) ([]byte, error)
@@ -202,9 +202,9 @@ func (s *RawS3ObjectStore) DeleteArtifact(ctx context.Context, bucketID, fileID 
 	return nil
 }
 
-// FailoverAvatarStore writes user avatars to Supabase Storage primarily and fails over
-// seamlessly to Neon Object Storage ("uploads" bucket) whenever Supabase Storage is full,
-// rate-limited, degraded, or unreachable — without failing the user request or crashing.
+// FailoverAvatarStore writes user avatars to a primary AvatarObjectStore and fails over
+// seamlessly to an optional fallback store whenever the primary is full, rate-limited,
+// degraded, or unreachable — without failing the user request or crashing.
 type FailoverAvatarStore struct {
 	primary        AvatarObjectStore
 	fallback       AvatarObjectStore
@@ -220,11 +220,8 @@ type FailoverAvatarStore struct {
 	cleanupSem         chan struct{}
 }
 
-// AvatarStorageConfig configures Supabase Primary + Neon Object Storage Fallback for user avatars.
+// AvatarStorageConfig configures Neon Object Storage for user avatars.
 type AvatarStorageConfig struct {
-	SupabaseURL        string
-	SupabaseServiceKey string
-
 	NeonStorageBucket          string
 	NeonStorageEndpoint        string
 	NeonStorageRegion          string
@@ -233,7 +230,7 @@ type AvatarStorageConfig struct {
 	NeonStorageUseCase         string
 }
 
-// NewFailoverAvatarStore wraps primary (Supabase) and fallback (Neon Object Storage) avatar stores.
+// NewFailoverAvatarStore wraps primary and optional fallback avatar stores.
 func NewFailoverAvatarStore(primary, fallback AvatarObjectStore) *FailoverAvatarStore {
 	return &FailoverAvatarStore{
 		primary:        primary,
@@ -291,58 +288,41 @@ func (f *FailoverAvatarStore) scheduleCleanup(fn func(context.Context)) {
 	}()
 }
 
-// BuildAvatarStorage builds the avatar storage stack: Neon Object Storage Primary -> Supabase Storage Fallback.
-// Neon Object Storage is strictly scoped to user avatars/media (`uploads`) when configured cleanly.
+// BuildAvatarStorage builds the Neon Object Storage avatar store (scoped to user avatars/media).
 func BuildAvatarStorage(cfg AvatarStorageConfig) AvatarObjectStore {
-	var primary AvatarObjectStore
 	useCase := strings.ToLower(strings.TrimSpace(cfg.NeonStorageUseCase))
 	neonAllowed := useCase == "" || useCase == "avatar_and_media_only" || useCase == "avatar" || useCase == "avatars"
-	if neonAllowed &&
-		strings.TrimSpace(cfg.NeonStorageEndpoint) != "" &&
-		strings.TrimSpace(cfg.NeonStorageAccessKeyID) != "" &&
-		strings.TrimSpace(cfg.NeonStorageSecretAccessKey) != "" {
-		bucket := strings.TrimSpace(cfg.NeonStorageBucket)
-		if bucket == "" {
-			bucket = "uploads"
-		}
-		region := strings.TrimSpace(cfg.NeonStorageRegion)
-		if region == "" {
-			region = "us-east-1"
-		}
-		neonStore, err := NewRawS3ObjectStore(S3Config{
-			Endpoint:        cfg.NeonStorageEndpoint,
-			Region:          region,
-			Bucket:          bucket,
-			AccessKeyID:     cfg.NeonStorageAccessKeyID,
-			SecretAccessKey: cfg.NeonStorageSecretAccessKey,
-			ForcePathStyle:  true,
-		})
-		if err != nil {
-			slog.Warn("Neon avatar object storage primary init warning", "error", err)
-		} else {
-			primary = neonStore
-		}
-	}
-
-	var fallback AvatarObjectStore
-	if strings.TrimSpace(cfg.SupabaseURL) != "" && strings.TrimSpace(cfg.SupabaseServiceKey) != "" {
-		fallback = NewSupabaseStorageDriver(cfg.SupabaseURL, cfg.SupabaseServiceKey)
-	}
-
-	if primary == nil && fallback == nil {
+	if !neonAllowed ||
+		strings.TrimSpace(cfg.NeonStorageEndpoint) == "" ||
+		strings.TrimSpace(cfg.NeonStorageAccessKeyID) == "" ||
+		strings.TrimSpace(cfg.NeonStorageSecretAccessKey) == "" {
 		return nil
 	}
-	if primary == nil {
-		return fallback
+	bucket := strings.TrimSpace(cfg.NeonStorageBucket)
+	if bucket == "" {
+		bucket = "uploads"
 	}
-	if fallback == nil {
-		return primary
+	region := strings.TrimSpace(cfg.NeonStorageRegion)
+	if region == "" {
+		region = "us-east-1"
 	}
-	return NewFailoverAvatarStore(primary, fallback)
+	neonStore, err := NewRawS3ObjectStore(S3Config{
+		Endpoint:        cfg.NeonStorageEndpoint,
+		Region:          region,
+		Bucket:          bucket,
+		AccessKeyID:     cfg.NeonStorageAccessKeyID,
+		SecretAccessKey: cfg.NeonStorageSecretAccessKey,
+		ForcePathStyle:  true,
+	})
+	if err != nil {
+		slog.Warn("Neon avatar object storage init warning", "error", err)
+		return nil
+	}
+	return neonStore
 }
 
-// UploadArtifact tries Supabase first (unless currently in cooldown from quota/full/outage),
-// and smoothly writes to Neon Object Storage on any primary failure without surfacing errors.
+// UploadArtifact tries primary first (unless currently in cooldown from quota/full/outage),
+// and smoothly writes to fallback on any primary failure without surfacing errors.
 func (f *FailoverAvatarStore) UploadArtifact(ctx context.Context, bucketID, fileID, filename string, data io.Reader) (string, error) {
 	if f.primary == nil && f.fallback == nil {
 		return "", errors.New("no avatar storage driver configured")
@@ -382,7 +362,7 @@ func (f *FailoverAvatarStore) UploadArtifact(ctx context.Context, bucketID, file
 	}
 
 	f.markFallbackPreferred(key)
-	// If Supabase simply hit storage quota, deleting an older version on Supabase frees space and avoids stale reads.
+	// If primary simply hit storage quota, deleting an older version frees space and avoids stale reads.
 	b, k := bucketID, fileID
 	f.scheduleCleanup(func(cleanCtx context.Context) {
 		_ = f.primary.DeleteArtifact(cleanCtx, b, k)
@@ -432,7 +412,7 @@ func (f *FailoverAvatarStore) DownloadArtifact(ctx context.Context, bucketID, fi
 	return nil, fallbackErr
 }
 
-// DeleteArtifact deletes the avatar cleanly from both Supabase and Neon Object Storage.
+// DeleteArtifact deletes the avatar cleanly from both primary and fallback stores.
 func (f *FailoverAvatarStore) DeleteArtifact(ctx context.Context, bucketID, fileID string) error {
 	f.clearFallbackHint(f.cacheKey(bucketID, fileID))
 

@@ -1,0 +1,83 @@
+---
+title: "Local Reviews, Inline Findings & Fix with AI"
+description: "Run incremental pre-PR reviews, stream findings over SSE, inspect reviewed diffs, apply drift-checked suggestions, and hand off fixes to coding agents."
+---
+
+The ScanDrix IDE extension brings full AST-aware deterministic rules and batched LLM review into your working tree before code ever reaches a pull request.
+
+## Review Scopes & Diff Collection
+
+In the **Review** panel (or via **`ScanDrix: Review Changes`**), choose what to analyze:
+
+| Scope | What is collected |
+| --- | --- |
+| **All changes** (`all`) | Committed branch diff against `merge-base(baseRef, HEAD)` plus staged, unstaged, and untracked files. |
+| **Committed changes** (`committed`) | Commits between `baseRef` (or `baseSha`) and `HEAD`. |
+| **Uncommitted changes** (`uncommitted`) | Staged + unstaged changes vs `HEAD` plus untracked files (safe on brand-new repos with zero commits). |
+
+Additional Review panel controls:
+- **Multi-Repo & Git Worktrees:** Switch active repository or linked Git worktree via the panel switcher or **`ScanDrix: Switch Repository`** / **`ScanDrix: Switch Worktree`**.
+- **Target Base Branch:** Pick the base ref (`main`, `master`, `origin/main`, etc.).
+- **Per-File Selection & Search:** Filter changed files by filename and toggle individual checkboxes before submitting.
+- **Repository Rules Sync:** Automatically discovers and sends local instruction files when present (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`, and `.scandrix/rules.{yaml,yml,json}` or `.drixy/rules.{yaml,yml,json}`—up to 32 rule files).
+- **Ticket Extraction:** Parses Jira/Linear keys (such as `PAY-412`) from recent commit messages into `commit_context.ticket_refs`.
+
+### Incremental Re-Reviews
+
+ScanDrix tracks per-file SHA-256 checkpoints (`ReviewCheckpoint` in `SessionStore`) keyed by `repoRoot::branch::scope::baseRef`:
+- On repeat runs in **`all`** or **`committed`** scope, unchanged files are skipped automatically so only newly modified files are sent.
+- If `git merge-base` / `baseSha` changes (for example after a `git rebase` or `git commit --amend`), the checkpoint invalidates and falls back to a full branch diff.
+- In **`uncommitted`** scope, all currently dirty/untracked files are always included.
+
+## Post-Commit Auto-Review
+
+`GitBridge` polls and listens for `HEAD` commit transitions (`scandrix.autoReviewMode`):
+- **`prompt`** *(default)*: Displays a non-blocking notification with the new commit summary and a **Review Commit** button.
+- **`auto`**: Starts a 10-second cancellable countdown before triggering a `committed` review. Rapid back-to-back commits coalesce onto the newest `HEAD` instead of cancelling an in-flight scan abruptly.
+- **`disabled`**: Turns off post-commit prompts (forced automatically in Restricted Mode).
+
+## Real-Time SSE Streaming & Reload Recovery
+
+Submitted reviews (`POST /v1/ide/reviews`) stream over `GET /v1/ide/reviews/{reviewID}/stream` via Redis Streams:
+- **Event types:** `progress` (parsing, rule evaluation, batched AI synthesis), `finding`, `warning`, `complete`, and `error` (plus `: ping` keepalives every 15 seconds).
+- **Incremental delivery:** Deterministic rules stream first; AI synthesis runs in small file batches (up to 3 files / 60 KiB per batch, bounded concurrency) so findings populate file by file. Partial results are preserved if the review stops with `warning` or `PARTIAL`.
+- **Reconnect & Reload Recovery:** `sseClient.ts` tracks `Last-Event-ID` for lossless replay and automatically reconnects (including refreshing an expired JWT once on `401`). If you reload the editor while a review is still in `PROCESSING`, ScanDrix resumes the SSE stream on startup.
+
+## Inline Findings & Thread Actions
+
+Major/critical/minor/info findings appear as **collapsed read-only comment threads** (`vscode.CommentController`, `canReply = false`) directly on the flagged lines. Nitpicks stay in the **Nitpicks** sidebar view until explicitly opened.
+
+Available actions on threads and sidebar items:
+
+| Action | Behavior |
+| --- | --- |
+| **Fix with AI** (`scandrix.fixWithAI`) | Hands the finding's `fixPrompt` (or structured fallback prompt) to your configured coding agent. |
+| **Fix All with AI / Fix All Nitpicks** | Aggregates all open non-ignored findings (`scandrix.fixAllIssues`) or nitpicks (`scandrix.fixAllNitpicks`) into one structured prompt. |
+| **Apply Suggestion** (`scandrix.applySuggestion`) | Shown when the finding carries a machine-applicable `suggestion.replacement` and the workspace is trusted. Verifies SHA-256 `before_hash` across a `±20` line drift window (`lineAnchor.ts`) before applying a single undoable `WorkspaceEdit`. |
+| **Open Reviewed Diff** (`scandrix.openReviewedDiff`) | Opens a read-only side-by-side diff of the exact snapshot ScanDrix reviewed (`scandrix-diff:` virtual scheme), even if the file changed or was deleted later. |
+| **Ignore / Unresolve** | Marks a finding ignored locally (closes the editor thread and strikes through in the sidebar) or restores it if lines have not drifted. |
+| **Provide Feedback** (`scandrix.sendFeedback`) | Sends categorized false-positive feedback (`incorrect`, `wrong_lines`, `not_helpful`, `other`) + optional comment to `POST /v1/ide/findings/{findingID}/feedback`. |
+
+<Note>
+  All Markdown rendered inside inline comment threads explicitly sets `md.isTrusted = false` so untrusted LLM output cannot execute VS Code `command:` URIs.
+</Note>
+
+## Multi-Agent "Fix with AI" Handoffs
+
+Configure `scandrix.agentType` to route prompts directly into the tool you code with:
+
+| `scandrix.agentType` | Target |
+| --- | --- |
+| `native` *(default)* | Editor native chat (`workbench.action.chat.open`), auto-submitted only when `scandrix.autoStartTask` is `true` |
+| `claude-code` | Anthropic Claude Code extension (`anthropic.claude-code`) if installed, else `claude` CLI in integrated terminal |
+| `codex-cli` | OpenAI `codex` CLI in integrated terminal |
+| `opencode` | `opencode` CLI in integrated terminal |
+| `cline` | `saoudrizwan.claude-dev` (`cline.openInNewTab`) |
+| `roo` | `rooveterinaryinc.roo-cline` (`roo-cline.openInNewTab`) |
+| `kilo-code` | `kilocode.Kilo-Code` (`kilo-code.openInNewTab`) |
+| `augment-code` | `augment.vscode-augment` (`vscode-augment.openChat`) |
+| `clipboard` | Copies formatted prompt to system clipboard |
+
+<Info>
+  When launching terminal CLIs (`claude`, `codex`, `opencode`), `safeTerminal.ts` writes prompts to an exclusive `0o600` temp file (`O_CREAT | O_EXCL`), pipes large prompts (`> 64 KiB` on POSIX) to stay under `MAX_ARG_STRLEN`, targets `powershell.exe` explicitly on Windows, and deletes the temp file immediately after execution.
+</Info>

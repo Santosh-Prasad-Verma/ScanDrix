@@ -90,7 +90,7 @@ func (c *RulesController) handleGetCatalog(w http.ResponseWriter, r *http.Reques
 func (c *RulesController) handleListRules(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -142,18 +142,18 @@ func (c *RulesController) handleListRules(w http.ResponseWriter, r *http.Request
 func (c *RulesController) handleTestRule(w http.ResponseWriter, r *http.Request) {
 	var req dtos.TestRuleRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RegexRule == "" {
-		http.Error(w, `{"error":"regex_rule is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "regex_rule is required", nil)
 		return
 	}
 
 	if !rulesengine.IsDetectorRegexSafe(req.RegexRule) {
-		http.Error(w, `{"error":"unsafe regex pattern: exceeds length limit or contains catastrophic backtracking"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsafe regex pattern: exceeds length limit or contains catastrophic backtracking", nil)
 		return
 	}
 	started := time.Now()
 	re, err := regexp.Compile(req.RegexRule)
 	if err != nil {
-		http.Error(w, `{"error":"invalid regex syntax"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid regex syntax", nil)
 		return
 	}
 
@@ -201,18 +201,18 @@ const (
 func (c *RulesController) handleTestRuleBatch(w http.ResponseWriter, r *http.Request) {
 	var req dtos.TestRuleBatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RegexRule == "" {
-		http.Error(w, `{"error":"regex_rule is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "regex_rule is required", nil)
 		return
 	}
 
 	if !rulesengine.IsDetectorRegexSafe(req.RegexRule) {
-		http.Error(w, `{"error":"unsafe regex pattern: exceeds length limit or contains catastrophic backtracking"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsafe regex pattern: exceeds length limit or contains catastrophic backtracking", nil)
 		return
 	}
 	compileStart := time.Now()
 	re, err := regexp.Compile(req.RegexRule)
 	if err != nil {
-		http.Error(w, `{"error":"invalid regex syntax"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid regex syntax", nil)
 		return
 	}
 	compileMs := time.Since(compileStart).Milliseconds()
@@ -268,21 +268,21 @@ func (c *RulesController) handleTestRuleBatch(w http.ResponseWriter, r *http.Req
 func (c *RulesController) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	var req dtos.CreateRuleRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" || req.RegexRule == "" {
-		http.Error(w, `{"error":"name and regex_rule are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "name and regex_rule are required", nil)
 		return
 	}
 	if !rulesengine.IsDetectorRegexSafe(req.RegexRule) {
-		http.Error(w, `{"error":"unsafe regex pattern: exceeds length limit or contains catastrophic backtracking"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "unsafe regex pattern: exceeds length limit or contains catastrophic backtracking", nil)
 		return
 	}
 	if _, err := regexp.Compile(req.RegexRule); err != nil {
-		http.Error(w, `{"error":"invalid regex syntax"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid regex syntax", nil)
 		return
 	}
 
@@ -303,7 +303,7 @@ func (c *RulesController) handleCreateRule(w http.ResponseWriter, r *http.Reques
 	if c.repo != nil {
 		if err := c.repo.CreateReviewRule(r.Context(), &rule); err != nil {
 			slog.Error("failed creating rule in database", "error", err, "workspace_id", wsID)
-			http.Error(w, `{"error":"failed to create review rule"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed to create review rule", nil)
 			return
 		}
 	}
@@ -327,20 +327,20 @@ func (c *RulesController) handleCreateRule(w http.ResponseWriter, r *http.Reques
 func (c *RulesController) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
 	ruleIDStr := chi.URLParam(r, "ruleID")
 	ruleID, err := uuid.Parse(ruleIDStr)
 	if err != nil {
-		http.Error(w, `{"error":"invalid rule ID format"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid rule ID format", nil)
 		return
 	}
 
 	if c.repo != nil {
 		if err := c.repo.DeleteReviewRule(r.Context(), wsID, ruleID); err != nil {
-			http.Error(w, `{"error":"failed deleting rule"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed deleting rule", nil)
 			return
 		}
 	}
@@ -353,12 +353,12 @@ func (c *RulesController) handleDeleteRule(w http.ResponseWriter, r *http.Reques
 func (c *RulesController) handleGenerateRule(w http.ResponseWriter, r *http.Request) {
 	var req dtos.GenerateRuleRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Prompt) == "" {
-		http.Error(w, `{"error":"prompt is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "prompt is required", nil)
 		return
 	}
 
 	if c.llmGateway == nil {
-		http.Error(w, `{"error":"LLM gateway is uninitialized or not configured for rule generation"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "LLM gateway is uninitialized or not configured for rule generation", nil)
 		return
 	}
 
@@ -414,19 +414,19 @@ Output ONLY valid JSON. No markdown fences, no conversational prose.`, drixy.Nam
 	}
 
 	if resp.Name == "" {
-		http.Error(w, `{"error":"AI generated rule is missing name"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "AI generated rule is missing name", nil)
 		return
 	}
 	if resp.RegexRule == "" {
-		http.Error(w, `{"error":"AI generated rule is missing regex_rule"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "AI generated rule is missing regex_rule", nil)
 		return
 	}
 	if resp.Severity == "" {
-		http.Error(w, `{"error":"AI generated rule is missing severity"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "AI generated rule is missing severity", nil)
 		return
 	}
 	if resp.Category == "" {
-		http.Error(w, `{"error":"AI generated rule is missing category"}`, http.StatusBadGateway)
+		writeJSONError(w, r, http.StatusBadGateway, "AI generated rule is missing category", nil)
 		return
 	}
 
@@ -466,11 +466,11 @@ func (c *RulesController) handleGetCommunityPack(w http.ResponseWriter, r *http.
 func (c *RulesController) handleInstallCommunityPack(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 	if c.repo == nil {
-		http.Error(w, `{"error":"database repository not configured"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "database repository not configured", nil)
 		return
 	}
 
@@ -492,7 +492,7 @@ func (c *RulesController) handleInstallCommunityPack(w http.ResponseWriter, r *h
 func (c *RulesController) handleImportCommunityPack(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
 		return
 	}
 
@@ -501,12 +501,12 @@ func (c *RulesController) handleImportCommunityPack(w http.ResponseWriter, r *ht
 		AutoInstall bool   `json:"auto_install"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request payload", nil)
 		return
 	}
 
 	if strings.TrimSpace(req.URL) == "" {
-		http.Error(w, `{"error":"url is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "url is required", nil)
 		return
 	}
 
@@ -523,4 +523,3 @@ func (c *RulesController) handleImportCommunityPack(w http.ResponseWriter, r *ht
 		"installed_count": count,
 	})
 }
-

@@ -1,0 +1,56 @@
+# Option B Multi-AZ EC2 HA override: managed Multi-AZ Redis + 2 API instances behind nginx-lb.
+# Use on every production EC2 node (2+ instances in separate AZs behind an ALB / Cloudflare LB):
+#   docker compose -f docker-compose.prod.yml -f docker-compose.lb.yml -f docker-compose.ha.yml up -d --build --remove-orphans
+#
+# Required in .env (synced from Doppler scandrix/prd):
+#   REDIS_URL     Managed Multi-AZ Redis endpoint (e.g., rediss://... from ElastiCache/Upstash)
+#   DATABASE_URL  Neon pooled runtime connection string
+#   RABBITMQ_URL  Shared RabbitMQ endpoint reachable by all EC2 nodes
+services:
+  redis:
+    profiles: ["local-redis"]
+    command: !override ["redis-server", "--appendonly", "yes", "--protected-mode", "yes"]
+    environment: !override {}
+
+  scandrix-api:
+    environment:
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must point to a shared Multi-AZ Redis instance in HA mode}
+    depends_on: !override
+      scandrix-migrate:
+        condition: service_completed_successfully
+
+  scandrix-api-1:
+    environment:
+      - SERVER_NODE_ID=${SERVER_NODE_ID:-${HOSTNAME:-ec2}}-api-1
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must point to a shared Multi-AZ Redis instance in HA mode}
+    depends_on: !override
+      scandrix-migrate:
+        condition: service_completed_successfully
+
+  scandrix-api-2:
+    environment:
+      - SERVER_NODE_ID=${SERVER_NODE_ID:-${HOSTNAME:-ec2}}-api-2
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must point to a shared Multi-AZ Redis instance in HA mode}
+    depends_on: !override
+      scandrix-migrate:
+        condition: service_completed_successfully
+
+  scandrix-webhooks:
+    ports: !override
+      - "${API_BIND_ADDR:-127.0.0.1}:8081:8081"
+    environment:
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must point to a shared Multi-AZ Redis instance in HA mode}
+    depends_on: !override
+      scandrix-migrate:
+        condition: service_completed_successfully
+
+  scandrix-worker:
+    environment:
+      - REDIS_URL=${REDIS_URL:?REDIS_URL must point to a shared Multi-AZ Redis instance in HA mode}
+    depends_on: !override
+      scandrix-migrate:
+        condition: service_completed_successfully
+
+  nginx-lb:
+    ports: !override
+      - "${API_BIND_ADDR:-127.0.0.1}:8080:8080"

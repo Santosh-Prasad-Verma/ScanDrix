@@ -36,9 +36,9 @@ func TestBillingEntitlementSummary_ReturnsSingleHopPayload(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	var body struct {
-		OrgStatus     map[string]any           `json:"orgStatus"`
+		OrgStatus     map[string]any               `json:"orgStatus"`
 		WorkspacePlan *models.WorkspacePlanDetails `json:"workspacePlan"`
-		Access        any                      `json:"access"`
+		Access        any                          `json:"access"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	require.NotNil(t, body.OrgStatus)

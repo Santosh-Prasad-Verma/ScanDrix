@@ -193,6 +193,7 @@ func parseHunkOldStart(header string) int {
 // FormatRichInlineComment renders a clean, structured, actionable inline PR comment
 // with native one-click committable ```suggestion``` blocks when applicable.
 func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) string {
+	f = ShapeFindingForComment(f)
 	var sb strings.Builder
 
 	title := strings.TrimSpace(f.Title)
@@ -210,7 +211,11 @@ func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) stri
 		sb.WriteString(desc + "\n\n")
 	}
 
+	isSimpleFix, _ := CheckFixSimplicity(f)
 	suggestionCode, _, _, canSuggest := extractCommittableSuggestion(f)
+	if !isSimpleFix {
+		canSuggest = false
+	}
 	if rem := strings.TrimSpace(f.Remediation); rem != "" && !canSuggest {
 		sb.WriteString(fmt.Sprintf("**Fix:** %s\n\n", rem))
 	} else if rem != "" && canSuggest {
@@ -292,11 +297,10 @@ func FormatPullRequestReviewBodyWithBehavior(
 		positives:   positives,
 		semanticRan: strings.TrimSpace(reviewErrorSummary) == "",
 	}
-	autoApprove := strings.EqualFold(strings.TrimSpace(reviewEvent), "APPROVE")
-	decision, ev := ResolveReviewOutcomeDecision(patches, findings, inlineAnchoredCount, synth, autoApprove)
+	decision, ev := ResolveReviewOutcomeDecision(patches, findings, inlineAnchoredCount, synth, false)
 	if strings.EqualFold(strings.TrimSpace(reviewEvent), "REQUEST_CHANGES") {
 		decision.GitHubEvent = "REQUEST_CHANGES"
-	} else if strings.EqualFold(strings.TrimSpace(reviewEvent), "COMMENT") {
+	} else if strings.EqualFold(strings.TrimSpace(reviewEvent), "COMMENT") || strings.EqualFold(strings.TrimSpace(reviewEvent), "APPROVE") {
 		decision.GitHubEvent = "COMMENT"
 	}
 	return FormatPullRequestReviewBodyWithDecision(
@@ -335,7 +339,9 @@ func FormatPullRequestReviewBodyWithDecision(
 		sb.WriteString("## Code Review Incomplete: Low Diff Coverage ⚠️\n\n")
 	case len(patches) > 0 && !ev.SemanticRan && len(findings) == 0:
 		sb.WriteString("## Static & AST Review Completed (AI Semantic Review Did Not Run) ℹ️\n\n")
-	case strings.EqualFold(strings.TrimSpace(reviewEvent), "APPROVE"):
+	case ev.SandboxUnavailable:
+		sb.WriteString("## Unverified Review (Sandbox Unavailable) ⚠️\n\n")
+	case strings.EqualFold(strings.TrimSpace(reviewEvent), "APPROVE") && !autoApproveCleanPRsKillSwitch:
 		sb.WriteString("# Drixy Review Complete — Approved 🎉\nNo issues were found that match your current review configurations.\n\n")
 	case len(findings) > 0:
 		sb.WriteString(fmt.Sprintf("## Code Review Completed — %d Finding(s)\n\n", len(findings)))

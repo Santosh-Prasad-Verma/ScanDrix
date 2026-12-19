@@ -4,16 +4,16 @@ import "math"
 
 // ScoreInput carries measured PR review signals for computing derived scores honestly.
 type ScoreInput struct {
-	ChangedFilesCount   int
-	TotalLinesChanged   int
-	BlastRadiusScore    *float64
-	CriticalCount       int
-	HighCount           int
-	MediumCount         int
-	ReviewCompleted     bool
-	SandboxTestsFailed  *bool
-	DocumentedSymbols   int
-	TotalPublicSymbols  int
+	ChangedFilesCount  int
+	TotalLinesChanged  int
+	BlastRadiusScore   *float64
+	CriticalCount      int
+	HighCount          int
+	MediumCount        int
+	ReviewCompleted    bool
+	SandboxTestsFailed *bool
+	DocumentedSymbols  int
+	TotalPublicSymbols int
 }
 
 // ComputeHonestScores calculates derived PR effort, merge-risk, and docstring coverage scores

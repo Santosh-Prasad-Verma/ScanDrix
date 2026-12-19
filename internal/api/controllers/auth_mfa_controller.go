@@ -101,20 +101,51 @@ func (c *AuthController) userHasMFAEnabled(ctx context.Context, userID uuid.UUID
 	return state != nil && state.Enabled && strings.TrimSpace(state.Secret) != "", nil
 }
 
+func (c *AuthController) workspaceEnforcesMFA(ctx context.Context, wsID uuid.UUID) bool {
+	if c == nil || c.repo == nil || wsID == uuid.Nil {
+		return false
+	}
+	ws, err := c.repo.GetWorkspaceByID(ctx, wsID)
+	return err == nil && ws != nil && ws.EnforceMFA
+}
+
+func writeMFAEnrollmentRequiredError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"statusCode":            http.StatusForbidden,
+		"error":                 "Workspace security policy requires multi-factor authentication (TOTP) enrollment before signing in.",
+		"code":                  "MFA_ENROLLMENT_REQUIRED",
+		"mfaRequired":           true,
+		"mfa_required":          true,
+		"mfaEnrollmentRequired": true,
+	})
+}
+
 func (c *AuthController) handleMFAStatus(w http.ResponseWriter, r *http.Request) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	mr := c.mfaRepo()
 	if mr == nil {
-		http.Error(w, `{"error":"MFA store is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
+		return
+	}
+	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusForbidden,
+			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
+			"code":       "MFA_ENFORCED_BY_WORKSPACE",
+		})
 		return
 	}
 	state, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil {
-		http.Error(w, `{"error":"failed loading MFA status"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading MFA status", nil)
 		return
 	}
 	if state == nil {
@@ -131,39 +162,49 @@ func (c *AuthController) handleMFAStatus(w http.ResponseWriter, r *http.Request)
 func (c *AuthController) handleMFAEnroll(w http.ResponseWriter, r *http.Request) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	mr := c.mfaRepo()
 	if mr == nil {
-		http.Error(w, `{"error":"MFA store is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
+		return
+	}
+	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusForbidden,
+			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
+			"code":       "MFA_ENFORCED_BY_WORKSPACE",
+		})
 		return
 	}
 
 	existing, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil {
-		http.Error(w, `{"error":"failed inspecting MFA state"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed inspecting MFA state", nil)
 		return
 	}
 	if existing != nil && existing.Enabled {
-		http.Error(w, `{"error":"two-factor authentication is already active; disable it first before re-enrolling"}`, http.StatusConflict)
+		writeJSONError(w, r, http.StatusConflict, "two-factor authentication is already active; disable it first before re-enrolling", nil)
 		return
 	}
 
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
-		http.Error(w, `{"error":"failed generating authenticator secret"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating authenticator secret", nil)
 		return
 	}
 	plainCodes, hashes, err := auth.GenerateBackupCodes(8)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating backup recovery codes"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating backup recovery codes", nil)
 		return
 	}
 
 	if err := mr.SetPendingMFASetup(r.Context(), profile.ID, secret, hashes); err != nil {
 		slog.Error("auth.mfa.enroll_persist_failed", "user_id", profile.ID, "error", err)
-		http.Error(w, `{"error":"failed storing MFA enrollment secret"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed storing MFA enrollment secret", nil)
 		return
 	}
 
@@ -187,12 +228,22 @@ func (c *AuthController) handleMFAEnroll(w http.ResponseWriter, r *http.Request)
 func (c *AuthController) handleMFAVerifySetup(w http.ResponseWriter, r *http.Request) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	mr := c.mfaRepo()
 	if mr == nil {
-		http.Error(w, `{"error":"MFA store is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
+		return
+	}
+	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusForbidden,
+			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
+			"code":       "MFA_ENFORCED_BY_WORKSPACE",
+		})
 		return
 	}
 
@@ -200,31 +251,31 @@ func (c *AuthController) handleMFAVerifySetup(w http.ResponseWriter, r *http.Req
 		Code string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"verification code is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "verification code is required", nil)
 		return
 	}
 
 	state, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil || state == nil || strings.TrimSpace(state.Secret) == "" {
-		http.Error(w, `{"error":"no pending MFA enrollment found"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "no pending MFA enrollment found", nil)
 		return
 	}
 
 	valid, step, verifyErr := auth.VerifyTOTPCodeWithStep(state.Secret, req.Code, time.Now().UTC())
 	if verifyErr != nil || !valid {
-		http.Error(w, `{"error":"invalid authenticator verification code"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator verification code", nil)
 		return
 	}
 	if claimed, stepErr := c.consumeTOTPCodeStep(r.Context(), profile.ID, step); stepErr != nil {
-		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 		return
 	} else if !claimed {
-		http.Error(w, `{"error":"authenticator code has already been used; wait for the next code"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authenticator code has already been used; wait for the next code", nil)
 		return
 	}
 
 	if err := mr.EnableUserMFA(r.Context(), profile.ID); err != nil {
-		http.Error(w, `{"error":"failed activating two-factor authentication"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed activating two-factor authentication", nil)
 		return
 	}
 
@@ -239,12 +290,22 @@ func (c *AuthController) handleMFAVerifySetup(w http.ResponseWriter, r *http.Req
 func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	mr := c.mfaRepo()
 	if mr == nil {
-		http.Error(w, `{"error":"MFA store is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
+		return
+	}
+	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusForbidden,
+			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
+			"code":       "MFA_ENFORCED_BY_WORKSPACE",
+		})
 		return
 	}
 
@@ -253,19 +314,19 @@ func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request
 		Code     string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"current authenticator or backup code is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "current authenticator or backup code is required", nil)
 		return
 	}
 
 	if c.repo != nil {
 		u, err := c.repo.GetUserByID(r.Context(), profile.ID)
 		if err != nil || u == nil {
-			http.Error(w, `{"error":"account lookup failed"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "account lookup failed", nil)
 			return
 		}
 		if strings.TrimSpace(u.Password) != "" {
 			if req.Password == "" || !auth.VerifyPassword(req.Password, u.Password) {
-				http.Error(w, `{"error":"current password is incorrect"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "current password is incorrect", nil)
 				return
 			}
 		}
@@ -273,28 +334,28 @@ func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request
 
 	state, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil || state == nil || !state.Enabled {
-		http.Error(w, `{"error":"two-factor authentication is not enabled"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "two-factor authentication is not enabled", nil)
 		return
 	}
 
 	totpOK, totpStep, _ := auth.VerifyTOTPCodeWithStep(state.Secret, req.Code, time.Now().UTC())
 	if totpOK {
 		if claimed, stepErr := c.consumeTOTPCodeStep(r.Context(), profile.ID, totpStep); stepErr != nil {
-			http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 			return
 		} else if !claimed {
-			http.Error(w, `{"error":"authenticator code has already been used; wait for the next code"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "authenticator code has already been used; wait for the next code", nil)
 			return
 		}
 	} else {
 		if _, backupOK := auth.VerifyAndConsumeBackupCode(req.Code, state.BackupCodeHashes); !backupOK {
-			http.Error(w, `{"error":"invalid authenticator or backup recovery code"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator or backup recovery code", nil)
 			return
 		}
 	}
 
 	if err := mr.DisableUserMFA(r.Context(), profile.ID); err != nil {
-		http.Error(w, `{"error":"failed disabling two-factor authentication"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed disabling two-factor authentication", nil)
 		return
 	}
 
@@ -307,7 +368,7 @@ func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request
 
 func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Request) {
 	if c.authService == nil || c.repo == nil || c.mfaRepo() == nil {
-		http.Error(w, `{"error":"MFA verification service is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service is unavailable", nil)
 		return
 	}
 
@@ -317,7 +378,7 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 		Code                string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid request body", nil)
 		return
 	}
 	tok := strings.TrimSpace(req.ChallengeToken)
@@ -325,7 +386,7 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 		tok = strings.TrimSpace(req.SnakeChallengeToken)
 	}
 	if tok == "" || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"mfaChallengeToken and verification code are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "mfaChallengeToken and verification code are required", nil)
 		return
 	}
 
@@ -333,23 +394,23 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 	if err != nil || claims == nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, auth.ErrInvalidMFAChallenge) {
-			http.Error(w, `{"error":"invalid or expired MFA challenge"}`, status)
+			writeJSONError(w, r, status, "invalid or expired MFA challenge", nil)
 			return
 		}
-		http.Error(w, `{"error":"invalid MFA challenge"}`, status)
+		writeJSONError(w, r, status, "invalid MFA challenge", nil)
 		return
 	}
 	if consumed, jtiErr := c.isMFAChallengeConsumed(r.Context(), claims.JTI); jtiErr != nil {
-		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 		return
 	} else if consumed {
-		http.Error(w, `{"error":"MFA challenge has already been used; please log in again"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "MFA challenge has already been used; please log in again", nil)
 		return
 	}
 
 	user, err := c.repo.GetUserByID(r.Context(), claims.UserID)
 	if err != nil || user == nil || user.Status != "active" {
-		http.Error(w, `{"error":"account is inactive or unavailable"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "account is inactive or unavailable", nil)
 		return
 	}
 
@@ -374,7 +435,7 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 	mr := c.mfaRepo()
 	state, err := mr.GetUserMFAState(r.Context(), user.UUID)
 	if err != nil || state == nil || !state.Enabled || strings.TrimSpace(state.Secret) == "" {
-		http.Error(w, `{"error":"MFA is not configured on this account"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "MFA is not configured on this account", nil)
 		return
 	}
 
@@ -382,17 +443,17 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 	usedBackup := false
 	if totpOK {
 		if claimed, stepErr := c.consumeTOTPCodeStep(r.Context(), user.UUID, totpStep); stepErr != nil {
-			http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 			return
 		} else if !claimed {
-			http.Error(w, `{"error":"authenticator code has already been used; wait for the next code"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "authenticator code has already been used; wait for the next code", nil)
 			return
 		}
 	} else {
 		if atomicMR, hasAtomic := mr.(atomicBackupCodeVerifier); hasAtomic {
 			backupOK, bErr := atomicMR.VerifyAndConsumeMFABackupCode(r.Context(), user.UUID, req.Code)
 			if bErr != nil {
-				http.Error(w, `{"error":"failed verifying backup code"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed verifying backup code", nil)
 				return
 			}
 			if !backupOK {
@@ -410,7 +471,7 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 					})
 					return
 				}
-				http.Error(w, `{"error":"invalid authenticator or backup code"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator or backup code", nil)
 				return
 			}
 			usedBackup = true
@@ -431,12 +492,12 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 					})
 					return
 				}
-				http.Error(w, `{"error":"invalid authenticator or backup code"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator or backup code", nil)
 				return
 			}
 			usedBackup = true
 			if err := mr.UpdateMFABackupCodes(r.Context(), user.UUID, remaining); err != nil {
-				http.Error(w, `{"error":"failed recording backup code usage"}`, http.StatusInternalServerError)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed recording backup code usage", nil)
 				return
 			}
 		}
@@ -444,10 +505,10 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 
 	// Atomically burn the MFA challenge JTI so step-2 cannot be replayed across concurrent requests.
 	if claimed, cErr := c.consumeMFAChallengeJTI(r.Context(), claims.JTI, claims.ExpiresAt); cErr != nil {
-		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 		return
 	} else if !claimed {
-		http.Error(w, `{"error":"MFA challenge has already been used; please log in again"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "MFA challenge has already been used; please log in again", nil)
 		return
 	}
 
@@ -455,11 +516,15 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 	userRole := models.UserRole(user.Role)
 	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(user.UUID, wsID, userRole, user.Email)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating authentication tokens"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating authentication tokens", nil)
 		return
 	}
 	if c.repo != nil {
-		_ = c.repo.CreateRefreshToken(r.Context(), user.UUID, refreshToken, time.Now().Add(30*24*time.Hour))
+		if err := c.persistRefreshToken(r.Context(), user.UUID, refreshToken); err != nil {
+			slog.Error("auth.mfa.refresh_token_persist_failed", "user_id", user.UUID, "error", err)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed persisting authentication session", nil)
+			return
+		}
 		_ = c.repo.TouchAccountActivity(r.Context(), wsID, user.Email)
 	}
 
@@ -493,12 +558,22 @@ func (c *AuthController) handleMFAChallenge(w http.ResponseWriter, r *http.Reque
 func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r *http.Request) {
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
-		http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authentication required", nil)
 		return
 	}
 	mr := c.mfaRepo()
 	if mr == nil {
-		http.Error(w, `{"error":"MFA store is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
+		return
+	}
+	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"statusCode": http.StatusForbidden,
+			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
+			"code":       "MFA_ENFORCED_BY_WORKSPACE",
+		})
 		return
 	}
 
@@ -507,19 +582,19 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 		Code     string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"current 6-digit authenticator code is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "current 6-digit authenticator code is required", nil)
 		return
 	}
 
 	if c.repo != nil {
 		u, err := c.repo.GetUserByID(r.Context(), profile.ID)
 		if err != nil || u == nil {
-			http.Error(w, `{"error":"account lookup failed"}`, http.StatusUnauthorized)
+			writeJSONError(w, r, http.StatusUnauthorized, "account lookup failed", nil)
 			return
 		}
 		if strings.TrimSpace(u.Password) != "" {
 			if req.Password == "" || !auth.VerifyPassword(req.Password, u.Password) {
-				http.Error(w, `{"error":"current password is incorrect"}`, http.StatusUnauthorized)
+				writeJSONError(w, r, http.StatusUnauthorized, "current password is incorrect", nil)
 				return
 			}
 		}
@@ -527,29 +602,29 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 
 	state, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil || state == nil || !state.Enabled || strings.TrimSpace(state.Secret) == "" {
-		http.Error(w, `{"error":"two-factor authentication is not enabled"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "two-factor authentication is not enabled", nil)
 		return
 	}
 	valid, totpStep, _ := auth.VerifyTOTPCodeWithStep(state.Secret, req.Code, time.Now().UTC())
 	if !valid {
-		http.Error(w, `{"error":"invalid authenticator code"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator code", nil)
 		return
 	}
 	if claimed, stepErr := c.consumeTOTPCodeStep(r.Context(), profile.ID, totpStep); stepErr != nil {
-		http.Error(w, `{"error":"MFA verification service temporarily unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA verification service temporarily unavailable", nil)
 		return
 	} else if !claimed {
-		http.Error(w, `{"error":"authenticator code has already been used; wait for the next code"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "authenticator code has already been used; wait for the next code", nil)
 		return
 	}
 
 	plainCodes, hashes, err := auth.GenerateBackupCodes(8)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating backup recovery codes"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating backup recovery codes", nil)
 		return
 	}
 	if err := mr.UpdateMFABackupCodes(r.Context(), profile.ID, hashes); err != nil {
-		http.Error(w, `{"error":"failed updating backup recovery codes"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating backup recovery codes", nil)
 		return
 	}
 

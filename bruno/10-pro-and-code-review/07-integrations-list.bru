@@ -1,0 +1,21 @@
+meta {
+  name: 07 - Integrations & Plugins List
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/integrations/
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

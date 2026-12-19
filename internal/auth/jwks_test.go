@@ -143,6 +143,8 @@ func TestAuthenticatorLegacyHS256MigrationOptIn(t *testing.T) {
 		UserID:      uuid.New(),
 		WorkspaceID: uuid.New(),
 		Role:        models.RoleMember,
+		Issuer:      auth.DefaultJWTIssuer,
+		Audience:    auth.DefaultJWTAudience,
 		IssuedAt:    now,
 		ExpiresAt:   now + 600,
 	})

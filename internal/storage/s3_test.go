@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -265,8 +266,7 @@ func verifyLiveS3RoundTrip(t *testing.T, label string, cfg S3Config) {
 }
 
 // TestS3StorageDriver_ConfiguredLive exercises real zstd upload, download, and cleanup
-// against the configured primary S3 (Backblaze B2)
-// and optional Supabase avatar bucket when SCANDRIX_STORAGE_LIVE_CHECK=true is set.
+// against the configured primary S3 (Backblaze B2) when SCANDRIX_STORAGE_LIVE_CHECK=true is set.
 func TestS3StorageDriver_ConfiguredLive(t *testing.T) {
 	if strings.TrimSpace(os.Getenv("SCANDRIX_STORAGE_LIVE_CHECK")) != "true" {
 		t.Skip("SCANDRIX_STORAGE_LIVE_CHECK not set to true; skipping live S3 check")
@@ -290,35 +290,88 @@ func TestS3StorageDriver_ConfiguredLive(t *testing.T) {
 			ForcePathStyle:  endpoint != "" || strings.EqualFold(os.Getenv("S3_FORCE_PATH_STYLE"), "true"),
 		})
 	})
+}
 
-	sbURL := strings.TrimSpace(os.Getenv("SUPABASE_URL"))
-	sbKey := strings.TrimSpace(os.Getenv("SUPABASE_SERVICE_ROLE_KEY"))
-	sbAvatarBucket := strings.TrimSpace(os.Getenv("SUPABASE_AVATAR_BUCKET"))
-	if sbAvatarBucket == "" {
-		sbAvatarBucket = "user-avatars"
+func TestS3StorageDriver_PutRawObjectAndPresignGetObject(t *testing.T) {
+	var capturedPath string
+	var capturedEncoding string
+	var capturedContentType string
+	var capturedSSE string
+	var capturedKMSKey string
+	var capturedBody []byte
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			capturedPath = r.URL.Path
+			capturedEncoding = r.Header.Get("Content-Encoding")
+			capturedContentType = r.Header.Get("Content-Type")
+			capturedSSE = r.Header.Get("x-amz-server-side-encryption")
+			capturedKMSKey = r.Header.Get("x-amz-server-side-encryption-aws-kms-key-id")
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			capturedBody = buf.Bytes()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	driver, err := NewS3StorageDriver(S3Config{
+		Endpoint:        ts.URL,
+		Region:          "us-east-1",
+		Bucket:          "verify-media-bucket",
+		AccessKeyID:     "AKIA_TEST",
+		SecretAccessKey: "secret_test",
+		ForcePathStyle:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageDriver: %v", err)
 	}
-	if sbURL != "" && sbKey != "" {
-		t.Run("supabase_avatars", func(t *testing.T) {
-			drv := NewSupabaseStorageDriver(sbURL, sbKey)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			probeObj := "probe-" + uuid.New().String() + ".png"
-			t.Cleanup(func() {
-				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cleanCancel()
-				_ = drv.DeleteArtifact(cleanCtx, sbAvatarBucket, probeObj)
-			})
-			samplePNG := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
-			if _, err := drv.UploadArtifact(ctx, sbAvatarBucket, probeObj, "avatar.png", bytes.NewReader(samplePNG)); err != nil {
-				t.Fatalf("Supabase avatar UploadArtifact: %v", err)
-			}
-			got, err := drv.DownloadArtifact(ctx, sbAvatarBucket, probeObj)
-			if err != nil {
-				t.Fatalf("Supabase avatar DownloadArtifact: %v", err)
-			}
-			if !bytes.Equal(got, samplePNG) {
-				t.Fatalf("Supabase avatar mismatch: got %d bytes, want %d", len(got), len(samplePNG))
-			}
-		})
+	defer driver.Close()
+
+	rawMP4 := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+	kmsARN := "arn:aws:kms:us-east-1:123456789012:key/test-cmek-key"
+	err = driver.PutRawObject(context.Background(), "/verify/ws-1/run-1/full.mp4", "video/mp4", bytes.NewReader(rawMP4), int64(len(rawMP4)), kmsARN)
+	if err != nil {
+		t.Fatalf("PutRawObject failed: %v", err)
+	}
+
+	if capturedPath != "/verify-media-bucket/verify/ws-1/run-1/full.mp4" {
+		t.Errorf("unexpected PUT path %q", capturedPath)
+	}
+	if capturedEncoding != "" {
+		t.Errorf("expected empty Content-Encoding for range-seekable MP4, got %q", capturedEncoding)
+	}
+	if capturedContentType != "video/mp4" {
+		t.Errorf("expected Content-Type video/mp4, got %q", capturedContentType)
+	}
+	if capturedSSE != "aws:kms" {
+		t.Errorf("expected x-amz-server-side-encryption=aws:kms, got %q", capturedSSE)
+	}
+	if capturedKMSKey != kmsARN {
+		t.Errorf("expected x-amz-server-side-encryption-aws-kms-key-id=%q, got %q", kmsARN, capturedKMSKey)
+	}
+	if !bytes.Equal(capturedBody, rawMP4) {
+		t.Errorf("expected raw uncompressed MP4 bytes, got %x", capturedBody)
+	}
+
+	// Default TTL (<= 0) should produce a 300-second (5-minute) pre-signed URL.
+	signedURL, err := driver.PresignGetObject(context.Background(), "verify/ws-1/run-1/full.mp4", 0)
+	if err != nil {
+		t.Fatalf("PresignGetObject failed: %v", err)
+	}
+	parsed, err := url.Parse(signedURL)
+	if err != nil {
+		t.Fatalf("invalid presigned URL %q: %v", signedURL, err)
+	}
+	if qExp := parsed.Query().Get("X-Amz-Expires"); qExp != "300" {
+		t.Errorf("expected X-Amz-Expires=300 for 5-min default TTL, got %q (url=%s)", qExp, signedURL)
+	}
+	if parsed.Query().Get("X-Amz-Signature") == "" {
+		t.Errorf("expected X-Amz-Signature query param in presigned URL %q", signedURL)
+	}
+	if !strings.HasSuffix(parsed.Path, "/verify-media-bucket/verify/ws-1/run-1/full.mp4") {
+		t.Errorf("unexpected presigned path %q", parsed.Path)
 	}
 }

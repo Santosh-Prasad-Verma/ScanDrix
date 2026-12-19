@@ -7,7 +7,6 @@ package services
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -127,5 +126,5 @@ func (c *DrixyRuleDetectorCompiler) extractDeterministicPattern(rule *interfaces
 		return `:\s*any\b`, ""
 	}
 
-	return "", fmt.Sprintf("rule is semantic (requires LLM judgment)")
+	return "", "rule is semantic (requires LLM judgment)"
 }

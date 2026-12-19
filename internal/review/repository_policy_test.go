@@ -167,3 +167,11 @@ func TestRepositoryDiffExcludesRenamesDeletionsAndAmbiguousPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldPauseReviewBurst(t *testing.T) {
+	require.False(t, ShouldPauseReviewBurst(0, false))
+	require.False(t, ShouldPauseReviewBurst(2, false))
+	require.True(t, ShouldPauseReviewBurst(3, false))
+	require.True(t, ShouldPauseReviewBurst(10, false))
+	require.False(t, ShouldPauseReviewBurst(10, true), "manual @scandrix review must bypass burst auto-pause")
+}

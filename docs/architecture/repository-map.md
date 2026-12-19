@@ -12,6 +12,7 @@
 | `worker` | ✅ | Consumers + relay + crons | `WORKER_ROLE=all\|code-review\|analytics` |
 | `migrate` | ✅ | schema runner | Transactional, ordered |
 | `mcp-manager` | ✅ | MCP registry | separate schema |
+| `scandrix` | ✅ | IDE/agent CLI | `scandrix review` local diff + SSE client |
 | `ast-cli`, `analytics-cli` | ✅ | local tools | no server role |
 | `try` | ✅ | playground | public CORS `*` |
 | `devserver`, `envcheck`, `kms-backfill` | ❌ | dev/ops | not in server container images (`kms-backfill` re-encrypts legacy ciphertexts onto tenant CMEK) |
@@ -40,6 +41,7 @@
 | `queue/consumer` | review task payload, consumer, worker pool | `models.go` |
 | `review` | orchestrator (`orchestrator*.go`), diff handling, stream hub (SSE), fix commits, gates, release notes | `orchestrator.go` |
 | `review/orchestrator` | multi-agent coordinator, sharded judge, deliberation synthesizer, diff boundary validator | `review_orchestrator.go` |
+| `ide` | IDE extension & CLI PKCE OAuth (`auth_handler.go`), `/v1/ide/*` review API (`review_handler.go`), Redis Streams SSE (`stream.go`), batched worker (`worker_executor.go`) | `auth_handler.go`, `worker_executor.go` |
 | `rules` | rule catalog + evaluator | `evaluator` |
 | `rules/drixy` | Drixy rules engine, rule library, likes, embeddings | `infrastructure/adapters/services/` |
 | `llm` | gateway, routing, budget limiter, embeddings | `gateway` |
@@ -62,7 +64,7 @@
 | `mcp`, `mcp/manager` | MCP server + manager service | — |
 | `agent*` (`agentharness`, `agents`) | agent run contracts, business-rules + conversation agents | `agentharness/runner` |
 | `telemetry` | metrics, tracing, product analytics, self-hosted beacon | `beacon/` |
-| `storage` | artifact & avatar client (Backblaze B2 / S3 / Neon Object Storage / Supabase fallback) | — |
+| `storage` | artifact & avatar client (Backblaze B2 / S3 / R2 / Neon Object Storage) | — |
 | `provenance`, `blueprint`, `finetuning`, `diagnostics`, `usecases`, `shared`, `common`, `config`, `core`, `ci`, `try`, `worker`, `notifications`, `scandrix` | supporting domains: run contracts, prompts/email templates, env loading, domain entities+migrations mirror, CI integration, playground, worker role/health, notification channels, misc | `common/`, `config/config.go` |
 
 ## `pkg/` (shared, importable from anywhere)

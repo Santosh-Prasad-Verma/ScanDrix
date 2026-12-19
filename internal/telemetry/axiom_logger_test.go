@@ -45,3 +45,34 @@ func TestFanoutSlogHandler_ScrubsStdoutAndAttachedAttrsBeforeEmit(t *testing.T) 
 		t.Fatalf("expected stdout JSON log to contain [REDACTED], got:\n%s", out)
 	}
 }
+
+func TestResolveLogTargetsFromEnv_RespectsTelemetryLogSink(t *testing.T) {
+	t.Setenv("AXIOM_INGEST_TOKEN", "xaat-test-token")
+	t.Setenv("AXIOM_LOGS_DATASET", "scandrix-logs")
+	t.Setenv("BETTERSTACK_SOURCE_TOKEN", "bs-test-token")
+
+	t.Setenv("TELEMETRY_LOG_SINK", "auto")
+	autoTargets := resolveLogTargetsFromEnv()
+	if len(autoTargets) != 2 {
+		t.Fatalf("expected 2 targets in auto mode, got %d", len(autoTargets))
+	}
+
+	t.Setenv("TELEMETRY_LOG_SINK", "betterstack")
+	bsTargets := resolveLogTargetsFromEnv()
+	if len(bsTargets) != 1 || bsTargets[0].name != "betterstack" {
+		t.Fatalf("expected only betterstack target, got %+v", bsTargets)
+	}
+
+	t.Setenv("TELEMETRY_LOG_SINK", "axiom")
+	axiomTargets := resolveLogTargetsFromEnv()
+	if len(axiomTargets) != 1 || axiomTargets[0].name != "axiom" {
+		t.Fatalf("expected only axiom target, got %+v", axiomTargets)
+	}
+
+	for _, disabledSink := range []string{"grafana", "stdout"} {
+		t.Setenv("TELEMETRY_LOG_SINK", disabledSink)
+		if got := resolveLogTargetsFromEnv(); len(got) != 0 {
+			t.Fatalf("expected 0 HTTP fanout targets for %s mode, got %+v", disabledSink, got)
+		}
+	}
+}

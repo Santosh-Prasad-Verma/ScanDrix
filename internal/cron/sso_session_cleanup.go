@@ -56,5 +56,12 @@ func (s *SSOSessionCleanup) Run(ctx context.Context) error {
 		return nil
 	}
 
+	prunedDomains, err := s.repo.CleanupExpiredSSODomainVerifications(ctx)
+	if err != nil {
+		return err
+	}
+	if prunedDomains > 0 {
+		slog.Debug("Expired SSO domain verification challenges purged", "pruned_count", prunedDomains)
+	}
 	return nil
 }

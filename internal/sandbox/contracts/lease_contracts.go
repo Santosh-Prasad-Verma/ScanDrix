@@ -71,6 +71,13 @@ type ISandboxLeaseManager interface {
 	Invalidate(ctx context.Context, prKey string) error
 }
 
+// StageTransitionManager separates VM-A (static analysis) from VM-B (PR test/exploit verification)
+// by destroying the prior stage VM BEFORE provisioning a fresh target-stage microVM while holding
+// the single Redis concurrency slot (P0-02 + P0-06).
+type StageTransitionManager interface {
+	TransitionStage(ctx context.Context, leaseID string, previous SandboxInstance, nextStage string, nextParams *CreateSandboxParams) (SandboxInstance, error)
+}
+
 // BuildPrKey builds the canonical prKey "{organizationId}:{repositoryId}:{prNumber}".
 // SECURITY: validates each segment to prevent malformed keys that could collide across tenants.
 func BuildPrKey(organizationID, repositoryID string, prNumber any) (string, error) {
@@ -91,8 +98,33 @@ func BuildPrKey(organizationID, repositoryID string, prNumber any) (string, erro
 	return fmt.Sprintf("%s:%s:%s", organizationID, repoStr, prStr), nil
 }
 
+// BuildJobPrKey builds an isolated per-job lease key "{organizationId}:{repositoryId}:{prNumber}:{jobId}"
+// so concurrent or repeat jobs never share a sandbox or pollute one another (P0-06).
+func BuildJobPrKey(organizationID, repositoryID string, prNumber any, jobID string) (string, error) {
+	base, err := BuildPrKey(organizationID, repositoryID, prNumber)
+	if err != nil {
+		return "", err
+	}
+	cleanJob := strings.TrimSpace(strings.ReplaceAll(jobID, ":", "-"))
+	if cleanJob == "" {
+		return "", fmt.Errorf("buildJobPrKey: jobId must be non-empty")
+	}
+	full := base + ":" + cleanJob
+	if len(full) > 255 {
+		maxJob := 255 - len(base) - 1
+		if maxJob < 8 {
+			return "", fmt.Errorf("buildJobPrKey: composite prKey exceeds 255 chars")
+		}
+		full = base + ":" + cleanJob[:maxJob]
+	}
+	return full, nil
+}
+
 // AssertValidPrKey validates a prKey passed by an internal caller as defense-in-depth.
 func AssertValidPrKey(prKey string) error {
+	if len(prKey) > 255 {
+		return fmt.Errorf("invalid prKey length %d (max 255)", len(prKey))
+	}
 	parts := strings.Split(prKey, ":")
 	if len(parts) != 3 && len(parts) != 4 {
 		return fmt.Errorf("invalid prKey shape: %q (expected 3 or 4 \":\"-separated segments)", prKey)
@@ -109,6 +141,9 @@ func AssertValidPrKey(prKey string) error {
 
 	if strings.TrimSpace(parts[2]) == "" {
 		return fmt.Errorf("invalid prKey: missing prNumber/marker in %q", prKey)
+	}
+	if len(parts) == 4 && strings.TrimSpace(parts[3]) == "" {
+		return fmt.Errorf("invalid prKey: missing job/branch segment in %q", prKey)
 	}
 
 	return nil
@@ -136,10 +171,19 @@ func DecomposePrKey(prKey string) (*DecomposedPrKey, error) {
 		}, nil
 	}
 
-	// 4 parts: CLI mode <orgId>:<repoId>:cli:<branch>
+	if strings.EqualFold(parts[2], "cli") {
+		// 4 parts CLI mode: <orgId>:<repoId>:cli:<branch>
+		return &DecomposedPrKey{
+			OrganizationID: parts[0],
+			RepositoryID:   parts[1],
+			PRNumber:       parts[3],
+		}, nil
+	}
+
+	// 4 parts job-isolated mode: <orgId>:<repoId>:<prNumber>:<jobId>
 	return &DecomposedPrKey{
 		OrganizationID: parts[0],
 		RepositoryID:   parts[1],
-		PRNumber:       parts[3],
+		PRNumber:       parts[2],
 	}, nil
 }

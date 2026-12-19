@@ -115,6 +115,30 @@ func TestOrchestrator_AgentCoreLivePRWiring_UsesToolsAndPublishesFindings(t *tes
 			}, nil
 		}
 
+		if strings.Contains(req.SystemPrompt, "strict adversarial code review verifier") {
+			if len(req.Messages) == 1 {
+				return &runner.ModelTurnResult{
+					ToolCalls: []harnessContracts.ToolCallRecord{
+						{ID: "tc-read", Name: "readFile", Input: map[string]any{"path": "proxy/fetch.go", "startLine": float64(1), "endLine": float64(5)}},
+					},
+				}, nil
+			}
+			return &runner.ModelTurnResult{
+				ToolCalls: []harnessContracts.ToolCallRecord{
+					{
+						ID:   "tc-verify",
+						Name: "submitVerdict",
+						Input: map[string]any{
+							"keep":       true,
+							"confidence": "high",
+							"evidence":   "proxy/fetch.go:3: http.Get(url)",
+							"rationale":  "Confirmed unvalidated URL passed directly to http.Get with no upstream SSRF guard.",
+						},
+					},
+				},
+			}, nil
+		}
+
 		return &runner.ModelTurnResult{
 			ToolCalls: []harnessContracts.ToolCallRecord{
 				{

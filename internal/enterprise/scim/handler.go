@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
 )
@@ -349,9 +350,6 @@ func (s *SCIMService) handleSchemas(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SCIMService) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	startIndex, _ := strconv.Atoi(r.URL.Query().Get("startIndex"))
 	if startIndex < 1 {
 		startIndex = 1
@@ -595,7 +593,11 @@ func (s *SCIMService) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusNotFound, "", "User not found")
 			return
 		}
-		email, active = rec.Email, rec.Active
+		email = rec.Email
+		if email == "" {
+			email = rec.UserName
+		}
+		active = rec.Active
 	} else {
 		s.mu.RLock()
 		user, exists := s.users[id]
@@ -631,24 +633,12 @@ func (s *SCIMService) handlePatchUser(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 
-	// Deprovisioning Enforcement: a deactivated user must lose every session.
-	// "inactive" is a real users_status_enum value; the previous "suspended" was
-	// not, so the status update failed silently and only the in-memory flag moved.
+	// Deprovisioning Enforcement (SEC-011): fail closed on errors, check workspace ownership,
+	// revoke refresh & access tokens, deactivate user status, and never log plaintext email PII.
 	if !active && s.repo != nil {
-		if dbUser, err := s.repo.GetUserByEmail(r.Context(), email); err == nil && dbUser != nil {
-			if err := s.repo.InvalidateAllUserRefreshTokens(r.Context(), dbUser.UUID); err != nil {
-				slog.Error("SCIM deprovisioning: token revocation failed",
-					"user_id", dbUser.UUID.String(), "error", err)
-			}
-			if err := s.repo.UpdateUserStatus(r.Context(), dbUser.UUID, "inactive"); err != nil {
-				slog.Error("SCIM deprovisioning: status update failed",
-					"user_id", dbUser.UUID.String(), "error", err)
-			} else {
-				slog.Info("SCIM deprovisioning: sessions revoked and account deactivated",
-					"user_id", dbUser.UUID.String(), "email", email)
-			}
-		} else {
-			slog.Warn("SCIM deprovisioning: no user record matched for session revocation", "email", email)
+		if err := s.deprovisionLinkedAccount(r.Context(), s.workspaceFor(r), email); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "mutability", "failed completing user deprovisioning")
+			return
 		}
 	}
 
@@ -684,11 +674,19 @@ func (s *SCIMService) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		_ = s.repo.SetSCIMUserActive(r.Context(), s.workspaceFor(r), id, false)
-		if dbUser, err := s.repo.GetUserByEmail(r.Context(), rec.Email); err == nil && dbUser != nil {
-			_ = s.repo.InvalidateAllUserRefreshTokens(r.Context(), dbUser.UUID)
-			_ = s.repo.UpdateUserStatus(r.Context(), dbUser.UUID, "inactive")
-			slog.Info("SCIM deprovisioning (delete): user sessions revoked and account deactivated", "user_id", dbUser.UUID, "email", rec.Email)
+		wsID := s.workspaceFor(r)
+		if err := s.repo.SetSCIMUserActive(r.Context(), wsID, id, false); err != nil {
+			slog.Error("SCIM user deactivation failed on delete", "workspace_id", wsID.String(), "id", id, "error", err)
+			s.writeError(w, http.StatusServiceUnavailable, "mutability", "failed deactivating SCIM user")
+			return
+		}
+		deprovEmail := rec.Email
+		if deprovEmail == "" {
+			deprovEmail = rec.UserName
+		}
+		if err := s.deprovisionLinkedAccount(r.Context(), wsID, deprovEmail); err != nil {
+			s.writeError(w, http.StatusServiceUnavailable, "mutability", "failed completing user deprovisioning")
+			return
 		}
 
 		s.mu.Lock()
@@ -723,6 +721,55 @@ func (s *SCIMService) writeError(w http.ResponseWriter, statusCode int, scimType
 		ScimType: scimType,
 		Detail:   detail,
 	})
+}
+
+func hashSCIMEmail(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *SCIMService) deprovisionLinkedAccount(ctx context.Context, wsID uuid.UUID, email string) error {
+	if s.repo == nil || strings.TrimSpace(email) == "" {
+		return nil
+	}
+	emailHash := hashSCIMEmail(email)
+	dbUser, err := s.repo.GetUserByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			slog.Warn("SCIM deprovisioning: no user record matched", "workspace_id", wsID, "email_hash", emailHash)
+			return nil
+		}
+		slog.Error("SCIM deprovisioning: user lookup failed", "workspace_id", wsID, "email_hash", emailHash, "error", err)
+		return err
+	}
+	if dbUser == nil {
+		slog.Warn("SCIM deprovisioning: no user record matched", "workspace_id", wsID, "email_hash", emailHash)
+		return nil
+	}
+	if wsID != uuid.Nil && (dbUser.OrganizationID == nil || *dbUser.OrganizationID != wsID) {
+		slog.Warn("SCIM deprovisioning refused: user belongs to a different workspace",
+			"scim_workspace_id", wsID, "user_id", dbUser.UUID.String(), "email_hash", emailHash)
+		return fmt.Errorf("user belongs to a different workspace")
+	}
+	if err := s.repo.InvalidateAllUserRefreshTokens(ctx, dbUser.UUID); err != nil {
+		slog.Error("SCIM deprovisioning: refresh token revocation failed", "user_id", dbUser.UUID.String(), "email_hash", emailHash, "error", err)
+		return err
+	}
+	if accessRevoker, ok := s.repo.(interface {
+		RevokeAccessTokensUpTo(ctx context.Context, userUUID uuid.UUID, cutoffIssuedAt int64) error
+	}); ok {
+		if err := accessRevoker.RevokeAccessTokensUpTo(ctx, dbUser.UUID, time.Now().UTC().Unix()); err != nil {
+			slog.Error("SCIM deprovisioning: access token revocation failed", "user_id", dbUser.UUID.String(), "email_hash", emailHash, "error", err)
+			return err
+		}
+	}
+	if err := s.repo.UpdateUserStatus(ctx, dbUser.UUID, "inactive"); err != nil {
+		slog.Error("SCIM deprovisioning: status update failed", "user_id", dbUser.UUID.String(), "email_hash", emailHash, "error", err)
+		return err
+	}
+	slog.Info("SCIM deprovisioning: sessions revoked and account deactivated",
+		"workspace_id", wsID, "user_id", dbUser.UUID.String(), "email_hash", emailHash)
+	return nil
 }
 
 func (s *SCIMService) handleListGroups(w http.ResponseWriter, r *http.Request) {

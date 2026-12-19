@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -240,6 +241,7 @@ type creditLedgerCall struct {
 type mockBillingRepo struct {
 	planDetails         *models.WorkspacePlanDetails
 	outboxEvents        []*models.OutboxRecord
+	outboxErr           error
 	syncRulesCalls      []syncRulesCall
 	upgradePlanCalls    []upgradePlanCall
 	scheduledDowngrades []scheduledDowngradeCall
@@ -267,6 +269,9 @@ func (m *mockBillingRepo) GetWorkspacePlanDetails(ctx context.Context, wsID uuid
 }
 
 func (m *mockBillingRepo) InsertOutboxEvent(ctx context.Context, event *models.OutboxRecord) error {
+	if m.outboxErr != nil {
+		return m.outboxErr
+	}
 	m.outboxEvents = append(m.outboxEvents, event)
 	return nil
 }
@@ -790,6 +795,31 @@ func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
 	if len(repoSched.upgradePlanCalls) != 0 {
 		t.Fatalf("scheduled downgrade must not immediately mutate organization_licenses tier, got %d calls", len(repoSched.upgradePlanCalls))
 	}
+
+	// 6. Outbox failure during scheduled or immediate downgrade must return 500 loudly rather than swallowing the error
+	repoOutboxFail := &mockBillingRepo{
+		planDetails: &models.WorkspacePlanDetails{
+			WorkspaceID: wsID,
+			PlanTier:    "TEAM",
+			TotalSeats:  10,
+			ExpiresAt:   futureExpiry,
+		},
+		outboxErr: errors.New("outbox table write failure"),
+	}
+	if rec := callDowngrade(repoOutboxFail, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{
+		TargetPlan:      "COMMUNITY",
+		ImmediateEffect: false,
+		Reason:          "Outbox failure scheduled",
+	}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when scheduled downgrade outbox insert fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDowngrade(repoOutboxFail, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{
+		TargetPlan:      "COMMUNITY",
+		ImmediateEffect: true,
+		Reason:          "Outbox failure immediate",
+	}); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when immediate downgrade outbox insert fails, got %d: %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestBillingControllerCancelCheckout(t *testing.T) {
@@ -905,3 +935,97 @@ func TestBillingControllerHandleCancelSubscription(t *testing.T) {
 	})
 }
 
+type mockInvoiceBillingRepo struct {
+	*mockBillingRepo
+	txs []models.BillingTransaction
+}
+
+func (m *mockInvoiceBillingRepo) ListBillingInvoices(_ context.Context, _ uuid.UUID) ([]models.BillingTransaction, error) {
+	return m.txs, nil
+}
+
+func (m *mockInvoiceBillingRepo) GetBillingInvoice(_ context.Context, _ uuid.UUID, idOrOrder string) (*models.BillingTransaction, error) {
+	for i := range m.txs {
+		if m.txs[i].ID.String() == idOrOrder || m.txs[i].OrderID == idOrOrder {
+			return &m.txs[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func TestBillingControllerSettledInvoicesOnly(t *testing.T) {
+	wsID := uuid.New()
+	paidID := uuid.New()
+	pendingID := uuid.New()
+	failedID := uuid.New()
+	now := time.Now().UTC()
+
+	repo := &mockInvoiceBillingRepo{
+		mockBillingRepo: &mockBillingRepo{
+			planDetails: &models.WorkspacePlanDetails{WorkspaceID: wsID, PlanTier: "TEAM", TotalSeats: 1},
+		},
+		txs: []models.BillingTransaction{
+			{
+				ID: paidID, WorkspaceID: wsID, Provider: "razorpay", OrderID: "order_paid_1",
+				PaymentID: "pay_paid_1", Amount: 85000, Currency: "INR", PlanTier: "TEAM",
+				BillingInterval: "monthly", Quantity: 1, Status: "captured",
+				Receipt: "rcpt_paid_1", CreatedAt: now, UpdatedAt: now,
+			},
+			{
+				ID: pendingID, WorkspaceID: wsID, Provider: "razorpay", OrderID: "order_pending_1",
+				Amount: 9600, Currency: "USD", PlanTier: "TEAM",
+				BillingInterval: "annual", Quantity: 1, Status: "created",
+				Receipt: "rcpt_pending_1", CreatedAt: now, UpdatedAt: now,
+			},
+			{
+				ID: failedID, WorkspaceID: wsID, Provider: "razorpay", OrderID: "order_failed_1",
+				Amount: 9600, Currency: "USD", PlanTier: "TEAM",
+				BillingInterval: "annual", Quantity: 1, Status: "failed",
+				Receipt: "rcpt_failed_1", CreatedAt: now, UpdatedAt: now,
+			},
+		},
+	}
+
+	ctrl := controllers.NewBillingController(nil, repo, llm.NewTokenBudgetLimiter())
+	router := ctrl.ProtectedRoutes()
+
+	t.Run("list excludes created pending and failed checkouts", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/invoices", nil)
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if len(out) != 1 || out[0].ID != paidID.String() || out[0].Status != "paid" {
+			t.Fatalf("expected only settled paid invoice %s, got %+v", paidID.String(), out)
+		}
+	})
+
+	t.Run("pdf rejects unsettled checkout with 409 Conflict", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/invoices/"+pendingID.String()+"/pdf", nil)
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict for unsettled checkout PDF, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("pdf serves settled invoice", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/invoices/"+paidID.String()+"/pdf", nil)
+		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for settled invoice PDF, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}

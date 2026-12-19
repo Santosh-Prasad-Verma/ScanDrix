@@ -37,9 +37,9 @@ type ObservationRecord struct {
 
 // BehaviorDelta describes a concrete runtime behavior, API, config, or state change.
 type BehaviorDelta struct {
-	Area                  string   `json:"area"`
-	Summary               string   `json:"summary"`
-	EntryPoints           []string `json:"entryPoints,omitempty"`
+	Area                string   `json:"area"`
+	Summary             string   `json:"summary"`
+	EntryPoints         []string `json:"entryPoints,omitempty"`
 	CitedObservationIDs []string `json:"citedObservationIds,omitempty"`
 }
 

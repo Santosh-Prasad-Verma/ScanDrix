@@ -21,11 +21,11 @@ type StreamEvent struct {
 }
 
 type streamRedisMessage struct {
-	ReviewID  uuid.UUID   `json:"review_id"`
-	EventType string      `json:"event_type"`
-	Stage     string      `json:"stage"`
-	Data      any         `json:"data"`
-	Time      string      `json:"timestamp"`
+	ReviewID  uuid.UUID `json:"review_id"`
+	EventType string    `json:"event_type"`
+	Stage     string    `json:"stage"`
+	Data      any       `json:"data"`
+	Time      string    `json:"timestamp"`
 }
 
 // RealtimeMirror persists or forwards review events asynchronously to Neon Realtime.
@@ -257,6 +257,9 @@ func (h *StreamHub) HandleSSE(w http.ResponseWriter, r *http.Request, reviewID u
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")

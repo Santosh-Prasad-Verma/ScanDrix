@@ -106,6 +106,16 @@
                 ]
               },
               {
+                "group": "IDE Extension & CLI",
+                "pages": [
+                  "en/how_to_use/ide_extension/overview",
+                  "en/how_to_use/ide_extension/authentication",
+                  "en/how_to_use/ide_extension/reviews_and_findings",
+                  "en/how_to_use/ide_extension/jetbrains",
+                  "en/how_to_use/ide_extension/settings_and_cli"
+                ]
+              },
+              {
                 "group": "Reviews",
                 "pages": [
                   "en/how_to_use/reviews/pull_requests"
@@ -118,6 +128,7 @@
                   "en/how_to_use/cockpit/configuration",
                   "en/how_to_use/cockpit/scandrix_review",
                   "en/how_to_use/cockpit/suggestions",
+                  "en/how_to_use/cockpit/reports",
                   "en/how_to_use/issues/overview",
                   {
                     "group": "Metrics",
@@ -140,10 +151,14 @@
                 "pages": [
                   "en/how_to_use/workspace_roles",
                   "en/how_to_use/organization/git_connections",
+                  "en/how_to_use/organization/chatops",
+                  "en/how_to_use/organization/reverse_tunnels",
                   "en/how_to_use/auto_license_assignment",
                   "en/how_to_use/security/sso",
                   "en/how_to_use/organization/organization_settings",
                   "en/how_to_use/organization/notifications",
+                  "en/how_to_use/organization/chatops",
+                  "en/how_to_use/organization/reverse_tunnels",
                   "en/how_to_use/organization/token_usage",
                   "en/how_to_use/organization/activity_logs"
                 ]
@@ -378,6 +393,7 @@
                 "group": "Architecture",
                 "pages": [
                   "architecture/overview",
+                  "architecture/ide-extension",
                   "architecture/glossary"
                 ]
               },
@@ -1065,6 +1081,22 @@
     {
       "source": "/cookbook/moonshot",
       "destination": "/en/cookbook/moonshot"
+    },
+    {
+      "source": "/how-to-use/ide-extension",
+      "destination": "/en/how_to_use/ide_extension/overview"
+    },
+    {
+      "source": "/how-to-use/ide-extension/auth",
+      "destination": "/en/how_to_use/ide_extension/authentication"
+    },
+    {
+      "source": "/how-to-use/ide-extension/reviews",
+      "destination": "/en/how_to_use/ide_extension/reviews_and_findings"
+    },
+    {
+      "source": "/how-to-use/cli",
+      "destination": "/en/how_to_use/ide_extension/settings_and_cli"
     },
     {
       "source": "/how_to_use/:slug*",

@@ -19,6 +19,7 @@ Legend: **[BUILT]** ships · **[PARTIAL]** wired but incomplete · **[SPECCED]**
 | `scandrix-server` | ✅ | `PORT` (8080) | **Monolith**: API + webhooks handlers + sandbox pool + 12 crons in one process. Docker `ENTRYPOINT` default. | mixed |
 | `scandrix-migrate` | ✅ | — | Ordered, transactional migration runner | one-shot job |
 | `scandrix-mcp-manager` | ✅ | flag (3101 in cluster compose) | MCP server registry, own `mcp-manager` schema | sync (HTTP + stdio fallback) |
+| `scandrix` | ✅ | — | Standalone CLI (`scandrix review`) streaming IDE diff reviews via `/v1/ide/reviews` + SSE | sync HTTP + SSE |
 | `scandrix-ast-cli` | ✅ | — | Local AST/diff inspection, enqueues `ast.graph.build` | local CLI |
 | `scandrix-analytics-cli` | ✅ | — | Warehouse report queries | local CLI |
 | `scandrix-try` | ✅ | 8082 (hardcoded) | Public rate-limited playground | sync (open CORS) |
@@ -90,6 +91,8 @@ flowchart TB
 `SCM webhook` → `webhooks` HMAC verify → dedup key `repo:pr:sha` (Redis lock + inbox) → `outbox_events` row → 200 to SCM → worker outbox relay publishes `scandrix.reviews.v1` (priority by plan tier) → review consumer (prefetch 16, worker pool) → inbox claim → orchestrator (diff → AST → rules → LLM fan-out → sandbox if enabled) → PG write + SCM comment + artifact → ack.
 
 **Dashboard read (sync):** browser → `/api/proxy/api/v1/*` (dashboard) → `api` → RLS-scoped PG → JSON. SSE for live review progress.
+
+**IDE extension & CLI review (local-first + async SSE):** `scandrix-vscode` / `scandrix` CLI → `/v1/ide/reviews` (Ed25519 JWT via PKCE S256) → Redis hourly rate limit + atomic `ide_reviews` & `outbox_events` (`ide.review.requested`) → `worker` (`internal/ide/worker_executor.go`: deterministic rules + batched LLM) → `ide_findings` + Redis Stream `XAdd` → SSE (`Last-Event-ID` replay + heartbeats). See [IDE Extension & CLI Architecture](/architecture/ide-extension).
 
 **SCIM (sync):** IdP → `/scim/v2/*` on `api` → bearer compare → provisioning + deprovisioning (session revocation). Seat quota code exists but is **unwired** (WORKFLOWS §5).
 

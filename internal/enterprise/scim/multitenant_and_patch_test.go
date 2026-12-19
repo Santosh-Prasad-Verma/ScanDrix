@@ -354,3 +354,81 @@ func TestSCIM_PatchGroupAddDedupAndTargetedRemove(t *testing.T) {
 	afterClear := patchReq(`{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"remove","path":"members"}]}`)
 	assert.Empty(t, afterClear.Members)
 }
+
+type deprovisionSpyRepo struct {
+	*memMultiTenantSCIMRepo
+	users       map[string]*database.UserRecord
+	invalidated []uuid.UUID
+	statuses    map[uuid.UUID]string
+	revokeErr   error
+}
+
+func (d *deprovisionSpyRepo) GetUserByEmail(_ context.Context, email string) (*database.UserRecord, error) {
+	return d.users[email], nil
+}
+func (d *deprovisionSpyRepo) InvalidateAllUserRefreshTokens(_ context.Context, userID uuid.UUID) error {
+	if d.revokeErr != nil {
+		return d.revokeErr
+	}
+	d.invalidated = append(d.invalidated, userID)
+	return nil
+}
+func (d *deprovisionSpyRepo) UpdateUserStatus(_ context.Context, userID uuid.UUID, status string) error {
+	d.statuses[userID] = status
+	return nil
+}
+
+func TestSCIM_DeprovisionCrossTenantIsolationAndFailClosed(t *testing.T) {
+	wsA := uuid.New()
+	wsB := uuid.New()
+	foreignUserID := uuid.New()
+	localUserID := uuid.New()
+
+	base := newMemMultiTenantSCIMRepo(10)
+	require.NoError(t, base.SetSCIMToken(context.Background(), wsA, hashTokenHex("scim-tok-a"), "scim_a"))
+	base.usersByWS[wsA] = []database.SCIMUserRecord{
+		{ID: "u-foreign", UserName: "alice@other.com", Email: "alice@other.com", Active: true},
+		{ID: "u-local", UserName: "bob@ws-a.com", Email: "bob@ws-a.com", Active: true},
+	}
+	spy := &deprovisionSpyRepo{
+		memMultiTenantSCIMRepo: base,
+		users: map[string]*database.UserRecord{
+			"alice@other.com": {UUID: foreignUserID, Email: "alice@other.com", OrganizationID: &wsB, Status: "active"},
+			"bob@ws-a.com":    {UUID: localUserID, Email: "bob@ws-a.com", OrganizationID: &wsA, Status: "active"},
+		},
+		statuses: map[uuid.UUID]string{},
+	}
+
+	svc := scim.NewSCIMServiceWithRepo(spy)
+	svc.SetEntitlementResolver(newEntitledResolver())
+	routes := svc.Routes()
+
+	// 1. Cross-tenant deprovisioning fails closed & NEVER touches wsB user
+	reqForeign := httptest.NewRequest(http.MethodDelete, "/Users/u-foreign", nil)
+	reqForeign.Header.Set("Authorization", "Bearer scim-tok-a")
+	recForeign := httptest.NewRecorder()
+	routes.ServeHTTP(recForeign, reqForeign)
+	assert.Equal(t, http.StatusServiceUnavailable, recForeign.Code)
+	assert.Empty(t, spy.invalidated)
+	assert.Empty(t, spy.statuses[foreignUserID])
+
+	// 2. Refresh token revocation failure surfaces 503 instead of fake 200 on PATCH active=false
+	spy.revokeErr = errors.New("db write failure")
+	reqFail := httptest.NewRequest(http.MethodPatch, "/Users/u-local", bytes.NewReader([]byte(`{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]}`)))
+	reqFail.Header.Set("Authorization", "Bearer scim-tok-a")
+	reqFail.Header.Set("Content-Type", "application/scim+json")
+	recFail := httptest.NewRecorder()
+	routes.ServeHTTP(recFail, reqFail)
+	assert.Equal(t, http.StatusServiceUnavailable, recFail.Code)
+	assert.Empty(t, spy.statuses[localUserID])
+
+	// 3. Valid same-workspace deprovisioning revokes tokens & sets inactive
+	spy.revokeErr = nil
+	reqOK := httptest.NewRequest(http.MethodDelete, "/Users/u-local", nil)
+	reqOK.Header.Set("Authorization", "Bearer scim-tok-a")
+	recOK := httptest.NewRecorder()
+	routes.ServeHTTP(recOK, reqOK)
+	assert.Equal(t, http.StatusNoContent, recOK.Code)
+	assert.Equal(t, []uuid.UUID{localUserID}, spy.invalidated)
+	assert.Equal(t, "inactive", spy.statuses[localUserID])
+}

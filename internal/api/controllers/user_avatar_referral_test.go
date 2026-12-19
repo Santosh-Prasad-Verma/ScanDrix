@@ -178,13 +178,13 @@ func TestUserReferralInvite_ValidationRateLimitAndMailDispatch(t *testing.T) {
 	}
 }
 
-type fakeSupabaseAvatarStore struct {
+type fakeAvatarStore struct {
 	objects map[string][]byte
 	uploads int
 	deletes int
 }
 
-func (s *fakeSupabaseAvatarStore) UploadArtifact(_ context.Context, bucketID, fileID, _ string, data io.Reader) (string, error) {
+func (s *fakeAvatarStore) UploadArtifact(_ context.Context, bucketID, fileID, _ string, data io.Reader) (string, error) {
 	s.uploads++
 	raw, err := io.ReadAll(data)
 	if err != nil {
@@ -194,7 +194,7 @@ func (s *fakeSupabaseAvatarStore) UploadArtifact(_ context.Context, bucketID, fi
 	return fileID, nil
 }
 
-func (s *fakeSupabaseAvatarStore) DownloadArtifact(_ context.Context, bucketID, fileID string) ([]byte, error) {
+func (s *fakeAvatarStore) DownloadArtifact(_ context.Context, bucketID, fileID string) ([]byte, error) {
 	raw, ok := s.objects[bucketID+"/"+fileID]
 	if !ok {
 		return nil, http.ErrMissingFile
@@ -202,15 +202,15 @@ func (s *fakeSupabaseAvatarStore) DownloadArtifact(_ context.Context, bucketID, 
 	return raw, nil
 }
 
-func (s *fakeSupabaseAvatarStore) DeleteArtifact(_ context.Context, bucketID, fileID string) error {
+func (s *fakeAvatarStore) DeleteArtifact(_ context.Context, bucketID, fileID string) error {
 	s.deletes++
 	delete(s.objects, bucketID+"/"+fileID)
 	return nil
 }
 
-func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
+func TestUserAvatar_UsesObjectStorageWithLegacyDBFallback(t *testing.T) {
 	repo := &fakeAvatarReferralRepo{}
-	objStore := &fakeSupabaseAvatarStore{objects: make(map[string][]byte)}
+	objStore := &fakeAvatarStore{objects: make(map[string][]byte)}
 	ctrl := NewUserController(nil, repo).WithAvatarStorage(objStore, "user-avatars")
 
 	userID := uuid.New()
@@ -226,7 +226,7 @@ func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
 		return r.WithContext(ctx)
 	}
 
-	// 1. Legacy Postgres avatar row serves cleanly as fallback when absent in Supabase Storage.
+	// 1. Legacy Postgres avatar row serves cleanly as fallback when absent in object storage.
 	legacyID := uuid.New()
 	repo.avatar = &database.UserAvatarRecord{UserID: legacyID, ContentType: "image/png", ImageData: []byte("legacy-png")}
 	reqLegacy := httptest.NewRequest(http.MethodGet, "/avatar/"+legacyID.String(), nil)
@@ -239,7 +239,7 @@ func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
 		t.Fatalf("expected legacy DB avatar fallback 200 'legacy-png', got %d %q", wLegacy.Code, wLegacy.Body.String())
 	}
 
-	// 2. Upload stores sanitized PNG strictly in Supabase Storage (NOT Postgres BYTEA).
+	// 2. Upload stores sanitized PNG strictly in object storage (NOT Postgres BYTEA).
 	rawPNG := makeValidPNG(200, 200)
 	upReq := withAuth(httptest.NewRequest(http.MethodPost, "/avatar", bytes.NewReader(rawPNG)))
 	wUp := httptest.NewRecorder()
@@ -248,7 +248,7 @@ func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
 		t.Fatalf("expected 200 upload, got %d: %s", wUp.Code, wUp.Body.String())
 	}
 	if objStore.uploads != 1 || repo.avatarSaved != 0 {
-		t.Fatalf("expected upload strictly to Supabase object store (uploads=%d, dbBytesSaved=%d)", objStore.uploads, repo.avatarSaved)
+		t.Fatalf("expected upload strictly to avatar object store (uploads=%d, dbBytesSaved=%d)", objStore.uploads, repo.avatarSaved)
 	}
 	if _, ok := objStore.objects["user-avatars/"+userID.String()+".png"]; !ok {
 		t.Fatalf("expected object key %s in user-avatars bucket", userID.String()+".png")
@@ -257,7 +257,7 @@ func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
 		t.Fatalf("expected avatar URL persisted in DB metadata, got %q", repo.avatarURLSet)
 	}
 
-	// 3. Get serves PNG from Supabase Storage.
+	// 3. Get serves PNG from object storage.
 	getReq := httptest.NewRequest(http.MethodGet, "/avatar/"+userID.String(), nil)
 	rctx2 := chi.NewRouteContext()
 	rctx2.URLParams.Add("userId", userID.String())
@@ -265,22 +265,22 @@ func TestUserAvatar_UsesSupabaseStorageWithLegacyDBFallback(t *testing.T) {
 	wGet := httptest.NewRecorder()
 	ctrl.handleGetAvatar(wGet, getReq)
 	if wGet.Code != http.StatusOK || wGet.Header().Get("Content-Type") != "image/png" {
-		t.Fatalf("expected 200 image/png from Supabase Storage, got %d %q", wGet.Code, wGet.Header().Get("Content-Type"))
+		t.Fatalf("expected 200 image/png from object storage, got %d %q", wGet.Code, wGet.Header().Get("Content-Type"))
 	}
 
-	// 4. Delete removes object from Supabase Storage and clears DB metadata.
+	// 4. Delete removes object from object storage and clears DB metadata.
 	delReq := withAuth(httptest.NewRequest(http.MethodDelete, "/avatar", nil))
 	wDel := httptest.NewRecorder()
 	ctrl.handleDeleteAvatar(wDel, delReq)
 	if wDel.Code != http.StatusOK || objStore.deletes != 1 {
-		t.Fatalf("expected delete from Supabase Storage + DB, code=%d deletes=%d", wDel.Code, objStore.deletes)
+		t.Fatalf("expected delete from object storage + DB, code=%d deletes=%d", wDel.Code, objStore.deletes)
 	}
 	if _, ok := objStore.objects["user-avatars/"+userID.String()+".png"]; ok {
-		t.Fatal("expected Supabase avatar object removed after delete")
+		t.Fatal("expected avatar object removed after delete")
 	}
 
 	// 5. Typed nil driver falls back cleanly to Postgres repository without panicking.
-	var typedNil *storage.SupabaseStorageDriver
+	var typedNil *storage.RawS3ObjectStore
 	ctrlFallback := NewUserController(nil, repo).WithAvatarStorage(typedNil, "")
 	if ctrlFallback.avatarStore != nil {
 		t.Fatal("expected typed nil AvatarObjectStore to normalize to nil")

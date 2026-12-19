@@ -39,6 +39,7 @@ type ConnectionTestResult struct {
 // ExportResult contains execution metrics and diagnostics for an ELT export cycle.
 type ExportResult struct {
 	Success           bool          `json:"success"`
+	DryRun            bool          `json:"dry_run,omitempty"`
 	WarehouseType     WarehouseType `json:"warehouse_type"`
 	RecordsWritten    int           `json:"records_written"`
 	PayloadBytes      int64         `json:"payload_bytes"`

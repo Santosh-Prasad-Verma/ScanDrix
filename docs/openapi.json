@@ -141,6 +141,374 @@
           }
         }
       },
+      "APIError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkspaceSecurityPolicy": {
+        "type": "object",
+        "required": [
+          "workspaceId",
+          "enforceMfa",
+          "zeroRetentionEnabled"
+        ],
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "enforceMfa": {
+            "type": "boolean"
+          },
+          "zeroRetentionEnabled": {
+            "type": "boolean"
+          },
+          "glBbSandboxEnabled": {
+            "type": "boolean"
+          },
+          "sandboxPaused": {
+            "type": "boolean"
+          },
+          "sandboxPausedReason": {
+            "type": "string"
+          },
+          "sandboxPausedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
+      },
+      "WorkspaceSecurityPolicyUpdate": {
+        "type": "object",
+        "properties": {
+          "enforceMfa": {
+            "type": "boolean"
+          },
+          "zeroRetentionEnabled": {
+            "type": "boolean"
+          },
+          "glBbSandboxEnabled": {
+            "type": "boolean"
+          },
+          "sandboxPaused": {
+            "type": "boolean"
+          },
+          "sandboxPausedReason": {
+            "type": "string"
+          }
+        }
+      },
+      "RepoCloneTokenStatus": {
+        "type": "object",
+        "required": [
+          "repositoryId",
+          "provider",
+          "namespacePath",
+          "configured"
+        ],
+        "properties": {
+          "repositoryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "provider": {
+            "type": "string",
+            "enum": [
+              "gitlab",
+              "bitbucket"
+            ]
+          },
+          "namespacePath": {
+            "type": "string"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "type": "string"
+          },
+          "rotatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "UpsertRepoCloneTokenRequest": {
+        "type": "object",
+        "required": [
+          "access_token"
+        ],
+        "properties": {
+          "repository_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "access_token": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          }
+        }
+      },
+      "GLBBKillSwitchResult": {
+        "type": "object",
+        "required": [
+          "workspaceId",
+          "sandboxPaused",
+          "revokedCount"
+        ],
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sandboxPaused": {
+            "type": "boolean"
+          },
+          "revokedCount": {
+            "type": "integer"
+          }
+        }
+      },
+      "APIKeyItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "key_prefix",
+          "created_at",
+          "active"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "key_prefix": {
+            "type": "string"
+          },
+          "plain_key": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "last_used_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
+      },
+      "APIKeyListResponse": {
+        "type": "object",
+        "required": [
+          "keys",
+          "count"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/APIKeyItem"
+            }
+          },
+          "count": {
+            "type": "integer"
+          }
+        }
+      },
+      "CreateAPIKeyRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "team_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RevokeAPIKeyResponse": {
+        "type": "object",
+        "required": [
+          "revoked",
+          "id"
+        ],
+        "properties": {
+          "revoked": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "OutboundWebhookSubscription": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspaceId",
+          "name",
+          "url",
+          "description",
+          "events",
+          "secretPrefix",
+          "hasSecret",
+          "enabled",
+          "failureCount",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "workspaceId": { "type": "string", "format": "uuid" },
+          "name": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "events": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "secretPrefix": { "type": "string" },
+          "hasSecret": { "type": "boolean" },
+          "enabled": { "type": "boolean" },
+          "failureCount": { "type": "integer" },
+          "lastDeliveryAt": { "type": "string", "format": "date-time", "nullable": true },
+          "lastStatusCode": { "type": "integer", "nullable": true },
+          "createdBy": { "type": "string", "format": "uuid", "nullable": true },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "OutboundWebhookListResponse": {
+        "type": "object",
+        "required": ["subscriptions", "supportedEvents", "count"],
+        "properties": {
+          "subscriptions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OutboundWebhookSubscription" }
+          },
+          "supportedEvents": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "count": { "type": "integer" }
+        }
+      },
+      "CreateOutboundWebhookRequest": {
+        "type": "object",
+        "required": ["name", "url", "events"],
+        "properties": {
+          "name": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "events": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "UpdateOutboundWebhookRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "events": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "enabled": { "type": "boolean" }
+        }
+      },
+      "OutboundWebhookSecretResponse": {
+        "type": "object",
+        "required": ["subscription", "signingSecret"],
+        "properties": {
+          "subscription": { "$ref": "#/components/schemas/OutboundWebhookSubscription" },
+          "signingSecret": { "type": "string" }
+        }
+      },
+      "OutboundWebhookTestResponse": {
+        "type": "object",
+        "required": ["delivered", "deliveryId", "httpStatus", "durationMs"],
+        "properties": {
+          "delivered": { "type": "boolean" },
+          "deliveryId": { "type": "string" },
+          "httpStatus": { "type": "integer" },
+          "durationMs": { "type": "integer" },
+          "error": { "type": "string" },
+          "code": { "type": "string" }
+        }
+      },
+      "OutboundWebhookDelivery": {
+        "type": "object",
+        "required": ["id", "workspaceId", "subscriptionId", "eventType", "deliveryId", "status", "durationMs", "attemptCount", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "workspaceId": { "type": "string", "format": "uuid" },
+          "subscriptionId": { "type": "string", "format": "uuid" },
+          "eventType": { "type": "string" },
+          "deliveryId": { "type": "string" },
+          "status": { "type": "string" },
+          "httpStatus": { "type": "integer", "nullable": true },
+          "errorMessage": { "type": "string", "nullable": true },
+          "durationMs": { "type": "integer" },
+          "attemptCount": { "type": "integer" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "OutboundWebhookDeliveryListResponse": {
+        "type": "object",
+        "required": ["data", "total", "page", "limit", "total_pages"],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OutboundWebhookDelivery" }
+          },
+          "total": { "type": "integer" },
+          "page": { "type": "integer" },
+          "limit": { "type": "integer" },
+          "total_pages": { "type": "integer" }
+        }
+      },
       "HealthProbeResponse": {
         "type": "object",
         "required": [
@@ -8695,6 +9063,481 @@
         ]
       }
     },
+    "/api/v1/organization/security-policy": {
+      "get": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "Get Workspace Security Policy",
+        "description": "Returns workspace MFA enforcement and Zero Data Retention flags.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSecurityPolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid Bearer token or API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - insufficient workspace permissions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "Update Workspace Security Policy",
+        "description": "Owner-only update to workspace enforceMfa or zeroRetentionEnabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceSecurityPolicyUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated security policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSecurityPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - organization owner role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "Patch Workspace Security Policy",
+        "description": "Owner-only partial update to workspace enforceMfa or zeroRetentionEnabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceSecurityPolicyUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated security policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSecurityPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - organization owner role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/api-keys": {
+      "get": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "List Workspace API Keys",
+        "description": "Lists workspace API keys with masked prefixes.",
+        "responses": {
+          "200": {
+            "description": "Workspace API key list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIKeyListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "Create Workspace API Key",
+        "description": "Creates a new workspace API key and returns the plaintext secret once.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAPIKeyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "API key created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIKeyItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden - admin or owner role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/api-keys/{id}": {
+      "delete": {
+        "tags": [
+          "Organizations & Teams"
+        ],
+        "summary": "Revoke Workspace API Key",
+        "description": "Revokes an existing workspace API key by ID.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "API key revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeAPIKeyResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/APIError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/webhook-subscriptions": {
+      "get": {
+        "tags": ["Organizations & Teams"],
+        "summary": "List Outbound Webhook Subscriptions",
+        "description": "Lists tenant outbound webhook subscriptions with masked signing secret prefixes.",
+        "responses": {
+          "200": {
+            "description": "Webhook subscription list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OutboundWebhookListResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/APIError" }
+              }
+            }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      },
+      "post": {
+        "tags": ["Organizations & Teams"],
+        "summary": "Create Outbound Webhook Subscription",
+        "description": "Creates an outbound webhook subscription and returns the HMAC signing secret once.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOutboundWebhookRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Subscription created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OutboundWebhookSecretResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation or SSRF error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/APIError" }
+              }
+            }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      }
+    },
+    "/api/v1/webhook-subscriptions/{id}": {
+      "patch": {
+        "tags": ["Organizations & Teams"],
+        "summary": "Update Outbound Webhook Subscription",
+        "description": "Updates name, URL, description, subscribed events, or enabled state.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateOutboundWebhookRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["subscription"],
+                  "properties": {
+                    "subscription": { "$ref": "#/components/schemas/OutboundWebhookSubscription" }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/APIError" } } }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      },
+      "delete": {
+        "tags": ["Organizations & Teams"],
+        "summary": "Delete Outbound Webhook Subscription",
+        "description": "Deletes an outbound webhook subscription and cascades delivery logs.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["deleted", "id"],
+                  "properties": {
+                    "deleted": { "type": "boolean" },
+                    "id": { "type": "string", "format": "uuid" }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/APIError" } } }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      }
+    },
+    "/api/v1/webhook-subscriptions/{id}/rotate-secret": {
+      "post": {
+        "tags": ["Organizations & Teams"],
+        "summary": "Rotate Outbound Webhook Signing Secret",
+        "description": "Rotates the HMAC-SHA256 signing secret and returns the new secret once.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Secret rotated",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutboundWebhookSecretResponse" } } }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      }
+    },
+    "/api/v1/webhook-subscriptions/{id}/test": {
+      "post": {
+        "tags": ["Organizations & Teams"],
+        "summary": "Send Signed Test Webhook",
+        "description": "Dispatches a signed webhook.test delivery and records its attempt outcome.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Test delivery succeeded",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutboundWebhookTestResponse" } } }
+          },
+          "502": {
+            "description": "Upstream receiver rejected test webhook",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutboundWebhookTestResponse" } } }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      }
+    },
+    "/api/v1/webhook-subscriptions/{id}/deliveries": {
+      "get": {
+        "tags": ["Organizations & Teams"],
+        "summary": "List Outbound Webhook Deliveries",
+        "description": "Lists paginated delivery attempt logs for a webhook subscription.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "page", "in": "query", "required": false, "schema": { "type": "integer" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivery attempt log page",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OutboundWebhookDeliveryListResponse" } } }
+          }
+        },
+        "security": [{ "BearerAuth": [] }]
+      }
+    },
     "/api/v1/teams": {
       "get": {
         "tags": [
@@ -9883,6 +10726,204 @@
           },
           "500": {
             "description": "Internal Server Error"
+          }
+        }
+      }
+    },
+    "/api/v1/integration/repo-clone-tokens": {
+      "get": {
+        "tags": [
+          "SCM Integrations"
+        ],
+        "summary": "List Per-Repository GL/BB Read-Only Clone Token Statuses",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Repository clone token metadata without secret values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/RepoCloneTokenStatus"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/integration/repo-clone-tokens/{repositoryId}": {
+      "put": {
+        "tags": [
+          "SCM Integrations"
+        ],
+        "summary": "Set Per-Repository Read-Only GL/BB Clone Token",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertRepoCloneTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validated and KMS-sealed repository read-only token status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RepoCloneTokenStatus"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected overly broad or non-launch token"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "SCM Integrations"
+        ],
+        "summary": "Revoke Per-Repository Read-Only GL/BB Clone Token",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Token revoked"
+          }
+        }
+      }
+    },
+    "/api/v1/integration/repo-clone-tokens/{repositoryId}/rotate": {
+      "post": {
+        "tags": [
+          "SCM Integrations"
+        ],
+        "summary": "Rotate Per-Repository Read-Only GL/BB Clone Token",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repositoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertRepoCloneTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated repository clone token status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RepoCloneTokenStatus"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/integration/gl-bb-kill-switch": {
+      "post": {
+        "tags": [
+          "SCM Integrations"
+        ],
+        "summary": "Execute Workspace Emergency GL/BB Kill Switch",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Workspace sandboxes paused and stored GL/BB clone tokens revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GLBBKillSwitchResult"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

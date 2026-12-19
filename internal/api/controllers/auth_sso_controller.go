@@ -20,6 +20,7 @@ import (
 	"github.com/scandrix/backend/internal/auth/sso"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -43,9 +44,13 @@ func (c *AuthController) HandleSAMLMetadata(w http.ResponseWriter, r *http.Reque
 func (c *AuthController) HandleSAMLLogin(w http.ResponseWriter, r *http.Request) {
 	spEntityID := fmt.Sprintf("%s/api/v1/auth/saml/metadata", c.appBaseURL)
 	acsURL := fmt.Sprintf("%s/api/v1/auth/saml/acs", c.appBaseURL)
-	idpSSOURL := r.URL.Query().Get("idp_url")
+	idpSSOURL := strings.TrimSpace(r.URL.Query().Get("idp_url"))
 	if idpSSOURL == "" {
 		idpSSOURL = "https://identity.provider/sso/saml"
+	}
+	if _, err := netguard.Validate(idpSSOURL, netguard.StrictExternalOptions); err != nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid idp_url: HTTPS public endpoint required", nil)
+		return
 	}
 
 	authnXML, reqID := c.samlHandler.GenerateAuthnRequest(spEntityID, acsURL, idpSSOURL)
@@ -130,18 +135,18 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if samlResponseRaw == "" {
-		http.Error(w, `{"error":"missing SAMLResponse payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "missing SAMLResponse payload", nil)
 		return
 	}
 
 	xmlBytes, err := base64.StdEncoding.DecodeString(samlResponseRaw)
 	if err != nil {
-		http.Error(w, `{"error":"invalid base64 encoded SAMLResponse"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid base64 encoded SAMLResponse", nil)
 		return
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"database service unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database service unavailable", nil)
 		return
 	}
 
@@ -150,7 +155,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	if rawOrgID := strings.TrimSpace(chi.URLParam(r, "organizationId")); rawOrgID != "" {
 		parsedOrgID, pErr := uuid.Parse(rawOrgID)
 		if pErr != nil || parsedOrgID == uuid.Nil {
-			http.Error(w, `{"error":"invalid organizationId"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid organizationId", nil)
 			return
 		}
 		targetWSID = parsedOrgID
@@ -165,14 +170,14 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	// 2. Load per-workspace SAML configuration and verify signature against THAT workspace's IdP certificate.
 	ssoStore, hasSSOStore := c.repo.(SAMLConfigAndUserResolver)
 	if !hasSSOStore || isNilInterface(ssoStore) || targetWSID == uuid.Nil {
-		http.Error(w, `{"error":"workspace SAML SSO configuration not found"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "workspace SAML SSO configuration not found", nil)
 		return
 	}
 
 	ssoCfg, err := ssoStore.GetSSOConfig(r.Context(), targetWSID)
 	if err != nil || ssoCfg == nil || !ssoCfg.Active || !strings.EqualFold(string(ssoCfg.Protocol), string(models.SSOProtocolSAML)) || strings.TrimSpace(ssoCfg.Provider.IdPCert) == "" {
 		slog.Warn("SAML authentication attempted without active workspace SAML config", "workspace_id", targetWSID, "error", err)
-		http.Error(w, `{"error":"SAML SSO is not active or certificate missing for organization"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML SSO is not active or certificate missing for organization", nil)
 		return
 	}
 
@@ -185,7 +190,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	fedIdentity, err := c.samlHandler.ParseAndVerifyAssertionWithCertPEM(xmlBytes, allowedAudiences, ssoCfg.Provider.IdPCert, time.Now().UTC())
 	if err != nil {
 		slog.Warn("SAML assertion verification rejected", "workspace_id", targetWSID, "error", err)
-		http.Error(w, `{"error":"SAML authentication failed"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML authentication failed", nil)
 		return
 	}
 
@@ -193,36 +198,39 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	canonSAMLEmail, _, emailErr := auth.ValidateEmailSyntax(fedIdentity.Email)
 	if emailErr != nil {
 		slog.Warn("SAML assertion contained invalid email syntax", "workspace_id", targetWSID, "error", emailErr)
-		http.Error(w, `{"error":"SAML assertion email format is invalid"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML assertion email format is invalid", nil)
 		return
 	}
 	fedIdentity.Email = canonSAMLEmail
 
-	// Verify Assertion Issuer matches configured EntityID/Issuer (fail closed if assertion omits Issuer).
+	// Verify Assertion Issuer matches configured EntityID/Issuer (fail closed if missing/empty).
 	expectedEntity := strings.TrimSpace(ssoCfg.Provider.IssuerID)
 	if expectedEntity == "" {
 		expectedEntity = strings.TrimSpace(ssoCfg.Provider.Issuer)
 	}
-	if expectedEntity != "" {
-		gotIssuer := strings.TrimSpace(fedIdentity.Issuer)
-		if gotIssuer == "" || !strings.EqualFold(expectedEntity, gotIssuer) {
-			slog.Warn("SAML issuer mismatch or missing", "workspace_id", targetWSID, "expected", expectedEntity, "got", fedIdentity.Issuer)
-			http.Error(w, `{"error":"SAML issuer mismatch"}`, http.StatusUnauthorized)
-			return
-		}
+	if expectedEntity == "" {
+		slog.Warn("SAML configuration missing required issuer", "workspace_id", targetWSID)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML configuration missing required issuer", nil)
+		return
+	}
+	gotIssuer := strings.TrimSpace(fedIdentity.Issuer)
+	if gotIssuer == "" || !strings.EqualFold(expectedEntity, gotIssuer) {
+		slog.Warn("SAML issuer mismatch or missing", "workspace_id", targetWSID, "expected", expectedEntity, "got", fedIdentity.Issuer)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML issuer mismatch", nil)
+		return
 	}
 
 	// Verify user's email domain belongs to this workspace's verified SSO domains.
 	if len(ssoCfg.Domains) == 0 || !emailDomainMatchesSSODomains(fedIdentity.Email, ssoCfg.Domains) {
 		slog.Warn("SAML email domain rejected for workspace", "workspace_id", targetWSID, "email_hash", hashEmailKey(fedIdentity.Email))
-		http.Error(w, `{"error":"email domain is not authorized for this organization SAML configuration"}`, http.StatusForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "email domain is not authorized for this organization SAML configuration", nil)
 		return
 	}
 
 	// 3. Enforce single-use Assertion ID replay prevention.
 	if !c.consumeSAMLAssertionID(r.Context(), targetWSID, fedIdentity.AssertionID, fedIdentity.NotOnOrAfter) {
 		slog.Warn("SAML assertion replay or missing Assertion ID rejected", "workspace_id", targetWSID, "assertion_id", fedIdentity.AssertionID)
-		http.Error(w, `{"error":"SAML assertion already used or missing assertion ID"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "SAML assertion already used or missing assertion ID", nil)
 		return
 	}
 
@@ -231,7 +239,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 	if err != nil || user == nil {
 		placeholderHash, hashErr := auth.HashPassword(uuid.New().String() + uuid.New().String())
 		if hashErr != nil {
-			http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating federated SAML user account", nil)
 			return
 		}
 		seatCap := c.resolveWorkspaceSeatCap(r.Context(), targetWSID)
@@ -243,7 +251,7 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 			if seatCap > 0 {
 				if counter, hasCounter := c.repo.(license.SeatCounter); hasCounter && !isNilInterface(counter) {
 					if used, cErr := counter.CountSeats(r.Context(), targetWSID); cErr == nil && used+1 > seatCap {
-						http.Error(w, `{"error":"workspace seat limit reached; contact your administrator to add more seats"}`, http.StatusForbidden)
+						writeJSONError(w, r, http.StatusForbidden, "workspace seat limit reached; contact your administrator to add more seats", nil)
 						return
 					}
 				}
@@ -253,21 +261,21 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 		if err != nil || user == nil {
 			if errors.Is(err, database.ErrSeatQuotaExceeded) {
 				slog.Warn("SAML JIT provisioning blocked by workspace seat quota", "workspace_id", targetWSID, "email_hash", hashEmailKey(fedIdentity.Email))
-				http.Error(w, `{"error":"workspace seat limit reached; contact your administrator to add more seats"}`, http.StatusForbidden)
+				writeJSONError(w, r, http.StatusForbidden, "workspace seat limit reached; contact your administrator to add more seats", nil)
 				return
 			}
 			slog.Error("Failed JIT provisioning SAML user inside workspace", "error", err, "workspace_id", targetWSID, "email_hash", hashEmailKey(fedIdentity.Email))
-			http.Error(w, `{"error":"failed creating federated SAML user account"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed creating federated SAML user account", nil)
 			return
 		}
 	} else {
 		if user.Status == "suspended" || user.Status == "disabled" || user.Status == "inactive" || user.Status == "removed" {
-			http.Error(w, `{"error":"account has been disabled"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "account has been disabled", nil)
 			return
 		}
 		if user.OrganizationID == nil || *user.OrganizationID != targetWSID {
 			slog.Warn("Cross-tenant SAML user mismatch denied", "user_id", user.UUID, "target_ws", targetWSID, "user_ws", user.OrganizationID)
-			http.Error(w, `{"error":"user is not a member of the target SSO workspace"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "user is not a member of the target SSO workspace", nil)
 			return
 		}
 	}
@@ -279,11 +287,15 @@ func (c *AuthController) HandleSAMLACS(w http.ResponseWriter, r *http.Request) {
 
 	accessToken, refreshToken, err := c.authService.GenerateTokenPairWithEmail(userID, wsID, userRole, fedIdentity.Email)
 	if err != nil {
-		http.Error(w, `{"error":"failed generating JWT session tokens"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed generating JWT session tokens", nil)
 		return
 	}
 
-	_ = c.repo.CreateRefreshToken(r.Context(), userID, refreshToken, time.Now().Add(30*24*time.Hour))
+	if err := c.persistRefreshToken(r.Context(), userID, refreshToken); err != nil {
+		slog.Error("auth.sso.refresh_token_persist_failed", "user_id", userID, "error", err)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed persisting SSO authentication session", nil)
+		return
+	}
 
 	displayName := strings.TrimSpace(fmt.Sprintf("%s %s", fedIdentity.FirstName, fedIdentity.LastName))
 	if displayName == "" {
@@ -429,7 +441,7 @@ func (c *AuthController) HandleSSOCheck(w http.ResponseWriter, r *http.Request) 
 func (c *AuthController) HandleRequestDomainVerification(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
@@ -438,14 +450,21 @@ func (c *AuthController) HandleRequestDomainVerification(w http.ResponseWriter, 
 		ContactEmail string `json:"contact_email"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Domain == "" {
-		http.Error(w, `{"error":"domain and contact_email are required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "domain and contact_email are required", nil)
 		return
 	}
 
 	record, err := c.domainVerifier.RequestVerification(r.Context(), wsID, req.Domain, req.ContactEmail)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		slog.Warn("sso.domain_verification.request_failed", "workspace_id", wsID, "error", err)
+		writeJSONError(w, r, http.StatusBadRequest, domainVerifierErrorMessage(err, "domain verification request failed"), nil)
 		return
+	}
+
+	if c.mailer != nil && record.VerifiedByEmail != "" && record.Token != "" {
+		base := normalizeMailBaseURL(c.appBaseURL)
+		verifyURL := fmt.Sprintf("%s/organization/sso?domainToken=%s", base, url.QueryEscape(record.Token))
+		_ = c.mailer.SendEmailConfirmation(r.Context(), record.VerifiedByEmail, verifyURL)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -458,7 +477,7 @@ func (c *AuthController) HandleVerifyDomainDNS(w http.ResponseWriter, r *http.Re
 		Domain string `json:"domain"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Domain == "" {
-		http.Error(w, `{"error":"domain is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "domain is required", nil)
 		return
 	}
 
@@ -468,13 +487,14 @@ func (c *AuthController) HandleVerifyDomainDNS(w http.ResponseWriter, r *http.Re
 	// (AUDIT_REMEDIATION.md F-11).
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: missing workspace context", nil)
 		return
 	}
 
 	record, err := c.domainVerifier.VerifyDNS(r.Context(), wsID, req.Domain)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		slog.Warn("sso.domain_verification.dns_failed", "workspace_id", wsID, "error", err)
+		writeJSONError(w, r, http.StatusBadRequest, domainVerifierErrorMessage(err, "DNS TXT verification failed"), nil)
 		return
 	}
 
@@ -482,8 +502,14 @@ func (c *AuthController) HandleVerifyDomainDNS(w http.ResponseWriter, r *http.Re
 	_ = json.NewEncoder(w).Encode(record)
 }
 
-// HandleConfirmDomainToken allows out-of-band direct token confirmation.
+// HandleConfirmDomainToken allows out-of-band direct token confirmation scoped to the caller's workspace.
 func (c *AuthController) HandleConfirmDomainToken(w http.ResponseWriter, r *http.Request) {
+	wsID, err := auth.WorkspaceFromContext(r.Context())
+	if err != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: missing workspace context", nil)
+		return
+	}
+
 	token := r.URL.Query().Get("token")
 	if token == "" {
 		var req struct {
@@ -494,13 +520,14 @@ func (c *AuthController) HandleConfirmDomainToken(w http.ResponseWriter, r *http
 	}
 
 	if token == "" {
-		http.Error(w, `{"error":"token is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "token is required", nil)
 		return
 	}
 
-	record, err := c.domainVerifier.ConfirmToken(r.Context(), token)
+	record, err := c.domainVerifier.ConfirmToken(r.Context(), wsID, token)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		slog.Warn("sso.domain_verification.confirm_failed", "workspace_id", wsID, "error", err)
+		writeJSONError(w, r, http.StatusBadRequest, domainVerifierErrorMessage(err, "domain verification confirmation failed"), nil)
 		return
 	}
 
@@ -512,19 +539,20 @@ func (c *AuthController) HandleConfirmDomainToken(w http.ResponseWriter, r *http
 func (c *AuthController) HandleGetDomainStatus(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
 	domain := r.URL.Query().Get("domain")
 	if domain == "" {
-		http.Error(w, `{"error":"domain query parameter is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "domain query parameter is required", nil)
 		return
 	}
 
 	record, err := c.domainVerifier.GetDomainStatus(r.Context(), wsID, domain)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		slog.Error("sso.domain_status.failed", "workspace_id", wsID, "error", err)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed loading domain verification status", nil)
 		return
 	}
 
@@ -548,7 +576,7 @@ func (c *AuthController) HandleGetDomainStatus(w http.ResponseWriter, r *http.Re
 func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"unauthenticated: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthenticated: missing workspace context", nil)
 		return
 	}
 
@@ -556,10 +584,28 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 		ProviderType string   `json:"provider_type"`
 		SSOURL       string   `json:"sso_url"`
 		Domains      []string `json:"domains"`
+		IdPCert      string   `json:"idp_cert"`
+		Issuer       string   `json:"issuer"`
+		ClientID     string   `json:"client_id"`
+		ClientSecret string   `json:"client_secret"`
+		TokenURL     string   `json:"token_url"`
+		JWKSURI      string   `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SSOURL == "" {
-		http.Error(w, `{"error":"sso_url is required"}`, http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.SSOURL) == "" {
+		writeJSONError(w, r, http.StatusBadRequest, "sso_url is required", nil)
 		return
+	}
+	if _, uErr := netguard.Validate(strings.TrimSpace(req.SSOURL), netguard.StrictExternalOptions); uErr != nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid sso_url: HTTPS public endpoint required", nil)
+		return
+	}
+	for _, extraURL := range []string{req.TokenURL, req.JWKSURI} {
+		if clean := strings.TrimSpace(extraURL); clean != "" {
+			if _, uErr := netguard.Validate(clean, netguard.StrictExternalOptions); uErr != nil {
+				writeJSONError(w, r, http.StatusBadRequest, "invalid OIDC endpoint URL: HTTPS public endpoint required", nil)
+				return
+			}
+		}
 	}
 
 	pType := sso.ProviderTypeSAML2
@@ -567,14 +613,48 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 		pType = sso.ProviderTypeOIDC
 	}
 
+	testCfg := sso.SSOTestConfig{
+		IdPCertPEM:     strings.TrimSpace(req.IdPCert),
+		ExpectedIssuer: strings.TrimSpace(req.Issuer),
+		OIDCIssuer:     strings.TrimSpace(req.Issuer),
+		ClientID:       strings.TrimSpace(req.ClientID),
+		ClientSecret:   strings.TrimSpace(req.ClientSecret),
+		TokenURL:       strings.TrimSpace(req.TokenURL),
+		JWKSURI:        strings.TrimSpace(req.JWKSURI),
+		RedirectURI:    strings.TrimRight(c.appBaseURL, "/") + "/api/v1/auth/sso/test-connection/callback",
+	}
+	if ssoStore, ok := c.repo.(SAMLConfigAndUserResolver); ok && !isNilInterface(ssoStore) {
+		if savedCfg, sErr := ssoStore.GetSSOConfig(r.Context(), wsID); sErr == nil && savedCfg != nil {
+			if testCfg.IdPCertPEM == "" {
+				testCfg.IdPCertPEM = strings.TrimSpace(savedCfg.Provider.IdPCert)
+			}
+			if testCfg.ExpectedIssuer == "" {
+				testCfg.ExpectedIssuer = strings.TrimSpace(savedCfg.Provider.Issuer)
+			}
+			if testCfg.OIDCIssuer == "" {
+				testCfg.OIDCIssuer = strings.TrimSpace(savedCfg.Provider.Issuer)
+			}
+			if testCfg.ClientID == "" {
+				testCfg.ClientID = strings.TrimSpace(savedCfg.Provider.ClientID)
+			}
+			if testCfg.ClientSecret == "" {
+				testCfg.ClientSecret = strings.TrimSpace(savedCfg.Provider.ClientSecret)
+			}
+			if testCfg.TokenURL == "" {
+				testCfg.TokenURL = strings.TrimSpace(savedCfg.Provider.TokenURL)
+			}
+		}
+	}
+
 	createdBy := "admin"
 	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
 		createdBy = profile.Email
 	}
 
-	session, err := c.testWorkbench.CreateSession(r.Context(), wsID, pType, req.SSOURL, req.Domains, createdBy)
+	session, err := c.testWorkbench.CreateSessionWithConfig(r.Context(), wsID, pType, req.SSOURL, req.Domains, createdBy, testCfg)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		slog.Error("sso.test_connection.start_failed", "workspace_id", wsID, "error", err)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed creating SSO test session", nil)
 		return
 	}
 
@@ -600,7 +680,7 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 // HandleSSOConnectionTestCallback receives and evaluates IdP assertions in test sandbox mode.
 func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, r *http.Request) {
 	if c.testWorkbench == nil {
-		http.Error(w, `{"error":"sso test workbench unavailable"}`, http.StatusNotImplemented)
+		writeJSONError(w, r, http.StatusNotImplemented, "sso test workbench unavailable", nil)
 		return
 	}
 
@@ -612,15 +692,15 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 			sessionID = strings.TrimSpace(q.Get("session_id"))
 		}
 		if sessionID == "" {
-			http.Error(w, `{"error":"missing test session state"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "missing test session state", nil)
 			return
 		}
 		code := strings.TrimSpace(q.Get("code"))
 		errCode := strings.TrimSpace(q.Get("error"))
 		errDesc := strings.TrimSpace(q.Get("error_description"))
-		session, err := c.testWorkbench.MarkOIDCCallbackResult(sessionID, code, errCode, errDesc)
+		session, err := c.testWorkbench.VerifyOIDCCallback(r.Context(), sessionID, code, errCode, errDesc)
 		if err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid or expired SSO test session", nil)
 			return
 		}
 		if targetOrigin := c.resolveAllowedFrontendOrigin(c.appBaseURL); targetOrigin != "" && isBrowserNavigationRequest(r) {
@@ -660,27 +740,27 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 	}
 
 	if sessionID == "" {
-		http.Error(w, `{"error":"missing test session_id (RelayState)"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "missing test session_id (RelayState)", nil)
 		return
 	}
 
 	if samlResponseRaw == "" {
 		_, _ = c.testWorkbench.MarkFailed(sessionID, sso.ErrCodeInvalidAssertion, "missing SAMLResponse payload from IdP")
-		http.Error(w, `{"error":"missing SAMLResponse"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "missing SAMLResponse", nil)
 		return
 	}
 
 	xmlBytes, err := base64.StdEncoding.DecodeString(samlResponseRaw)
 	if err != nil {
 		_, _ = c.testWorkbench.MarkFailed(sessionID, sso.ErrCodeInvalidAssertion, "malformed base64 encoded SAMLResponse")
-		http.Error(w, `{"error":"invalid base64"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid base64", nil)
 		return
 	}
 
 	expectedAudience := fmt.Sprintf("%s/api/v1/auth/saml/metadata", c.appBaseURL)
 	session, err := c.testWorkbench.ValidateSAMLAssertion(r.Context(), sessionID, xmlBytes, expectedAudience)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid or expired SSO test session", nil)
 		return
 	}
 
@@ -692,7 +772,7 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 func (c *AuthController) HandleGetSSOConnectionTestResult(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
-		http.Error(w, `{"error":"unauthorized: missing workspace context"}`, http.StatusUnauthorized)
+		writeJSONError(w, r, http.StatusUnauthorized, "unauthorized: missing workspace context", nil)
 		return
 	}
 
@@ -704,18 +784,31 @@ func (c *AuthController) HandleGetSSOConnectionTestResult(w http.ResponseWriter,
 		sessionID = strings.TrimSpace(chi.URLParam(r, "sessionId"))
 	}
 	if sessionID == "" {
-		http.Error(w, `{"error":"session_id query parameter is required"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "session_id query parameter is required", nil)
 		return
 	}
 
 	session, err := c.testWorkbench.GetSession(r.Context(), sessionID)
 	if err != nil || session == nil || session.WorkspaceID != wsID {
-		http.Error(w, `{"error":"test session not found or expired"}`, http.StatusNotFound)
+		writeJSONError(w, r, http.StatusNotFound, "test session not found or expired", nil)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(session)
+}
+
+func domainVerifierErrorMessage(err error, fallback string) string {
+	switch {
+	case errors.Is(err, sso.ErrInvalidDomain),
+		errors.Is(err, sso.ErrInvalidContactEmail),
+		errors.Is(err, sso.ErrDomainMismatch),
+		errors.Is(err, sso.ErrTokenNotFoundOrExpired),
+		errors.Is(err, sso.ErrDNSTXTRecordNotFound):
+		return err.Error()
+	default:
+		return fallback
+	}
 }
 
 // Compile-time proof that the concrete repository satisfies the narrow resolver

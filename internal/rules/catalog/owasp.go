@@ -43,7 +43,7 @@ func GetOWASPRules() []RuleDefinition {
 			Severity:    models.SeverityCritical,
 			CWE:         "CWE-78",
 			OWASP:       "A03:2021-Injection",
-			RegexRule:   `(?i)(system|exec|popen|subprocess\.call|child_process\.exec)\s*\(\s*(?:.*(?:req|input|param|\+)|f["'].*\{.*\}.*["'])`,
+			RegexRule:   `(?i)(system|exec|popen|child_process\.exec)\s*\(\s*(?:.*(?:req|input|param|\+)|f["'].*\{.*\}.*["'])`,
 			Description: "Passing untrusted input directly into a shell execution function allows remote arbitrary command execution.",
 			Remediation: "Avoid shell invocation. Pass arguments as an explicit array to execFile / subprocess.run(shell=False).",
 		},

@@ -1,10 +1,10 @@
 ---
 title: "PostgreSQL Connection Pooling"
-description: "Run ScanDrix with Neon Pooler, PgBouncer, or Supabase Transaction Pooler using separate pooled runtime DSNs and direct migration DSNs."
+description: "Run ScanDrix with Neon Pooler or PgBouncer using separate pooled runtime DSNs and direct migration DSNs."
 icon: "database"
 ---
 
-ScanDrix supports running **pooled runtime traffic** (through Neon Pooler, PgBouncer, or Supabase Transaction Pooler on port `6543`/`6432`) separately from **direct schema migrations** (direct unpooled TCP `:5432`).
+ScanDrix supports running **pooled runtime traffic** (through Neon Pooler or PgBouncer on port `6543`/`6432`) separately from **direct schema migrations** (direct unpooled TCP `:5432`).
 
 ## Pooled vs. Direct Connections
 

@@ -25,12 +25,12 @@ import (
 )
 
 const (
-	defaultDASTImage      = "ghcr.io/scandrix/preview-dast:latest"
-	defaultDASTRuntime    = "docker"
-	defaultDASTTimeout    = 5 * time.Minute
-	maxDASTTimeout        = 15 * time.Minute
-	maxDASTReportBytes    = 4 << 20 // 4 MiB safety bound on container JSON output
-	dastTargetSchemaErr   = "target origin is missing or outside explicit allowlist"
+	defaultDASTImage    = "ghcr.io/scandrix/preview-dast:latest"
+	defaultDASTRuntime  = "docker"
+	defaultDASTTimeout  = 5 * time.Minute
+	maxDASTTimeout      = 15 * time.Minute
+	maxDASTReportBytes  = 4 << 20 // 4 MiB safety bound on container JSON output
+	dastTargetSchemaErr = "target origin is missing or outside explicit allowlist"
 )
 
 var (

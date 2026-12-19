@@ -2,6 +2,7 @@ package try
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,6 +30,7 @@ type PublicReviewService struct {
 	prLimiter  *RateLimiter
 	featured   *FeaturedRegistry
 	evaluator  *rules.Evaluator
+	rdb        *redis.Client
 	jobs       map[uuid.UUID]*ReviewJob
 	httpClient *http.Client
 	sem        chan struct{}
@@ -71,17 +73,42 @@ func NewPublicReviewService(limiter *RateLimiter, featured *FeaturedRegistry, ev
 	return svc
 }
 
-// SetCacheClient attaches a shared Redis client to both caller IP and per-PR target rate limiters.
+// SetCacheClient attaches a shared Redis client to rate limiters and distributed public job storage.
 func (s *PublicReviewService) SetCacheClient(rdb *redis.Client) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	s.rdb = rdb
+	s.mu.Unlock()
 	if s.limiter != nil {
 		s.limiter.SetCacheClient(rdb)
 	}
 	if s.prLimiter != nil {
 		s.prLimiter.SetCacheClient(rdb)
 	}
+}
+
+func (s *PublicReviewService) persistJob(ctx context.Context, job *ReviewJob) {
+	if s == nil || job == nil {
+		return
+	}
+	s.mu.RLock()
+	rdb := s.rdb
+	s.mu.RUnlock()
+	if rdb == nil {
+		return
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = rdb.Set(pCtx, "try:review_job:"+job.JobID.String(), raw, 1*time.Hour).Err()
 }
 
 // SetHTTPClient sets the outbound HTTP client used to fetch public GitHub PR diffs.
@@ -230,11 +257,20 @@ func (s *PublicReviewService) EnqueueReview(ctx context.Context, req EnqueueRequ
 
 	s.mu.Lock()
 	if len(s.jobs) >= s.maxJobs {
+		cutoff := time.Now().UTC().Add(-1 * time.Hour)
+		for id, existing := range s.jobs {
+			if (existing.Status == JobStatusCompleted || existing.Status == JobStatusFailed) && existing.CompletedAt != nil && existing.CompletedAt.Before(cutoff) {
+				delete(s.jobs, id)
+			}
+		}
+	}
+	if len(s.jobs) >= s.maxJobs {
 		s.mu.Unlock()
 		return nil, errors.New("service_busy: too many concurrent reviews, please try again later")
 	}
 	s.jobs[jobID] = job
 	s.mu.Unlock()
+	s.persistJob(ctx, job)
 
 	// Launch async review worker for public job with bounded context and worker slot
 	jobCtx, jobCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
@@ -257,13 +293,17 @@ func (s *PublicReviewService) processJob(ctx context.Context, cancel context.Can
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
 		s.mu.Lock()
-		if j, ok := s.jobs[jobID]; ok {
+		j, ok := s.jobs[jobID]
+		if ok {
 			nowFail := time.Now().UTC()
 			j.Status = JobStatusFailed
 			j.CompletedAt = &nowFail
 			j.Error = "timeout waiting for review worker slot"
 		}
 		s.mu.Unlock()
+		if ok {
+			s.persistJob(context.Background(), j)
+		}
 		return
 	}
 
@@ -272,12 +312,16 @@ func (s *PublicReviewService) processJob(ctx context.Context, cancel context.Can
 		if r := recover(); r != nil {
 			nowFail := time.Now().UTC()
 			s.mu.Lock()
-			if j, ok := s.jobs[jobID]; ok {
+			j, ok := s.jobs[jobID]
+			if ok {
 				j.Status = JobStatusFailed
 				j.CompletedAt = &nowFail
 				j.Error = fmt.Sprintf("internal error: review engine panic: %v", r)
 			}
 			s.mu.Unlock()
+			if ok {
+				s.persistJob(context.Background(), j)
+			}
 		}
 	}()
 
@@ -291,6 +335,7 @@ func (s *PublicReviewService) processJob(ctx context.Context, cancel context.Can
 	now := time.Now().UTC()
 	job.StartedAt = &now
 	s.mu.Unlock()
+	s.persistJob(ctx, job)
 
 	start := time.Now()
 	// Run deterministic rule evaluation
@@ -314,7 +359,6 @@ func (s *PublicReviewService) processJob(ctx context.Context, cancel context.Can
 	completedAt := time.Now().UTC()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	job.Status = JobStatusCompleted
 	job.CompletedAt = &completedAt
 	job.Result = &ReviewResult{
@@ -323,6 +367,8 @@ func (s *PublicReviewService) processJob(ctx context.Context, cancel context.Can
 		FilesAnalyzed: len(patches),
 		Duration:      time.Since(start).Milliseconds(),
 	}
+	s.mu.Unlock()
+	s.persistJob(ctx, job)
 }
 
 // reapExpiredJobs periodically removes completed/failed jobs older than 1 hour
@@ -348,19 +394,36 @@ func (s *PublicReviewService) reapExpiredJobs() {
 	}
 }
 
-// GetJob retrieves job status and optional payload for polling.
+// GetJob retrieves job status and optional payload for polling across replicas when Redis is attached.
 func (s *PublicReviewService) GetJob(jobID uuid.UUID, omitPayload bool) (*ReviewJob, bool) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	job, ok := s.jobs[jobID]
-	if !ok {
+	rdb := s.rdb
+	if ok && job != nil {
+		jobCopy := *job
+		s.mu.RUnlock()
+		if omitPayload {
+			jobCopy.Diff = ""
+		}
+		return &jobCopy, true
+	}
+	s.mu.RUnlock()
+
+	if rdb == nil {
 		return nil, false
 	}
-
-	jobCopy := *job
-	if omitPayload {
-		jobCopy.Diff = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	raw, err := rdb.Get(ctx, "try:review_job:"+jobID.String()).Bytes()
+	cancel()
+	if err != nil {
+		return nil, false
 	}
-	return &jobCopy, true
+	var fetched ReviewJob
+	if err := json.Unmarshal(raw, &fetched); err != nil {
+		return nil, false
+	}
+	if omitPayload {
+		fetched.Diff = ""
+	}
+	return &fetched, true
 }

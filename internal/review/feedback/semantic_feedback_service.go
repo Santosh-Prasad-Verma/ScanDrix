@@ -59,11 +59,11 @@ type SecurityMemoryStore interface {
 // SemanticFeedbackService orchestrates vector learning from dismissed findings
 // and evaluates incoming candidate findings for automated suppression.
 type SemanticFeedbackService struct {
-	store               SecurityMemoryStore
-	embedder            embedding.Embedder
-	distanceThreshold   float64
-	minClusterEvidence  int
-	publisher           LearningEventPublisher
+	store                SecurityMemoryStore
+	embedder             embedding.Embedder
+	distanceThreshold    float64
+	minClusterEvidence   int
+	publisher            LearningEventPublisher
 	promotedClusterCache *limiter.BoundedCache
 }
 
@@ -240,12 +240,12 @@ func (s *SemanticFeedbackService) RecordDismissalAndPromote(
 
 // SuppressionDecision captures the evaluation result of a candidate finding.
 type SuppressionDecision struct {
-	ShouldSuppress   bool                            `json:"should_suppress"`
-	IsExactMatch     bool                            `json:"is_exact_match"`
-	SimilarityScore  float64                         `json:"similarity_score"`
-	CosineDistance   float64                         `json:"cosine_distance"`
+	ShouldSuppress   bool                           `json:"should_suppress"`
+	IsExactMatch     bool                           `json:"is_exact_match"`
+	SimilarityScore  float64                        `json:"similarity_score"`
+	CosineDistance   float64                        `json:"cosine_distance"`
 	HistoricalMemory *database.SecurityMemoryRecord `json:"historical_memory,omitempty"`
-	Reason           string                          `json:"reason,omitempty"`
+	Reason           string                         `json:"reason,omitempty"`
 }
 
 // CheckSuppression evaluates a candidate finding against historical security memory.
@@ -338,4 +338,41 @@ func isDismissalSuppressable(reason string) bool {
 	clean = strings.ReplaceAll(clean, "-", "_")
 	clean = strings.ReplaceAll(clean, " ", "_")
 	return clean == "FALSE_POSITIVE" || clean == "WONT_FIX" || clean == "IRRELEVANT" || clean == "INTENDED_BEHAVIOR" || clean == "SUPPRESS"
+}
+
+const (
+	// DefaultCategoryMinSamples is the minimum resolved/dismissed developer feedback
+	// count before a noisy non-critical category is auto-suppressed from inline review.
+	DefaultCategoryMinSamples = 5
+	// DefaultCategoryDismissalRatioThreshold suppresses categories dismissed >= 80% of the time.
+	DefaultCategoryDismissalRatioThreshold = 0.80
+)
+
+// CategoryTrustStats tracks developer action rates per finding category.
+type CategoryTrustStats struct {
+	Dismissed int
+	Addressed int
+}
+
+// DismissalRate returns dismissed / (dismissed + addressed), or 0 when no samples exist.
+func (c CategoryTrustStats) DismissalRate() float64 {
+	total := c.Dismissed + c.Addressed
+	if total <= 0 {
+		return 0
+	}
+	return float64(c.Dismissed) / float64(total)
+}
+
+// ShouldSuppressNoisyCategory auto-suppresses low-trust non-critical categories once
+// developers repeatedly dismiss them (>= minSamples and >= ratioThreshold).
+// CRITICAL and HIGH findings are never blanket-suppressed by category statistics.
+func ShouldSuppressNoisyCategory(severity models.FindingSeverity, stats CategoryTrustStats) bool {
+	if severity == models.SeverityCritical || severity == models.SeverityHigh {
+		return false
+	}
+	total := stats.Dismissed + stats.Addressed
+	if total < DefaultCategoryMinSamples {
+		return false
+	}
+	return stats.DismissalRate() >= DefaultCategoryDismissalRatioThreshold
 }

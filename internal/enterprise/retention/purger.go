@@ -2,6 +2,7 @@ package retention
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -31,16 +32,17 @@ type retentionTxRunner interface {
 
 // PurgeSummary reports rows and backed objects removed across tenant retention sweeps.
 type PurgeSummary struct {
-	ReviewArtifactsDeleted        int64 `json:"reviewArtifactsDeleted"`
-	IdempotencyKeysDeleted        int64 `json:"idempotencyKeysDeleted"`
-	ZeroRetentionReviewsNull      int64 `json:"zeroRetentionReviewsNullified"`
-	EmbeddingVectorsDeleted       int64 `json:"embeddingVectorsDeleted"`
-	CodeChunksDeleted             int64 `json:"codeChunksDeleted"`
-	CodeSymbolsDeleted            int64 `json:"codeSymbolsDeleted"`
-	CodeASTNodesDeleted           int64 `json:"codeAstNodesDeleted"`
-	SecurityMemoryDeleted         int64 `json:"securityMemoryDeleted"`
-	StreamEventsDeleted           int64 `json:"streamEventsDeleted"`
-	StorageObjectsDeleted         int64 `json:"storageObjectsDeleted"`
+	ReviewArtifactsDeleted         int64 `json:"reviewArtifactsDeleted"`
+	VerifyArtifactsDeleted         int64 `json:"verifyArtifactsDeleted"`
+	IdempotencyKeysDeleted         int64 `json:"idempotencyKeysDeleted"`
+	ZeroRetentionReviewsNull       int64 `json:"zeroRetentionReviewsNullified"`
+	EmbeddingVectorsDeleted        int64 `json:"embeddingVectorsDeleted"`
+	CodeChunksDeleted              int64 `json:"codeChunksDeleted"`
+	CodeSymbolsDeleted             int64 `json:"codeSymbolsDeleted"`
+	CodeASTNodesDeleted            int64 `json:"codeAstNodesDeleted"`
+	SecurityMemoryDeleted          int64 `json:"securityMemoryDeleted"`
+	StreamEventsDeleted            int64 `json:"streamEventsDeleted"`
+	StorageObjectsDeleted          int64 `json:"storageObjectsDeleted"`
 	SuspendedWorkspacesHardDeleted int64 `json:"suspendedWorkspacesHardDeleted"`
 }
 
@@ -118,19 +120,132 @@ func collectArtifactStorageKeys(idStr, targetPath string, seen map[string]struct
 }
 
 func (p *Purger) deleteStorageKeys(ctx context.Context, keys []string) int64 {
+	return p.deleteStorageKeysInBucket(ctx, "review-artifacts", keys)
+}
+
+func (p *Purger) deleteStorageKeysInBucket(ctx context.Context, bucket string, keys []string) int64 {
 	if p == nil || p.artifactStore == nil || len(keys) == 0 {
 		return 0
 	}
 	var deleted int64
 	for _, key := range keys {
-		if err := p.artifactStore.DeleteArtifact(ctx, "review-artifacts", key); err != nil {
+		if err := p.artifactStore.DeleteArtifact(ctx, bucket, key); err != nil {
 			slog.Warn("Retention purge failed deleting object from storage rail",
-				"bucket", "review-artifacts", "key", key, "error", err)
+				"bucket", bucket, "key", key, "error", err)
 			continue
 		}
 		deleted++
 	}
 	return deleted
+}
+
+type verifyArtifactRef struct {
+	ObjectKey string `json:"object_key"`
+}
+
+func collectVerifyArtifactKeys(fullKey, shortKey, screenshotsJSON, textArtifactsJSON string, seen map[string]struct{}) []string {
+	var keys []string
+	addKey := func(raw string) {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	addKey(fullKey)
+	addKey(shortKey)
+	for _, rawJSON := range []string{screenshotsJSON, textArtifactsJSON} {
+		trimmed := strings.TrimSpace(rawJSON)
+		if trimmed == "" || trimmed == "[]" {
+			continue
+		}
+		var refs []verifyArtifactRef
+		if err := json.Unmarshal([]byte(trimmed), &refs); err == nil {
+			for _, ref := range refs {
+				addKey(ref.ObjectKey)
+			}
+		}
+	}
+	return keys
+}
+
+func purgeVerifyArtifactsTx(ctx context.Context, tx pgx.Tx, wsID *uuid.UUID, now time.Time, limit int) (int64, []string, error) {
+	var tableExists bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.verify_scenario_executions') IS NOT NULL`).Scan(&tableExists); err != nil {
+		return 0, nil, err
+	}
+	if !tableExists {
+		return 0, nil, nil
+	}
+
+	var rows pgx.Rows
+	var err error
+	if wsID != nil {
+		rows, err = tx.Query(ctx, `
+			WITH stale AS (
+				SELECT e.id
+				FROM public.verify_scenario_executions e
+				WHERE e.workspace_id = $1
+				ORDER BY e.created_at ASC
+				LIMIT $2
+			)
+			DELETE FROM public.verify_scenario_executions e
+			USING stale s
+			WHERE e.id = s.id
+			RETURNING
+				COALESCE(e.full_video_key, ''),
+				COALESCE(e.shortened_video_key, ''),
+				COALESCE(e.screenshots_json::text, '[]'),
+				COALESCE(e.text_artifacts_json::text, '[]');
+		`, *wsID, limit)
+	} else {
+		rows, err = tx.Query(ctx, `
+			WITH stale AS (
+				SELECT e.id
+				FROM public.verify_scenario_executions e
+				JOIN public.verify_runs r ON r.id = e.run_id
+				JOIN public.workspaces w ON w.id = e.workspace_id
+				WHERE (
+					w.zero_retention_enabled = true
+					OR (w.data_retention_days > 0 AND r.created_at < ($1::timestamptz - (w.data_retention_days * interval '1 day')))
+					OR (w.status = 'SUSPENDED' AND w.updated_at < ($1::timestamptz - interval '30 days'))
+				)
+				ORDER BY e.created_at ASC
+				LIMIT $2
+			)
+			DELETE FROM public.verify_scenario_executions e
+			USING stale s
+			WHERE e.id = s.id
+			RETURNING
+				COALESCE(e.full_video_key, ''),
+				COALESCE(e.shortened_video_key, ''),
+				COALESCE(e.screenshots_json::text, '[]'),
+				COALESCE(e.text_artifacts_json::text, '[]');
+		`, now, limit)
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+
+	var deleted int64
+	var keys []string
+	seen := make(map[string]struct{})
+	for rows.Next() {
+		var fullKey, shortKey, screenshotsJSON, textJSON string
+		if scanErr := rows.Scan(&fullKey, &shortKey, &screenshotsJSON, &textJSON); scanErr == nil {
+			deleted++
+			keys = append(keys, collectVerifyArtifactKeys(fullKey, shortKey, screenshotsJSON, textJSON, seen)...)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return deleted, keys, rErr
+	}
+	return deleted, keys, nil
 }
 
 // PurgeWorkspaceImmediate strips persisted code, vector, AST, stream, and object-storage payloads
@@ -143,6 +258,7 @@ func (p *Purger) PurgeWorkspaceImmediate(ctx context.Context, wsID uuid.UUID) (P
 
 	var zeroEnabled bool
 	var storageKeysToDelete []string
+	var verifyKeysToDelete []string
 	seenKeys := make(map[string]struct{})
 
 	err := p.runner.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
@@ -181,6 +297,13 @@ func (p *Purger) PurgeWorkspaceImmediate(ctx context.Context, wsID uuid.UUID) (P
 			return rErr
 		}
 		artRows.Close()
+
+		verifyDeleted, vKeys, vErr := purgeVerifyArtifactsTx(ctx, tx, &wsID, time.Time{}, p.batchSize)
+		if vErr != nil {
+			return vErr
+		}
+		sum.VerifyArtifactsDeleted = verifyDeleted
+		verifyKeysToDelete = append(verifyKeysToDelete, vKeys...)
 
 		tagRev, err := tx.Exec(ctx, `
 			WITH target AS (
@@ -292,9 +415,10 @@ func (p *Purger) PurgeWorkspaceImmediate(ctx context.Context, wsID uuid.UUID) (P
 
 	if zeroEnabled {
 		sum.StorageObjectsDeleted = p.deleteStorageKeys(ctx, storageKeysToDelete)
+		sum.StorageObjectsDeleted += p.deleteStorageKeysInBucket(ctx, "verify-artifacts", verifyKeysToDelete)
 	}
 
-	if p.auditor != nil && zeroEnabled && (sum.ReviewArtifactsDeleted > 0 || sum.ZeroRetentionReviewsNull > 0 || sum.EmbeddingVectorsDeleted > 0 || sum.CodeChunksDeleted > 0 || sum.CodeSymbolsDeleted > 0 || sum.CodeASTNodesDeleted > 0 || sum.SecurityMemoryDeleted > 0 || sum.StorageObjectsDeleted > 0) {
+	if p.auditor != nil && zeroEnabled && (sum.ReviewArtifactsDeleted > 0 || sum.VerifyArtifactsDeleted > 0 || sum.ZeroRetentionReviewsNull > 0 || sum.EmbeddingVectorsDeleted > 0 || sum.CodeChunksDeleted > 0 || sum.CodeSymbolsDeleted > 0 || sum.CodeASTNodesDeleted > 0 || sum.SecurityMemoryDeleted > 0 || sum.StorageObjectsDeleted > 0) {
 		_ = p.auditor.RecordRetentionPurge(ctx, wsID, sum)
 	}
 	return sum, nil
@@ -325,8 +449,8 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 			break
 		}
 
-		var batchIdem, batchArt, batchChunks, batchSymbols, batchAST, batchStream int64
-		var batchKeys []string
+		var batchIdem, batchArt, batchVerifyArt, batchChunks, batchSymbols, batchAST, batchStream int64
+		var batchKeys, batchVerifyKeys []string
 		seenKeys := make(map[string]struct{})
 
 		err := p.runner.ExecAsSystem(ctx, func(tx pgx.Tx) error {
@@ -380,6 +504,12 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 				return rErr
 			}
 			artRows.Close()
+
+			var vErr error
+			batchVerifyArt, batchVerifyKeys, vErr = purgeVerifyArtifactsTx(ctx, tx, nil, now, p.batchSize)
+			if vErr != nil {
+				return vErr
+			}
 
 			tagChunks, err := tx.Exec(ctx, `
 				WITH stale AS (
@@ -475,14 +605,16 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 
 		sum.IdempotencyKeysDeleted += batchIdem
 		sum.ReviewArtifactsDeleted += batchArt
+		sum.VerifyArtifactsDeleted += batchVerifyArt
 		sum.CodeChunksDeleted += batchChunks
 		sum.CodeSymbolsDeleted += batchSymbols
 		sum.CodeASTNodesDeleted += batchAST
 		sum.StreamEventsDeleted += batchStream
 		sum.StorageObjectsDeleted += p.deleteStorageKeys(ctx, batchKeys)
+		sum.StorageObjectsDeleted += p.deleteStorageKeysInBucket(ctx, "verify-artifacts", batchVerifyKeys)
 
 		limit := int64(p.batchSize)
-		if batchIdem < limit && batchArt < limit &&
+		if batchIdem < limit && batchArt < limit && batchVerifyArt < limit &&
 			batchChunks < limit && batchSymbols < limit && batchAST < limit &&
 			batchStream < limit {
 			break

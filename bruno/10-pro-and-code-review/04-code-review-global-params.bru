@@ -1,0 +1,21 @@
+meta {
+  name: 04 - Code Review Global Parameters
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/parameters/review
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}

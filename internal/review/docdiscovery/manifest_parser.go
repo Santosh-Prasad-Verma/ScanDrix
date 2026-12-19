@@ -215,8 +215,8 @@ func (p *ManifestParser) parseGoMod(path, text string) []PackageDependency {
 }
 
 type packageJSONStruct struct {
-	Dependencies    map[string]string `json:"dependencies"`
-	DevDependencies map[string]string `json:"devDependencies"`
+	Dependencies     map[string]string `json:"dependencies"`
+	DevDependencies  map[string]string `json:"devDependencies"`
 	PeerDependencies map[string]string `json:"peerDependencies"`
 }
 

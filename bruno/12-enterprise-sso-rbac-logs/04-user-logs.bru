@@ -1,0 +1,21 @@
+meta {
+  name: 04 - Code Review Settings & User Logs
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{apiBaseUrl}}/api/v1/user-log/code-review-settings
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{authToken}}
+}
+
+tests {
+  test("Returns 200 OK or 402/403 entitlement gate", function() {
+    expect([200, 402, 403]).to.include(res.getStatus());
+  });
+}

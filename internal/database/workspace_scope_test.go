@@ -104,7 +104,7 @@ func newTenant(t *testing.T, ctx context.Context, repo *Repository, email, slug 
 	// (account_profiles is deliberately not written here - its RLS policy has no
 	// system-worker branch, so a seed insert is rejected under least privilege.)
 	if _, err := clientExec(ctx, repo, `INSERT INTO users (uuid, email, password, role, status, organization_id, "createdAt", "updatedAt")
-		VALUES (gen_random_uuid(), $1, 'not-a-real-hash', 'member', 'active', $2, now(), now())`, email, wsID); err != nil {
+		VALUES (gen_random_uuid(), $1, 'not-a-real-hash', 'contributor', 'active', $2, now(), now())`, email, wsID); err != nil {
 		t.Fatalf("seed user %s: %v", email, err)
 	}
 	return wsID

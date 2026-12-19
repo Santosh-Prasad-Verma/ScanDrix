@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -125,7 +124,7 @@ func (c *SpendLimitController) handleGetStatus(w http.ResponseWriter, r *http.Re
 		eval, err := c.configService.Evaluate(r.Context(), orgID, teamID, time.Now().UTC())
 		if err != nil {
 			slog.Error("Failed evaluating spend limit status", "workspace_id", orgID, "error", err)
-			http.Error(w, `{"error":"failed evaluating spend limit status"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed evaluating spend limit status", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -164,7 +163,7 @@ func (c *SpendLimitController) handleGetStatus(w http.ResponseWriter, r *http.Re
 	evalStatus, err := c.repo.GetSpendLimitStatus(r.Context(), wsUUID)
 	if err != nil {
 		slog.Error("Failed evaluating spend limit status", "workspace_id", orgID, "error", err)
-		http.Error(w, `{"error":"failed evaluating spend limit status"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed evaluating spend limit status", nil)
 		return
 	}
 
@@ -183,7 +182,7 @@ func (c *SpendLimitController) handleGetConfig(w http.ResponseWriter, r *http.Re
 		view, err := c.getConfigUseCase.Execute(r.Context(), orgID, teamID)
 		if err != nil {
 			slog.Error("Failed getting spend limit config", "workspace_id", orgID, "error", err)
-			http.Error(w, `{"error":"failed getting spend limit config"}`, http.StatusInternalServerError)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed getting spend limit config", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -204,7 +203,7 @@ func (c *SpendLimitController) handleGetConfig(w http.ResponseWriter, r *http.Re
 	evalStatus, err := c.repo.GetSpendLimitStatus(r.Context(), wsUUID)
 	if err != nil {
 		slog.Error("Failed querying spend limit status", "workspace_id", orgID, "error", err)
-		http.Error(w, `{"error":"failed querying spend limit status"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed querying spend limit status", nil)
 		return
 	}
 
@@ -251,11 +250,11 @@ func (c *SpendLimitController) handleConfigureSpendLimit(w http.ResponseWriter, 
 	if c.configureUseCase != nil {
 		var input spendlimit.ConfigureSpendLimitInput
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			http.Error(w, `{"error":"invalid spend limit request payload"}`, http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, "invalid spend limit request payload", nil)
 			return
 		}
 		if input.OrganizationID != "" && input.OrganizationID != orgID {
-			http.Error(w, `{"error":"organizationId does not match authenticated workspace"}`, http.StatusForbidden)
+			writeJSONError(w, r, http.StatusForbidden, "organizationId does not match authenticated workspace", nil)
 			return
 		}
 		input.OrganizationID = orgID
@@ -264,10 +263,10 @@ func (c *SpendLimitController) handleConfigureSpendLimit(w http.ResponseWriter, 
 		cfg, err := c.configureUseCase.Execute(r.Context(), input)
 		if err != nil {
 			if strings.Contains(err.Error(), "persistence service is unavailable") {
-				http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+				writeJSONError(w, r, http.StatusServiceUnavailable, err.Error(), nil)
 				return
 			}
-			http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
+			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
 
@@ -277,7 +276,7 @@ func (c *SpendLimitController) handleConfigureSpendLimit(w http.ResponseWriter, 
 	}
 
 	if c.repo == nil {
-		http.Error(w, `{"error":"spend limit persistence is unavailable"}`, http.StatusServiceUnavailable)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "spend limit persistence is unavailable", nil)
 		return
 	}
 
@@ -288,19 +287,19 @@ func (c *SpendLimitController) handleConfigureSpendLimit(w http.ResponseWriter, 
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid spend limit request payload"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "invalid spend limit request payload", nil)
 		return
 	}
 
 	if req.LimitUSD <= 0 {
-		http.Error(w, `{"error":"limitUsd must be greater than zero"}`, http.StatusBadRequest)
+		writeJSONError(w, r, http.StatusBadRequest, "limitUsd must be greater than zero", nil)
 		return
 	}
 
 	wsUUID, _ := uuid.Parse(orgID)
 	if err := c.repo.UpdateSpendLimit(r.Context(), wsUUID, req.LimitUSD); err != nil {
 		slog.Error("Failed updating spend limit", "workspace_id", orgID, "error", err)
-		http.Error(w, `{"error":"failed updating spend limit"}`, http.StatusInternalServerError)
+		writeJSONError(w, r, http.StatusInternalServerError, "failed updating spend limit", nil)
 		return
 	}
 

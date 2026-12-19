@@ -50,7 +50,12 @@ Rules: TLS everywhere in prod (`sslmode=require`); mgmt UIs bound to internal ne
 
 Deploy order: `migrate` (job, must succeed) → api/webhooks → workers. Never roll a worker build ahead of the migration it expects (`operations/upgrade-migration.md`).
 
-## 5. Failure domains
+## 5. Durable Execution Architecture (Cloudflare Workflows vs. Temporal)
+
+- **Active Production Engine:** Asynchronous repo re-indexing, trial nurturing, watchdog sweeps, and failover dispatch run via **Postgres Transactional Outbox** (`outbox_events` + `cmd/worker`) and **Cloudflare Workflows** (`workers/cloudflare-ops`, callback receiver `/webhooks/cloudflare-workflow`).
+- **Temporal (`internal/workflows/temporal_orchestrator.go`):** Formally **out of launch scope (inactive)**. ScanDrix does not deploy a Temporal Server cluster in `infra/terraform/` or `docker-compose*.yml`; `TEMPORAL_HOST_PORT` intentionally stays unset in production so all workspace workflows run on the primary Outbox + RabbitMQ/SQS/Cloudflare pipeline.
+
+## 6. Failure domains
 
 | Failure | Blast radius | Mitigation |
 |---|---|---|

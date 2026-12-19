@@ -11,6 +11,7 @@ import (
 	"github.com/scandrix/backend/internal/integrations/github"
 	"github.com/scandrix/backend/internal/review/behavior"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -78,7 +79,7 @@ func FormatConciseApprovalReviewBody(task ExecutionTask) string {
 // FormatConciseCleanReviewBody builds a lightweight GitHub Pull Request review body for clean
 // or comment-only reviews when the sticky issue comment already carries the full summary card.
 func FormatConciseCleanReviewBody(task ExecutionTask, decision ReviewOutcomeDecision, ev ReviewOutcomeEvidence) string {
-	if strings.EqualFold(decision.GitHubEvent, "APPROVE") {
+	if !autoApproveCleanPRsKillSwitch && strings.EqualFold(decision.GitHubEvent, "APPROVE") && !ev.SandboxUnavailable && ev.SandboxVerified {
 		return FormatConciseApprovalReviewBody(task)
 	}
 	var sb strings.Builder
@@ -240,8 +241,16 @@ func formatScanDrixSummaryCommentWithDecision(
 			sb.WriteString("> " + line + "\n")
 		}
 		sb.WriteString("\n")
+	case ev.SandboxUnavailable:
+		sb.WriteString("## Unverified Review (Sandbox Unavailable) ⚠️\n\n")
+		sb.WriteString(fmt.Sprintf("**Verdict:** `%s` · **Files Reviewed:** `%d`\n\n", verdictLabel, fileCount))
+		sb.WriteString(fmt.Sprintf("> [!%s]\n", alertKind))
+		for _, line := range strings.Split(cleanSummary, "\n") {
+			sb.WriteString("> " + line + "\n")
+		}
+		sb.WriteString("\n")
 	default:
-		if strings.EqualFold(decision.GitHubEvent, "APPROVE") {
+		if !autoApproveCleanPRsKillSwitch && strings.EqualFold(decision.GitHubEvent, "APPROVE") && !ev.SandboxUnavailable && ev.SandboxVerified {
 			sb.WriteString("# Drixy Review Complete — Approved 🎉\nNo issues were found that match your current review configurations.\n\nKeep up the excellent work! 🚀\n\n")
 		} else {
 			sb.WriteString("# Drixy Review Complete (Comment-Only)\nNo blocking issues were found across the analyzed changes (submitted as `COMMENT` per repository approval settings).\n\n")
@@ -273,36 +282,68 @@ func formatScanDrixSummaryCommentWithDecision(
 	}
 
 	if len(findings) > 0 {
-		sorted := make([]models.CodeFinding, len(findings))
-		copy(sorted, findings)
+		inlineTier, collapsedTier := noisefunnel.PartitionForPrecisionTiers(findings, maxInlineReviewComments)
+		sorted := make([]models.CodeFinding, len(inlineTier))
+		copy(sorted, inlineTier)
 		sort.SliceStable(sorted, func(i, j int) bool {
 			return cardFindingSeverityRank(sorted[i].Severity) < cardFindingSeverityRank(sorted[j].Severity)
 		})
-		openAttr := ""
-		if len(sorted) <= 8 {
-			openAttr = " open"
-		}
-		sb.WriteString(fmt.Sprintf("<details%s>\n<summary>🔎 Actionable Findings (%d)</summary>\n\n", openAttr, len(sorted)))
-		sb.WriteString("| Severity | Rule / Finding | Location |\n|---|---|---|\n")
-		limit := len(sorted)
-		if limit > 25 {
-			limit = 25
-		}
-		for _, f := range sorted[:limit] {
-			loc := fmt.Sprintf("`%s`", SanitizeMarkdownComment(f.FilePath))
-			if f.StartLine > 0 {
-				loc = fmt.Sprintf("`%s:%d`", SanitizeMarkdownComment(f.FilePath), f.StartLine)
+		if len(sorted) > 0 {
+			openAttr := ""
+			if len(sorted) <= 8 {
+				openAttr = " open"
 			}
-			title := strings.TrimSpace(f.Title)
-			if title == "" {
-				title = strings.TrimSpace(f.Category)
+			sb.WriteString(fmt.Sprintf("<details%s>\n<summary>🔎 Verified Inline Findings (%d)</summary>\n\n", openAttr, len(sorted)))
+			sb.WriteString("| Severity | Rule / Finding | Location |\n|---|---|---|\n")
+			limit := len(sorted)
+			if limit > 25 {
+				limit = 25
 			}
-			sb.WriteString(fmt.Sprintf("| **%s** | %s | %s |\n", strings.ToUpper(string(f.Severity)), SanitizeMarkdownComment(title), loc))
+			for _, f := range sorted[:limit] {
+				loc := fmt.Sprintf("`%s`", SanitizeMarkdownComment(f.FilePath))
+				if f.StartLine > 0 {
+					loc = fmt.Sprintf("`%s:%d`", SanitizeMarkdownComment(f.FilePath), f.StartLine)
+				}
+				title := strings.TrimSpace(f.Title)
+				if title == "" {
+					title = strings.TrimSpace(f.Category)
+				}
+				sb.WriteString(fmt.Sprintf("| **%s** | %s | %s |\n", strings.ToUpper(string(f.Severity)), SanitizeMarkdownComment(title), loc))
+			}
+			if len(sorted) > limit {
+				sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d findings._\n", limit, len(sorted)))
+			}
+			sb.WriteString("\n</details>\n\n")
 		}
-		if len(sorted) > limit {
-			sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d findings._\n", limit, len(sorted)))
+		if len(collapsedTier) > 0 {
+			sb.WriteString(fmt.Sprintf("<details>\n<summary>📝 Additional Notes & Unverified Candidates (%d, non-blocking)</summary>\n\n", len(collapsedTier)))
+			sb.WriteString("| Severity | Status | Note | Location |\n|---|---|---|---|\n")
+			limit := len(collapsedTier)
+			if limit > 25 {
+				limit = 25
+			}
+			for _, f := range collapsedTier[:limit] {
+				status := "low/info"
+				if f.Evidence != nil && strings.EqualFold(strings.TrimSpace(f.Evidence.VerifierVerdict), "unverified") {
+					status = "unverified"
+				} else if f.Severity != models.SeverityLow && f.Severity != models.SeverityInfo {
+					status = "overflow_cap"
+				}
+				loc := fmt.Sprintf("`%s`", SanitizeMarkdownComment(f.FilePath))
+				if f.StartLine > 0 {
+					loc = fmt.Sprintf("`%s:%d`", SanitizeMarkdownComment(f.FilePath), f.StartLine)
+				}
+				title := strings.TrimSpace(f.Title)
+				if title == "" {
+					title = strings.TrimSpace(f.Category)
+				}
+				sb.WriteString(fmt.Sprintf("| **%s** | `%s` | %s | %s |\n", strings.ToUpper(string(f.Severity)), status, SanitizeMarkdownComment(title), loc))
+			}
+			if len(collapsedTier) > limit {
+				sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d additional notes._\n", limit, len(collapsedTier)))
+			}
+			sb.WriteString("\n</details>\n\n")
 		}
-		sb.WriteString("\n</details>\n\n")
 	}
 
 	if section := behavior.FormatPRSection(behaviorAnalysis); section != "" {
@@ -314,6 +355,11 @@ func formatScanDrixSummaryCommentWithDecision(
 		sb.WriteString(RenderCollapsibleWalkthrough(patches))
 		sb.WriteString("\n")
 		sb.WriteString(RenderChangeSummaryAccordion(patches))
+		sb.WriteString("\n")
+	}
+
+	if skippedMD := RenderSkippedFilesAccordion(task.SkippedFiles); skippedMD != "" {
+		sb.WriteString(skippedMD)
 		sb.WriteString("\n")
 	}
 
