@@ -164,3 +164,39 @@ func TestBuildReviewBatchesRespectsFileAndByteCaps(t *testing.T) {
 	require.Len(t, batches[1], 1)
 	require.Len(t, batches[2], 1)
 }
+
+func TestIsAllowedRedirectURI(t *testing.T) {
+	t.Setenv("IDE_OAUTH_ALLOWED_REDIRECT_URIS", "")
+	handler := NewAuthHandler(nil, nil, nil, ConfigFromEnv())
+
+	allowed := []string{
+		"vscode://scandrix.scandrix-vscode/auth",
+		"vscode-insiders://scandrix.scandrix-vscode/auth",
+		"cursor://scandrix.scandrix-vscode/auth",
+		"windsurf://scandrix.scandrix-vscode/auth",
+		"vscodium://scandrix.scandrix-vscode/auth",
+		"antigravity://scandrix.scandrix-vscode/auth",
+		"antigravity-ide://scandrix.scandrix-vscode/auth",
+		"kiro://scandrix.scandrix-vscode/auth",
+		"trae://scandrix.scandrix-vscode/auth",
+		"http://127.0.0.1:54321/callback",
+		"http://localhost:54321/callback",
+	}
+	for _, uri := range allowed {
+		require.True(t, handler.isAllowedRedirectURI(uri), "expected allowed URI: %s", uri)
+	}
+
+	rejected := []string{
+		"",
+		"javascript:alert(1)",
+		"https://evil.example/callback",
+		"antigravity-ide://other.extension/auth",
+		"antigravity-ide://scandrix.scandrix-vscode/other",
+		"http://127.0.0.1/callback",
+		"http://user:pass@127.0.0.1:54321/callback",
+		"http://127.0.0.1:54321/other",
+	}
+	for _, uri := range rejected {
+		require.False(t, handler.isAllowedRedirectURI(uri), "expected rejected URI: %s", uri)
+	}
+}
