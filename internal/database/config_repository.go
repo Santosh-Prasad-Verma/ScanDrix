@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/pkg/models"
+	"strings"
 	"time"
 )
 
@@ -162,6 +163,19 @@ func (r *Repository) ListTrackedRepositories(ctx context.Context, wsID uuid.UUID
 	return repos, nil
 }
 
+func isNumericID(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // TrackRepository registers or updates a monitored repository.
 func (r *Repository) TrackRepository(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error) {
 	if r == nil || r.client == nil {
@@ -216,16 +230,63 @@ func (r *Repository) TrackRepository(ctx context.Context, wsID uuid.UUID, provid
 		}
 	}
 
-	query := `
-		INSERT INTO tracked_repositories (id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT (workspace_id, provider, external_id) DO UPDATE
-		SET namespace_path = EXCLUDED.namespace_path, default_branch = EXCLUDED.default_branch, is_active = EXCLUDED.is_active, updated_at = EXCLUDED.updated_at
-		RETURNING id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, created_at, updated_at;
-	`
-
 	var res models.TrackedRepository
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		// Reuse an existing row for the same (workspace_id, provider, lower(namespace_path))
+		// so mixing numeric provider IDs and "owner/repo" slugs never creates duplicate rows.
+		if trimmedNS := strings.TrimSpace(namespacePath); trimmedNS != "" {
+			var existingID uuid.UUID
+			var existingExtID string
+			matchErr := tx.QueryRow(ctx, `
+				SELECT id, external_id
+				FROM tracked_repositories
+				WHERE workspace_id = $1
+				  AND provider = $2
+				  AND lower(namespace_path) = lower($3)
+				ORDER BY is_active DESC, (external_id ~ '^[0-9]+$') DESC, created_at ASC
+				LIMIT 1;
+			`, wsID, string(provider), trimmedNS).Scan(&existingID, &existingExtID)
+			if matchErr != nil && !errors.Is(matchErr, pgx.ErrNoRows) {
+				return matchErr
+			}
+			if existingID != uuid.Nil {
+				nextExtID := existingExtID
+				if isNumericID(externalID) && !isNumericID(existingExtID) {
+					nextExtID = externalID
+				} else if existingExtID == "" {
+					nextExtID = externalID
+				}
+				return tx.QueryRow(ctx, `
+					UPDATE tracked_repositories
+					SET external_id = CASE
+					        WHEN $3 <> external_id AND NOT EXISTS (
+					            SELECT 1 FROM tracked_repositories other
+					            WHERE other.workspace_id = $1
+					              AND other.provider = $2
+					              AND other.external_id = $3
+					              AND other.id <> $4
+					        ) THEN $3
+					        ELSE external_id
+					    END,
+					    namespace_path = $5,
+					    default_branch = $6,
+					    is_active = TRUE,
+					    is_tracked = TRUE,
+					    updated_at = $7
+					WHERE workspace_id = $1 AND id = $4
+					RETURNING id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, created_at, updated_at;
+				`, wsID, string(provider), nextExtID, existingID, trimmedNS, repo.DefaultBranch, repo.UpdatedAt).
+					Scan(&res.ID, &res.WorkspaceID, &res.Provider, &res.ExternalID, &res.NamespacePath, &res.DefaultBranch, &res.IsActive, &res.CreatedAt, &res.UpdatedAt)
+			}
+		}
+
+		query := `
+			INSERT INTO tracked_repositories (id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, is_tracked, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, $9)
+			ON CONFLICT (workspace_id, provider, external_id) DO UPDATE
+			SET namespace_path = EXCLUDED.namespace_path, default_branch = EXCLUDED.default_branch, is_active = EXCLUDED.is_active, is_tracked = TRUE, updated_at = EXCLUDED.updated_at
+			RETURNING id, workspace_id, provider, external_id, namespace_path, default_branch, is_active, created_at, updated_at;
+		`
 		return tx.QueryRow(ctx, query,
 			repo.ID, repo.WorkspaceID, string(repo.Provider), repo.ExternalID,
 			repo.NamespacePath, repo.DefaultBranch, repo.IsActive, repo.CreatedAt, repo.UpdatedAt,
