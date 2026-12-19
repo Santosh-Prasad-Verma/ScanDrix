@@ -50,9 +50,8 @@ jobs:
       - name: Build JetBrains Plugin Kotlin Sources
         working-directory: jetbrains-plugin
         env:
-          JAVA_TOOL_OPTIONS: "-Xmx2g"
-          GRADLE_OPTS: "-Xmx2g -Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process"
-        run: ./gradlew --no-daemon -Dkotlin.daemon.jvmargs=-Xmx2g compileKotlin
+          GRADLE_OPTS: "-Xmx4g"
+        run: ./gradlew --no-daemon -Dorg.gradle.jvmargs="-Xmx4g" -Pkotlin.compiler.execution.strategy=in-process compileKotlin
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@945b7d9e1ef2ede408e4a42d45f0579c33fc53ec # v3
