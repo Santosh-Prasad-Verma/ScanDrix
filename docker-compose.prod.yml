@@ -57,7 +57,9 @@ services:
     environment:
       - PORT=8080
       - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
-      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0}
+      # Single-host prod compose runs the bundled `redis` service with --requirepass.
+      # (docker-compose.ha.yml overrides REDIS_URL for external Multi-AZ Redis.)
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
       - APP_BASE_URL=${APP_BASE_URL:-https://app.scandrix.dev}
       - API_PUBLIC_URL=${API_PUBLIC_URL:-https://api.scandrix.dev}
@@ -93,7 +95,7 @@ services:
     environment:
       - PORT=8081
       - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
-      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
     ports:
       - "8081:8081"
@@ -126,7 +128,7 @@ services:
     environment:
       - HEALTH_PROBE_PORT=8082
       - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
-      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8082/livez || exit 1"]
