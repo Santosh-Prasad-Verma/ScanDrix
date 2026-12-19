@@ -221,9 +221,9 @@ func (c *ReviewConsumer) ProcessTask(ctx context.Context, task ReviewTaskPayload
 			}
 		}
 
-		// Release lease for next retry attempt
+		// Release lease for next retry attempt and record sanitized error for diagnostics
 		if c.inbox != nil {
-			_ = c.inbox.ReleaseMessage(ctx, taskIDStr, c.workerID, task.AttemptCount)
+			_ = c.inbox.ReleaseMessageWithError(ctx, taskIDStr, c.workerID, task.AttemptCount, sanitizedErr)
 		}
 
 		return TaskExecutionResult{
