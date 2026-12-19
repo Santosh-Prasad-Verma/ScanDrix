@@ -1,10 +1,12 @@
 package controllers_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -13,6 +15,7 @@ import (
 	"github.com/scandrix/backend/internal/api/controllers"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/codeanalysis/graph"
+	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -194,4 +197,130 @@ func TestHandleAreaRiskMapReturnsAreaMapContract(t *testing.T) {
 	require.NotNil(t, payload.Map, "map must be present so cockpit code-areas never crashes")
 	require.NotNil(t, payload.Map.DirectDirectories)
 	require.NotNil(t, payload.RankedAreaPaths, "rankedAreaPaths must be an empty array rather than null/undefined")
+}
+
+type replaceRepoStub struct {
+	*stubCodeManagementRepo
+	tracked      []models.TrackedRepository
+	untrackedIDs []uuid.UUID
+	trackErr     error
+}
+
+func (r *replaceRepoStub) ListTrackedRepositories(context.Context, uuid.UUID) ([]models.TrackedRepository, error) {
+	return r.tracked, nil
+}
+
+func (r *replaceRepoStub) TrackRepository(_ context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error) {
+	if r.trackErr != nil {
+		return nil, r.trackErr
+	}
+	for i := range r.tracked {
+		if r.tracked[i].Provider == provider && strings.EqualFold(r.tracked[i].NamespacePath, namespacePath) {
+			return &r.tracked[i], nil
+		}
+	}
+	created := models.TrackedRepository{
+		ID:            uuid.New(),
+		WorkspaceID:   wsID,
+		Provider:      provider,
+		ExternalID:    externalID,
+		NamespacePath: namespacePath,
+		DefaultBranch: defaultBranch,
+		IsActive:      true,
+	}
+	r.tracked = append(r.tracked, created)
+	return &created, nil
+}
+
+func (r *replaceRepoStub) UntrackRepository(_ context.Context, _ uuid.UUID, repoID uuid.UUID) error {
+	r.untrackedIDs = append(r.untrackedIDs, repoID)
+	for i := range r.tracked {
+		if r.tracked[i].ID == repoID {
+			r.tracked[i].IsActive = false
+		}
+	}
+	return nil
+}
+
+func saveReposRequest(t *testing.T, repo controllers.CodeManagementRepository, wsID uuid.UUID, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	ctrl := controllers.NewCodeManagementController(repo)
+	r := chi.NewRouter()
+	r.Mount("/", ctrl.Routes())
+
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/repositories", bytes.NewReader(raw))
+	req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestHandleSaveRepositories_ReplaceUntracksRemovedAndDeduplicates(t *testing.T) {
+	wsID := uuid.New()
+	keepID := uuid.New()
+	keepDupID := uuid.New()
+	removeID := uuid.New()
+	otherProviderID := uuid.New()
+
+	repo := &replaceRepoStub{
+		stubCodeManagementRepo: newStubCodeManagementRepo(),
+		tracked: []models.TrackedRepository{
+			{ID: keepID, WorkspaceID: wsID, Provider: models.ProviderGitHub, ExternalID: "101", NamespacePath: "acme/api", IsActive: true},
+			{ID: keepDupID, WorkspaceID: wsID, Provider: models.ProviderGitHub, ExternalID: "acme/api", NamespacePath: "acme/api", IsActive: true},
+			{ID: removeID, WorkspaceID: wsID, Provider: models.ProviderGitHub, ExternalID: "202", NamespacePath: "acme/web", IsActive: true},
+			{ID: otherProviderID, WorkspaceID: wsID, Provider: models.ProviderGitLab, ExternalID: "303", NamespacePath: "acme/gl", IsActive: true},
+		},
+	}
+
+	w := saveReposRequest(t, repo, wsID, map[string]any{
+		"type": "replace",
+		"repositories": []map[string]any{
+			{"id": "101", "full_name": "acme/api", "provider": "github", "default_branch": "main"},
+		},
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.ElementsMatch(t, []uuid.UUID{keepDupID, removeID}, repo.untrackedIDs)
+}
+
+func TestHandleSaveRepositories_AppendKeepsExisting(t *testing.T) {
+	wsID := uuid.New()
+	existingID := uuid.New()
+	repo := &replaceRepoStub{
+		stubCodeManagementRepo: newStubCodeManagementRepo(),
+		tracked: []models.TrackedRepository{
+			{ID: existingID, WorkspaceID: wsID, Provider: models.ProviderGitHub, ExternalID: "101", NamespacePath: "acme/api", IsActive: true},
+		},
+	}
+
+	w := saveReposRequest(t, repo, wsID, map[string]any{
+		"type": "append",
+		"repositories": []map[string]any{
+			{"id": "202", "full_name": "acme/web", "provider": "github", "default_branch": "main"},
+		},
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Empty(t, repo.untrackedIDs)
+}
+
+func TestHandleSaveRepositories_ReplaceDoesNotWipeOnConflict(t *testing.T) {
+	wsID := uuid.New()
+	existingID := uuid.New()
+	repo := &replaceRepoStub{
+		stubCodeManagementRepo: newStubCodeManagementRepo(),
+		tracked: []models.TrackedRepository{
+			{ID: existingID, WorkspaceID: wsID, Provider: models.ProviderGitHub, ExternalID: "101", NamespacePath: "acme/api", IsActive: true},
+		},
+		trackErr: database.ErrRepositoryTrackedOtherWorkspace,
+	}
+
+	w := saveReposRequest(t, repo, wsID, map[string]any{
+		"type": "replace",
+		"repositories": []map[string]any{
+			{"id": "999", "full_name": "other/taken", "provider": "github", "default_branch": "main"},
+		},
+	})
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Empty(t, repo.untrackedIDs)
 }
