@@ -4,7 +4,16 @@
   "description": "Senior-level pre-PR AI code & security reviews directly inside VS Code, Cursor, Windsurf, and Antigravity.",
   "version": "0.1.0",
   "publisher": "scandrix",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Santosh-Prasad-Verma/ScanDrix.git",
+    "directory": "scandrix-vscode"
+  },
+  "homepage": "https://www.scandrix.dev/ide-extension",
+  "bugs": {
+    "url": "https://github.com/Santosh-Prasad-Verma/ScanDrix/issues"
+  },
   "icon": "resources/icon.png",
   "engines": {
     "vscode": "^1.93.0"
