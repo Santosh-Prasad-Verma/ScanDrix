@@ -24,6 +24,12 @@ type LeaseAwareInboxStore interface {
 	ClaimInboxMessageWithLease(ctx context.Context, messageID, consumerID string, leaseTTL time.Duration) (bool, error)
 }
 
+// ErrorRecordingInboxStore is optionally implemented by InboxStore backends that persist
+// the sanitized retry error on RETRYING inbox_records rows for operator diagnostics.
+type ErrorRecordingInboxStore interface {
+	ReleaseInboxMessageWithError(ctx context.Context, messageID, consumerID string, attemptCount int, errMsg string) error
+}
+
 // InboxDeduplicator enforces idempotent execution for incoming asynchronous consumers.
 type InboxDeduplicator struct {
 	store    InboxStore
@@ -174,13 +180,16 @@ func (d *InboxDeduplicator) MarkFailed(ctx context.Context, messageID, consumerI
 
 // ReleaseMessage marks a message for retry while preserving its attempt history.
 func (d *InboxDeduplicator) ReleaseMessage(ctx context.Context, messageID, consumerID string, attemptCount ...int) error {
-	count := 0
-	if len(attemptCount) > 0 {
-		count = attemptCount[0]
-	}
+	return d.ReleaseMessageWithError(ctx, messageID, consumerID, firstOrZero(attemptCount), "")
+}
 
+// ReleaseMessageWithError marks a message for retry and records a sanitized last_error when supported.
+func (d *InboxDeduplicator) ReleaseMessageWithError(ctx context.Context, messageID, consumerID string, attemptCount int, errMsg string) error {
 	if d.store != nil {
-		return d.store.ReleaseInboxMessage(ctx, messageID, consumerID, count)
+		if recStore, ok := d.store.(ErrorRecordingInboxStore); ok {
+			return recStore.ReleaseInboxMessageWithError(ctx, messageID, consumerID, attemptCount, errMsg)
+		}
+		return d.store.ReleaseInboxMessage(ctx, messageID, consumerID, attemptCount)
 	}
 
 	d.mu.Lock()
@@ -189,7 +198,15 @@ func (d *InboxDeduplicator) ReleaseMessage(ctx context.Context, messageID, consu
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	if rec, exists := d.records[key]; exists {
 		rec.Status = InboxRetry
-		rec.AttemptCount = count
+		rec.AttemptCount = attemptCount
+		rec.LastError = errMsg
 	}
 	return nil
+}
+
+func firstOrZero(vals []int) int {
+	if len(vals) > 0 {
+		return vals[0]
+	}
+	return 0
 }

@@ -299,13 +299,17 @@ func publishReviewRetry(ctx context.Context, router *failover.Router, broker *qu
 	retryCtx, retryCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer retryCancel()
 
+	retryQueue := queue.ReviewTaskQueue
+	if strings.EqualFold(strings.TrimSpace(task.EventType), "ide.review.requested") {
+		retryQueue = queue.FastCommandQueue
+	}
 	if router != nil {
-		if _, err := router.PublishDelayed(retryCtx, queue.ReviewTaskQueue, updatedPayload, delayMs, task.WorkspaceID.String()); err == nil {
+		if _, err := router.PublishDelayed(retryCtx, retryQueue, updatedPayload, delayMs, task.WorkspaceID.String()); err == nil {
 			return true
 		}
 	}
 	if broker != nil {
-		if err := broker.PublishDelayed(retryCtx, queue.ReviewTaskQueue, updatedPayload, delayMs); err == nil {
+		if err := broker.PublishDelayed(retryCtx, retryQueue, updatedPayload, delayMs); err == nil {
 			return true
 		}
 	}

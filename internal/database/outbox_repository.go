@@ -485,12 +485,20 @@ func (r *Repository) MarkInboxFailed(ctx context.Context, messageID, consumerID 
 
 // ReleaseInboxMessage resets the status so the message can be reclaimed.
 func (r *Repository) ReleaseInboxMessage(ctx context.Context, messageID, consumerID string, attemptCount int) error {
+	return r.ReleaseInboxMessageWithError(ctx, messageID, consumerID, attemptCount, "")
+}
+
+// ReleaseInboxMessageWithError resets the status for retry and records a truncated last_error.
+func (r *Repository) ReleaseInboxMessageWithError(ctx context.Context, messageID, consumerID string, attemptCount int, errMsg string) error {
 	if r == nil || r.client == nil {
 		return nil
 	}
+	if len(errMsg) > 1024 {
+		errMsg = errMsg[:1024]
+	}
 	key := fmt.Sprintf("%s:%s", messageID, consumerID)
 	return r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'RETRYING', lease_expires_at = NULL, attempt_count = $2, processed_at = NOW() WHERE id = $1", key, attemptCount)
+		_, err := tx.Exec(ctx, "UPDATE inbox_records SET status = 'RETRYING', lease_expires_at = NULL, attempt_count = $2, last_error = $3, processed_at = NOW() WHERE id = $1", key, attemptCount, errMsg)
 		return err
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -290,13 +291,31 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 		}
 	}
 
-	syncedCount := c.syncInstallationRepositories(r.Context(), wsID, installToken)
-	if repoCount <= 0 && syncedCount > 0 {
-		repoCount = syncedCount
-	}
+	syncStatus := "completed"
 	if c.cache != nil {
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
 		_ = c.cache.Delete(r.Context(), prefix+"integrations_view", prefix+"checklist", prefix+"tracked_repos", prefix+"repo_count", prefix+"trial_status", prefix+"plan_details", prefix+"license")
+	}
+	// Repository syncing iterates over every GitHub App repo and writes each row
+	// over remote DB latency (70s+ on larger accounts), which exceeds proxy timeouts.
+	// Run it asynchronously now that the installation row is durably committed.
+	if installToken != "" {
+		syncStatus = "in_progress"
+		go func(workspaceID uuid.UUID, token string) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("panic during async GitHub installation repo sync", "workspace_id", workspaceID, "panic", rec)
+				}
+			}()
+			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			synced := c.syncInstallationRepositories(syncCtx, workspaceID, token)
+			if c.cache != nil {
+				prefix := "scandrix:v1:ws:" + workspaceID.String() + ":"
+				_ = c.cache.Delete(syncCtx, prefix+"integrations_view", prefix+"checklist", prefix+"tracked_repos", prefix+"repo_count")
+			}
+			slog.Info("completed async GitHub installation repo sync", "workspace_id", workspaceID, "synced_count", synced)
+		}(wsID, installToken)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -307,6 +326,7 @@ func (c *GitHubController) handleLinkInstallation(w http.ResponseWriter, r *http
 		"installationId": strconv.FormatInt(installationID, 10),
 		"accountName":    accountName,
 		"repoCount":      repoCount,
+		"syncStatus":     syncStatus,
 		"trialEligible":  trialEligible,
 	})
 }
