@@ -45,6 +45,8 @@ func (r *antiAbuseControllerRepo) UpsertGitHubAppInstallationWithAccount(
 	installationID int64,
 	repoCount int,
 ) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, c := range r.connections {
 		if c.Provider == models.ProviderGitHub && c.IsConnected && c.WorkspaceID != wsID {
 			if (installationID > 0 && c.InstallationID == installationID) ||
@@ -90,6 +92,8 @@ func (r *antiAbuseControllerRepo) UpsertIntegrationConnectionWithAccount(
 	isConnected bool,
 	repoCount int,
 ) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if isConnected && externalAccountID != "" {
 		for _, c := range r.connections {
 			if c.Provider == provider && c.IsConnected && c.WorkspaceID != wsID && c.ExternalAccountID == externalAccountID {
@@ -127,6 +131,8 @@ func (r *antiAbuseControllerRepo) UpsertIntegrationConnectionWithAccount(
 }
 
 func (r *antiAbuseControllerRepo) DeleteIntegrationConnection(_ context.Context, wsID uuid.UUID, provider models.SCMProvider) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := r.connections[:0]
 	for _, c := range r.connections {
 		if c.WorkspaceID == wsID && c.Provider == provider {
@@ -139,6 +145,8 @@ func (r *antiAbuseControllerRepo) DeleteIntegrationConnection(_ context.Context,
 }
 
 func (r *antiAbuseControllerRepo) UntrackAllRepositories(_ context.Context, wsID uuid.UUID, provider models.SCMProvider) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := r.tracked[:0]
 	for _, tr := range r.tracked {
 		if tr.WorkspaceID == wsID && tr.Provider == provider {
@@ -151,6 +159,8 @@ func (r *antiAbuseControllerRepo) UntrackAllRepositories(_ context.Context, wsID
 }
 
 func (r *antiAbuseControllerRepo) TrackRepository(_ context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, tr := range r.tracked {
 		if tr.Provider == provider && tr.ExternalID == externalID && tr.IsActive && tr.WorkspaceID != wsID {
 			return nil, &database.SCMConflictError{
@@ -172,13 +182,19 @@ func (r *antiAbuseControllerRepo) TrackRepository(_ context.Context, wsID uuid.U
 		IsActive:      true,
 	}
 	r.tracked = append(r.tracked, tr)
-	_, _, _ = r.ClaimTrialSCMIdentities(context.Background(), wsID, []database.SCMIdentityClaim{
+	_, _, _ = r.claimTrialSCMIdentitiesLocked(wsID, []database.SCMIdentityClaim{
 		{Provider: string(provider), IdentityType: "repository", ExternalID: externalID},
 	})
 	return &tr, nil
 }
 
 func (r *antiAbuseControllerRepo) ClaimTrialSCMIdentities(_ context.Context, wsID uuid.UUID, claims []database.SCMIdentityClaim) (bool, uuid.UUID, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.claimTrialSCMIdentitiesLocked(wsID, claims)
+}
+
+func (r *antiAbuseControllerRepo) claimTrialSCMIdentitiesLocked(wsID uuid.UUID, claims []database.SCMIdentityClaim) (bool, uuid.UUID, error) {
 	eligible := true
 	prior := uuid.Nil
 	for _, c := range claims {
@@ -278,7 +294,10 @@ func TestGitHubInstallationConflictAndDisconnectNoTrialReset(t *testing.T) {
 	var body1 map[string]any
 	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &body1))
 	assert.Equal(t, true, body1["trialEligible"])
-	assert.False(t, repo.ineligibleWS[ws1])
+	repo.mu.Lock()
+	ws1Ineligible := repo.ineligibleWS[ws1]
+	repo.mu.Unlock()
+	assert.False(t, ws1Ineligible)
 
 	// 2. While Gmail #1 is still connected, Gmail #2 attempts to link same installation -> 409 Conflict.
 	rec2Conflict := link(ws2)
@@ -293,7 +312,10 @@ func TestGitHubInstallationConflictAndDisconnectNoTrialReset(t *testing.T) {
 	var body2 map[string]any
 	require.NoError(t, json.Unmarshal(rec2AfterDisconnect.Body.Bytes(), &body2))
 	assert.Equal(t, false, body2["trialEligible"])
-	assert.True(t, repo.ineligibleWS[ws2], "second Gmail workspace connecting same GitHub must lose free trial eligibility")
+	repo.mu.Lock()
+	ws2Ineligible := repo.ineligibleWS[ws2]
+	repo.mu.Unlock()
+	assert.True(t, ws2Ineligible, "second Gmail workspace connecting same GitHub must lose free trial eligibility")
 }
 
 func TestCodeManagementTrackRepositoryReturns409OnActiveCrossWorkspaceConflict(t *testing.T) {
