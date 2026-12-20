@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
+import { executeCoordinatedRefresh, getRefreshLockPath } from '../src/auth/refreshCoordinator.ts';
 import { normalizeBaseUrl } from '../src/config/urlPolicy.ts';
 import {
   extractTicketRefs,
@@ -162,5 +163,78 @@ test('safeTerminal avoids POSIX argv E2BIG for large prompts and writes exclusiv
     assert.equal(content, 'hello secure');
   } finally {
     await fs.rm(tempPath, { force: true });
+  }
+});
+
+test('executeCoordinatedRefresh serializes concurrent windows and avoids logout on 401', async () => {
+  const lockDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scandrix-lock-test-'));
+  try {
+    let accessToken: string | undefined = 'expired-access';
+    let refreshToken: string | undefined = 'rt-1';
+    let expiresAt = Date.now() - 1000;
+    let refreshCalls = 0;
+    let cleared = 0;
+    const requestedUrls: string[] = [];
+
+    const store = {
+      getAccessToken: async () => accessToken,
+      getRefreshToken: async () => refreshToken,
+      getExpiresAt: async () => expiresAt,
+      persist: async (payload: { access_token: string; refresh_token: string; expires_in?: number }) => {
+        accessToken = payload.access_token;
+        refreshToken = payload.refresh_token;
+        expiresAt = Date.now() + (payload.expires_in ?? 900) * 1000;
+      },
+      clearLocal: async () => {
+        cleared += 1;
+        accessToken = undefined;
+        refreshToken = undefined;
+        expiresAt = 0;
+      },
+    };
+
+    const mockFetch = (async (url: string | URL | Request) => {
+      requestedUrls.push(String(url));
+      refreshCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return new Response(
+        JSON.stringify({ access_token: 'fresh-access', refresh_token: 'rt-2', expires_in: 900 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const [t1, t2] = await Promise.all([
+      executeCoordinatedRefresh(store, { apiBaseUrl: 'https://api.test.local', lockDir, fetchImpl: mockFetch, pollMs: 10 }),
+      executeCoordinatedRefresh(store, { apiBaseUrl: 'https://api.test.local', lockDir, fetchImpl: mockFetch, pollMs: 10 }),
+    ]);
+
+    assert.equal(refreshCalls, 1);
+    assert.equal(t1, 'fresh-access');
+    assert.equal(t2, 'fresh-access');
+
+    // Stale lock recovery + 401 clears locally without calling /logout
+    const staleLock = getRefreshLockPath('https://api.test.local', lockDir);
+    await fs.writeFile(staleLock, JSON.stringify({ pid: 99999, ts: Date.now() - 60_000, owner: 'crashed' }), 'utf8');
+    const pastTime = new Date(Date.now() - 60_000);
+    await fs.utimes(staleLock, pastTime, pastTime);
+    expiresAt = Date.now() - 1000;
+    requestedUrls.length = 0;
+
+    const rejectFetch = (async (url: string | URL | Request) => {
+      requestedUrls.push(String(url));
+      return new Response('{}', { status: 401 });
+    }) as typeof fetch;
+
+    const after401 = await executeCoordinatedRefresh(store, {
+      apiBaseUrl: 'https://api.test.local',
+      lockDir,
+      fetchImpl: rejectFetch,
+      staleMs: 1000,
+    });
+    assert.equal(after401, null);
+    assert.equal(cleared, 1);
+    assert.deepEqual(requestedUrls, ['https://api.test.local/v1/auth/ide/refresh']);
+  } finally {
+    await fs.rm(lockDir, { recursive: true, force: true });
   }
 });

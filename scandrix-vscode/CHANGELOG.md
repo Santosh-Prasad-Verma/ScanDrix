@@ -2,6 +2,12 @@
 
 All notable changes to the **ScanDrix AI Code Review** IDE extension are documented in this file.
 
+## [0.1.2] - 2026-12-20
+
+### Fixed
+- Added cross-window refresh-token locking (`withCrossWindowRefreshLock`) and a `SecretStorage` re-read check before refreshing or clearing local credentials, preventing two open editor windows from racing single-use `/v1/auth/ide/refresh` rotations and signing each other out.
+- Cleared local session state directly when `/v1/auth/ide/refresh` rejects a token (`401`/`403`) instead of issuing a redundant `/v1/auth/ide/logout` call with the already-rejected token.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added
