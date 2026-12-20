@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as vscode from 'vscode';
 import { getExtensionSettings, normalizeBaseUrl } from '../config/settings';
 import type { AuthSessionMeta } from '../types';
+import { executeCoordinatedRefresh } from './refreshCoordinator';
 import type { ScanDrixUriHandler } from './uriHandler';
 
 const SECRET_ACCESS_TOKEN = 'scandrix.auth.accessToken';
@@ -173,6 +174,10 @@ export class AuthManager implements vscode.Disposable {
         clearTimeout(timeout);
       }
     }
+    await this.clearLocalSession();
+  }
+
+  private async clearLocalSession(): Promise<void> {
     await Promise.all([
       this.secrets.delete(SECRET_ACCESS_TOKEN),
       this.secrets.delete(SECRET_REFRESH_TOKEN),
@@ -239,37 +244,26 @@ export class AuthManager implements vscode.Disposable {
     if (this.refreshInFlight) {
       return this.refreshInFlight;
     }
-    this.refreshInFlight = (async () => {
-      const refreshToken = await this.secrets.get(SECRET_REFRESH_TOKEN);
-      if (!refreshToken) {
-        return null;
-      }
-      const { apiBaseUrl } = getExtensionSettings();
-      try {
-        const res = await fetch(`${apiBaseUrl}/v1/auth/ide/refresh`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: refreshToken }),
-        });
-        if (res.status === 429 || res.status >= 500) {
-          // Transient rate-limit / server error: keep current token if still unexpired.
-          const cached = await this.secrets.get(SECRET_ACCESS_TOKEN);
-          return cached ?? null;
-        }
-        if (!res.ok) {
-          await this.signOut();
-          return null;
-        }
-        const payload = (await res.json()) as TokenExchangeResponse;
-        await this.persistTokens(payload);
-        return payload.access_token;
-      } catch {
-        const cached = await this.secrets.get(SECRET_ACCESS_TOKEN);
-        return cached ?? null;
-      } finally {
-        this.refreshInFlight = null;
-      }
-    })();
+    const { apiBaseUrl } = getExtensionSettings();
+    this.refreshInFlight = executeCoordinatedRefresh(
+      {
+        getAccessToken: () => Promise.resolve(this.secrets.get(SECRET_ACCESS_TOKEN)),
+        getRefreshToken: () => Promise.resolve(this.secrets.get(SECRET_REFRESH_TOKEN)),
+        getExpiresAt: async () => {
+          const raw = await this.secrets.get(SECRET_EXPIRES_AT);
+          return raw ? Number(raw) : 0;
+        },
+        persist: async (payload) => {
+          await this.persistTokens(payload as TokenExchangeResponse);
+        },
+        clearLocal: async () => {
+          await this.clearLocalSession();
+        },
+      },
+      { apiBaseUrl },
+    ).finally(() => {
+      this.refreshInFlight = null;
+    });
 
     return this.refreshInFlight;
   }
