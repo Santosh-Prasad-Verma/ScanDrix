@@ -85,6 +85,7 @@ func TestAuthSessionsPostgres(t *testing.T) {
 		"039_auth_token_hash.sql",
 		"041_revoked_access_tokens.sql",
 		"078_auth_billing_concurrency_hardening.sql",
+		"123_auth_token_family_id.sql",
 	} {
 		migrationSQL, readErr := os.ReadFile(filepath.Join("..", "..", "migrations", migration))
 		require.NoError(t, readErr)
@@ -387,6 +388,22 @@ func TestAuthSessionsPostgres(t *testing.T) {
 		require.Equal(t, passwordHash, current.Password, "failed revocation must roll back the password change")
 		_, err = setup.Exec(ctx, `DROP TRIGGER reject_auth_consume ON auth; DROP FUNCTION reject_auth_consume()`)
 		require.NoError(t, err)
+	})
+
+	t.Run("reuse revokes only its own token family", func(t *testing.T) {
+		user, sessionA1 := fixture(t)
+		sessionB := integrationToken(t)
+		require.NoError(t, repo.PersistAuthSession(ctx, user, sessionB, expiry))
+
+		sessionA2 := integrationToken(t)
+		require.NoError(t, repo.RotateRefreshToken(ctx, user, sessionA1, sessionA2, expiry))
+
+		// Replaying spent token from family A must revoke family A without killing independent family B.
+		require.ErrorIs(t, repo.RotateRefreshToken(ctx, user, sessionA1, integrationToken(t), expiry), ErrRefreshTokenReuse)
+		_, err := repo.ValidateAuthSession(ctx, user.UUID, *user.OrganizationID, hashRefreshToken(sessionA2))
+		require.Error(t, err, "descendant in replayed family A must be revoked")
+		_, err = repo.ValidateAuthSession(ctx, user.UUID, *user.OrganizationID, hashRefreshToken(sessionB))
+		require.NoError(t, err, "independent login family B must remain valid")
 	})
 
 	t.Run("closed store denies session operations", func(t *testing.T) {

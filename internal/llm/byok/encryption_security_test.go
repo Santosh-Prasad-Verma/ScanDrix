@@ -55,3 +55,22 @@ func TestEncryptionFailsClosedWithoutConfiguredKey(t *testing.T) {
 		})
 	}
 }
+
+func TestDecryptKeyFallsBackAcrossConfiguredLegacyMasterKeys(t *testing.T) {
+	clearBYOKEncryptionEnv(t)
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "legacy-scandrix-key-32-bytes-fixture")
+	legacyCipher, err := byok.EncryptKey("AQ.legacy-gemini-fixture-key")
+	require.NoError(t, err)
+
+	// Introduce a distinct higher-precedence KMS_MASTER_KEY; new encrypts use it,
+	// while decrypt still recovers the legacy ciphertext encrypted under SCANDRIX_ENCRYPTION_KEY.
+	t.Setenv("KMS_MASTER_KEY", "rotated-primary-kms-key-32-bytes-fixture")
+	dec, err := byok.DecryptKey(legacyCipher)
+	require.NoError(t, err)
+	assert.Equal(t, "AQ.legacy-gemini-fixture-key", dec)
+
+	// Unrelated key material must still fail closed.
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "different-unrelated-key-32-bytes-fixture")
+	_, failErr := byok.DecryptKey(legacyCipher)
+	require.Error(t, failErr)
+}
