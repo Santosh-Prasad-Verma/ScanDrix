@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 )
 
 type stubGitHubAppRepo struct {
+	mu             sync.Mutex
 	connections    []models.IntegrationConnection
 	tracked        []models.TrackedRepository
 	upserted       []models.IntegrationConnection
@@ -32,6 +34,8 @@ type stubGitHubAppRepo struct {
 }
 
 func (s *stubGitHubAppRepo) ListIntegrationConnections(_ context.Context, wsID uuid.UUID) ([]models.IntegrationConnection, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []models.IntegrationConnection
 	for _, c := range s.connections {
 		if c.WorkspaceID == wsID {
@@ -42,6 +46,8 @@ func (s *stubGitHubAppRepo) ListIntegrationConnections(_ context.Context, wsID u
 }
 
 func (s *stubGitHubAppRepo) GetIntegrationConnection(_ context.Context, wsID uuid.UUID, provider models.SCMProvider) (*models.IntegrationConnection, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, c := range s.connections {
 		if c.WorkspaceID == wsID && c.Provider == provider {
 			cp := c
@@ -52,6 +58,8 @@ func (s *stubGitHubAppRepo) GetIntegrationConnection(_ context.Context, wsID uui
 }
 
 func (s *stubGitHubAppRepo) GetIntegrationConnectionByID(_ context.Context, wsID, id uuid.UUID) (*models.IntegrationConnection, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, c := range s.connections {
 		if c.WorkspaceID == wsID && c.ID == id {
 			cp := c
@@ -62,6 +70,8 @@ func (s *stubGitHubAppRepo) GetIntegrationConnectionByID(_ context.Context, wsID
 }
 
 func (s *stubGitHubAppRepo) ListTrackedRepositories(_ context.Context, wsID uuid.UUID) ([]models.TrackedRepository, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []models.TrackedRepository
 	for _, tr := range s.tracked {
 		if tr.WorkspaceID == wsID {
@@ -72,6 +82,8 @@ func (s *stubGitHubAppRepo) ListTrackedRepositories(_ context.Context, wsID uuid
 }
 
 func (s *stubGitHubAppRepo) UpsertGitHubAppInstallation(_ context.Context, wsID uuid.UUID, accountName string, installationID int64, repoCount int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	conn := models.IntegrationConnection{
 		ID:             uuid.New(),
 		WorkspaceID:    wsID,
@@ -128,6 +140,8 @@ func (s *stubGitHubAppRepo) SetPMAutoTicketConfig(context.Context, database.PMAu
 }
 
 func (s *stubGitHubAppRepo) TrackRepository(_ context.Context, wsID uuid.UUID, provider models.SCMProvider, externalID, namespacePath, defaultBranch string) (*models.TrackedRepository, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	tr := models.TrackedRepository{
 		ID:            uuid.New(),
 		WorkspaceID:   wsID,
@@ -154,6 +168,8 @@ func (s *stubGitHubAppRepo) UntrackAllRepositories(context.Context, uuid.UUID, m
 }
 
 func (s *stubGitHubAppRepo) SetWebhookSecretForRepo(_ context.Context, wsID uuid.UUID, provider, namespacePath, secretPlain string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.webhookSecrets == nil {
 		s.webhookSecrets = make(map[string]string)
 	}
