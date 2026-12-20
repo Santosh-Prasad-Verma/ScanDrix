@@ -178,3 +178,40 @@ func TestResolveReviewSlotCandidates_RequireBYOKBlocksManagedKeys(t *testing.T) 
 		t.Fatalf("expected customer BYOKConfig slot, got %+v", v2Candidates)
 	}
 }
+
+func TestResolveReviewSlotCandidates_UndecryptableBYOKDoesNotFallbackToManaged(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "production")
+	t.Setenv("OPENROUTER_API_KEY", "managed-openrouter-must-not-run")
+	t.Setenv("AI_MODEL_DEFAULT", "nvidia/nemotron-3-ultra-550b-a55b:free")
+	t.Setenv("KMS_MASTER_KEY", "primary-kms-key-does-not-match-ciphertext")
+	t.Setenv("SCANDRIX_ENCRYPTION_KEY", "")
+	t.Setenv("SCANDRIX_MASTER_ENCRYPTION_KEY", "")
+	t.Setenv("INTEGRATION_ENCRYPTION_KEY", "")
+
+	gw := NewGateway("", "", "", "")
+	cfg := &byok.BYOKConfig{
+		Version: 2,
+		Credentials: []byok.BYOKCredential{
+			{ID: "cred-bad", Provider: string(byok.ProviderGoogleGemini), APIKey: "dGhpcy1pcy1hbi11bmRlY3J5cHRhYmxlLWFlcy1nY20tYmxvYi1mb3ItdGVzdGluZy1vbmx5LTEyMzQ1Njc4OTA="},
+		},
+		Models: []byok.BYOKModelConfig{
+			{ID: "slot-1", CredentialID: "cred-bad", Model: "gemini-4-hydrogen"},
+		},
+		Routing: byok.BYOKRouting{
+			DefaultModelID: "slot-1",
+		},
+	}
+
+	candidates, err := gw.ResolveReviewSlotCandidates(ReviewRequest{
+		WorkspaceID: uuid.New(),
+		IsTrial:     false,
+		RequireBYOK: false,
+		BYOKConfig:  cfg,
+	})
+	if err == nil {
+		t.Fatalf("expected error when customer BYOK key cannot be decrypted, got candidates=%+v", candidates)
+	}
+	if len(candidates) != 0 {
+		t.Fatalf("expected zero managed fallback candidates, got %+v", candidates)
+	}
+}

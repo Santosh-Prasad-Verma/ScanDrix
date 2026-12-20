@@ -57,10 +57,27 @@ func lockActiveSessionWorkspace(ctx context.Context, tx pgx.Tx, workspaceID uuid
 }
 
 func insertRefreshToken(ctx context.Context, tx pgx.Tx, userID uuid.UUID, token string, expiry time.Time) error {
+	return insertRefreshTokenInFamily(ctx, tx, userID, uuid.New().String(), token, expiry)
+}
+
+func insertRefreshTokenInFamily(ctx context.Context, tx pgx.Tx, userID uuid.UUID, familyID, token string, expiry time.Time) error {
 	if token == "" || !expiry.After(time.Now()) {
 		return ErrInvalidRefreshToken
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO auth(uuid,"userUuid","tokenHash","expiryDate",used,"authProvider") VALUES ($1,$2,$3,$4,false,'credentials')`, uuid.New(), userID, hashRefreshToken(token), expiry)
+	if strings.TrimSpace(familyID) == "" {
+		familyID = uuid.New().String()
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO auth(uuid,"userUuid","tokenHash","expiryDate",used,"authProvider","authDetails") VALUES ($1,$2,$3,$4,false,'credentials',jsonb_build_object('family_id',$5::text))`, uuid.New(), userID, hashRefreshToken(token), expiry, familyID)
+	return err
+}
+
+func revokeTokenFamily(ctx context.Context, tx pgx.Tx, userID uuid.UUID, familyID string, rowUUID uuid.UUID) error {
+	if strings.TrimSpace(familyID) != "" {
+		_, err := tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now() WHERE "userUuid"=$1 AND NOT used AND ("authDetails"->>'family_id'=$2 OR uuid=$3)`, userID, familyID, rowUUID)
+		return err
+	}
+	// Legacy pre-family tokens only revoke un-tagged rows (never wiping newer isolated login families).
+	_, err := tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now() WHERE "userUuid"=$1 AND NOT used AND (uuid=$2 OR ("authDetails"->>'family_id') IS NULL)`, userID, rowUUID)
 	return err
 }
 
@@ -102,9 +119,11 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, expected *UserRecor
 		if err != nil {
 			return err
 		}
+		var rowUUID uuid.UUID
 		var used bool
 		var expires time.Time
-		if err := tx.QueryRow(ctx, `SELECT used,"expiryDate" FROM auth WHERE "tokenHash"=$1 AND "userUuid"=$2 FOR UPDATE`, hashRefreshToken(oldToken), user.UUID).Scan(&used, &expires); err != nil {
+		var familyID string
+		if err := tx.QueryRow(ctx, `SELECT uuid,used,"expiryDate",COALESCE("authDetails"->>'family_id','') FROM auth WHERE "tokenHash"=$1 AND "userUuid"=$2 FOR UPDATE`, hashRefreshToken(oldToken), user.UUID).Scan(&rowUUID, &used, &expires, &familyID); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrInvalidRefreshToken
 			}
@@ -112,7 +131,7 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, expected *UserRecor
 		}
 		if used {
 			reused = true
-			return revokeUserSessions(ctx, tx, user.UUID, time.Now().Unix())
+			return revokeTokenFamily(ctx, tx, user.UUID, familyID, rowUUID)
 		}
 		if !expires.After(time.Now()) || user.Status != "active" || (expected.Password != "" && user.Password != expected.Password) || (expected.Role != "" && !strings.EqualFold(user.Role, expected.Role)) || user.OrganizationID == nil || *user.OrganizationID != *expected.OrganizationID {
 			return ErrInvalidRefreshToken
@@ -120,10 +139,13 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, expected *UserRecor
 		if err := lockActiveSessionWorkspace(ctx, tx, *user.OrganizationID); err != nil {
 			return err
 		}
-		if err := insertRefreshToken(ctx, tx, user.UUID, newToken, expiry); err != nil {
+		if familyID == "" {
+			familyID = rowUUID.String()
+		}
+		if err := insertRefreshTokenInFamily(ctx, tx, user.UUID, familyID, newToken, expiry); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now() WHERE "tokenHash"=$1 AND "userUuid"=$2`, hashRefreshToken(oldToken), user.UUID)
+		_, err = tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now(),"authDetails"=COALESCE("authDetails",'{}'::jsonb)||jsonb_build_object('family_id',$3::text) WHERE "tokenHash"=$1 AND "userUuid"=$2`, hashRefreshToken(oldToken), user.UUID, familyID)
 		return err
 	})
 	if err == nil && reused {
@@ -146,12 +168,14 @@ func (r *Repository) RotateRefreshTokenSession(ctx context.Context, oldToken, ne
 	var user UserRecord
 	reused := false
 	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		var rowUUID uuid.UUID
 		var userUUID uuid.UUID
 		var used bool
 		var expires time.Time
+		var familyID string
 		// Lock the auth row first to serialize concurrent refresh requests on the same token
-		err := tx.QueryRow(ctx, `SELECT "userUuid", used, "expiryDate" FROM auth WHERE "tokenHash"=$1 FOR UPDATE`, hashRefreshToken(oldToken)).
-			Scan(&userUUID, &used, &expires)
+		err := tx.QueryRow(ctx, `SELECT uuid, "userUuid", used, "expiryDate", COALESCE("authDetails"->>'family_id','') FROM auth WHERE "tokenHash"=$1 FOR UPDATE`, hashRefreshToken(oldToken)).
+			Scan(&rowUUID, &userUUID, &used, &expires, &familyID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrInvalidRefreshToken
@@ -161,7 +185,7 @@ func (r *Repository) RotateRefreshTokenSession(ctx context.Context, oldToken, ne
 
 		if used {
 			reused = true
-			return revokeUserSessions(ctx, tx, userUUID, time.Now().Unix())
+			return revokeTokenFamily(ctx, tx, userUUID, familyID, rowUUID)
 		}
 
 		u, err := lockSessionUser(ctx, tx, userUUID)
@@ -178,11 +202,14 @@ func (r *Repository) RotateRefreshTokenSession(ctx context.Context, oldToken, ne
 			return err
 		}
 
-		if err := insertRefreshToken(ctx, tx, user.UUID, newToken, expiry); err != nil {
+		if familyID == "" {
+			familyID = rowUUID.String()
+		}
+		if err := insertRefreshTokenInFamily(ctx, tx, user.UUID, familyID, newToken, expiry); err != nil {
 			return err
 		}
 
-		_, err = tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now() WHERE "tokenHash"=$1 AND "userUuid"=$2`, hashRefreshToken(oldToken), user.UUID)
+		_, err = tx.Exec(ctx, `UPDATE auth SET used=true,"updatedAt"=now(),"authDetails"=COALESCE("authDetails",'{}'::jsonb)||jsonb_build_object('family_id',$3::text) WHERE "tokenHash"=$1 AND "userUuid"=$2`, hashRefreshToken(oldToken), user.UUID, familyID)
 		return err
 	})
 	if err == nil && reused {

@@ -290,10 +290,10 @@ func (r *Repository) CreateRefreshToken(ctx context.Context, userUUID uuid.UUID,
 	}
 
 	query := `
-		INSERT INTO auth (uuid, "userUuid", "tokenHash", "expiryDate", used, "authProvider", "createdAt", "updatedAt")
-		VALUES ($1, $2, $3, $4, false, 'credentials', now(), now());
+		INSERT INTO auth (uuid, "userUuid", "tokenHash", "expiryDate", used, "authProvider", "authDetails", "createdAt", "updatedAt")
+		VALUES ($1, $2, $3, $4, false, 'credentials', jsonb_build_object('family_id', $5::text), now(), now());
 	`
-	_, err := r.execSystem(ctx, query, uuid.New(), userUUID, hashRefreshToken(refreshToken), expiry)
+	_, err := r.execSystem(ctx, query, uuid.New(), userUUID, hashRefreshToken(refreshToken), expiry, uuid.New().String())
 	return err
 }
 

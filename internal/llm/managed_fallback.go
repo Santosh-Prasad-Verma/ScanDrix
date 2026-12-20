@@ -208,6 +208,26 @@ func ShouldCascadeCandidate(classified ClassifiedError) bool {
 	return ShouldFailover(classified) || classified.Category == CategoryRateLimit
 }
 
+func hasCustomerBYOKConfig(cfg *byok.BYOKConfig) bool {
+	if cfg == nil || len(cfg.Models) == 0 {
+		return false
+	}
+	if len(cfg.Credentials) == 0 {
+		return true
+	}
+	credsByID := make(map[string]byok.BYOKCredential, len(cfg.Credentials))
+	for _, cred := range cfg.Credentials {
+		credsByID[cred.ID] = cred
+	}
+	for _, model := range cfg.Models {
+		cred, ok := credsByID[model.CredentialID]
+		if !ok || !cred.IsManaged {
+			return true
+		}
+	}
+	return false
+}
+
 func requestHasCustomerPin(req ReviewRequest) bool {
 	if req.BYOKCustomEndpoint != "" ||
 		req.BYOKOpenRouterKey != "" ||
@@ -217,10 +237,8 @@ func requestHasCustomerPin(req ReviewRequest) bool {
 		req.BYOKDeepSeekKey != "" {
 		return true
 	}
-	if req.BYOKConfig != nil {
-		if slot := byok.ResolveDefaultSlot(req.BYOKConfig); IsBYOKSlotConfigured(slot) {
-			return true
-		}
+	if hasCustomerBYOKConfig(req.BYOKConfig) {
+		return true
 	}
 	return false
 }
@@ -307,6 +325,9 @@ func (g *Gateway) ResolveReviewSlotCandidates(req ReviewRequest) ([]*byok.Normal
 		if len(candidates) == 0 {
 			if primaryErr != nil {
 				return nil, primaryErr
+			}
+			if hasCustomerBYOKConfig(req.BYOKConfig) {
+				return nil, errors.New("configured BYOK provider key could not be decrypted or resolved; re-save your API key in Settings -> AI providers")
 			}
 			return nil, errors.New("no configured BYOK model slot available")
 		}

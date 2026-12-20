@@ -265,10 +265,26 @@ func DecryptKey(ciphertext string) (string, error) {
 			}
 		}
 	}
-	// 2. Standard AES-256-GCM base64
+	// 2. Standard AES-256-GCM base64 (primary key first, then decrypt-only legacy fallback across configured master keys).
 	decrypted, err := crypto.DecryptStringAESGCM(k, ciphertext)
-	if err != nil {
-		return "", err
+	if err == nil {
+		return decrypted, nil
 	}
-	return decrypted, nil
+	tried := map[string]struct{}{string(k): {}}
+	for _, envName := range CanonicalMasterKeyEnvOrder {
+		val := strings.TrimSpace(os.Getenv(envName))
+		if val == "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(val))
+		if _, seen := tried[string(sum[:])]; seen {
+			continue
+		}
+		tried[string(sum[:])] = struct{}{}
+		if altPlain, altErr := crypto.DecryptStringAESGCM(sum[:], ciphertext); altErr == nil {
+			slog.Warn("legacy_byok_decrypted_with_secondary_master_key", "env", envName)
+			return altPlain, nil
+		}
+	}
+	return "", err
 }
