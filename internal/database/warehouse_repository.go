@@ -582,7 +582,7 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 
 	// 4. Token usage records
 	usageRows, err := tx.Query(ctx, `
-		SELECT workspace_id::text, prompt_tokens, completion_tokens, cost_usd::float8, created_at
+		SELECT workspace_id::text, COALESCE(NULLIF(area, ''), 'unspecified'), prompt_tokens, completion_tokens, cost_usd::float8, created_at
 		FROM token_usage_records
 		WHERE workspace_id = $1
 		ORDER BY created_at DESC
@@ -594,13 +594,12 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 	for usageRows.Next() {
 		var rec models.WarehouseTokenUsageRecord
 		if scanErr := usageRows.Scan(
-			&rec.WorkspaceID, &rec.PromptTokens, &rec.CompletionTokens,
+			&rec.WorkspaceID, &rec.Task, &rec.PromptTokens, &rec.CompletionTokens,
 			&rec.EstimatedCostUSD, &rec.Timestamp,
 		); scanErr != nil {
 			usageRows.Close()
 			return nil, fmt.Errorf("scan warehouse token_usage_records: %w", scanErr)
 		}
-		rec.Task = "CODE_REVIEW"
 		rec.TotalTokens = rec.PromptTokens + rec.CompletionTokens
 		batch.TokenUsage = append(batch.TokenUsage, rec)
 	}

@@ -17,6 +17,12 @@ import (
 const (
 	DefaultPurgeBatchSize = 500
 	defaultMaxSweepBatches = 50
+	// DefaultOutboxPublishedRetention keeps published outbox events 14 days for replay/audit before purging.
+	DefaultOutboxPublishedRetention = 14 * 24 * time.Hour
+	// DefaultInboxCompletedRetention keeps completed inbox deduplication records 30 days.
+	DefaultInboxCompletedRetention = 30 * 24 * time.Hour
+	// DefaultStageCheckpointRetention keeps intermediate review stage checkpoints 30 days.
+	DefaultStageCheckpointRetention = 30 * 24 * time.Hour
 )
 
 // RetentionArtifactDeleter deletes backed object-storage artifacts (across primary + fallback rails).
@@ -44,6 +50,10 @@ type PurgeSummary struct {
 	StreamEventsDeleted            int64 `json:"streamEventsDeleted"`
 	StorageObjectsDeleted          int64 `json:"storageObjectsDeleted"`
 	SuspendedWorkspacesHardDeleted int64 `json:"suspendedWorkspacesHardDeleted"`
+	OutboxPublishedDeleted         int64 `json:"outboxPublishedDeleted"`
+	InboxCompletedDeleted          int64 `json:"inboxCompletedDeleted"`
+	StageCheckpointsDeleted        int64 `json:"stageCheckpointsDeleted"`
+	RevokedTokensDeleted           int64 `json:"revokedTokensDeleted"`
 }
 
 // AuditRecorder logs tamper-evident retention sweep records without raw customer code.
@@ -450,6 +460,7 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		}
 
 		var batchIdem, batchArt, batchVerifyArt, batchChunks, batchSymbols, batchAST, batchStream int64
+		var batchOutbox, batchInbox, batchCheckpoints, batchRevokedTokens int64
 		var batchKeys, batchVerifyKeys []string
 		seenKeys := make(map[string]struct{})
 
@@ -596,6 +607,80 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 			}
 			batchStream = tagStream.RowsAffected()
 
+			tagOutbox, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id
+					FROM public.outbox_events
+					WHERE status = 'PUBLISHED'
+					  AND COALESCE(published_at, created_at) < ($1::timestamptz - interval '14 days')
+					ORDER BY COALESCE(published_at, created_at) ASC
+					LIMIT $2
+				)
+				DELETE FROM public.outbox_events o
+				USING stale s
+				WHERE o.id = s.id
+			`, now, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchOutbox = tagOutbox.RowsAffected()
+
+			tagInbox, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id
+					FROM public.inbox_records
+					WHERE status = 'COMPLETED'
+					  AND processed_at < ($1::timestamptz - interval '30 days')
+					ORDER BY processed_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.inbox_records i
+				USING stale s
+				WHERE i.id = s.id
+			`, now, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchInbox = tagInbox.RowsAffected()
+
+			tagCheckpoints, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT tenant_id, review_id, commit_sha, stage_index
+					FROM public.review_stage_checkpoints
+					WHERE created_at < ($1::timestamptz - interval '30 days')
+					ORDER BY created_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.review_stage_checkpoints c
+				USING stale s
+				WHERE c.tenant_id = s.tenant_id
+				  AND c.review_id = s.review_id
+				  AND c.commit_sha = s.commit_sha
+				  AND c.stage_index = s.stage_index
+			`, now, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchCheckpoints = tagCheckpoints.RowsAffected()
+
+			tagRevoked, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT user_id, issued_at
+					FROM public.revoked_access_tokens
+					WHERE expires_at <= $1
+					ORDER BY expires_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.revoked_access_tokens r
+				USING stale s
+				WHERE r.user_id = s.user_id
+				  AND r.issued_at = s.issued_at
+			`, now, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchRevokedTokens = tagRevoked.RowsAffected()
+
 			return nil
 		})
 		if err != nil {
@@ -610,13 +695,18 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		sum.CodeSymbolsDeleted += batchSymbols
 		sum.CodeASTNodesDeleted += batchAST
 		sum.StreamEventsDeleted += batchStream
+		sum.OutboxPublishedDeleted += batchOutbox
+		sum.InboxCompletedDeleted += batchInbox
+		sum.StageCheckpointsDeleted += batchCheckpoints
+		sum.RevokedTokensDeleted += batchRevokedTokens
 		sum.StorageObjectsDeleted += p.deleteStorageKeys(ctx, batchKeys)
 		sum.StorageObjectsDeleted += p.deleteStorageKeysInBucket(ctx, "verify-artifacts", batchVerifyKeys)
 
 		limit := int64(p.batchSize)
 		if batchIdem < limit && batchArt < limit && batchVerifyArt < limit &&
 			batchChunks < limit && batchSymbols < limit && batchAST < limit &&
-			batchStream < limit {
+			batchStream < limit && batchOutbox < limit && batchInbox < limit &&
+			batchCheckpoints < limit && batchRevokedTokens < limit {
 			break
 		}
 

@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -42,9 +43,18 @@ func (d *DORAAggregatorCron) Run(ctx context.Context) error {
 		slog.Error("DORA domain events rollup calculation failed", "error", err)
 	}
 
-	if err := d.repo.ComputeAndStoreDORARollups(ctx, time.Now().UTC()); err != nil {
-		slog.Error("Materialized DORA daily rollups calculation failed", "error", err)
-		return err
+	// Recompute both yesterday and today (UTC) so late-arriving PR events and
+	// missed midnight ticks are captured in materialized_dora_daily_rollups.
+	now := time.Now().UTC()
+	var rollupErrs []error
+	for _, day := range []time.Time{now.Add(-24 * time.Hour), now} {
+		if err := d.repo.ComputeAndStoreDORARollups(ctx, day); err != nil {
+			slog.Error("Materialized DORA daily rollups calculation failed", "date", day.Format("2006-01-02"), "error", err)
+			rollupErrs = append(rollupErrs, err)
+		}
+	}
+	if len(rollupErrs) > 0 {
+		return errors.Join(rollupErrs...)
 	}
 
 	slog.Debug("DORA metrics rollup calculation executed successfully")

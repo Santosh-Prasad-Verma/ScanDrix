@@ -146,7 +146,12 @@ func TestExtractWarehouseBatchTx_UsesRealColumnsAndPropagatesErrors(t *testing.T
 			case strings.Contains(sql, "FROM materialized_dora_daily_rollups"):
 				return &stubPgxRows{}, nil
 			case strings.Contains(sql, "FROM token_usage_records"):
-				return &stubPgxRows{}, nil
+				assert.Contains(t, sql, "area")
+				return &stubPgxRows{
+					data: [][]any{{
+						wsID.String(), "chat", 120, 80, 0.04, now,
+					}},
+				}, nil
 			default:
 				return &stubPgxRows{}, nil
 			}
@@ -162,9 +167,11 @@ func TestExtractWarehouseBatchTx_UsesRealColumnsAndPropagatesErrors(t *testing.T
 	require.Len(t, batch.Findings, 1)
 	assert.Equal(t, "SEC-001", batch.Findings[0].RuleID)
 	assert.Equal(t, 19, batch.Findings[0].LineNumber)
-	// Empty DORA/Token tables must remain empty (no synthetic baseline injection).
+	// Empty DORA table must remain empty (no synthetic baseline injection).
 	assert.Empty(t, batch.DORAMetrics)
-	assert.Empty(t, batch.TokenUsage)
+	require.Len(t, batch.TokenUsage, 1)
+	assert.Equal(t, "chat", batch.TokenUsage[0].Task)
+	assert.Equal(t, 200, batch.TokenUsage[0].TotalTokens)
 
 	// SQL failure must propagate immediately instead of being swallowed.
 	failingTx := &stubPgxTx{

@@ -309,3 +309,32 @@ func TestPurger_VerifyArtifactsImmediateAndSweep(t *testing.T) {
 	assert.Contains(t, storageSpy.deleted, "review-artifacts/diffs/1.diff")
 	assert.Contains(t, storageSpy.deleted, "verify-artifacts/verify/ws-1/run-4/full.mp4")
 }
+
+func TestPurger_SweepExpiredOperationalEventTables(t *testing.T) {
+	runner := &fakePurgeRunner{
+		execBatches: map[string][]int64{
+			"public.outbox_events":            {2, 1},
+			"public.inbox_records":            {2, 0},
+			"public.review_stage_checkpoints": {1},
+			"public.revoked_access_tokens":    {2, 1},
+		},
+	}
+
+	purger := newPurgerWithRunner(runner, nil, 2)
+	sum, err := purger.SweepExpired(context.Background(), time.Now().UTC())
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), sum.OutboxPublishedDeleted)
+	assert.Equal(t, int64(2), sum.InboxCompletedDeleted)
+	assert.Equal(t, int64(1), sum.StageCheckpointsDeleted)
+	assert.Equal(t, int64(3), sum.RevokedTokensDeleted)
+
+	joinedSQL := strings.Join(runner.queries, "\n")
+	assert.Contains(t, joinedSQL, "status = 'PUBLISHED'")
+	assert.Contains(t, joinedSQL, "interval '14 days'")
+	assert.Contains(t, joinedSQL, "status = 'COMPLETED'")
+	assert.Contains(t, joinedSQL, "interval '30 days'")
+	assert.Contains(t, joinedSQL, "c.stage_index = s.stage_index")
+	assert.Contains(t, joinedSQL, "expires_at <= $1")
+	assert.NotContains(t, joinedSQL, "PROCESSING")
+	assert.NotContains(t, joinedSQL, "RETRYING")
+}

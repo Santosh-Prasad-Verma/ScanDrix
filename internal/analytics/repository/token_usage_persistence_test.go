@@ -133,6 +133,8 @@ func TestTokenUsageRepository_IngestSpanPersistsToPostgresWithTenantRLS(t *testi
 	assert.Equal(t, int64(1000), summary.Input)
 	assert.Equal(t, int64(500), summary.Output)
 	assert.Equal(t, int64(1500), summary.Total)
+	require.GreaterOrEqual(t, len(runner.executedSQL), 2)
+	assert.Contains(t, runner.executedSQL[1], "pr.workspace_id = t.workspace_id")
 }
 
 func TestTokenUsageRepository_IngestSpanFailsClosedOnDBErrorAndBadTenant(t *testing.T) {

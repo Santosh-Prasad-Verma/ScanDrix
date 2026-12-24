@@ -271,7 +271,8 @@ func (r *TokenUsageRepository) filterSpansWithContext(ctx context.Context, q usa
 				COALESCE(pr.repository_id::text, ''),
 				COALESCE(pr.author_username, '')
 			FROM token_usage_records t
-			LEFT JOIN pull_request_reviews pr ON pr.id = t.review_id
+			LEFT JOIN pull_request_reviews pr
+			  ON pr.id = t.review_id AND pr.workspace_id = t.workspace_id
 			WHERE t.workspace_id = $1
 			  AND t.is_byok = $2
 			  AND ($3::timestamptz IS NULL OR t.created_at >= $3)
