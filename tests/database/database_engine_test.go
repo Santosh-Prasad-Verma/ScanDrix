@@ -349,21 +349,22 @@ func TestQueryPlan_ExplainAnalyzeRegressionGate(t *testing.T) {
 
 	t.Run("Outbox_Polling_Partial_IndexScan", func(t *testing.T) {
 		outboxQuery := `
-			SELECT id, routing_key, attempts
+			SELECT id
 			FROM outbox_events
-			WHERE dead_lettered_at IS NULL AND next_attempt_at <= NOW()
-			ORDER BY next_attempt_at ASC, id ASC
+			WHERE status IN ('PENDING', 'PROCESSING')
+			  AND (status = 'PENDING' OR (status = 'PROCESSING' AND visibility_timeout < NOW()))
+			ORDER BY created_at ASC
 			LIMIT 50;
 		`
 		nodes := explainAndParse(outboxQuery)
 		var foundPartialIndex bool
 		for _, node := range nodes {
-			if node["Index Name"] == "idx_outbox_relay_pending" {
+			if node["Index Name"] == "idx_outbox_events_active_created" {
 				foundPartialIndex = true
 				break
 			}
 		}
-		assert.True(t, foundPartialIndex, "Outbox relay worker query must use idx_outbox_relay_pending partial index")
+		assert.True(t, foundPartialIndex, "Outbox relay worker query must use idx_outbox_events_active_created partial index")
 	})
 }
 
