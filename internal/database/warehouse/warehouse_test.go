@@ -138,4 +138,22 @@ func TestEventStoreAndFindingsLedgerLifecycle(t *testing.T) {
 	if metrics.SeverityCounts[string(models.SeverityCritical)] != 1 {
 		t.Fatalf("expected 1 critical finding, got %d", metrics.SeverityCounts[string(models.SeverityCritical)])
 	}
+	if metrics.MeanTimeToRemediatePtr == nil || *metrics.MeanTimeToRemediatePtr <= 0 {
+		t.Fatalf("expected positive MeanTimeToRemediatePtr, got %v", metrics.MeanTimeToRemediatePtr)
+	}
+
+	// Empty workspace must return nil pointers and machine-readable unavailable reasons (AGENTS.md §2.7).
+	emptyMetrics, err := aggregator.Aggregate(ctx, uuid.New(), start, end)
+	if err != nil {
+		t.Fatalf("failed to aggregate empty metrics: %v", err)
+	}
+	if emptyMetrics.ApprovalRatePtr != nil {
+		t.Fatalf("expected nil ApprovalRatePtr for empty workspace, got %v", *emptyMetrics.ApprovalRatePtr)
+	}
+	if emptyMetrics.MeanTimeToRemediatePtr != nil {
+		t.Fatalf("expected nil MeanTimeToRemediatePtr for empty workspace, got %v", *emptyMetrics.MeanTimeToRemediatePtr)
+	}
+	if len(emptyMetrics.Unavailable) < 2 {
+		t.Fatalf("expected unavailable reasons for empty workspace, got %v", emptyMetrics.Unavailable)
+	}
 }

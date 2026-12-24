@@ -430,6 +430,47 @@ func (r *Repository) ExtractWarehouseBatch(ctx context.Context, wsID uuid.UUID) 
 	return batch, err
 }
 
+const (
+	warehousePRBatchLimit      = 500
+	warehouseFindingBatchLimit = 1000
+	warehouseDORABatchLimit    = 90
+	warehouseUsageBatchLimit   = 1000
+	// warehouseWatermarkLookback guards against missing late-committing rows around the prior sync start time.
+	warehouseWatermarkLookback = 5 * time.Minute
+)
+
+func loadWarehouseWatermarkTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*time.Time, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT last_watermark
+		FROM warehouse_configs
+		WHERE workspace_id = $1
+		LIMIT 1
+	`, wsID)
+	if err != nil {
+		return nil, fmt.Errorf("query warehouse watermark: %w", err)
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		if rErr := rows.Err(); rErr != nil {
+			return nil, fmt.Errorf("read warehouse watermark: %w", rErr)
+		}
+		return nil, nil
+	}
+	var wm *time.Time
+	if scanErr := rows.Scan(&wm); scanErr != nil {
+		return nil, fmt.Errorf("scan warehouse watermark: %w", scanErr)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, fmt.Errorf("iterate warehouse watermark: %w", rErr)
+	}
+	if wm == nil || wm.IsZero() {
+		return nil, nil
+	}
+	adjusted := wm.UTC().Add(-warehouseWatermarkLookback)
+	return &adjusted, nil
+}
+
 func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*models.WarehouseBatch, error) {
 	now := time.Now().UTC()
 	batch := &models.WarehouseBatch{
@@ -441,14 +482,33 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 		GeneratedAt: now,
 	}
 
-	// 1. Pull request reviews (using real schema columns repository_id, pull_number, title, author_username)
-	prRows, err := tx.Query(ctx, `
-		SELECT id::text, workspace_id::text, repository_id::text, pull_number, title, author_username, state, created_at, completed_at
-		FROM pull_request_reviews
-		WHERE workspace_id = $1
-		ORDER BY created_at DESC
-		LIMIT 100
-	`, wsID)
+	watermark, err := loadWarehouseWatermarkTx(ctx, tx, wsID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 1. Pull request reviews (incremental from watermark with 5m safety lookback; ascending keyset order).
+	var (
+		prRows pgx.Rows
+		fRows  pgx.Rows
+	)
+	if watermark != nil {
+		prRows, err = tx.Query(ctx, `
+			SELECT id::text, workspace_id::text, repository_id::text, pull_number, title, author_username, state, created_at, completed_at
+			FROM pull_request_reviews
+			WHERE workspace_id = $1 AND created_at >= $2
+			ORDER BY created_at ASC, id ASC
+			LIMIT $3
+		`, wsID, *watermark, warehousePRBatchLimit)
+	} else {
+		prRows, err = tx.Query(ctx, `
+			SELECT id::text, workspace_id::text, repository_id::text, pull_number, title, author_username, state, created_at, completed_at
+			FROM pull_request_reviews
+			WHERE workspace_id = $1
+			ORDER BY created_at ASC, id ASC
+			LIMIT $2
+		`, wsID, warehousePRBatchLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query warehouse pull_request_reviews: %w", err)
 	}
@@ -476,16 +536,28 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 	}
 	prRows.Close()
 
-	// 2. Code findings (using real schema columns fingerprint, start_line, status)
-	fRows, err := tx.Query(ctx, `
-		SELECT id::text, review_id::text, workspace_id::text,
-		       COALESCE(NULLIF(fingerprint, ''), title),
-		       category, severity, file_path, start_line, status, created_at
-		FROM code_findings
-		WHERE workspace_id = $1
-		ORDER BY created_at DESC
-		LIMIT 250
-	`, wsID)
+	// 2. Code findings (incremental from watermark with ascending keyset order).
+	if watermark != nil {
+		fRows, err = tx.Query(ctx, `
+			SELECT id::text, review_id::text, workspace_id::text,
+			       COALESCE(NULLIF(fingerprint, ''), title),
+			       category, severity, file_path, start_line, status, created_at
+			FROM code_findings
+			WHERE workspace_id = $1 AND created_at >= $2
+			ORDER BY created_at ASC, id ASC
+			LIMIT $3
+		`, wsID, *watermark, warehouseFindingBatchLimit)
+	} else {
+		fRows, err = tx.Query(ctx, `
+			SELECT id::text, review_id::text, workspace_id::text,
+			       COALESCE(NULLIF(fingerprint, ''), title),
+			       category, severity, file_path, start_line, status, created_at
+			FROM code_findings
+			WHERE workspace_id = $1
+			ORDER BY created_at ASC, id ASC
+			LIMIT $2
+		`, wsID, warehouseFindingBatchLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query warehouse code_findings: %w", err)
 	}
@@ -507,19 +579,35 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 	}
 	fRows.Close()
 
-	// 3. DORA daily rollups (preserve SQL NULL instead of coercing absent metrics to 0)
-	doraRows, err := tx.Query(ctx, `
-		SELECT rollup_date::text,
-		       deployment_frequency,
-		       lead_time_seconds,
-		       change_failure_rate,
-		       mttr_seconds,
-		       calculated_at
-		FROM materialized_dora_daily_rollups
-		WHERE workspace_id = $1
-		ORDER BY rollup_date DESC
-		LIMIT 30
-	`, wsID)
+	// 3. DORA daily rollups (preserve SQL NULL instead of coercing absent metrics to 0).
+	var doraRows pgx.Rows
+	if watermark != nil {
+		doraRows, err = tx.Query(ctx, `
+			SELECT rollup_date::text,
+			       deployment_frequency,
+			       lead_time_seconds,
+			       change_failure_rate,
+			       mttr_seconds,
+			       calculated_at
+			FROM materialized_dora_daily_rollups
+			WHERE workspace_id = $1 AND calculated_at >= $2
+			ORDER BY calculated_at ASC, rollup_date ASC
+			LIMIT $3
+		`, wsID, *watermark, warehouseDORABatchLimit)
+	} else {
+		doraRows, err = tx.Query(ctx, `
+			SELECT rollup_date::text,
+			       deployment_frequency,
+			       lead_time_seconds,
+			       change_failure_rate,
+			       mttr_seconds,
+			       calculated_at
+			FROM materialized_dora_daily_rollups
+			WHERE workspace_id = $1
+			ORDER BY rollup_date ASC
+			LIMIT $2
+		`, wsID, warehouseDORABatchLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query warehouse dora rollups: %w", err)
 	}
@@ -580,14 +668,25 @@ func extractWarehouseBatchTx(ctx context.Context, tx pgx.Tx, wsID uuid.UUID) (*m
 	}
 	doraRows.Close()
 
-	// 4. Token usage records
-	usageRows, err := tx.Query(ctx, `
-		SELECT workspace_id::text, COALESCE(NULLIF(area, ''), 'unspecified'), prompt_tokens, completion_tokens, cost_usd::float8, created_at
-		FROM token_usage_records
-		WHERE workspace_id = $1
-		ORDER BY created_at DESC
-		LIMIT 250
-	`, wsID)
+	// 4. Token usage records (incremental from watermark with real area lineage).
+	var usageRows pgx.Rows
+	if watermark != nil {
+		usageRows, err = tx.Query(ctx, `
+			SELECT workspace_id::text, COALESCE(NULLIF(area, ''), 'unspecified'), prompt_tokens, completion_tokens, cost_usd::float8, created_at
+			FROM token_usage_records
+			WHERE workspace_id = $1 AND created_at >= $2
+			ORDER BY created_at ASC, id ASC
+			LIMIT $3
+		`, wsID, *watermark, warehouseUsageBatchLimit)
+	} else {
+		usageRows, err = tx.Query(ctx, `
+			SELECT workspace_id::text, COALESCE(NULLIF(area, ''), 'unspecified'), prompt_tokens, completion_tokens, cost_usd::float8, created_at
+			FROM token_usage_records
+			WHERE workspace_id = $1
+			ORDER BY created_at ASC, id ASC
+			LIMIT $2
+		`, wsID, warehouseUsageBatchLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query warehouse token_usage_records: %w", err)
 	}

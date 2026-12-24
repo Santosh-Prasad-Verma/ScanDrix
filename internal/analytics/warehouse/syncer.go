@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -269,7 +270,12 @@ func (s *WarehouseSyncer) TriggerSync(ctx context.Context, wsID uuid.UUID, dryRu
 
 	run.Status = "SUCCESS"
 	run.PayloadBytes = res.PayloadBytes
-	_ = s.store.UpdateWarehouseSyncWatermarks(ctx, wsID, completedTime)
+	// Advance the watermark to the extraction start time (not completedTime) so rows
+	// committed while the export was in flight are re-evaluated on the next sync.
+	if wmErr := s.store.UpdateWarehouseSyncWatermarks(ctx, wsID, startTime); wmErr != nil {
+		slog.Warn("warehouse sync succeeded but failed updating watermark", "workspace_id", wsID, "error", wmErr)
+		run.ErrorMessage = fmt.Sprintf("Export succeeded; watermark update failed: %v", wmErr)
+	}
 	if err := s.store.RecordWarehouseIngestionRun(ctx, run); err != nil {
 		return nil, err
 	}

@@ -335,6 +335,8 @@ func TestPurger_SweepExpiredOperationalEventTables(t *testing.T) {
 	assert.Contains(t, joinedSQL, "interval '30 days'")
 	assert.Contains(t, joinedSQL, "c.stage_index = s.stage_index")
 	assert.Contains(t, joinedSQL, "expires_at <= $1")
-	assert.NotContains(t, joinedSQL, "PROCESSING")
-	assert.NotContains(t, joinedSQL, "RETRYING")
+	assert.Contains(t, joinedSQL, "lease_expires_at < ($1::timestamptz - interval '15 minutes')")
+	assert.Contains(t, joinedSQL, "lease_expires_at IS NULL AND processed_at < ($1::timestamptz - interval '24 hours')")
+	assert.Contains(t, joinedSQL, "lease_expired_max_attempts")
+	assert.NotContains(t, joinedSQL, "DELETE FROM public.inbox_records\n\t\t\t\t\tWHERE status = 'PROCESSING'")
 }

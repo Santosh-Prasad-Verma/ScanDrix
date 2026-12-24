@@ -54,6 +54,7 @@ type PurgeSummary struct {
 	InboxCompletedDeleted          int64 `json:"inboxCompletedDeleted"`
 	StageCheckpointsDeleted        int64 `json:"stageCheckpointsDeleted"`
 	RevokedTokensDeleted           int64 `json:"revokedTokensDeleted"`
+	StaleInboxReclaimed            int64 `json:"staleInboxReclaimed"`
 }
 
 // AuditRecorder logs tamper-evident retention sweep records without raw customer code.
@@ -460,7 +461,7 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		}
 
 		var batchIdem, batchArt, batchVerifyArt, batchChunks, batchSymbols, batchAST, batchStream int64
-		var batchOutbox, batchInbox, batchCheckpoints, batchRevokedTokens int64
+		var batchOutbox, batchInbox, batchCheckpoints, batchRevokedTokens, batchStaleInbox int64
 		var batchKeys, batchVerifyKeys []string
 		seenKeys := make(map[string]struct{})
 
@@ -681,6 +682,35 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 			}
 			batchRevokedTokens = tagRevoked.RowsAffected()
 
+			tagStaleInbox, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id, attempt_count
+					FROM public.inbox_records
+					WHERE status = 'PROCESSING'
+					  AND (
+					      (lease_expires_at IS NOT NULL AND lease_expires_at < ($1::timestamptz - interval '15 minutes'))
+					      OR (lease_expires_at IS NULL AND processed_at < ($1::timestamptz - interval '24 hours'))
+					  )
+					ORDER BY COALESCE(lease_expires_at, processed_at) ASC
+					LIMIT $2
+				)
+				UPDATE public.inbox_records i
+				SET status = CASE WHEN s.attempt_count + 1 >= 5 THEN 'FAILED' ELSE 'RETRYING' END,
+				    attempt_count = s.attempt_count + 1,
+				    lease_expires_at = NULL,
+				    last_error = CASE
+				        WHEN s.attempt_count + 1 >= 5 THEN 'lease_expired_max_attempts'
+				        ELSE 'lease_expired_reclaimed'
+				    END,
+				    processed_at = $1
+				FROM stale s
+				WHERE i.id = s.id
+			`, now, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchStaleInbox = tagStaleInbox.RowsAffected()
+
 			return nil
 		})
 		if err != nil {
@@ -699,6 +729,7 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		sum.InboxCompletedDeleted += batchInbox
 		sum.StageCheckpointsDeleted += batchCheckpoints
 		sum.RevokedTokensDeleted += batchRevokedTokens
+		sum.StaleInboxReclaimed += batchStaleInbox
 		sum.StorageObjectsDeleted += p.deleteStorageKeys(ctx, batchKeys)
 		sum.StorageObjectsDeleted += p.deleteStorageKeysInBucket(ctx, "verify-artifacts", batchVerifyKeys)
 
@@ -706,7 +737,7 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		if batchIdem < limit && batchArt < limit && batchVerifyArt < limit &&
 			batchChunks < limit && batchSymbols < limit && batchAST < limit &&
 			batchStream < limit && batchOutbox < limit && batchInbox < limit &&
-			batchCheckpoints < limit && batchRevokedTokens < limit {
+			batchCheckpoints < limit && batchRevokedTokens < limit && batchStaleInbox < limit {
 			break
 		}
 

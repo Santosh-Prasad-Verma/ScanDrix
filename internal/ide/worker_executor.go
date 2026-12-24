@@ -82,23 +82,32 @@ func (e *WorkerExecutor) ExecuteOutboxPayload(ctx context.Context, rawPayload []
 	return e.ExecuteJob(ctx, job)
 }
 
-// StartLocalOutboxLoop drains pending ide.review.requested outbox jobs in monolith server mode.
+// StartLocalOutboxLoop drains pending ide.review.requested outbox jobs in monolith server mode
+// with adaptive empty-queue backoff (2s active -> 10s idle) to minimize unnecessary DB polling.
 func (e *WorkerExecutor) StartLocalOutboxLoop(ctx context.Context) {
 	if e == nil || e.repo == nil {
 		return
 	}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	const (
+		basePollDelay = 2 * time.Second
+		maxIdleDelay  = 10 * time.Second
+	)
+	pollDelay := basePollDelay
+	timer := time.NewTimer(basePollDelay)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			events, err := e.repo.FetchPendingIDEOutboxEvents(ctx, 10)
 			if err != nil || len(events) == 0 {
+				pollDelay = min(pollDelay*2, maxIdleDelay)
+				timer.Reset(pollDelay)
 				continue
 			}
+			pollDelay = basePollDelay
 			for _, evt := range events {
 				if runErr := e.ExecuteOutboxPayload(ctx, evt.Payload); runErr != nil {
 					_ = e.repo.MarkOutboxEventFailed(ctx, evt.ID, runErr.Error())
@@ -106,6 +115,7 @@ func (e *WorkerExecutor) StartLocalOutboxLoop(ctx context.Context) {
 					_ = e.repo.MarkOutboxEventPublished(ctx, evt.ID)
 				}
 			}
+			timer.Reset(pollDelay)
 		}
 	}
 }
