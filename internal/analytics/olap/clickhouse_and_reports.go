@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -142,13 +143,15 @@ func (c *ClickHouseClient) QueryCockpitWindow(ctx context.Context, db *database.
 			return e
 		}
 		if readyCount == 0 && mergedCount == 0 {
-			_ = tx.QueryRow(ctx, `
+			if fbErr := tx.QueryRow(ctx, `
 				SELECT
 					COUNT(*) FILTER (WHERE NOT merged AND NOT is_draft AND UPPER(COALESCE(status, 'OPEN')) = 'OPEN')::int,
 					COUNT(*) FILTER (WHERE merged)::int
 				FROM public.platform_pull_requests
 				WHERE workspace_id = $1 AND created_at >= now() - ($2 * interval '1 day')
-			`, wsID, windowDays).Scan(&readyCount, &mergedCount)
+			`, wsID, windowDays).Scan(&readyCount, &mergedCount); fbErr != nil && !errors.Is(fbErr, pgx.ErrNoRows) {
+				return fbErr
+			}
 		}
 		if e := tx.QueryRow(ctx, `
 			SELECT COUNT(*)::int FROM public.ide_reviews
@@ -511,14 +514,19 @@ func (s *ReportsStore) ExecuteNLReportQueryWithWindow(ctx context.Context, wsID 
 				LIMIT 200
 			`, pColFor(groupBy), pColFor(subgroupBy), whereClause)
 			pRows, pErr := tx.Query(ctx, pq, args...)
-			if pErr == nil {
-				defer pRows.Close()
-				for pRows.Next() {
-					var ar aggRow
-					if scanErr := pRows.Scan(&ar.G, &ar.S, &ar.N); scanErr == nil {
-						rowsData = append(rowsData, ar)
-					}
+			if pErr != nil {
+				return pErr
+			}
+			defer pRows.Close()
+			for pRows.Next() {
+				var ar aggRow
+				if scanErr := pRows.Scan(&ar.G, &ar.S, &ar.N); scanErr != nil {
+					return scanErr
 				}
+				rowsData = append(rowsData, ar)
+			}
+			if rErr := pRows.Err(); rErr != nil {
+				return rErr
 			}
 		}
 		return nil

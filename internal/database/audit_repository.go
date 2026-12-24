@@ -541,7 +541,8 @@ func (r *Repository) AggregateDORARollup(ctx context.Context) error {
 		INSERT INTO warehouse_domain_events (
 			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at, created_at
 		)
-		SELECT gen_random_uuid(), w.id, w.id, 'workspace', 'dora.metrics.rollup', 1,
+		SELECT md5(w.id::text || ':dora.metrics.rollup:' || to_char((NOW() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'))::uuid,
+		       w.id, w.id, 'workspace', 'dora.metrics.rollup', 1,
 		       json_build_object(
 		           'review_count', COALESCE(rc.review_count, 0),
 		           'findings_count', COALESCE(fc.findings_count, 0),
@@ -554,7 +555,7 @@ func (r *Repository) AggregateDORARollup(ctx context.Context) error {
 		LEFT JOIN rev_counts rc ON rc.workspace_id = w.id
 		LEFT JOIN finding_counts fc ON fc.workspace_id = w.id
 		WHERE w.status = 'ACTIVE'
-		ON CONFLICT DO NOTHING;
+		ON CONFLICT (id) DO NOTHING;
 	`
 	// Cross-tenant by design: this rolls up metrics for every active workspace,
 	// so it runs as a system worker rather than a single tenant.

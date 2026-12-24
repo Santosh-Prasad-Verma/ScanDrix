@@ -27,8 +27,14 @@ import (
 // 7. OUTBOX RELAY PUBLISHER (PostgreSQL outbox events to RabbitMQ)
 // ═══════════════════════════════════════════════════════════════
 func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queue.Broker, queueRouter *failover.Router, reviewConsumer *consumer.ReviewConsumer, sandboxLeaseMgr contracts.ISandboxLeaseManager, rotator *platformgithub.AppTokenRotator, notifEngine *notifications.Engine, billingSvc *razorpay.BillingService, budgetLimiter *llm.TokenBudgetLimiter) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	const (
+		minPollDelay  = 250 * time.Millisecond
+		basePollDelay = 2 * time.Second
+		maxIdleDelay  = 10 * time.Second
+	)
+	pollDelay := basePollDelay
+	timer := time.NewTimer(basePollDelay)
+	defer timer.Stop()
 
 	var lastBrokerWarn time.Time
 	hasRemoteQueue := queueRouter != nil && queueRouter.HasAnyRemoteTier()
@@ -36,7 +42,7 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			var (
 				events []models.OutboxRecord
 				err    error
@@ -51,11 +57,20 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 				events, err = repo.FetchPendingOutboxEvents(ctx, 50)
 			}
 			if err != nil {
+				pollDelay = min(pollDelay*2, maxIdleDelay)
+				timer.Reset(pollDelay)
 				continue
 			}
 			if len(events) == 0 {
 				telemetry.GetMetrics().RecordOutboxRelayStats(0, 0, 0, 0)
+				pollDelay = min(pollDelay*2, maxIdleDelay)
+				timer.Reset(pollDelay)
 				continue
+			}
+			if len(events) >= 50 {
+				pollDelay = minPollDelay
+			} else {
+				pollDelay = basePollDelay
 			}
 
 			oldestCreatedAt := events[0].CreatedAt
@@ -236,6 +251,7 @@ func runOutboxRelay(ctx context.Context, repo *database.Repository, broker *queu
 				}
 			}
 			telemetry.GetMetrics().RecordOutboxRelayStats(len(events), time.Since(oldestCreatedAt), batchPublished, batchFailed)
+			timer.Reset(pollDelay)
 		}
 	}
 }

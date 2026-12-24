@@ -157,6 +157,10 @@ func (r *Repository) ComputeAndStoreDORARollups(ctx context.Context, rollupDate 
 }
 
 // GetDORAMetrics compiles genuine measured DORA metrics over a given window.
+// Window-exact percentiles (p50/p90 turnaround) and failure/MTTR ratios are computed directly
+// from analytics_pull_request_events rather than averaging daily rollups (avoiding Simpson's paradox).
+// Note: change_failure_rate and mttr_seconds currently use category IN ('bug_fix', 'hotfix')
+// as a proxy until dedicated deployment/incident events are ingested.
 // In compliance with Rule 2.7, absent metrics are strictly returned as nil with unavailable reasons.
 func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, since time.Time) (*DORAReport, error) {
 	report := &DORAReport{
@@ -171,18 +175,24 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 		return report, nil
 	}
 
-	query := `
-		SELECT 
+	rollupQuery := `
+		SELECT
 			COALESCE(SUM(deployment_frequency), 0),
-			AVG(lead_time_seconds),
-			AVG(lead_time_p90_seconds),
-			AVG(change_failure_rate),
-			AVG(mttr_seconds),
 			COALESCE(SUM(total_reviews), 0),
 			COALESCE(SUM(total_findings), 0),
 			COUNT(*)
 		FROM materialized_dora_daily_rollups
 		WHERE workspace_id = $1 AND rollup_date >= $2::date
+	`
+	exactWindowQuery := `
+		SELECT
+			PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY turnaround_seconds) FILTER (WHERE turnaround_seconds IS NOT NULL),
+			PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY turnaround_seconds) FILTER (WHERE turnaround_seconds IS NOT NULL),
+			COUNT(CASE WHEN category IN ('bug_fix', 'hotfix') THEN 1 END)::float8 / NULLIF(COUNT(*), 0)::float8,
+			AVG(turnaround_seconds) FILTER (WHERE category IN ('bug_fix', 'hotfix')),
+			COUNT(*)
+		FROM analytics_pull_request_events
+		WHERE workspace_id = $1 AND created_at >= $2
 	`
 
 	var (
@@ -194,12 +204,18 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 		totalReviews  int
 		totalFindings int
 		rowCount      int
+		eventCount    int
 	)
 
+	sinceDay := since.UTC().Truncate(24 * time.Hour)
 	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, query, workspaceID, since.UTC().Truncate(24*time.Hour)).Scan(
-			&deployFreq, &leadTime, &leadTimeP90, &failureRate, &mttr,
-			&totalReviews, &totalFindings, &rowCount,
+		if qErr := tx.QueryRow(ctx, rollupQuery, workspaceID, sinceDay).Scan(
+			&deployFreq, &totalReviews, &totalFindings, &rowCount,
+		); qErr != nil {
+			return qErr
+		}
+		return tx.QueryRow(ctx, exactWindowQuery, workspaceID, sinceDay).Scan(
+			&leadTime, &leadTimeP90, &failureRate, &mttr, &eventCount,
 		)
 	})
 	if err != nil {
@@ -207,12 +223,14 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 		return report, nil
 	}
 
-	if rowCount == 0 || totalReviews == 0 {
+	if (rowCount == 0 || totalReviews == 0) && eventCount == 0 {
 		report.Unavailable = append(report.Unavailable, "insufficient_data")
 		return report, nil
 	}
 
-	report.DeploymentFrequency = &deployFreq
+	if rowCount > 0 && totalReviews > 0 {
+		report.DeploymentFrequency = &deployFreq
+	}
 	report.LeadTimeSeconds = leadTime
 	report.LeadTimeP90Seconds = leadTimeP90
 	report.ChangeFailureRate = failureRate
@@ -220,6 +238,9 @@ func (r *Repository) GetDORAMetrics(ctx context.Context, workspaceID uuid.UUID, 
 	report.TotalReviews = totalReviews
 	report.TotalFindings = totalFindings
 
+	if report.DeploymentFrequency == nil {
+		report.Unavailable = append(report.Unavailable, "deployment_frequency:insufficient_data")
+	}
 	if report.LeadTimeSeconds == nil {
 		report.Unavailable = append(report.Unavailable, "lead_time:insufficient_data")
 	}

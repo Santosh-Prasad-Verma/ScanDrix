@@ -2,8 +2,10 @@ package warehouse
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -133,7 +135,50 @@ func (s *PostgresEventStore) execWithTenant(ctx context.Context, tenantID uuid.U
 	return nil
 }
 
-// Append persists a domain event into the PostgreSQL database under tenant RLS.
+func buildEventMetadata(evt DomainEvent) []byte {
+	meta := make(map[string]string, 2)
+	if evt.ActorID != uuid.Nil {
+		meta["actor_id"] = evt.ActorID.String()
+	}
+	if strings.TrimSpace(evt.ActorEmail) != "" {
+		meta["actor_email"] = strings.TrimSpace(evt.ActorEmail)
+	}
+	if len(meta) == 0 {
+		return []byte("{}")
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return []byte("{}")
+	}
+	return raw
+}
+
+func scanDomainEvent(rows pgx.Rows) (DomainEvent, error) {
+	var evt DomainEvent
+	var evtType string
+	var metaRaw []byte
+	if err := rows.Scan(
+		&evt.EventID, &evt.WorkspaceID, &evt.AggregateID, &evt.AggregateType,
+		&evtType, &evt.Version, &evt.Payload, &metaRaw, &evt.OccurredAt,
+	); err != nil {
+		return DomainEvent{}, err
+	}
+	evt.EventType = EventType(evtType)
+	if len(metaRaw) > 0 {
+		var meta map[string]string
+		if json.Unmarshal(metaRaw, &meta) == nil {
+			if rawID := meta["actor_id"]; rawID != "" {
+				if parsed, err := uuid.Parse(rawID); err == nil {
+					evt.ActorID = parsed
+				}
+			}
+			evt.ActorEmail = meta["actor_email"]
+		}
+	}
+	return evt, nil
+}
+
+// Append persists a domain event into the PostgreSQL database idempotently under tenant RLS.
 func (s *PostgresEventStore) Append(ctx context.Context, evt DomainEvent) error {
 	if s.pool == nil {
 		return nil
@@ -144,8 +189,9 @@ func (s *PostgresEventStore) Append(ctx context.Context, evt DomainEvent) error 
 
 	query := `
 		INSERT INTO warehouse_domain_events (
-			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, occurred_at, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (id) DO NOTHING
 	`
 	now := time.Now().UTC()
 	if evt.EventID == uuid.Nil {
@@ -154,11 +200,12 @@ func (s *PostgresEventStore) Append(ctx context.Context, evt DomainEvent) error 
 	if evt.OccurredAt.IsZero() {
 		evt.OccurredAt = now
 	}
+	metaJSON := buildEventMetadata(evt)
 
 	return s.execWithTenant(ctx, evt.WorkspaceID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, query,
 			evt.EventID, evt.WorkspaceID, evt.AggregateID, evt.AggregateType,
-			string(evt.EventType), evt.Version, evt.Payload, evt.OccurredAt, now,
+			string(evt.EventType), evt.Version, evt.Payload, metaJSON, evt.OccurredAt, now,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to persist domain event to warehouse: %w", err)
@@ -167,7 +214,7 @@ func (s *PostgresEventStore) Append(ctx context.Context, evt DomainEvent) error 
 	})
 }
 
-// AppendBatch stores multiple events atomically under tenant RLS.
+// AppendBatch stores multiple events atomically and idempotently under tenant RLS.
 func (s *PostgresEventStore) AppendBatch(ctx context.Context, tenantID uuid.UUID, evts []DomainEvent) error {
 	if s.pool == nil || len(evts) == 0 {
 		return nil
@@ -183,8 +230,9 @@ func (s *PostgresEventStore) AppendBatch(ctx context.Context, tenantID uuid.UUID
 
 	query := `
 		INSERT INTO warehouse_domain_events (
-			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, occurred_at, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (id) DO NOTHING
 	`
 
 	batch := &pgx.Batch{}
@@ -198,7 +246,7 @@ func (s *PostgresEventStore) AppendBatch(ctx context.Context, tenantID uuid.UUID
 		if occ.IsZero() {
 			occ = now
 		}
-		batch.Queue(query, id, evt.WorkspaceID, evt.AggregateID, evt.AggregateType, string(evt.EventType), evt.Version, evt.Payload, occ, now)
+		batch.Queue(query, id, evt.WorkspaceID, evt.AggregateID, evt.AggregateType, string(evt.EventType), evt.Version, evt.Payload, buildEventMetadata(evt), occ, now)
 	}
 
 	return s.execWithTenant(ctx, tenantID, func(tx pgx.Tx) error {
@@ -212,4 +260,115 @@ func (s *PostgresEventStore) AppendBatch(ctx context.Context, tenantID uuid.UUID
 		}
 		return nil
 	})
+}
+
+// LoadStream returns all domain events for a single aggregate strictly scoped to workspaceID.
+func (s *PostgresEventStore) LoadStream(ctx context.Context, workspaceID, aggID uuid.UUID) ([]DomainEvent, error) {
+	if s.pool == nil {
+		return nil, nil
+	}
+	if workspaceID == uuid.Nil || aggID == uuid.Nil {
+		return nil, errors.New("workspace_id and aggregate_id are required to load warehouse event stream")
+	}
+
+	var stream []DomainEvent
+	err := s.execWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, `
+			SELECT id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at
+			FROM warehouse_domain_events
+			WHERE workspace_id = $1 AND aggregate_id = $2
+			ORDER BY occurred_at ASC, version ASC, id ASC
+		`, workspaceID, aggID)
+		if qErr != nil {
+			return fmt.Errorf("failed loading warehouse event stream: %w", qErr)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			evt, scanErr := scanDomainEvent(rows)
+			if scanErr != nil {
+				return fmt.Errorf("failed scanning warehouse event: %w", scanErr)
+			}
+			stream = append(stream, evt)
+		}
+		return rows.Err()
+	})
+	return stream, err
+}
+
+// QueryEvents returns filtered domain events strictly scoped to filter.WorkspaceID.
+func (s *PostgresEventStore) QueryEvents(ctx context.Context, filter EventFilter) ([]DomainEvent, error) {
+	if s.pool == nil {
+		return nil, nil
+	}
+	if filter.WorkspaceID == uuid.Nil {
+		return nil, errors.New("workspace_id is required to query warehouse events")
+	}
+
+	clauses := []string{"workspace_id = $1"}
+	args := []any{filter.WorkspaceID}
+	argIdx := 2
+
+	if filter.AggregateID != nil && *filter.AggregateID != uuid.Nil {
+		clauses = append(clauses, fmt.Sprintf("aggregate_id = $%d", argIdx))
+		args = append(args, *filter.AggregateID)
+		argIdx++
+	}
+	if strings.TrimSpace(filter.AggregateType) != "" {
+		clauses = append(clauses, fmt.Sprintf("aggregate_type = $%d", argIdx))
+		args = append(args, strings.TrimSpace(filter.AggregateType))
+		argIdx++
+	}
+	if len(filter.EventTypes) > 0 {
+		types := make([]string, len(filter.EventTypes))
+		for i, t := range filter.EventTypes {
+			types[i] = string(t)
+		}
+		clauses = append(clauses, fmt.Sprintf("event_type = ANY($%d)", argIdx))
+		args = append(args, types)
+		argIdx++
+	}
+	if filter.Since != nil {
+		clauses = append(clauses, fmt.Sprintf("occurred_at >= $%d", argIdx))
+		args = append(args, filter.Since.UTC())
+		argIdx++
+	}
+	if filter.Until != nil {
+		clauses = append(clauses, fmt.Sprintf("occurred_at <= $%d", argIdx))
+		args = append(args, filter.Until.UTC())
+		argIdx++
+	}
+
+	limit := filter.Limit
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	args = append(args, limit)
+
+	sql := fmt.Sprintf(`
+		SELECT id, workspace_id, aggregate_id, aggregate_type, event_type, version, payload, metadata, occurred_at
+		FROM warehouse_domain_events
+		WHERE %s
+		ORDER BY occurred_at ASC, version ASC, id ASC
+		LIMIT $%d
+	`, strings.Join(clauses, " AND "), argIdx)
+
+	var results []DomainEvent
+	err := s.execWithTenant(ctx, filter.WorkspaceID, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, sql, args...)
+		if qErr != nil {
+			return fmt.Errorf("failed querying warehouse events: %w", qErr)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			evt, scanErr := scanDomainEvent(rows)
+			if scanErr != nil {
+				return fmt.Errorf("failed scanning warehouse event: %w", scanErr)
+			}
+			results = append(results, evt)
+		}
+		return rows.Err()
+	})
+	return results, err
 }

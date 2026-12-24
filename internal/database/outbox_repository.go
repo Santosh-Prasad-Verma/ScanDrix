@@ -442,6 +442,58 @@ func (r *Repository) ClaimInboxMessageWithLease(ctx context.Context, messageID, 
 	return claimed, err
 }
 
+// ReclaimStaleInboxLeases moves expired PROCESSING inbox_records rows back to RETRYING
+// (or FAILED once attempt_count reaches maxAttempts) so dead worker leases remain visible
+// and never stay permanently stuck in PROCESSING.
+func (r *Repository) ReclaimStaleInboxLeases(ctx context.Context, staleAfter time.Duration, maxAttempts, limit int) (int64, error) {
+	if r == nil || r.client == nil {
+		return 0, nil
+	}
+	if staleAfter <= 0 {
+		staleAfter = 15 * time.Minute
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	cutoff := time.Now().UTC().Add(-staleAfter)
+	var affected int64
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		tag, execErr := tx.Exec(ctx, `
+			WITH stale AS (
+				SELECT id, attempt_count
+				FROM public.inbox_records
+				WHERE status = 'PROCESSING'
+				  AND (
+				      (lease_expires_at IS NOT NULL AND lease_expires_at < $1)
+				      OR (lease_expires_at IS NULL AND processed_at < ($1::timestamptz - interval '24 hours'))
+				  )
+				ORDER BY COALESCE(lease_expires_at, processed_at) ASC
+				LIMIT $2
+			)
+			UPDATE public.inbox_records i
+			SET status = CASE WHEN s.attempt_count + 1 >= $3 THEN 'FAILED' ELSE 'RETRYING' END,
+			    attempt_count = s.attempt_count + 1,
+			    lease_expires_at = NULL,
+			    last_error = CASE
+			        WHEN s.attempt_count + 1 >= $3 THEN 'lease_expired_max_attempts'
+			        ELSE 'lease_expired_reclaimed'
+			    END,
+			    processed_at = NOW()
+			FROM stale s
+			WHERE i.id = s.id
+		`, cutoff, limit, maxAttempts)
+		if execErr != nil {
+			return execErr
+		}
+		affected = tag.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
 // GetInboxAttemptCount retrieves the attempt count for an inbox record.
 func (r *Repository) GetInboxAttemptCount(ctx context.Context, messageID, consumerID string) int {
 	if r == nil || r.client == nil {

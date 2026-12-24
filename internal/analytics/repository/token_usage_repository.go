@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -70,9 +71,9 @@ func NewTokenUsageRepository(resolver *pricing.PricingResolver) *TokenUsageRepos
 	}
 }
 
-func (r *TokenUsageRepository) computeSpanCostUSD(ctx context.Context, span RawSpanRecord) float64 {
+func (r *TokenUsageRepository) computeSpanCostUSD(ctx context.Context, span RawSpanRecord) (float64, bool) {
 	if r.resolver == nil || strings.TrimSpace(span.TokenUsage.Model) == "" {
-		return 0
+		return 0, false
 	}
 	calc := pricing.NewModelCostCalculator(r.resolver)
 	total, err := calc.TotalCost(ctx, []pricing.CostUsageRow{
@@ -86,9 +87,22 @@ func (r *TokenUsageRepository) computeSpanCostUSD(ctx context.Context, span RawS
 		},
 	}, nil)
 	if err != nil || total < 0 {
-		return 0
+		return 0, false
 	}
-	return total
+	return total, true
+}
+
+func deterministicSpanID(wsID uuid.UUID, span RawSpanRecord, model, area string) uuid.UUID {
+	corr := strings.TrimSpace(span.CorrelationID)
+	if corr == "" {
+		return uuid.New()
+	}
+	key := fmt.Sprintf("token_usage:%s:%s:%s:%s:%d:%d:%t:%s",
+		wsID.String(), corr, model, area,
+		span.TokenUsage.Input, span.TokenUsage.Output, span.TokenUsage.IsByok,
+		span.Timestamp.UTC().Format(time.RFC3339Nano),
+	)
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(key))
 }
 
 // IngestSpan records a raw token usage telemetry span, persisting into PostgreSQL when backed by a database client.
@@ -120,7 +134,12 @@ func (r *TokenUsageRepository) IngestSpan(ctx context.Context, span RawSpanRecor
 		if area == "" {
 			area = string(log.AreaReview)
 		}
-		costUSD := r.computeSpanCostUSD(ctx, span)
+		costUSD, priced := r.computeSpanCostUSD(ctx, span)
+		if !priced && (span.TokenUsage.Input > 0 || span.TokenUsage.Output > 0) {
+			slog.Warn("token usage pricing lookup unavailable; persisting 0.0 into NOT NULL cost_usd column",
+				"workspace_id", wsID, "model", model, "area", area)
+		}
+		spanID := deterministicSpanID(wsID, span, model, area)
 
 		persistErr := r.tenantRunner.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 			_, execErr := tx.Exec(ctx, `
@@ -136,8 +155,9 @@ func (r *TokenUsageRepository) IngestSpan(ctx context.Context, span RawSpanRecor
 					$1, $2, (SELECT id FROM resolved_review), $4, $5,
 					$6, $7, $8, $9, $10
 				)
+				ON CONFLICT (id) DO NOTHING
 			`,
-				uuid.New(),
+				spanID,
 				wsID,
 				reviewIDPtr,
 				model,
@@ -271,7 +291,8 @@ func (r *TokenUsageRepository) filterSpansWithContext(ctx context.Context, q usa
 				COALESCE(pr.repository_id::text, ''),
 				COALESCE(pr.author_username, '')
 			FROM token_usage_records t
-			LEFT JOIN pull_request_reviews pr ON pr.id = t.review_id
+			LEFT JOIN pull_request_reviews pr
+			  ON pr.id = t.review_id AND pr.workspace_id = t.workspace_id
 			WHERE t.workspace_id = $1
 			  AND t.is_byok = $2
 			  AND ($3::timestamptz IS NULL OR t.created_at >= $3)
