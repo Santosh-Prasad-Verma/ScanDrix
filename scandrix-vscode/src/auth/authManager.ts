@@ -9,6 +9,8 @@ const SECRET_ACCESS_TOKEN = 'scandrix.auth.accessToken';
 const SECRET_REFRESH_TOKEN = 'scandrix.auth.refreshToken';
 const SECRET_EXPIRES_AT = 'scandrix.auth.expiresAt';
 const SECRET_SESSION_META = 'scandrix.auth.sessionMeta';
+const SECRET_PENDING_PKCE = 'scandrix.auth.pendingPkce';
+const PENDING_PKCE_TTL_MS = 10 * 60_000;
 
 interface PendingPkceAuth {
   state: string;
@@ -44,7 +46,45 @@ export class AuthManager implements vscode.Disposable {
       uriHandler.onAuthCallback(({ code, state }) => {
         void this.completePkceCallback(code, state);
       }),
+      this.secrets.onDidChange((e) => {
+        if (e.key === SECRET_SESSION_META || e.key === SECRET_ACCESS_TOKEN || e.key === SECRET_REFRESH_TOKEN) {
+          void this.getSessionMeta().then((meta) => {
+            this.onDidChangeEmitter.fire(meta);
+          });
+        }
+      }),
     );
+  }
+
+  private async savePendingPkce(pending: PendingPkceAuth | null): Promise<void> {
+    this.pendingPkce = pending;
+    if (!pending) {
+      await this.secrets.delete(SECRET_PENDING_PKCE);
+      return;
+    }
+    await this.secrets.store(SECRET_PENDING_PKCE, JSON.stringify(pending));
+  }
+
+  private async loadPendingPkce(): Promise<PendingPkceAuth | null> {
+    if (this.pendingPkce) {
+      return this.pendingPkce;
+    }
+    const raw = await this.secrets.get(SECRET_PENDING_PKCE);
+    if (!raw) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw) as PendingPkceAuth;
+      if (!parsed.state || !parsed.codeVerifier || !parsed.apiBaseUrl || !parsed.redirectUri) {
+        await this.savePendingPkce(null);
+        return null;
+      }
+      this.pendingPkce = parsed;
+      return parsed;
+    } catch {
+      await this.savePendingPkce(null);
+      return null;
+    }
   }
 
   dispose(): void {
@@ -66,13 +106,13 @@ export class AuthManager implements vscode.Disposable {
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
     const redirectUri = this.getRedirectUri();
 
-    this.pendingPkce = {
+    await this.savePendingPkce({
       state,
       codeVerifier,
       redirectUri,
       apiBaseUrl: settings.apiBaseUrl,
       createdAt: Date.now(),
-    };
+    });
 
     const authUrl = new URL(`${settings.webBaseUrl}/auth/ide`);
     authUrl.searchParams.set('redirect_uri', redirectUri);
@@ -85,9 +125,11 @@ export class AuthManager implements vscode.Disposable {
   }
 
   async signInWithManualCode(): Promise<void> {
-    if (!this.pendingPkce) {
+    const pending = await this.loadPendingPkce();
+    if (!pending || Date.now() - pending.createdAt > PENDING_PKCE_TTL_MS) {
+      await this.savePendingPkce(null);
       const choice = await vscode.window.showInformationMessage(
-        'Start browser sign-in first to generate a PKCE challenge, or paste an existing code.',
+        'Start browser sign-in first to generate a PKCE challenge, or paste an existing code after restarting sign-in.',
         'Open Browser Sign-In',
         'Cancel',
       );
@@ -107,7 +149,7 @@ export class AuthManager implements vscode.Disposable {
       return;
     }
 
-    await this.completePkceCallback(code.trim(), this.pendingPkce.state);
+    await this.completePkceCallback(code.trim(), pending.state);
   }
 
   async configureSelfHostedAndSignIn(): Promise<void> {
@@ -144,18 +186,27 @@ export class AuthManager implements vscode.Disposable {
       prompt: 'Enter your ScanDrix dashboard URL for PKCE sign-in (leave empty to use API URL)',
       value: currentWeb || apiInput,
       ignoreFocusOut: true,
+      validateInput: (val) => {
+        if (!val.trim()) {
+          return null;
+        }
+        return normalizeBaseUrl(val)
+          ? null
+          : 'Enter a valid https:// URL (http:// is allowed only for localhost/127.0.0.1)';
+      },
     });
+    if (webInput === undefined) {
+      return;
+    }
 
     await cfg.update('apiBaseUrl', normalizeBaseUrl(apiInput), vscode.ConfigurationTarget.Global);
-    if (webInput !== undefined) {
-      await cfg.update('webBaseUrl', normalizeBaseUrl(webInput), vscode.ConfigurationTarget.Global);
-    }
+    await cfg.update('webBaseUrl', webInput.trim() ? normalizeBaseUrl(webInput) : '', vscode.ConfigurationTarget.Global);
 
     await this.signIn();
   }
 
   async signOut(): Promise<void> {
-    this.pendingPkce = null;
+    await this.savePendingPkce(null);
     const refreshToken = await this.secrets.get(SECRET_REFRESH_TOKEN);
     if (refreshToken) {
       const { apiBaseUrl } = getExtensionSettings();
@@ -269,7 +320,7 @@ export class AuthManager implements vscode.Disposable {
   }
 
   private async completePkceCallback(code: string, state: string): Promise<void> {
-    const pending = this.pendingPkce;
+    const pending = await this.loadPendingPkce();
     if (!pending) {
       vscode.window.showErrorMessage('No active ScanDrix sign-in request found. Please start Sign In again.');
       return;
@@ -278,13 +329,13 @@ export class AuthManager implements vscode.Disposable {
       vscode.window.showErrorMessage('ScanDrix sign-in failed: OAuth state mismatch.');
       return;
     }
-    if (Date.now() - pending.createdAt > 10 * 60_000) {
-      this.pendingPkce = null;
+    if (Date.now() - pending.createdAt > PENDING_PKCE_TTL_MS) {
+      await this.savePendingPkce(null);
       vscode.window.showErrorMessage('ScanDrix sign-in expired. Please try signing in again.');
       return;
     }
 
-    this.pendingPkce = null;
+    await this.savePendingPkce(null);
     try {
       const res = await fetch(`${pending.apiBaseUrl}/v1/auth/ide/exchange`, {
         method: 'POST',
