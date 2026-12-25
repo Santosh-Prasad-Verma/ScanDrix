@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { resolveSafeRepoPath } from '../git/safetyFilter';
 import type { IdeFinding, PersistedReviewSession } from '../types';
 
 export type FindingTreeNode =
@@ -38,7 +39,8 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingTree
       );
       item.description = `${path.dirname(element.filePath) === '.' ? '' : path.dirname(element.filePath) + ' · '}${openCount}/${element.findings.length}`;
       item.iconPath = vscode.ThemeIcon.File;
-      item.resourceUri = this.repoRoot ? vscode.Uri.file(path.join(this.repoRoot, element.filePath)) : undefined;
+      const safeAbs = this.repoRoot ? resolveSafeRepoPath(this.repoRoot, element.filePath) : null;
+      item.resourceUri = safeAbs ? vscode.Uri.file(safeAbs) : undefined;
       item.contextValue = 'findingFile';
       return item;
     }
@@ -112,7 +114,12 @@ export class HistoryTreeProvider implements vscode.TreeDataProvider<PersistedRev
           ? 'circle-slash'
           : 'warning',
     );
-    item.contextValue = 'historySession';
+    item.contextValue =
+      session.status === 'FAILED' || session.status === 'PARTIAL'
+        ? 'historySessionRetryable'
+        : session.status === 'PROCESSING'
+          ? 'historySessionProcessing'
+          : 'historySession';
     item.command = {
       command: 'scandrix.loadHistoryReview',
       title: 'Load Review',

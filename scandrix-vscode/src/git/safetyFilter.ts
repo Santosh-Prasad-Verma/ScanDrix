@@ -150,6 +150,24 @@ export function scrubSecretsFromText(input: string): { scrubbed: string; redacte
   return { scrubbed: out, redactedCount };
 }
 
+export function resolveSafeRepoPath(repoRoot: string, relPath: string): string | null {
+  const root = path.resolve(repoRoot);
+  const raw = String(relPath ?? '').replace(/\\/g, '/').trim();
+  if (!root || !raw || raw.includes('\0') || raw.startsWith('/') || /^[a-zA-Z]:/.test(raw)) {
+    return null;
+  }
+  const normalized = path.posix.normalize(raw);
+  if (normalized === '.' || normalized === '..' || normalized.startsWith('../') || normalized.includes('/../')) {
+    return null;
+  }
+  const candidate = path.resolve(root, ...normalized.split('/'));
+  const rel = path.relative(root, candidate);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  return candidate;
+}
+
 export async function isContainedInRoot(repoRoot: string, candidateAbsPath: string): Promise<boolean> {
   try {
     const [realRoot, realTarget] = await Promise.all([

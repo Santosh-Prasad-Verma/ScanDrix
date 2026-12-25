@@ -2,6 +2,25 @@
 
 All notable changes to the **ScanDrix AI Code Review** IDE extension are documented in this file.
 
+## [0.1.3] - 2026-12-26
+
+### Added
+- **Problems panel & editor squiggles:** Open findings now sync to VS Code's `Diagnostics` (`ScanDrix` collection) with severity mapping (`CRITICAL`/`HIGH` → Error, `MEDIUM` → Warning, `LOW` → Information, `INFO`/nitpicks → Hint).
+- **Status bar indicator:** Shows sign-in prompt, live review progress, failure state, or open issue/nitpick counts; click to focus ScanDrix.
+- **Quick Fix lightbulb (`CodeActionProvider`):** Offers **Apply Suggestion** (trusted workspaces), **Fix with AI**, and **Ignore Finding** directly from `Ctrl+.` / `Cmd+.` on finding lines.
+- **Review Current File & quick triggers:** Added `ScanDrix: Review Current File` (editor title bar + panel button) and a Source Control (`scm/title`) button for `ScanDrix: Review Changes`.
+- **Retry / Resume controls:** Added **Retry Last Review** / **Resume Stream** buttons in the panel and inline actions in **History** for `FAILED`, `PARTIAL`, and interrupted `PROCESSING` reviews.
+- **Rule file schema:** Shipped `schemas/scandrix-rules.schema.json` with built-in JSON validation for `.scandrix/rules.json` and `.drixy/rules.json`.
+
+### Fixed
+- Enforced repository path-containment and symlink checks in `InlineCommentManager`, `FindingsTreeProvider`, and `ReviewedDiffProvider` before opening or editing files.
+- Fixed SSE stream disconnects: malformed JSON frames now warn and continue instead of killing the stream, and clean EOF before a terminal event reconnects with `Last-Event-ID` or marks the review failed instead of hanging in `PROCESSING`.
+- Persisted `pendingPkce` briefly in `SecretStorage` (10-minute TTL) so **Paste Sign-In Code from Browser** survives editor reloads/restarts; added cross-window `SecretStorage.onDidChange` sync and `validateInput` on self-hosted `webBaseUrl`.
+- Preserved `#inp-search` focus and cursor position while filtering changed files in the sidebar webview.
+- Read `X-ScanDrix-IDE-Version` from `package.json` instead of hardcoding `0.1.0`, refreshed hourly quota usage after review completion, surfaced cancel request failures, and fixed `verifyLinesUnchanged` false positives when `beforeHash` is absent.
+- Bounded `workspaceState` snapshot storage (latest 3 sessions/repo, 64 KB/field cap) and cleaned up `scandrix-fix-*.md` temp files on terminal close plus stale (>24h) files on startup.
+- Honored `autoStartTask = false` for native Cursor Composer handoff, logged completion-sound playback errors to the **ScanDrix** output channel, and aligned upload limit copy (3.5 MB local budget / 4 MiB server limit).
+
 ## [0.1.2] - 2026-12-20
 
 ### Fixed

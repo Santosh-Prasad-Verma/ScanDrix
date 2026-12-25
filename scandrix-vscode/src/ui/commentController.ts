@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { isContainedInRoot, resolveSafeRepoPath } from '../git/safetyFilter';
 import type { IdeFinding } from '../types';
 import { findMatchingLineWindow } from './lineAnchor';
 
@@ -63,7 +63,11 @@ export class InlineCommentManager implements vscode.Disposable {
       return;
     }
 
-    const uri = vscode.Uri.file(path.join(repoRoot, finding.filePath));
+    const absPath = resolveSafeRepoPath(repoRoot, finding.filePath);
+    if (!absPath) {
+      return;
+    }
+    const uri = vscode.Uri.file(absPath);
     const startZero = Math.max(0, finding.startLine - 1);
     const endZero = Math.max(startZero, finding.endLine - 1);
     const range = new vscode.Range(startZero, 0, endZero, Number.MAX_SAFE_INTEGER);
@@ -109,7 +113,10 @@ export class InlineCommentManager implements vscode.Disposable {
   }
 
   async openInEditor(finding: IdeFinding, repoRoot: string): Promise<boolean> {
-    const absPath = path.join(repoRoot, finding.filePath);
+    const absPath = resolveSafeRepoPath(repoRoot, finding.filePath);
+    if (!absPath || !(await isContainedInRoot(repoRoot, absPath))) {
+      return false;
+    }
     try {
       await fs.access(absPath);
     } catch {
@@ -130,7 +137,10 @@ export class InlineCommentManager implements vscode.Disposable {
   }
 
   async resolveVerifiedRange(finding: IdeFinding, repoRoot: string): Promise<vscode.Range | null> {
-    const absPath = path.join(repoRoot, finding.filePath);
+    const absPath = resolveSafeRepoPath(repoRoot, finding.filePath);
+    if (!absPath || !(await isContainedInRoot(repoRoot, absPath))) {
+      return null;
+    }
     try {
       await fs.access(absPath);
     } catch {
@@ -159,7 +169,25 @@ export class InlineCommentManager implements vscode.Disposable {
   }
 
   async verifyLinesUnchanged(finding: IdeFinding, repoRoot: string): Promise<boolean> {
-    return (await this.resolveVerifiedRange(finding, repoRoot)) !== null;
+    const absPath = resolveSafeRepoPath(repoRoot, finding.filePath);
+    if (!absPath || !(await isContainedInRoot(repoRoot, absPath))) {
+      return false;
+    }
+    if (finding.suggestion?.beforeHash) {
+      return (await this.resolveVerifiedRange(finding, repoRoot)) !== null;
+    }
+    // Without a content hash or snapshot snippet, we cannot prove the lines are unchanged.
+    const expected = finding.afterText?.replace(/\r\n/g, '\n').trim();
+    if (!expected) {
+      return false;
+    }
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(absPath));
+      const content = doc.getText().replace(/\r\n/g, '\n');
+      return content.includes(expected);
+    } catch {
+      return false;
+    }
   }
 
   async applySuggestionSafely(finding: IdeFinding, repoRoot: string): Promise<boolean> {
@@ -180,7 +208,13 @@ export class InlineCommentManager implements vscode.Disposable {
       return false;
     }
 
-    const uri = vscode.Uri.file(path.join(repoRoot, finding.filePath));
+    const absPath = resolveSafeRepoPath(repoRoot, finding.filePath);
+    if (!absPath || !(await isContainedInRoot(repoRoot, absPath))) {
+      vscode.window.showWarningMessage('Refused to apply suggestion outside the repository root.');
+      return false;
+    }
+
+    const uri = vscode.Uri.file(absPath);
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, range, finding.suggestion.replacement);
 
