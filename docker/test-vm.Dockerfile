@@ -4,7 +4,7 @@
 # with non-root uid=10001, zero sudo/SUID binaries, zero Shadowsocks, and executable /tmp for go test.
 FROM golang:1.26.0-bookworm AS go-tools
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \

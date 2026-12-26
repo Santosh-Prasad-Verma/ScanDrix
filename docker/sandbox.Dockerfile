@@ -6,7 +6,7 @@ FROM golang:1.25.3-bookworm AS go-tools
 
 RUN go install github.com/zricethezav/gitleaks/v8@latest
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
