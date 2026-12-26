@@ -2,7 +2,7 @@
 # ScanDrix Hardened VM-B (scandrix-test-vm: 4 GiB / 4 vCPU target on E2B Pro)
 # Executes isolated PR build, test, and exploit verification against unpacked opaque archives
 # with non-root uid=10001, zero sudo/SUID binaries, zero Shadowsocks, and executable /tmp for go test.
-FROM golang:1.26.0-bookworm AS go-tools
+FROM golang:1.27.5-bookworm AS go-tools
 
 FROM python:3.12-slim-bookworm
 
