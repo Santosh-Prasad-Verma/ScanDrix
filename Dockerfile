@@ -3,7 +3,7 @@
 # `golang:alpine` drifts with the tag, so builds either break or silently
 # download a toolchain at image-build time (AUDIT_REMEDIATION.md F-58).
 # `--platform=$BUILDPLATFORM` builds natively on the runner host without QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.26.0-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 ENV GOTOOLCHAIN=auto
 
 RUN apk add --no-cache git ca-certificates tzdata
