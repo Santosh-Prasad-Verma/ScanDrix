@@ -50,3 +50,33 @@ export async function writeSecurePromptTempFile(promptMarkdown: string): Promise
   }
   return tempPath;
 }
+
+export async function cleanupStalePromptTempFiles(
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  tempDir = os.tmpdir(),
+  nowMs = Date.now(),
+): Promise<number> {
+  let removed = 0;
+  try {
+    const entries = await fs.readdir(tempDir);
+    for (const entry of entries) {
+      if (!/^scandrix-fix-[0-9a-f]{32}\.md$/.test(entry)) {
+        continue;
+      }
+      const fullPath = path.join(tempDir, entry);
+      try {
+        const stat = await fs.lstat(fullPath);
+        if (!stat.isFile() || nowMs - stat.mtimeMs < maxAgeMs) {
+          continue;
+        }
+        await fs.rm(fullPath, { force: true });
+        removed++;
+      } catch {
+        // Ignore racing deletions or permission errors on temp files
+      }
+    }
+  } catch {
+    // Ignore unreadable temp directory
+  }
+  return removed;
+}

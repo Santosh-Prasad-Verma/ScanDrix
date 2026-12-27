@@ -36,6 +36,39 @@ function num(value: unknown): number {
   return Number.isFinite(n) ? Math.trunc(n) : 0;
 }
 
+function renderFileListItems(state: ReviewPanelState): string {
+  const query = state.searchQuery.trim().toLowerCase();
+  const filteredFiles = state.candidates.filter((c) =>
+    !query ? true : c.path.toLowerCase().includes(query),
+  );
+  if (filteredFiles.length === 0) {
+    return `<div class="muted">No changed files match current scope.</div>`;
+  }
+  return filteredFiles
+    .map(
+      (f) => `
+          <label class="file-item" title="${esc(f.path)}">
+            <input type="checkbox" class="chk-file" data-path="${esc(f.path)}" ${f.selected ? 'checked' : ''} />
+            <span class="file-path">${esc(f.path)}</span>
+            <span class="git-letter git-${esc(f.status)}">${esc(f.status)}</span>
+          </label>
+        `,
+    )
+    .join('');
+}
+
+function bindFileCheckboxes(): void {
+  document.querySelectorAll<HTMLInputElement>('.chk-file').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      vscodeApi.postMessage({
+        type: 'toggleFile',
+        path: chk.dataset.path ?? '',
+        selected: chk.checked,
+      });
+    });
+  });
+}
+
 function render(state: ReviewPanelState): void {
   if (!state.signedIn) {
     root.innerHTML = renderSignedOut(state);
@@ -43,12 +76,13 @@ function render(state: ReviewPanelState): void {
     return;
   }
 
+  // Preserve live input focus and cursor when a state echo arrives while typing in #inp-search.
+  const prevSearch = document.getElementById('inp-search') as HTMLInputElement | null;
+  const searchWasFocused = prevSearch !== null && document.activeElement === prevSearch;
+  const selStart = searchWasFocused ? prevSearch.selectionStart : null;
+  const selEnd = searchWasFocused ? prevSearch.selectionEnd : null;
+
   const activeRepo = state.repos.find((r) => r.rootPath === state.activeRepoRoot) ?? state.repos[0];
-  const filteredFiles = state.candidates.filter((c) =>
-    !state.searchQuery.trim()
-      ? true
-      : c.path.toLowerCase().includes(state.searchQuery.trim().toLowerCase()),
-  );
   const selectedCount = state.candidates.filter((c) => c.selected).length;
   const usageLabel =
     state.session?.limits.hourly_ide_used !== null && state.session?.limits.hourly_ide_used !== undefined
@@ -123,22 +157,8 @@ function render(state: ReviewPanelState): void {
 
       <input id="inp-search" type="text" placeholder="Filter changed files..." value="${esc(state.searchQuery)}" />
 
-      <div class="files-list">
-        ${
-          filteredFiles.length === 0
-            ? `<div class="muted">No changed files match current scope.</div>`
-            : filteredFiles
-                .map(
-                  (f) => `
-          <label class="file-item" title="${esc(f.path)}">
-            <input type="checkbox" class="chk-file" data-path="${esc(f.path)}" ${f.selected ? 'checked' : ''} />
-            <span class="file-path">${esc(f.path)}</span>
-            <span class="git-letter git-${esc(f.status)}">${esc(f.status)}</span>
-          </label>
-        `,
-                )
-                .join('')
-        }
+      <div id="files-list" class="files-list">
+        ${renderFileListItems(state)}
       </div>
 
       ${
@@ -148,7 +168,19 @@ function render(state: ReviewPanelState): void {
         <div class="muted">${esc(state.progressMessage || 'Reviewing changes...')}</div>
         <button id="btn-cancel" class="danger">Stop Review</button>
       `
-          : `<button id="btn-review" ${selectedCount === 0 ? 'disabled' : ''}>Review ${selectedCount > 0 ? `${num(selectedCount)} File(s)` : 'Changes'}</button>`
+          : `
+        <div class="row" style="gap:6px;">
+          <button id="btn-review" style="flex:1;" ${selectedCount === 0 ? 'disabled' : ''}>Review ${selectedCount > 0 ? `${num(selectedCount)} File(s)` : 'Changes'}</button>
+          <button id="btn-review-file" class="secondary" title="Review active editor file">Current File</button>
+        </div>
+        ${
+          state.activeSessionStatus === 'FAILED' || state.activeSessionStatus === 'PARTIAL'
+            ? `<button id="btn-retry" class="secondary">Retry Last Review</button>`
+            : state.activeSessionStatus === 'PROCESSING'
+              ? `<button id="btn-resume" class="secondary">Resume Stream</button>`
+              : ''
+        }
+      `
       }
     </div>
     `
@@ -166,6 +198,15 @@ function render(state: ReviewPanelState): void {
   `;
 
   bindSignedInEvents();
+  if (searchWasFocused) {
+    const nextSearch = document.getElementById('inp-search') as HTMLInputElement | null;
+    if (nextSearch) {
+      nextSearch.focus();
+      if (selStart !== null && selEnd !== null) {
+        nextSearch.setSelectionRange(selStart, selEnd);
+      }
+    }
+  }
 }
 
 function renderSignedOut(state: ReviewPanelState): string {
@@ -232,17 +273,18 @@ function bindSignedInEvents(): void {
     });
   });
   document.getElementById('inp-search')?.addEventListener('input', (e) => {
-    vscodeApi.postMessage({ type: 'setSearch', query: (e.target as HTMLInputElement).value });
+    const query = (e.target as HTMLInputElement).value;
+    if (currentState) {
+      currentState = { ...currentState, searchQuery: query };
+      const listEl = document.getElementById('files-list');
+      if (listEl) {
+        listEl.innerHTML = renderFileListItems(currentState);
+        bindFileCheckboxes();
+      }
+    }
+    vscodeApi.postMessage({ type: 'setSearch', query });
   });
-  document.querySelectorAll<HTMLInputElement>('.chk-file').forEach((chk) => {
-    chk.addEventListener('change', () => {
-      vscodeApi.postMessage({
-        type: 'toggleFile',
-        path: chk.dataset.path ?? '',
-        selected: chk.checked,
-      });
-    });
-  });
+  bindFileCheckboxes();
   document.getElementById('btn-select-all')?.addEventListener('click', () => {
     vscodeApi.postMessage({ type: 'toggleAllFiles', selected: true });
   });
@@ -251,6 +293,15 @@ function bindSignedInEvents(): void {
   });
   document.getElementById('btn-review')?.addEventListener('click', () => {
     vscodeApi.postMessage({ type: 'startReview' });
+  });
+  document.getElementById('btn-review-file')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'reviewCurrentFile' });
+  });
+  document.getElementById('btn-retry')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'retryReview' });
+  });
+  document.getElementById('btn-resume')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'resumeReview' });
   });
   document.getElementById('btn-cancel')?.addEventListener('click', () => {
     vscodeApi.postMessage({ type: 'cancelReview' });

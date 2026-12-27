@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AuthManager } from './auth/authManager';
 import { ScanDrixUriHandler } from './auth/uriHandler';
@@ -7,6 +8,7 @@ import { collectDiffBundle } from './git/diffCollector';
 import { GitBridge } from './git/gitBridge';
 import { extractTicketRefs, MAX_TOTAL_PAYLOAD_BYTES } from './git/safetyFilter';
 import { handoffFindingsToAgent } from './handoff/agentRouter';
+import { cleanupStalePromptTempFiles } from './handoff/safeTerminal';
 import { SessionStore } from './store/sessionStore';
 import { streamReviewEvents } from './stream/sseClient';
 import type {
@@ -21,10 +23,13 @@ import type {
   ReviewPanelState,
   ReviewScope,
 } from './types';
+import { ScanDrixCodeActionProvider } from './ui/codeActions';
 import { InlineCommentManager } from './ui/commentController';
+import { DiagnosticManager } from './ui/diagnostics';
 import { FindingsTreeProvider, type FindingTreeNode, HistoryTreeProvider } from './ui/findingsTree';
 import { REVIEWED_DIFF_SCHEME, ReviewedDiffProvider } from './ui/reviewedDiffProvider';
 import { ReviewWebviewProvider, type WebviewAction } from './ui/reviewWebview';
+import { ScanDrixStatusBar } from './ui/statusBar';
 
 async function safeReadJsonOrErrorText<T>(res: Response): Promise<{ data: T | null; errorMessage?: string }> {
   const text = await res.text();
@@ -47,22 +52,34 @@ async function safeReadJsonOrErrorText<T>(res: Response): Promise<{ data: T | nu
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const extensionVersion = String((context.extension.packageJSON as { version?: string } | undefined)?.version ?? '0.1.3');
+  const outputChannel = vscode.window.createOutputChannel('ScanDrix');
   const uriHandler = new ScanDrixUriHandler();
   const authManager = new AuthManager(context.secrets, uriHandler);
   const sessionStore = new SessionStore(context.workspaceState);
   const gitBridge = new GitBridge();
   const diffProvider = new ReviewedDiffProvider();
   const commentManager = new InlineCommentManager();
+  const diagnosticManager = new DiagnosticManager();
+  const statusBar = new ScanDrixStatusBar();
   const findingsTree = new FindingsTreeProvider(false);
   const nitpicksTree = new FindingsTreeProvider(true);
   const historyTree = new HistoryTreeProvider();
   const webviewProvider = new ReviewWebviewProvider(context.extensionUri);
 
   context.subscriptions.push(
+    outputChannel,
     vscode.window.registerUriHandler(uriHandler),
     authManager,
     gitBridge,
     commentManager,
+    diagnosticManager,
+    statusBar,
+    vscode.languages.registerCodeActionsProvider(
+      { scheme: 'file' },
+      new ScanDrixCodeActionProvider(diagnosticManager),
+      { providedCodeActionKinds: ScanDrixCodeActionProvider.providedCodeActionKinds },
+    ),
     vscode.workspace.registerTextDocumentContentProvider(REVIEWED_DIFF_SCHEME, diffProvider),
     vscode.window.registerWebviewViewProvider('scandrix.reviewPanel', webviewProvider),
     vscode.window.createTreeView('scandrix.findingsView', { treeDataProvider: findingsTree, showCollapseAll: true }),
@@ -70,6 +87,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.window.createTreeView('scandrix.historyView', { treeDataProvider: historyTree }),
   );
 
+  void cleanupStalePromptTempFiles();
   await gitBridge.initialize();
 
   let sessionMeta: AuthSessionMeta | null = await authManager.getSessionMeta();
@@ -95,7 +113,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const pushPanelState = (): void => {
     const settings = getExtensionSettings();
     const findings = activeSession?.findings ?? [];
-    webviewProvider.postState({
+    const panelState: ReviewPanelState = {
       signedIn: sessionMeta !== null,
       isTrusted: settings.isTrusted,
       region: settings.region,
@@ -114,6 +132,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       })),
       reviewRunning: activeAbort !== null,
       activeReviewId: activeAbort ? (activeSession?.reviewId ?? null) : null,
+      activeSessionStatus: activeSession?.status ?? null,
       progressStage,
       progressMessage,
       progressPercent,
@@ -123,7 +142,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       autoReviewMode: settings.autoReviewMode,
       findingsCount: findings.filter((f) => !f.isNitpick && f.status === 'open').length,
       nitpicksCount: findings.filter((f) => f.isNitpick && f.status === 'open').length,
-    });
+    };
+    webviewProvider.postState(panelState);
+    statusBar.update(panelState);
   };
 
   const authorizedFetch = async (url: string, init: RequestInit): Promise<Response> => {
@@ -178,6 +199,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             diffProvider.registerSnapshot(finding);
           }
           commentManager.upsertFindingThread(finding, targetSession.repoRoot);
+          diagnosticManager.syncFindings(targetSession.findings, targetSession.repoRoot);
           findingsTree.setFindings(targetSession.findings, targetSession.repoRoot);
           nitpicksTree.setFindings(targetSession.findings, targetSession.repoRoot);
           void sessionStore.upsertSession(targetSession);
@@ -197,12 +219,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (onCompleted) {
             await onCompleted();
           }
+          // Refresh hourly quota/plan metadata after completion so sidebar usage badge stays accurate.
+          void authManager.syncSessionFromBackend().then((meta) => {
+            if (meta) {
+              sessionMeta = meta;
+              pushPanelState();
+            }
+          });
           statusBanner = {
             kind: 'success',
             text: `Review complete: ${summary.findings_count} issue(s), ${summary.nitpicks_count} nitpick(s).`,
           };
           historyTree.setSessions(sessionStore.listSessions(targetSession.repoRoot, targetSession.branch));
-          notifyReviewComplete(summary.findings_count, summary.nitpicks_count);
+          notifyReviewComplete(summary.findings_count, summary.nitpicks_count, outputChannel);
         },
         onError: async (err) => {
           targetSession.status = targetSession.findings.length > 0 ? 'PARTIAL' : 'FAILED';
@@ -222,6 +251,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const list = session?.findings ?? [];
     findingsTree.setFindings(list, root);
     nitpicksTree.setFindings(list, root);
+    diagnosticManager.syncFindings(list, root);
     for (const f of list) {
       if (f.beforeText !== undefined || f.afterText !== undefined) {
         diffProvider.registerSnapshot(f);
@@ -311,7 +341,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }, 300);
   };
 
-  const runReview = async (triggerReason: 'manual' | 'auto' | 'prompt' = 'manual'): Promise<void> => {
+  const runReview = async (
+    triggerReason: 'manual' | 'auto' | 'prompt' | 'retry' | 'single-file' = 'manual',
+    onlyRelPath?: string,
+  ): Promise<void> => {
     const token = await authManager.getValidAccessToken();
     if (!token) {
       statusBanner = { kind: 'warning', text: 'Sign in to ScanDrix before running a review.' };
@@ -331,9 +364,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     await refreshGitCandidates(true);
-    const chosen = candidates.filter((c) => c.selected);
+    const chosen = onlyRelPath
+      ? candidates.filter((c) => c.path === onlyRelPath)
+      : candidates.filter((c) => c.selected);
     if (chosen.length === 0) {
-      statusBanner = { kind: 'info', text: 'No changed files selected for review.' };
+      statusBanner = {
+        kind: 'info',
+        text: onlyRelPath
+          ? `No uncommitted or branch changes found for ${onlyRelPath}.`
+          : 'No changed files selected for review.',
+      };
       pushPanelState();
       return;
     }
@@ -345,18 +385,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       baseBranch,
     );
     let filesToSend = chosen;
-    if (checkpoint && checkpoint.baseSha === cachedBaseSha) {
-      filesToSend = chosen.filter((c) => checkpoint.fileHashes[c.path] !== c.sha256);
-      if (filesToSend.length === 0) {
-        statusBanner = { kind: 'info', text: 'No new changes since last review for this scope.' };
-        pushPanelState();
-        if (triggerReason === 'manual') {
-          vscode.window.showInformationMessage('ScanDrix: No new changes since last review.');
+    // Bypass incremental checkpoint dedup when explicitly retrying or reviewing a single file.
+    if (triggerReason !== 'retry' && triggerReason !== 'single-file') {
+      if (checkpoint && checkpoint.baseSha === cachedBaseSha) {
+        filesToSend = chosen.filter((c) => checkpoint.fileHashes[c.path] !== c.sha256);
+        if (filesToSend.length === 0) {
+          statusBanner = { kind: 'info', text: 'No new changes since last review for this scope.' };
+          pushPanelState();
+          if (triggerReason === 'manual') {
+            vscode.window.showInformationMessage('ScanDrix: No new changes since last review.');
+          }
+          return;
         }
-        return;
+      } else if (checkpoint && checkpoint.baseSha !== cachedBaseSha) {
+        await sessionStore.invalidateCheckpointsForBranch(repoDesc.rootPath, repoDesc.branch);
       }
-    } else if (checkpoint && checkpoint.baseSha !== cachedBaseSha) {
-      await sessionStore.invalidateCheckpointsForBranch(repoDesc.rootPath, repoDesc.branch);
     }
 
     let totalBytes = 0;
@@ -372,7 +415,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     if (boundedFiles.length === 0) {
-      statusBanner = { kind: 'error', text: 'Selected diff exceeds 4 MiB upload limit. Deselect large files and retry.' };
+      statusBanner = {
+        kind: 'error',
+        text: 'Selected diff exceeds the 3.5 MB local upload budget (4 MiB server limit). Deselect large files and retry.',
+      };
       pushPanelState();
       return;
     }
@@ -384,7 +430,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     progressMessage = `Submitting ${boundedFiles.length} file(s)...`;
     progressPercent = 10;
     statusBanner = skippedOverBudget.length > 0
-      ? { kind: 'warning', text: `Skipped ${skippedOverBudget.length} file(s) due to 4 MiB payload limit.` }
+      ? {
+          kind: 'warning',
+          text: `Skipped ${skippedOverBudget.length} file(s) due to the 3.5 MB local upload budget (4 MiB server limit).`,
+        }
       : null;
     pushPanelState();
 
@@ -393,7 +442,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-ScanDrix-IDE-Version': '0.1.0',
+          'X-ScanDrix-IDE-Version': extensionVersion,
         },
         signal: abortCtrl.signal,
         body: JSON.stringify({
@@ -502,10 +551,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     if (revId) {
       const { apiBaseUrl } = getExtensionSettings();
-      void authorizedFetch(`${apiBaseUrl}/v1/ide/reviews/${encodeURIComponent(revId)}/cancel`, {
-        method: 'POST',
-      }).catch(() => undefined);
+      try {
+        const res = await authorizedFetch(`${apiBaseUrl}/v1/ide/reviews/${encodeURIComponent(revId)}/cancel`, {
+          method: 'POST',
+        });
+        if (!res.ok) {
+          outputChannel.appendLine(`[cancel] Failed cancelling review ${revId}: HTTP ${res.status}`);
+          statusBanner = {
+            kind: 'warning',
+            text: `Stopped locally, but server cancel returned HTTP ${res.status}.`,
+          };
+          pushPanelState();
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        outputChannel.appendLine(`[cancel] Failed cancelling review ${revId}: ${msg}`);
+        statusBanner = {
+          kind: 'warning',
+          text: 'Stopped locally, but could not notify the ScanDrix server to cancel.',
+        };
+        pushPanelState();
+      }
     }
+  };
+
+  const reviewCurrentFile = async (): Promise<void> => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== 'file') {
+      vscode.window.showInformationMessage('Open a repository file to review it with ScanDrix.');
+      return;
+    }
+    const fileFsPath = editor.document.uri.fsPath;
+    const matchedRepo = repos.find((r) => {
+      const rel = path.relative(r.rootPath, fileFsPath);
+      return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+    });
+    if (!matchedRepo) {
+      vscode.window.showWarningMessage('Active file is not inside a detected Git repository.');
+      return;
+    }
+    activeRepoRoot = matchedRepo.rootPath;
+    baseBranch = matchedRepo.defaultBaseBranch;
+    const relPosix = path.relative(matchedRepo.rootPath, fileFsPath).split(path.sep).join('/');
+    await runReview('single-file', relPosix);
   };
 
   const resolveFindingArg = (arg?: unknown): { finding: IdeFinding; repoRoot: string } | undefined => {
@@ -538,6 +626,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
     findingsTree.setFindings(activeSession?.findings ?? [], root);
     nitpicksTree.setFindings(activeSession?.findings ?? [], root);
+    diagnosticManager.syncFindings(activeSession?.findings ?? [], root);
     pushPanelState();
   };
 
@@ -599,6 +688,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           break;
         case 'startReview':
           await runReview('manual');
+          break;
+        case 'reviewCurrentFile':
+          await reviewCurrentFile();
+          break;
+        case 'retryReview':
+          await runReview('retry');
+          break;
+        case 'resumeReview':
+          if (activeSession?.status === 'PROCESSING') {
+            await resumeIfInFlight(activeSession);
+          }
           break;
         case 'cancelReview':
           await cancelActiveReview();
@@ -691,6 +791,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('scandrix.signInManualCode', () => authManager.signInWithManualCode()),
     vscode.commands.registerCommand('scandrix.signInSelfHosted', () => authManager.configureSelfHostedAndSignIn()),
     vscode.commands.registerCommand('scandrix.signOut', () => authManager.signOut()),
+    vscode.commands.registerCommand('scandrix.reviewCurrentFile', () => reviewCurrentFile()),
+    vscode.commands.registerCommand('scandrix.retryReview', async (session?: PersistedReviewSession) => {
+      if (session) {
+        activeRepoRoot = session.repoRoot;
+        scope = session.scope;
+        baseBranch = session.baseRef;
+      }
+      await runReview('retry');
+    }),
+    vscode.commands.registerCommand('scandrix.resumeReview', async (session?: PersistedReviewSession) => {
+      const target = session ?? activeSession;
+      if (target && target.status === 'PROCESSING') {
+        activeRepoRoot = target.repoRoot;
+        renderSessionIntoViews(target);
+        await resumeIfInFlight(target);
+      }
+    }),
     vscode.commands.registerCommand('scandrix.switchRepository', async () => {
       if (repos.length === 0) return;
       const pick = await vscode.window.showQuickPick(
@@ -896,7 +1013,11 @@ export function deactivate(): void {
   // Disposables cleaned up by ExtensionContext
 }
 
-function notifyReviewComplete(findingsCount: number, nitpicksCount: number): void {
+function notifyReviewComplete(
+  findingsCount: number,
+  nitpicksCount: number,
+  outputChannel: vscode.OutputChannel,
+): void {
   const settings = getExtensionSettings();
   if (settings.completionNotifications) {
     vscode.window.showInformationMessage(
@@ -904,17 +1025,26 @@ function notifyReviewComplete(findingsCount: number, nitpicksCount: number): voi
     );
   }
   if (settings.reviewCompletionSound && !vscode.env.remoteName) {
-    playSubtleCompletionSound();
+    playSubtleCompletionSound(outputChannel);
   }
 }
 
-function playSubtleCompletionSound(): void {
+function playSubtleCompletionSound(outputChannel: vscode.OutputChannel): void {
+  const handleErr = (tool: string) => (err: Error | null) => {
+    if (err) {
+      outputChannel.appendLine(`[sound] Failed playing completion sound via ${tool}: ${err.message}`);
+    }
+  };
   if (process.platform === 'darwin') {
-    execFile('afplay', ['/System/Library/Sounds/Glass.aiff'], () => undefined);
+    execFile('afplay', ['/System/Library/Sounds/Glass.aiff'], handleErr('afplay'));
   } else if (process.platform === 'win32') {
-    execFile('powershell', ['-NoProfile', '-Command', '[System.Media.SystemSounds]::Asterisk.Play()'], () => undefined);
+    execFile(
+      'powershell',
+      ['-NoProfile', '-Command', '[System.Media.SystemSounds]::Asterisk.Play()'],
+      handleErr('powershell'),
+    );
   } else {
-    execFile('paplay', ['/usr/share/sounds/freedesktop/stereo/complete.oga'], () => undefined);
+    execFile('paplay', ['/usr/share/sounds/freedesktop/stereo/complete.oga'], handleErr('paplay'));
   }
 }
 

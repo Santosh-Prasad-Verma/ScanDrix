@@ -15,11 +15,14 @@ export async function streamReviewEvents(
   refreshAccessToken: () => Promise<string | null>,
   signal: AbortSignal,
   handlers: StreamHandlers,
+  options?: { fetchImpl?: typeof fetch; maxRetries?: number; retryBaseMs?: number },
 ): Promise<void> {
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const maxRetries = options?.maxRetries ?? 4;
+  const retryBaseMs = options?.retryBaseMs ?? 1000;
   let lastEventId: string | undefined;
   let attempt = 0;
   let refreshedOn401 = false;
-  const maxRetries = 4;
 
   while (!signal.aborted) {
     try {
@@ -37,7 +40,7 @@ export async function streamReviewEvents(
         headers['Last-Event-ID'] = lastEventId;
       }
 
-      const res = await fetch(`${baseUrl}/v1/ide/reviews/${encodeURIComponent(reviewId)}/stream`, {
+      const res = await fetchImpl(`${baseUrl}/v1/ide/reviews/${encodeURIComponent(reviewId)}/stream`, {
         method: 'GET',
         headers,
         signal,
@@ -59,15 +62,26 @@ export async function streamReviewEvents(
       }
 
       refreshedOn401 = false;
-      attempt = 0;
+      const startEventId = lastEventId;
       const reader = res.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
+      let sawTerminalEvent = false;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
-          return;
+          // Process any trailing event frame lacking a double newline terminator.
+          if (buffer.trim()) {
+            const finished = dispatchSseBlock(buffer, (id) => {
+              lastEventId = id;
+            }, handlers);
+            if (finished) {
+              sawTerminalEvent = true;
+            }
+            buffer = '';
+          }
+          break;
         }
         buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
@@ -80,11 +94,21 @@ export async function streamReviewEvents(
             lastEventId = id;
           }, handlers);
           if (finished) {
+            sawTerminalEvent = true;
             reader.cancel().catch(() => undefined);
             return;
           }
         }
       }
+
+      if (sawTerminalEvent) {
+        return;
+      }
+      // Only reset retry backoff when the stream actually made forward progress with a new event ID.
+      if (lastEventId !== undefined && lastEventId !== startEventId) {
+        attempt = 0;
+      }
+      throw new Error('Review stream ended unexpectedly before completion.');
     } catch (err) {
       if (signal.aborted) {
         return;
@@ -95,7 +119,8 @@ export async function streamReviewEvents(
         return;
       }
       attempt++;
-      await new Promise((r) => setTimeout(r, Math.min(1000 * 2 ** attempt, 10_000)));
+      const delayMs = retryBaseMs <= 0 ? 0 : Math.min(retryBaseMs * 2 ** attempt, 10_000);
+      await new Promise((r) => setTimeout(r, delayMs));
     }
   }
 }
@@ -125,7 +150,18 @@ export function dispatchSseBlock(
     return false;
   }
 
-  const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(dataLines.join('\n'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      handlers.onWarning(`Ignored malformed "${eventType}" stream event payload.`);
+      return false;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    handlers.onWarning(`Ignored malformed "${eventType}" stream event (invalid JSON).`);
+    return false;
+  }
   switch (eventType) {
     case 'progress':
       handlers.onProgress(

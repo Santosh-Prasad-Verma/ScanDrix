@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.scandrix.dev/schemas/rules.schema.json",
+  "title": "ScanDrix Repository Review Rules",
+  "description": "Configuration schema for .scandrix/rules.json and .drixy/rules.json workspace review rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "rules"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Rule file schema version."
+    },
+    "rules": {
+      "type": "array",
+      "description": "List of custom repository review rules.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "severity"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9._-]+$",
+            "description": "Stable identifier for the rule."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Short human-readable rule title."
+          },
+          "description": {
+            "type": "string",
+            "description": "Detailed explanation of what to flag and why."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"],
+            "description": "Severity assigned to findings matching this rule."
+          },
+          "category": {
+            "type": "string",
+            "description": "Optional category label (e.g. Security, Performance, Correctness)."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Optional regex or structural pattern hint."
+          },
+          "paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional glob patterns scoping where this rule applies."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether the rule is active during reviews."
+          },
+          "guidance": {
+            "type": "string",
+            "description": "Optional remediation instructions surfaced in Fix with AI prompts."
+          }
+        }
+      }
+    }
+  }
+}

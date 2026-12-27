@@ -132,6 +132,7 @@ export interface ReviewPanelState {
   }>;
   reviewRunning: boolean;
   activeReviewId: string | null;
+  activeSessionStatus: PersistedReviewSession['status'] | null;
   progressStage: string;
   progressMessage: string;
   progressPercent: number;

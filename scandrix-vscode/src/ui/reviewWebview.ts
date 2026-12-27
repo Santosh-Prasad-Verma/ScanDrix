@@ -17,6 +17,9 @@ export type WebviewAction =
   | { type: 'toggleFile'; path: string; selected: boolean }
   | { type: 'toggleAllFiles'; selected: boolean }
   | { type: 'startReview' }
+  | { type: 'reviewCurrentFile' }
+  | { type: 'retryReview' }
+  | { type: 'resumeReview' }
   | { type: 'cancelReview' }
   | { type: 'openSettings' }
   | { type: 'refreshFiles' };

@@ -1,3 +1,4 @@
+import * as fs from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { getExtensionSettings } from '../config/settings';
 import type { AgentType, IdeFinding } from '../types';
@@ -7,6 +8,23 @@ import {
   type TerminalCliAgent,
   writeSecurePromptTempFile,
 } from './safeTerminal';
+
+const activeTerminalTempFiles = new Map<vscode.Terminal, string>();
+let terminalCleanupRegistered = false;
+
+function trackTerminalTempFile(terminal: vscode.Terminal, tempPath: string): void {
+  activeTerminalTempFiles.set(terminal, tempPath);
+  if (!terminalCleanupRegistered) {
+    terminalCleanupRegistered = true;
+    vscode.window.onDidCloseTerminal((closed) => {
+      const file = activeTerminalTempFiles.get(closed);
+      if (file) {
+        activeTerminalTempFiles.delete(closed);
+        void fs.rm(file, { force: true }).catch(() => undefined);
+      }
+    });
+  }
+}
 
 const EXTENSION_AGENT_MAP: Record<string, { extId: string; command: string; label: string }> = {
   cline: { extId: 'saoudrizwan.claude-dev', command: 'cline.openInNewTab', label: 'Cline' },
@@ -149,6 +167,7 @@ async function dispatchToAgent(prompt: string, agentType: AgentType, autoStart: 
       terminalOptions.shellArgs = ['-NoLogo', '-NoProfile'];
     }
     const term = vscode.window.createTerminal(terminalOptions);
+    trackTerminalTempFile(term, tempPath);
     term.show(true);
     term.sendText(cmd, autoStart);
     return;
@@ -164,12 +183,15 @@ async function tryOpenNativeChat(prompt: string, autoStart: boolean): Promise<bo
       cmd: 'workbench.action.chat.open',
       args: [{ query: prompt, isPartialQuery: !autoStart }],
     },
-    {
-      // Cursor composer fallback
+  ];
+  // Only invoke Cursor composer shortcut when autoStart is explicitly enabled,
+  // since composer.startComposerPrompt submits immediately rather than prefilling.
+  if (autoStart) {
+    candidates.push({
       cmd: 'composer.startComposerPrompt',
       args: [prompt],
-    },
-  ];
+    });
+  }
 
   for (const { cmd, args } of candidates) {
     try {

@@ -9,16 +9,19 @@ import {
   extractTicketRefs,
   isContainedInRoot,
   looksBinaryContent,
+  resolveSafeRepoPath,
   scrubSecretsFromText,
   shouldSkipCandidatePath,
 } from '../src/git/safetyFilter.ts';
 import {
   buildSafeTerminalInvocation,
+  cleanupStalePromptTempFiles,
   MAX_POSIX_INLINE_PROMPT_BYTES,
   writeSecurePromptTempFile,
 } from '../src/handoff/safeTerminal.ts';
-import { dispatchSseBlock } from '../src/stream/sseClient.ts';
+import { dispatchSseBlock, streamReviewEvents } from '../src/stream/sseClient.ts';
 import { findMatchingLineWindow, hashLineRange } from '../src/ui/lineAnchor.ts';
+import { mapSeverityToDiagnosticCode } from '../src/ui/severityMap.ts';
 
 test('safetyFilter keeps shader files and skips minified CSS, lockfiles, and .env files', () => {
   assert.equal(shouldSkipCandidatePath('shaders/water.glsl').skip, false);
@@ -237,4 +240,101 @@ test('executeCoordinatedRefresh serializes concurrent windows and avoids logout 
   } finally {
     await fs.rm(lockDir, { recursive: true, force: true });
   }
+});
+
+test('resolveSafeRepoPath blocks traversal, absolute paths, drive letters, and null bytes', () => {
+  const repoRoot = path.resolve('/tmp/scandrix-repo');
+  assert.equal(resolveSafeRepoPath(repoRoot, 'src/auth/login.ts'), path.join(repoRoot, 'src', 'auth', 'login.ts'));
+  assert.equal(resolveSafeRepoPath(repoRoot, '../secret.txt'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, 'src/../../etc/passwd'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, '..\\outside.ts'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, '/etc/passwd'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, 'C:\\Windows\\System32\\cmd.exe'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, 'src/ok.ts\0.png'), null);
+  assert.equal(resolveSafeRepoPath(repoRoot, '.'), null);
+});
+
+test('dispatchSseBlock tolerates malformed JSON frames and streamReviewEvents fails cleanly on premature EOF', async () => {
+  const warnings: string[] = [];
+  const errors: Error[] = [];
+  let calls = 0;
+
+  const malformedHandled = dispatchSseBlock(
+    'event: finding\ndata: {not-valid-json',
+    () => undefined,
+    {
+      onProgress: () => undefined,
+      onFinding: () => assert.fail('must not emit finding on invalid JSON'),
+      onWarning: (msg) => warnings.push(msg),
+      onComplete: () => undefined,
+      onError: (e) => errors.push(e),
+    },
+  );
+  assert.equal(malformedHandled, false);
+  assert.equal(warnings.length, 1);
+  assert.equal(errors.length, 0);
+
+  const eofFetch = (async () => {
+    calls += 1;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('id: evt-1\nevent: progress\ndata: {"stage":"analyzing","message":"ok"}\n\n'));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  }) as typeof fetch;
+
+  await streamReviewEvents(
+    'https://api.test.local',
+    'rev-1',
+    async () => 'token',
+    async () => null,
+    new AbortController().signal,
+    {
+      onProgress: () => undefined,
+      onFinding: () => undefined,
+      onWarning: () => undefined,
+      onComplete: () => assert.fail('must not report complete on EOF'),
+      onError: (e) => errors.push(e),
+    },
+    { fetchImpl: eofFetch, maxRetries: 1, retryBaseMs: 0 },
+  );
+  assert.equal(calls, 2);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!.message, /ended unexpectedly/i);
+});
+
+test('cleanupStalePromptTempFiles deletes only old scandrix-fix temp files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scandrix-cleanup-test-'));
+  const oldHex = '0'.repeat(32);
+  const newHex = '1'.repeat(32);
+  const oldFile = path.join(tmpDir, `scandrix-fix-${oldHex}.md`);
+  const newFile = path.join(tmpDir, `scandrix-fix-${newHex}.md`);
+  const unrelated = path.join(tmpDir, 'keep-me.md');
+  try {
+    await fs.writeFile(oldFile, 'old', 'utf8');
+    await fs.writeFile(newFile, 'new', 'utf8');
+    await fs.writeFile(unrelated, 'other', 'utf8');
+    const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    await fs.utimes(oldFile, oldDate, oldDate);
+    await fs.utimes(unrelated, oldDate, oldDate);
+
+    const removed = await cleanupStalePromptTempFiles(24 * 60 * 60 * 1000, tmpDir);
+    assert.equal(removed, 1);
+    await assert.rejects(() => fs.access(oldFile));
+    await fs.access(newFile);
+    await fs.access(unrelated);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mapSeverityToDiagnosticCode maps severities and nitpicks accurately', () => {
+  assert.equal(mapSeverityToDiagnosticCode('CRITICAL', false), 'error');
+  assert.equal(mapSeverityToDiagnosticCode('HIGH', false), 'error');
+  assert.equal(mapSeverityToDiagnosticCode('MEDIUM', false), 'warning');
+  assert.equal(mapSeverityToDiagnosticCode('LOW', false), 'info');
+  assert.equal(mapSeverityToDiagnosticCode('INFO', false), 'hint');
+  assert.equal(mapSeverityToDiagnosticCode('HIGH', true), 'hint');
 });

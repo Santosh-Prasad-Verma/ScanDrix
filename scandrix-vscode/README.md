@@ -71,7 +71,7 @@ Before uploading any diff, the extension also applies:
 
 - **Built-in exclusions:** Skips common credential files (`.env`, `.env.*`, `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `.npmrc`, `.pypirc`), lockfiles, minified bundles (`.min.js`, `.min.css`, `.bundle.js`), and binary files.
 - **Repository containment:** Rejects symlinks that resolve outside the repository root.
-- **Payload limits:** Enforces a 2 MB per-file cap and a 3.5 MB total upload cap.
+- **Payload limits:** Enforces a 2 MB per-file cap and a 3.5 MB local upload budget (leaving headroom under the 4 MiB server limit).
 - **Pattern-based secret redaction:** Masks matching credential patterns before upload (private key blocks, AWS access keys, GitHub/GitLab PATs, Stripe/Anthropic/OpenAI/Slack tokens, JWTs, database connection URIs, GCP `private_key_id`, and generic secret assignments). Pattern matching lowers accidental exposure risk but cannot guarantee every secret format is caught.
 
 ## Security & Restricted Mode

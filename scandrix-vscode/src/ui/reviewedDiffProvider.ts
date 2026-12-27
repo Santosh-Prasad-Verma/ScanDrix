@@ -11,7 +11,10 @@ export class ReviewedDiffProvider implements vscode.TextDocumentContentProvider 
   readonly onDidChange = this.onDidChangeEmitter.event;
 
   registerSnapshot(finding: IdeFinding): { beforeUri: vscode.Uri; afterUri: vscode.Uri } {
-    const safeFile = finding.filePath.replace(/^\/+/, '');
+    const safeFile = path.posix
+      .normalize(String(finding.filePath ?? '').replace(/\\/g, '/'))
+      .replace(/^(\.\.\/)+/, '')
+      .replace(/^\/+/, '') || 'file';
     const beforeKey = `/before/${finding.reviewId}/${finding.id}/${safeFile}`;
     const afterKey = `/after/${finding.reviewId}/${finding.id}/${safeFile}`;
 
