@@ -49,7 +49,7 @@ func TestBYOKConnectionUseCaseProviderURLs(t *testing.T) {
 	azureRes := uc.Execute(context.Background(), ByokTestInput{
 		Provider: "azure_openai",
 		APIKey:   "test-azure-key",
-		BaseURL:  "https://example-resource.openai.azure.com",
+		BaseURL:  "https://example-resource.openai.azure.com.invalid",
 		ModelID:  "gpt-4o",
 	})
 	if !azureRes.Success {
@@ -134,7 +134,7 @@ func TestBYOKConnectionUseCase_EscapesAzureModelAndScrubsExactKey(t *testing.T) 
 	res := uc.Execute(context.Background(), ByokTestInput{
 		Provider: "azure_openai",
 		APIKey:   "myrawtok_9988776655",
-		BaseURL:  "https://example-resource.openai.azure.com",
+		BaseURL:  "https://example-resource.openai.azure.com.invalid",
 		ModelID:  "gpt-4o/../../admin",
 	})
 	if res.Success || res.Code != "auth" {
