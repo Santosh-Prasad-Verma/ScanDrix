@@ -115,6 +115,8 @@ evals/**/runs/
 # 3. Environment Variables & Secret Credentials (Master Rule 1.5)
 .env
 .env.*
+**/.env
+**/.env.*
 .env.prod
 .env.production
 .env.extra
@@ -124,8 +126,32 @@ evals/**/runs/
 *.pem
 *.key
 *.p12
+*.pfx
 *.crt
 *.cer
+*.jks
+*.keystore
+*.gpg
+*.kdbx
+*.ovpn
+**/id_rsa
+**/id_ed25519
+**/id_ecdsa
+**/.netrc
+**/.npmrc
+**/.htpasswd
+**/.aws/
+**/.ssh/
+secrets/
+**/secrets/
+credentials.json
+service-account*.json
+*-credentials.json
+*.sqlite
+*.sqlite3
+*.dump
+*.dump.sql
+*.backup.sql
 
 # 4. OS-Specific Metadata Files
 .DS_Store
@@ -168,14 +194,40 @@ MARKETING_LAUNCH_PACK.md
 extension.md
 
 # Scratch, draft & local temporary markdown files
+docs/plans/
 *.draft.md
 *.scratch.md
 *.tmp.md
+*.plan.md
+*.audit.md
+*.report.md
+*-notes.md
+*-draft.md
+*-scratch.md
+*-report.md
+*-audit.md
+*-plan.md
 *SCRATCH*.md
 *NOTES*.md
+AUDIT*.md
+REMEDIATION*.md
+PLAN*.md
+HANDOFF*.md
+STATUS*.md
+SUMMARY*.md
 TODO.md
 NOTES.md
 scratch.md
+CHANGELOG.local.md
+CLAUDE.local.md
+GEMINI.md
+.aider*
+.goose*
+.windsurf/
+.kiro/
+.trae/
+*.pid
+*.sock
 
 # 7. Terraform State & Provider Binaries
 # tfstate holds secrets in plaintext (RDS passwords, Secrets Manager values,
