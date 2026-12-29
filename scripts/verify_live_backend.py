@@ -23,11 +23,17 @@ SECURITY_HEADERS = (
 LEAK_MARKERS = ("goroutine ", "panic:", "SQLSTATE", "/app/internal/", "/build/cmd/")
 
 
+def tls_context():
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def request(base_url, method, path, headers=None, body=None, timeout=15):
     u = urllib.parse.urlparse(base_url)
     cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     port = u.port or (443 if u.scheme == "https" else 80)
-    conn = cls(u.hostname, port, timeout=timeout, context=ssl.create_default_context() if u.scheme == "https" else None) if u.scheme == "https" else cls(u.hostname, port, timeout=timeout)
+    conn = cls(u.hostname, port, timeout=timeout, context=tls_context()) if u.scheme == "https" else cls(u.hostname, port, timeout=timeout)
     t0 = time.perf_counter()
     try:
         conn.request(method, path, body=body, headers=headers or {})
@@ -41,7 +47,7 @@ def request(base_url, method, path, headers=None, body=None, timeout=15):
 
 
 def check_tls(hostname, port=443):
-    ctx = ssl.create_default_context()
+    ctx = tls_context()
     with socket.create_connection((hostname, port), timeout=10) as sock:
         with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
             cert = ssock.getpeercert()
@@ -195,7 +201,7 @@ def load_stage(base_url, path, total_requests, concurrency, timeout=15):
         lats = []
         errs = 0
         conn = None
-        ctx = ssl.create_default_context() if use_https else None
+        ctx = tls_context() if use_https else None
         try:
             for _ in range(n):
                 t0 = time.perf_counter()
