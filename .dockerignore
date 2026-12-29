@@ -139,9 +139,6 @@ site/
 .claude/
 .vscode/
 .idea/
-**/*.md
-!skills/
-!skills/**
 !go.mod
 !go.sum
 **/Dockerfile*
