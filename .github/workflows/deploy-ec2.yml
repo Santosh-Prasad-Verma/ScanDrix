@@ -1,16 +1,6 @@
 name: "Deploy Backend to AWS EC2 (Production)"
 
 on:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      # Directory names are case-sensitive in Git path patterns. The website
-      # checkout is `ScanDrix-website` (capital S) and the dashboard checkout
-      # is `scandrix-dashboard` (lowercase s).
-      - 'ScanDrix-website/**'
-      - 'scandrix-dashboard/**'
-      - 'docs/**'
-      - '**.md'
   workflow_dispatch:
     inputs:
       allow_skip_offline:

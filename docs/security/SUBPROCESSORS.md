@@ -5,7 +5,7 @@ description: "Authorized cloud infrastructure, database, sandbox, AI inference, 
 
 # Subprocessors Registry — ScanDrix
 
-_Effective Date: December 6, 2026_
+_Effective Date: December 29, 2026_
 
 This registry lists third-party infrastructure, sandbox, AI inference, observability, email, billing, and customer-authorized integration providers used to operate **ScanDrix Cloud**.
 
@@ -14,16 +14,19 @@ This registry lists third-party infrastructure, sandbox, AI inference, observabi
 ## 1. Cloud Infrastructure, Storage & Queues
 | Subprocessor | Role | Location | Scope |
 | :--- | :--- | :--- | :--- |
-| **Amazon Web Services (AWS)** | Cloud compute, managed PostgreSQL/Redis, S3 artifact storage, AWS KMS CMEK, AWS Bedrock routing | US / EU / APAC (Configurable) | Cloud SaaS |
-| **Neon** | Primary managed PostgreSQL (`pgvector`) and Neon Object Storage (avatars/media) | US / EU / AP | Cloud SaaS |
-| **Cloudflare Inc.** | DNS, WAF, Cloudflare Turnstile bot protection, Cloudflare R2 storage rail, Cloudflare Queues failover | Global Edge | Cloud SaaS |
-| **Vercel Inc.** | Next.js web dashboard hosting & edge delivery | Global / US | Cloud SaaS |
+| **Hostless Cloud** | Primary container compute for `scandrix-api` (including webhook ingress) and `scandrix-worker` | Europe (Helsinki, FI — `hel1`) | Cloud SaaS |
+| **Cloudflare Inc.** | Hosting for `www.scandrix.dev` and `app.scandrix.dev` (Cloudflare Workers), DNS, WAF, Turnstile bot protection, plus optional R2/Queues failover | Global Edge | Cloud SaaS |
+| **Neon** | Primary managed PostgreSQL (`pgvector`) and Neon Object Storage (avatars/media) | Asia-Pacific (Singapore — `aws-ap-southeast-1`) | Cloud SaaS |
+| **Upstash** | Managed serverless Redis (rate limiting, distributed locks, budget/cache state) and optional QStash job dispatch | Global / project-selectable | Cloud SaaS |
+| **CloudAMQP (RabbitMQ)** | Managed AMQP message broker for asynchronous review and webhook queues | Provider-selectable | Cloud SaaS |
+| **Doppler** | Secrets management and environment variable injection for staging/production services (no customer source code) | United States | Cloud SaaS |
+| **Amazon Web Services (AWS)** | Optional customer-configured S3 artifact storage, AWS KMS CMEK, and AWS Bedrock routing (no active primary API/worker compute) | US / EU / APAC (Configurable) | Optional / Customer-Configured |
 | **Backblaze Inc. (B2)** | S3-compatible zstd review artifact storage rail when configured | US / EU | Cloud SaaS (Optional Rail) |
 
 ## 2. Execution Sandboxes
 | Subprocessor | Role | Notes |
 | :--- | :--- | :--- |
-| **E2B / Vercel Sandbox** | Ephemeral isolated code execution & rule verification sandboxes on Cloud when enabled | `internal/sandbox/factory.go` cascades in `auto` mode across configured sandbox tokens (production restricts auto-failover to E2B); self-hosted deployments may use Podman/Docker or local dev sandbox fallback in non-production environments. |
+| **E2B / Vercel Sandbox / InstaBox / Sandscale** | Ephemeral isolated code execution & rule verification sandboxes on Cloud when enabled | `internal/sandbox/factory.go` cascades in `auto` mode (`E2B` → `E2B Fallback` → `Vercel Sandbox` → `InstaBox` → `Sandscale`). In production/staging, fallback tiers require explicit `SANDBOX_PROD_FALLBACK_PROVIDERS` allowlisting; currently disabled when `SANDBOX_PROVIDER=null`. |
 
 ## 3. AI Model & Inference Providers
 ScanDrix Cloud operates inference under enterprise non-training API terms where offered by providers. Customers requiring dedicated contractual Zero Data Retention or regional isolation can supply **BYOK** credentials pinned via `StrictGDPR` or `PrivateVPCOnly`.

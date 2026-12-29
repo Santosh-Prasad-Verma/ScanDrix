@@ -5,10 +5,10 @@ description: "Technical overview of ScanDrix security architecture, PostgreSQL F
 
 # ScanDrix Enterprise Security Whitepaper
 
-_Updated December 8, 2026_
+_Updated December 29, 2026_
 
 ## 1. Architecture Overview
-ScanDrix is built with Go microservices (`cmd/server`, `cmd/webhooks`, `cmd/worker`, `cmd/mcp-manager`, `cmd/migrate`) and a Next.js web dashboard (`scandrix-dashboard`), designed for high-isolation multi-tenant Cloud SaaS and air-gapped self-hosted Enterprise deployments:
+ScanDrix is built with Go services (`cmd/api`, `cmd/worker`, `cmd/mcp-manager`, `cmd/migrate`) and Next.js web apps (`scandrix-dashboard`, `ScanDrix-website`), deployed on **Hostless Cloud** (`hel1`, Helsinki, Finland) and **Cloudflare Workers** in Cloud SaaS or on customer-managed infrastructure for self-hosted Enterprise deployments:
 - **Database Isolation:** PostgreSQL 16 + `pgvector` across migrations `001`–`095`, enforcing `FORCE ROW LEVEL SECURITY` on **105 tenant-scoped tables** running as non-superuser `scandrix_runtime` (`0` unguarded bypasses verified in `internal/database/rls_bypass_test.go`).
 - **Queue & Ephemeral State:** Redis 7.2 for distributed locks, token-bucket rate limiters, SSE review streams, and webhook replay protection; RabbitMQ 3.13 quorum queues with optional failover adapters.
 - **Artifact Storage:** Dual-rail zstd-compressed S3-compatible object storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Neon Object Storage), bypassed automatically when ZDR is enabled.
@@ -30,6 +30,6 @@ ScanDrix is built with Go microservices (`cmd/server`, `cmd/webhooks`, `cmd/work
 - **Zero Data Retention:** `RetentionPurgeCron` runs hourly (`internal/enterprise/retention/purger.go`) to delete `review_artifacts` and scrub `pull_request_reviews.summary` (`[PURGED_ZERO_RETENTION]`).
 
 ## 5. Compliance Alignment & Evidence Export
-ScanDrix technical controls are engineered in alignment with **SOC 2 CC6.1**, **ISO 27001 A.8**, and **HIPAA 164.312**, supported by immutable `audit_logs`, an API compliance snapshot without fabricated scores, and **Evidence Pack PDF export** (`/workspaces/{workspaceId}/audit-logs/evidence-pack?format=pdf`). Formal third-party audit reports are shared under NDA as issued.
+ScanDrix technical controls are designed with **SOC 2 CC6.1**, **ISO 27001 A.8**, and **HIPAA 164.312** control areas in mind, supported by immutable `audit_logs`, an API compliance snapshot without fabricated scores, and **Evidence Pack PDF export** (`/workspaces/{workspaceId}/audit-logs/evidence-pack?format=pdf`). **Independent SOC 2, ISO 27001, and HIPAA audits/certifications have not yet been completed.**
 
 Security inquiries and vulnerability disclosures: `security@scandrix.dev`.
