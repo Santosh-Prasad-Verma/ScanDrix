@@ -1,0 +1,5 @@
+build:
+  system: "docker"
+dockerfile_path: "./docker/api.Dockerfile"
+working_directory: "/"
+build_context_directory: "/"
