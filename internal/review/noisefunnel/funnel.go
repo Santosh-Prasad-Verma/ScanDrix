@@ -521,6 +521,56 @@ func isDeterministicAnalyzerFinding(f models.CodeFinding) bool {
 	return false
 }
 
+// IsHeuristicAnalyzerFinding reports whether f originated from a pattern/heuristic
+// rule engine (Semgrep, ast-grep, built-in regex rules, or custom T0 detectors)
+// rather than a compiler/SAST deterministic analyzer such as go vet, gosec, CodeQL,
+// or govulncheck.
+func IsHeuristicAnalyzerFinding(f models.CodeFinding) bool {
+	if f.Evidence == nil {
+		return false
+	}
+	if isHeuristicAnalyzerTag(f.Evidence.RuleID) {
+		return true
+	}
+	for _, span := range f.Evidence.ASTSpans {
+		if isHeuristicAnalyzerTag(span) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsUnverifiedHeuristicFinding reports whether f is a heuristic/pattern analyzer
+// finding that has not been explicitly promoted to VerifierVerdict="verified".
+func IsUnverifiedHeuristicFinding(f models.CodeFinding) bool {
+	if !IsHeuristicAnalyzerFinding(f) {
+		return false
+	}
+	return f.Evidence == nil || !strings.EqualFold(strings.TrimSpace(f.Evidence.VerifierVerdict), "verified")
+}
+
+func isHeuristicAnalyzerTag(raw string) bool {
+	tag := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(tag, "analyzer:semgrep:") ||
+		strings.HasPrefix(tag, "analyzer:ast-grep:") ||
+		strings.HasPrefix(tag, "analyzer:rule:") ||
+		strings.HasPrefix(tag, "analyzer:t0:")
+}
+
+func isHeuristicAnalyzerFinding(f models.CodeFinding) bool {
+	return IsHeuristicAnalyzerFinding(f)
+}
+
+func isVerifiedDeterministicAnalyzer(f models.CodeFinding) bool {
+	if !isDeterministicAnalyzerFinding(f) {
+		return false
+	}
+	if !isHeuristicAnalyzerFinding(f) {
+		return true
+	}
+	return f.Evidence != nil && strings.EqualFold(strings.TrimSpace(f.Evidence.VerifierVerdict), "verified")
+}
+
 func findingLineSpan(f models.CodeFinding) int {
 	if f.StartLine <= 0 && f.EndLine <= 0 {
 		return 1 << 30
@@ -537,13 +587,14 @@ func findingLineSpan(f models.CodeFinding) int {
 }
 
 func betterEvidence(a, b models.CodeFinding) bool {
-	// PreferAnalyzerKeep (Kodus pattern): deterministic scanner provenance beats LLM prose.
-	anA, anB := isDeterministicAnalyzerFinding(a), isDeterministicAnalyzerFinding(b)
+	// PreferAnalyzerKeep (Kodus pattern): verified deterministic scanner provenance beats LLM prose,
+	// while unverified heuristic Semgrep/AST/rule/T0 alerts must not override verified LLM findings.
+	anA, anB := isVerifiedDeterministicAnalyzer(a), isVerifiedDeterministicAnalyzer(b)
 	if anA != anB {
 		return anA
 	}
-	verifiedA := a.Evidence != nil && a.Evidence.VerifierVerdict == "verified"
-	verifiedB := b.Evidence != nil && b.Evidence.VerifierVerdict == "verified"
+	verifiedA := a.Evidence != nil && strings.EqualFold(strings.TrimSpace(a.Evidence.VerifierVerdict), "verified")
+	verifiedB := b.Evidence != nil && strings.EqualFold(strings.TrimSpace(b.Evidence.VerifierVerdict), "verified")
 	if verifiedA != verifiedB {
 		return verifiedA
 	}
@@ -566,15 +617,29 @@ func betterEvidence(a, b models.CodeFinding) bool {
 
 // PartitionForPrecisionTiers separates findings into inline-eligible candidates
 // (deterministic-confirmed or evidence-verified CRITICAL/HIGH/MEDIUM) and collapsed
-// summary-only items (unverified candidates, LOW/INFO, style/perf hints).
+// summary-only items (unverified candidates, unverified heuristic alerts, LOW/INFO, style/perf hints).
 func PartitionForPrecisionTiers(findings []models.CodeFinding, maxInline int) (inline []models.CodeFinding, collapsed []models.CodeFinding) {
+	return PartitionForPrecisionTiersWithMinSeverity(findings, maxInline, models.SeverityMedium)
+}
+
+// PartitionForPrecisionTiersWithMinSeverity applies the precision-tier split with an explicit
+// minimum inline severity floor (LOW/INFO and unverified heuristic analyzer alerts are always collapsed).
+func PartitionForPrecisionTiersWithMinSeverity(findings []models.CodeFinding, maxInline int, minSeverity models.FindingSeverity) (inline []models.CodeFinding, collapsed []models.CodeFinding) {
+	minRank := severityRank(minSeverity)
+	if minRank < severityRank(models.SeverityMedium) {
+		minRank = severityRank(models.SeverityMedium)
+	}
 	eligible := make([]models.CodeFinding, 0, len(findings))
 	for _, f := range findings {
-		if f.Severity == models.SeverityLow || f.Severity == models.SeverityInfo {
+		if severityRank(f.Severity) < minRank {
 			collapsed = append(collapsed, f)
 			continue
 		}
-		// Only withhold when Evidence explicitly marks the finding unverified/pending.
+		if IsUnverifiedHeuristicFinding(f) {
+			collapsed = append(collapsed, f)
+			continue
+		}
+		// Only withhold non-heuristic findings when Evidence explicitly marks them unverified/pending.
 		if f.Evidence != nil {
 			v := strings.ToLower(strings.TrimSpace(f.Evidence.VerifierVerdict))
 			if v == "unverified" && !isDeterministicAnalyzerFinding(f) {
@@ -593,10 +658,10 @@ func PartitionForPrecisionTiers(findings []models.CodeFinding, maxInline int) (i
 
 func inlinePriority(f models.CodeFinding) int {
 	score := severityRank(f.Severity) * 10
-	if isDeterministicAnalyzerFinding(f) {
+	if isVerifiedDeterministicAnalyzer(f) {
 		score += 8
 	}
-	if f.Evidence != nil && f.Evidence.VerifierVerdict == "verified" {
+	if f.Evidence != nil && strings.EqualFold(strings.TrimSpace(f.Evidence.VerifierVerdict), "verified") {
 		score += 5
 	}
 	if f.Evidence != nil && f.Evidence.Confidence != nil {

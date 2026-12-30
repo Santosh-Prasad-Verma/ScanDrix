@@ -312,3 +312,126 @@ func TestProcessDedup_CrossStreamAnalyzerVsLLMByDefectConcept(t *testing.T) {
 		t.Fatalf("expected deterministic analyzer finding to survive PreferAnalyzerKeep, got %+v", kept[0].Evidence)
 	}
 }
+
+func TestHeuristicAnalyzerProvenance_RuleAndT0(t *testing.T) {
+	prefixes := []struct {
+		name   string
+		ruleID string
+	}{
+		{name: "rule", ruleID: "analyzer:rule:SECURITY_INJECTION"},
+		{name: "t0", ruleID: "analyzer:t0:CustomRegexDetector"},
+		{name: "semgrep", ruleID: "analyzer:semgrep:go.sql"},
+		{name: "ast-grep", ruleID: "analyzer:ast-grep:go.exec"},
+	}
+
+	for _, tc := range prefixes {
+		t.Run(tc.name, func(t *testing.T) {
+			unverified := finding("SQL injection vulnerability in query", models.SeverityCritical, 16)
+			unverified.Evidence = &models.FindingEvidence{
+				RuleID:          tc.ruleID,
+				VerifierVerdict: "unverified",
+			}
+			emptyVerdict := finding("SQL injection vulnerability in query", models.SeverityCritical, 16)
+			emptyVerdict.Evidence = &models.FindingEvidence{
+				RuleID: tc.ruleID,
+			}
+			verified := finding("SQL injection vulnerability in query", models.SeverityCritical, 16)
+			verified.Evidence = &models.FindingEvidence{
+				RuleID:          tc.ruleID,
+				VerifierVerdict: "verified",
+			}
+			verifiedLLM := finding("SQL injection vulnerability in query", models.SeverityHigh, 15)
+			verifiedLLM.EndLine = 18
+			verifiedLLM.Evidence = &models.FindingEvidence{
+				VerifierVerdict: "verified",
+			}
+
+			if !IsHeuristicAnalyzerFinding(unverified) {
+				t.Fatalf("expected IsHeuristicAnalyzerFinding=true for %s", tc.ruleID)
+			}
+			if !IsUnverifiedHeuristicFinding(unverified) {
+				t.Fatalf("expected IsUnverifiedHeuristicFinding=true for unverified %s", tc.ruleID)
+			}
+			if !IsUnverifiedHeuristicFinding(emptyVerdict) {
+				t.Fatalf("expected IsUnverifiedHeuristicFinding=true for empty verdict %s", tc.ruleID)
+			}
+			if IsUnverifiedHeuristicFinding(verified) {
+				t.Fatalf("expected IsUnverifiedHeuristicFinding=false for verified %s", tc.ruleID)
+			}
+			if isVerifiedDeterministicAnalyzer(unverified) {
+				t.Fatalf("unverified %s must not be treated as verified deterministic analyzer", tc.ruleID)
+			}
+			if !isVerifiedDeterministicAnalyzer(verified) {
+				t.Fatalf("verified %s must be treated as verified deterministic analyzer", tc.ruleID)
+			}
+
+			// Unverified heuristic loses to verified LLM in betterEvidence and Process dedup.
+			if betterEvidence(unverified, verifiedLLM) {
+				t.Fatalf("unverified %s must lose to verified LLM finding", tc.ruleID)
+			}
+			if !betterEvidence(verifiedLLM, unverified) {
+				t.Fatalf("verified LLM finding must beat unverified %s", tc.ruleID)
+			}
+			keptUnv := SelectKept(Process([]Input{{Finding: unverified}, {Finding: verifiedLLM}}, nil))
+			if len(keptUnv) != 1 || keptUnv[0].ID != verifiedLLM.ID {
+				t.Fatalf("expected verified LLM to win dedup against unverified %s, got %+v", tc.ruleID, keptUnv)
+			}
+
+			// Verified heuristic wins against verified LLM in betterEvidence and Process dedup.
+			if !betterEvidence(verified, verifiedLLM) {
+				t.Fatalf("verified %s must beat verified LLM finding", tc.ruleID)
+			}
+			keptVer := SelectKept(Process([]Input{{Finding: verified}, {Finding: verifiedLLM}}, nil))
+			if len(keptVer) != 1 || keptVer[0].ID != verified.ID {
+				t.Fatalf("expected verified %s to win dedup against verified LLM, got %+v", tc.ruleID, keptVer)
+			}
+
+			// PartitionForPrecisionTiersWithMinSeverity collapses unverified/empty heuristic findings
+			// and promotes them once VerifierVerdict="verified".
+			inline, collapsed := PartitionForPrecisionTiersWithMinSeverity([]models.CodeFinding{unverified, emptyVerdict}, 10, models.SeverityMedium)
+			if len(inline) != 0 || len(collapsed) != 2 {
+				t.Fatalf("expected unverified/empty %s collapsed out of inline comments, got inline=%d collapsed=%d", tc.ruleID, len(inline), len(collapsed))
+			}
+			inlineVer, collapsedVer := PartitionForPrecisionTiersWithMinSeverity([]models.CodeFinding{verified}, 10, models.SeverityMedium)
+			if len(inlineVer) != 1 || len(collapsedVer) != 0 || inlineVer[0].ID != verified.ID {
+				t.Fatalf("expected verified %s inline-eligible, got inline=%d collapsed=%d", tc.ruleID, len(inlineVer), len(collapsedVer))
+			}
+		})
+	}
+
+	// Heuristic prefix placed in ASTSpans is also classified as heuristic.
+	spanHeuristic := finding("Regex rule hit", models.SeverityHigh, 10)
+	spanHeuristic.Evidence = &models.FindingEvidence{
+		ASTSpans:        []string{"analyzer:rule:regex-hit"},
+		VerifierVerdict: "unverified",
+	}
+	if !IsHeuristicAnalyzerFinding(spanHeuristic) || !IsUnverifiedHeuristicFinding(spanHeuristic) {
+		t.Fatal("expected heuristic prefix in ASTSpans to be detected as unverified heuristic")
+	}
+
+	// Verified compiler/SAST analyzers are NOT heuristic and stay inline-eligible.
+	for _, detRule := range []string{"analyzer:gosec:G101", "analyzer:govet:printf", "analyzer:codeql:go/sqli", "analyzer:govulncheck:GO-2026-0001"} {
+		det := finding("Deterministic issue", models.SeverityHigh, 20)
+		det.Evidence = &models.FindingEvidence{RuleID: detRule, VerifierVerdict: "unverified"}
+		if IsHeuristicAnalyzerFinding(det) || IsUnverifiedHeuristicFinding(det) {
+			t.Fatalf("deterministic analyzer %s must not be classified as heuristic", detRule)
+		}
+		if !isVerifiedDeterministicAnalyzer(det) {
+			t.Fatalf("deterministic analyzer %s must be treated as verified deterministic", detRule)
+		}
+		inline, collapsed := PartitionForPrecisionTiersWithMinSeverity([]models.CodeFinding{det}, 10, models.SeverityHigh)
+		if len(inline) != 1 || len(collapsed) != 0 {
+			t.Fatalf("expected deterministic analyzer %s inline-eligible, got inline=%d collapsed=%d", detRule, len(inline), len(collapsed))
+		}
+	}
+
+	// Explicit minSeverity=HIGH collapses MEDIUM findings.
+	med := finding("Verified medium finding", models.SeverityMedium, 30)
+	med.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+	hi := finding("Verified high finding", models.SeverityHigh, 31)
+	hi.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+	inline, collapsed := PartitionForPrecisionTiersWithMinSeverity([]models.CodeFinding{hi, med}, 10, models.SeverityHigh)
+	if len(inline) != 1 || inline[0].ID != hi.ID || len(collapsed) != 1 || collapsed[0].ID != med.ID {
+		t.Fatalf("expected HIGH inline and MEDIUM collapsed, got inline=%d collapsed=%d", len(inline), len(collapsed))
+	}
+}

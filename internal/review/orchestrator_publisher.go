@@ -22,6 +22,7 @@ import (
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/gates"
 	"github.com/scandrix/backend/internal/review/knowledge"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/internal/security/archreview"
 	"github.com/scandrix/backend/internal/triage"
 	"github.com/scandrix/backend/pkg/models"
@@ -73,7 +74,8 @@ func (o *Orchestrator) publishReviewOutcomes(
 	initialCommentID int64,
 	checkRunCompleted *bool,
 ) {
-	criticalCount, highCount := countSevereFindings(allFindings)
+	scoringFindings := filterNonAbstainedFindings(allFindings, synth.failed)
+	criticalCount, highCount := countSevereFindings(scoringFindings)
 	hasCriticalOrHigh := criticalCount > 0 || highCount > 0
 
 	adapter := o.platformAdapter
@@ -90,7 +92,20 @@ func (o *Orchestrator) publishReviewOutcomes(
 	case synth.failed:
 		summaryText = fmt.Sprintf("⚠️ **ScanDrix AI Review Incomplete:** Deep semantic review could not be completed.\n\n%s\n\nPlease trigger a re-scan via `@scandrix review`.", synth.errorMsg)
 		if len(allFindings) > 0 {
-			summaryText += fmt.Sprintf("\n\nScanDrix AST and static rule checks identified %d actionable findings before failure.", len(allFindings))
+			verifiedCount, hintCount := 0, 0
+			for _, f := range allFindings {
+				if noisefunnel.IsUnverifiedHeuristicFinding(f) {
+					hintCount++
+				} else {
+					verifiedCount++
+				}
+			}
+			if verifiedCount > 0 {
+				summaryText += fmt.Sprintf("\n\nScanDrix deterministic analyzers identified %d verified finding(s) before failure.", verifiedCount)
+			}
+			if hintCount > 0 {
+				summaryText += fmt.Sprintf("\n\n%d unverified static hint(s) were recorded as non-blocking notes because AI verification did not complete.", hintCount)
+			}
 		}
 	case hasCriticalOrHigh:
 		summaryText = fmt.Sprintf("ScanDrix detected %d actionable findings requiring resolution.", len(allFindings))
@@ -150,9 +165,9 @@ func (o *Orchestrator) publishReviewOutcomes(
 		if linkedIssuesMD != "" {
 			summaryMarkdown = strings.TrimSpace(summaryMarkdown) + "\n\n" + linkedIssuesMD
 		}
-		publishPlatformAdapterReview(ctx, adapter, task, allFindings, summaryMarkdown, summaryText, conclusion, commitStatusState)
+		publishPlatformAdapterReview(ctx, adapter, task, filterNonAbstainedFindings(allFindings, synth.failed), summaryMarkdown, summaryText, conclusion, commitStatusState)
 	}
-	o.syncTriageSignals(ctx, task, patches, allFindings, riskAssessment, archReport)
+	o.syncTriageSignals(ctx, task, patches, filterNonAbstainedFindings(allFindings, synth.failed), riskAssessment, archReport)
 }
 
 func (o *Orchestrator) syncTriageSignals(
@@ -290,7 +305,7 @@ func (o *Orchestrator) evaluateHarnessAssessments(
 		PullNumber:               task.PullNumber,
 		HeadSHA:                  task.HeadSHA,
 		Patches:                  patches,
-		Findings:                 allFindings,
+		Findings:                 filterNonAbstainedFindings(allFindings, synth.failed),
 		SecurityRiskInstructions: secInstructions,
 		SymbolIndex:              symIdx,
 		CallGraph:                callGraph,
@@ -662,7 +677,7 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 	}
 
 	inlineComments := filterInlineCommentsToDiff(patches, allFindings)
-	annotations := buildCheckRunAnnotations(allFindings)
+	annotations := buildCheckRunAnnotationsForOutcome(allFindings, synth.failed)
 	safeSummaryText := SanitizeMarkdownComment(summaryText)
 
 	event := decision.GitHubEvent
@@ -744,10 +759,25 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 }
 
 func buildCheckRunAnnotations(allFindings []models.CodeFinding) []github.CheckRunAnnotation {
+	return buildCheckRunAnnotationsForOutcome(allFindings, false)
+}
+
+func buildCheckRunAnnotationsForOutcome(allFindings []models.CodeFinding, synthFailed bool) []github.CheckRunAnnotation {
 	var annotations []github.CheckRunAnnotation
 	for _, f := range allFindings {
 		if len(annotations) >= 50 {
 			break
+		}
+		if synthFailed && noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			annotations = append(annotations, github.CheckRunAnnotation{
+				Path:            f.FilePath,
+				StartLine:       f.StartLine,
+				EndLine:         f.EndLine,
+				AnnotationLevel: "notice",
+				Title:           llm.RedactSecrets(fmt.Sprintf("[Unverified Hint · %s] %s", cardSeverityLabel(f.Severity), f.Title)),
+				Message:         llm.RedactSecrets(f.Description),
+			})
+			continue
 		}
 		level := "warning"
 		if f.Severity == models.SeverityCritical || f.Severity == models.SeverityHigh {
@@ -760,7 +790,7 @@ func buildCheckRunAnnotations(allFindings []models.CodeFinding) []github.CheckRu
 			StartLine:       f.StartLine,
 			EndLine:         f.EndLine,
 			AnnotationLevel: level,
-			Title:           llm.RedactSecrets(fmt.Sprintf("[%s] %s", f.Severity, f.Title)),
+			Title:           llm.RedactSecrets(fmt.Sprintf("[%s] %s", cardSeverityLabel(f.Severity), f.Title)),
 			Message:         llm.RedactSecrets(f.Description),
 		})
 	}
@@ -815,7 +845,7 @@ func (o *Orchestrator) attestReviewProvenance(ctx context.Context, task Executio
 		attestor = intoto.NewProvenanceAttestor(keyID, privKey, pubKey)
 	}
 
-	criticalCount, highCount := countSevereFindings(allFindings)
+	criticalCount, highCount := countSevereFindings(filterNonAbstainedFindings(allFindings, outcomeDecision.ReviewStatus == "INCOMPLETE"))
 	decision := outcomeDecision.ProvenanceDecision
 	if decision == "" {
 		decision = intoto.DecisionCommentOnly
@@ -887,6 +917,20 @@ func (o *Orchestrator) saveAttestation(ctx context.Context, task ExecutionTask, 
 				"review_id", task.ReviewID, "artifact", artifactName, "error", err)
 		}
 	}
+}
+
+func filterNonAbstainedFindings(allFindings []models.CodeFinding, synthFailed bool) []models.CodeFinding {
+	if !synthFailed || len(allFindings) == 0 {
+		return allFindings
+	}
+	out := make([]models.CodeFinding, 0, len(allFindings))
+	for _, f := range allFindings {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 func countSevereFindings(allFindings []models.CodeFinding) (criticalCount, highCount int) {
