@@ -48,6 +48,7 @@ import (
 	"github.com/scandrix/backend/internal/scm"
 	scmgithub "github.com/scandrix/backend/internal/scm/github"
 	scmgitlab "github.com/scandrix/backend/internal/scm/gitlab"
+	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/internal/storage"
 	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/internal/telemetry/beacon"
@@ -128,7 +129,14 @@ func main() {
 	}
 	defer dbClient.Close()
 	repo := database.NewRepository(dbClient)
-	byok.SetTenantKMSRouter(repo.TenantKMSRouter())
+	kmsFallback, kmsErr := kms.NewFallbackMasterKeyFromEnv(string(cfg.Environment))
+	if kmsErr != nil {
+		slog.Error("Platform KMS fallback initialization failed", "error", kmsErr)
+		os.Exit(1)
+	}
+	kmsRouter := kms.NewTenantKMSRouter(database.NewPgKMSBindingStore(dbClient), kmsFallback, kms.NewCloudProviderFromEnv)
+	repo.SetTenantKMSRouter(kmsRouter)
+	byok.SetTenantKMSRouter(kmsRouter)
 
 	// ═══════════════════════════════════════════════════════════════
 	// 3. REDIS PUB/SUB & RABBITMQ BROKER (Event bus & message queue setup)
