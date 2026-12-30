@@ -89,26 +89,37 @@ func main() {
 		slog.Info("GitHub App token rotator initialized in devserver", "app_id", githubAppID)
 	}
 
+	apiPublicURL := strings.TrimRight(firstNonEmptyDevEnv("API_PUBLIC_URL", "API_URL"), "/")
+	if apiPublicURL == "" {
+		apiPublicURL = fmt.Sprintf("http://localhost:%d", port)
+	}
+	devRedirect := func(explicit, provider string) string {
+		if explicit != "" {
+			return explicit
+		}
+		return apiPublicURL + "/api/v1/auth/oauth/" + provider + "/callback"
+	}
+
 	oauthService := oauth.NewOAuthService(
 		oauth.ProviderConfig{
 			ClientID:     firstNonEmptyDevEnv("GITHUB_OAUTH_CLIENT_ID"),
 			ClientSecret: firstNonEmptyDevEnv("GITHUB_OAUTH_CLIENT_SECRET"),
-			RedirectURI:  firstNonEmptyDevEnv("GITHUB_OAUTH_REDIRECT_URI"),
+			RedirectURI:  devRedirect(firstNonEmptyDevEnv("GITHUB_OAUTH_REDIRECT_URI"), "github"),
 		},
 		oauth.ProviderConfig{
-			ClientID:     firstNonEmptyDevEnv("GITLAB_OAUTH_CLIENT_ID"),
-			ClientSecret: firstNonEmptyDevEnv("GITLAB_OAUTH_CLIENT_SECRET"),
-			RedirectURI:  firstNonEmptyDevEnv("GITLAB_OAUTH_REDIRECT_URI", "GLOBAL_GITLAB_REDIRECT_URL"),
+			ClientID:     firstNonEmptyDevEnv("GITLAB_OAUTH_CLIENT_ID", "GLOBAL_GITLAB_CLIENT_ID"),
+			ClientSecret: firstNonEmptyDevEnv("GITLAB_OAUTH_CLIENT_SECRET", "GLOBAL_GITLAB_CLIENT_SECRET"),
+			RedirectURI:  devRedirect(firstNonEmptyDevEnv("GITLAB_OAUTH_REDIRECT_URI", "GLOBAL_GITLAB_REDIRECT_URL"), "gitlab"),
 		},
 		oauth.ProviderConfig{
 			ClientID:     firstNonEmptyDevEnv("BITBUCKET_OAUTH_CLIENT_ID"),
 			ClientSecret: firstNonEmptyDevEnv("BITBUCKET_OAUTH_CLIENT_SECRET"),
-			RedirectURI:  firstNonEmptyDevEnv("BITBUCKET_OAUTH_REDIRECT_URI"),
+			RedirectURI:  devRedirect(firstNonEmptyDevEnv("BITBUCKET_OAUTH_REDIRECT_URI"), "bitbucket"),
 		},
 	).WithGoogle(oauth.ProviderConfig{
 		ClientID:     firstNonEmptyDevEnv("GOOGLE_OAUTH_CLIENT_ID", "API_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
 		ClientSecret: firstNonEmptyDevEnv("GOOGLE_OAUTH_CLIENT_SECRET", "API_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
-		RedirectURI:  firstNonEmptyDevEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"),
+		RedirectURI:  devRedirect(firstNonEmptyDevEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"), "google"),
 	})
 	mockMailer := mailer.NewNoopSender()
 

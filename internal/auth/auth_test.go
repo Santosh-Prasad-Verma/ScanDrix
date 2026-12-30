@@ -476,3 +476,117 @@ func TestAuthMiddleware_QueryTokenRestriction(t *testing.T) {
 		t.Fatalf("expected HTTP 200 when passing Authorization header, got %d", recHeader.Code)
 	}
 }
+
+func TestAuthMiddleware_APIKeyVerificationAndLeastPrivilege(t *testing.T) {
+	authenticator := auth.NewAuthenticator("test-jwt-secret-for-apikeys-32bytes")
+	plainKey, expectedHash, err := auth.GenerateAPIKey()
+	if err != nil {
+		t.Fatalf("GenerateAPIKey: %v", err)
+	}
+
+	wsID := uuid.New()
+	keyID := uuid.New()
+
+	var seenRole models.UserRole
+	var seenWS uuid.UUID
+	var seenIssuedAt int64
+	var seenScopes []string
+	protected := authenticator.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.AccountProfileFromContext(r.Context())
+		c, _ := auth.ClaimsFromContext(r.Context())
+		ws, _ := auth.WorkspaceFromContext(r.Context())
+		if p != nil {
+			seenRole = p.Role
+		}
+		if c != nil {
+			seenIssuedAt = c.IssuedAt
+			seenScopes = c.Scopes
+		}
+		seenWS = ws
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Without validator wired, API key fails closed with 401.
+	reqNoVal := httptest.NewRequest(http.MethodGet, "/api/v1/triage/focus", nil)
+	reqNoVal.Header.Set("Authorization", "Bearer "+plainKey)
+	recNoVal := httptest.NewRecorder()
+	protected.ServeHTTP(recNoVal, reqNoVal)
+	if recNoVal.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when API key validator is unwired, got %d", recNoVal.Code)
+	}
+
+	// 2. Wire validator checking SHA-256 hash equality.
+	revoked := false
+	authenticator.SetAPIKeyValidator(func(_ context.Context, hashed string) (*auth.APIKeyIdentity, error) {
+		if revoked || !auth.ConstantTimeCompare(hashed, expectedHash) {
+			return nil, errors.New("invalid or revoked key")
+		}
+		return &auth.APIKeyIdentity{
+			KeyID:       keyID,
+			WorkspaceID: wsID,
+			Name:        "Drixy",
+			KeyPrefix:   plainKey[:16],
+			Scopes:      []string{"mcp:read", "triage:read"},
+		}, nil
+	})
+
+	for _, hdr := range [][2]string{
+		{"Authorization", "Bearer " + plainKey},
+		{"X-API-Key", plainKey},
+		{"X-Team-Key", plainKey},
+	} {
+		seenRole, seenWS, seenIssuedAt, seenScopes = "", uuid.Nil, -1, nil
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/triage/focus", nil)
+		req.Header.Set(hdr[0], hdr[1])
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s auth failed: got %d (%s)", hdr[0], rec.Code, rec.Body.String())
+		}
+		if seenWS != wsID || seenRole != models.RoleMember || seenIssuedAt != 0 || len(seenScopes) != 2 {
+			t.Fatalf("unexpected context via %s: ws=%s role=%s iat=%d scopes=%v", hdr[0], seenWS, seenRole, seenIssuedAt, seenScopes)
+		}
+	}
+
+	// 3. Revoked or bad key fails with 401 immediately.
+	revoked = true
+	reqRev := httptest.NewRequest(http.MethodGet, "/api/v1/triage/focus", nil)
+	reqRev.Header.Set("Authorization", "Bearer "+plainKey)
+	recRev := httptest.NewRecorder()
+	protected.ServeHTTP(recRev, reqRev)
+	if recRev.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked key, got %d", recRev.Code)
+	}
+
+	// 4. EnforceTokenScopes restricts scoped keys and blocks /api-keys for all API keys.
+	revoked = false
+	scopedHandler := authenticator.Middleware(auth.EnforceTokenScopes(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/api/v1/triage/focus", http.StatusOK},
+		{http.MethodPost, "/api/v1/triage/focus", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/reviews", http.StatusForbidden},
+		{http.MethodGet, "/api/v1/api-keys", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-API-Key", plainKey)
+		rec := httptest.NewRecorder()
+		scopedHandler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s with scopes [mcp:read triage:read]: want %d, got %d", tc.method, tc.path, tc.want, rec.Code)
+		}
+	}
+
+	// 5. Query-param token is rejected on non-terminal /events/ subpaths.
+	reqQ := httptest.NewRequest(http.MethodGet, "/api/v1/events/secret?token="+plainKey, nil)
+	recQ := httptest.NewRecorder()
+	protected.ServeHTTP(recQ, reqQ)
+	if recQ.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for ?token= on /events/secret, got %d", recQ.Code)
+	}
+}

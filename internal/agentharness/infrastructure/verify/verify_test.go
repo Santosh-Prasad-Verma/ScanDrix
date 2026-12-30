@@ -60,4 +60,27 @@ func TestExtractVerdict(t *testing.T) {
 		assert.Equal(t, "unverified", v.Confidence)
 		assert.Contains(t, v.Rationale, "withheld from inline posting")
 	})
+
+	t.Run("accepts string boolean keep and fenced final-text JSON fallback", func(t *testing.T) {
+		state := &contracts.RunState{
+			Steps: []contracts.RunStep{
+				{
+					Message: contracts.AgentMessage{
+						Role:    contracts.RoleAssistant,
+						Content: "```json\n{\"keep\":\"true\",\"rationale\":\"Confirmed deref at line 12\",\"confidence\":\"HIGH\"}\n```",
+					},
+				},
+			},
+		}
+		v := verify.ExtractVerdict(state)
+		assert.True(t, v.Keep)
+		assert.Equal(t, "high", v.Confidence)
+		assert.Contains(t, v.Rationale, "Confirmed deref")
+
+		// Prose JSON without rationale must fail closed.
+		bad := &contracts.RunState{
+			Steps: []contracts.RunStep{{Message: contracts.AgentMessage{Role: contracts.RoleAssistant, Content: `{"keep":true}`}}},
+		}
+		assert.False(t, verify.ExtractVerdict(bad).Keep)
+	})
 }

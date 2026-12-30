@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,6 +141,7 @@ func (c *WorkspacePlatformController) MountWriteRoutes(r chi.Router) {
 // MountBillingReadRoutes mounts ledger read endpoints protected by ActionRead on ResourceBilling.
 func (c *WorkspacePlatformController) MountBillingReadRoutes(r chi.Router) {
 	r.Get("/ledger/balance", c.HandleGetLedgerBalance)
+	r.Get("/billing/stripe/catalog", c.HandleGetStripeCatalog)
 }
 
 // MountBillingManageRoutes mounts Stripe billing endpoints protected by Owner-only ActionManage on ResourceBilling.
@@ -375,13 +377,37 @@ func (c *WorkspacePlatformController) resolveWorkspaceStripeCustomerID(r *http.R
 	return c.db.ResolveWorkspaceStripeCustomerID(r.Context(), wsID)
 }
 
+func (c *WorkspacePlatformController) HandleGetStripeCatalog(w http.ResponseWriter, r *http.Request) {
+	wsID, _, ok := requireWorkspaceAndActor(w, r)
+	if !ok {
+		return
+	}
+	prices := make([]stripe.PriceSpec, 0, len(c.stripeCatalog))
+	for _, spec := range c.stripeCatalog {
+		if spec.PriceID != "" && spec.CreditsPerUnit > 0 {
+			prices = append(prices, spec)
+		}
+	}
+	sort.Slice(prices, func(i, j int) bool {
+		return prices[i].PriceID < prices[j].PriceID
+	})
+	customerID, _ := c.resolveWorkspaceStripeCustomerID(r, wsID)
+	writePlatformJSON(w, http.StatusOK, map[string]any{
+		"stripe_configured":   c.stripeClient.Configured(),
+		"inr_provider":        "razorpay",
+		"currencies":          []string{"usd", "eur"},
+		"prices":              prices,
+		"has_stripe_customer": customerID != "",
+	})
+}
+
 func (c *WorkspacePlatformController) HandleCreateStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	wsID, _, ok := requireWorkspaceAndActor(w, r)
 	if !ok {
 		return
 	}
-	if c.stripeClient == nil {
-		writeJSONError(w, r, http.StatusServiceUnavailable, "Stripe client unavailable", nil)
+	if !c.stripeClient.Configured() {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "Stripe client unavailable (STRIPE_SECRET_KEY not configured)", nil)
 		return
 	}
 	var body struct {
@@ -451,8 +477,8 @@ func (c *WorkspacePlatformController) HandleCreateStripePOInvoice(w http.Respons
 	if !ok {
 		return
 	}
-	if c.stripeClient == nil {
-		writeJSONError(w, r, http.StatusServiceUnavailable, "Stripe client unavailable", nil)
+	if !c.stripeClient.Configured() {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "Stripe client unavailable (STRIPE_SECRET_KEY not configured)", nil)
 		return
 	}
 	var body struct {

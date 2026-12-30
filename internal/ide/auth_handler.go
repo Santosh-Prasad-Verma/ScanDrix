@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	authsvc "github.com/scandrix/backend/internal/api/services/auth"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/cache"
@@ -221,7 +222,7 @@ func (h *AuthHandler) HandleExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refreshToken := hex.EncodeToString(refreshBytes)
-	if err := h.repo.CreateRefreshToken(r.Context(), rec.UserID, refreshToken, time.Now().UTC().Add(h.cfg.RefreshTokenTTL)); err != nil {
+	if err := h.repo.CreateRefreshTokenForWorkspace(r.Context(), rec.UserID, rec.WorkspaceID, rec.UserRole, refreshToken, time.Now().UTC().Add(h.cfg.RefreshTokenTTL)); err != nil {
 		slog.Error("Failed persisting IDE refresh token", "user_id", rec.UserID, "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "token_persistence_failed", "Failed persisting session")
 		return
@@ -246,23 +247,29 @@ func (h *AuthHandler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, newRefresh, err := h.tokenService.RotateRefreshSession(r.Context(), h.repo, strings.TrimSpace(req.RefreshToken), h.cfg.RefreshTokenTTL)
+	randomBytes := make([]byte, 32)
+	if _, err := rand.Read(randomBytes); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "token_generation_failed", "Failed rotating refresh token")
+		return
+	}
+	newRefresh := hex.EncodeToString(randomBytes)
+
+	user, wsID, boundRole, err := h.repo.RotateRefreshTokenSessionWithWorkspace(r.Context(), strings.TrimSpace(req.RefreshToken), newRefresh, time.Now().UTC().Add(h.cfg.RefreshTokenTTL))
 	if err != nil {
 		switch {
-		case errors.Is(err, authsvc.ErrRefreshTokenReuse):
+		case errors.Is(err, database.ErrRefreshTokenReuse):
 			writeJSONError(w, http.StatusUnauthorized, "token_reuse_detected", "Refresh token reuse detected; session revoked")
 		default:
 			writeJSONError(w, http.StatusUnauthorized, "invalid_refresh_token", "Invalid or expired refresh token")
 		}
 		return
 	}
-	if user == nil || user.OrganizationID == nil {
+	if user == nil || wsID == uuid.Nil {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_session", "Workspace binding missing")
 		return
 	}
 
-	wsID := *user.OrganizationID
-	role := rbac.MapDatabaseRole(user.Role)
+	role := rbac.MapDatabaseRole(boundRole)
 	accessToken, err := h.authService.GenerateTokenWithEmail(user.UUID, wsID, role, user.Email)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "token_generation_failed", "Failed issuing access token")
@@ -288,11 +295,10 @@ func (h *AuthHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 		return
 	}
-	if _, err := h.tokenService.RevokeSession(r.Context(), h.repo, rt); err != nil {
-		if errors.Is(err, authsvc.ErrRevokeRefreshToken) || errors.Is(err, authsvc.ErrRevokeAccessTokens) {
-			writeJSONError(w, http.StatusServiceUnavailable, "logout_incomplete", "Failed revoking session")
-			return
-		}
+	// Scope IDE logout to this refresh token only so web/CLI/JetBrains sessions stay active.
+	if err := h.repo.MarkRefreshTokenUsed(r.Context(), rt); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "logout_incomplete", "Failed revoking IDE session")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
@@ -407,8 +413,12 @@ func (h *AuthHandler) readHourlyUsage(r *http.Request, wsID, userID string) *int
 	}
 	val, err := h.cacheClient.Raw().Get(r.Context(), hourlyRateLimitKey(wsID, userID, time.Now().UTC())).Result()
 	if err != nil {
-		var zero int64 = 0
-		return &zero
+		if errors.Is(err, redis.Nil) {
+			var zero int64 = 0
+			return &zero
+		}
+		// Never substitute 0 for a Redis outage (AGENTS.md Rule 2.7.2).
+		return nil
 	}
 	parsed, err := strconv.ParseInt(val, 10, 64)
 	if err != nil {

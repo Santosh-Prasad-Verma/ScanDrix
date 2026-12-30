@@ -27,6 +27,40 @@ func ExtractHunkLineBoundaries(patch *FilePatch) []LineInterval {
 	return intervals
 }
 
+// ExtractChangedLineIntervals returns contiguous right-side line intervals covering
+// only newly added lines (diff.LineAddition), excluding unchanged hunk context lines.
+// Use this for pre-existing-code / scope checks; keep ExtractHunkLineBoundaries for SCM 422 snapping.
+func ExtractChangedLineIntervals(patch *FilePatch) []LineInterval {
+	if patch == nil || len(patch.Hunks) == 0 {
+		return nil
+	}
+	var intervals []LineInterval
+	for _, hunk := range patch.Hunks {
+		runStart, runEnd := 0, 0
+		for _, ln := range hunk.Lines {
+			if ln.Type != LineAddition || ln.NewLineNo <= 0 {
+				if runStart > 0 {
+					intervals = append(intervals, LineInterval{StartLine: runStart, EndLine: runEnd})
+					runStart, runEnd = 0, 0
+				}
+				continue
+			}
+			if runStart == 0 {
+				runStart, runEnd = ln.NewLineNo, ln.NewLineNo
+			} else if ln.NewLineNo == runEnd+1 {
+				runEnd = ln.NewLineNo
+			} else {
+				intervals = append(intervals, LineInterval{StartLine: runStart, EndLine: runEnd})
+				runStart, runEnd = ln.NewLineNo, ln.NewLineNo
+			}
+		}
+		if runStart > 0 {
+			intervals = append(intervals, LineInterval{StartLine: runStart, EndLine: runEnd})
+		}
+	}
+	return intervals
+}
+
 // SnapFindingCoordinates aligns an AI-reported line span onto the nearest overlapping modified hunk.
 // If intervals is empty (binary or empty-hunk file) or the proposed finding does not overlap any modified
 // hunk in the diff, it returns 0, 0, false to signal that inline comments must be skipped to prevent SCM 422 errors.

@@ -292,4 +292,27 @@ func TestBitbucketRouterService(t *testing.T) {
 		impl := router.resolveService(orgData)
 		assert.Equal(t, server, impl)
 	})
+
+	t.Run("Server GetCloneParams omits embedded credentials and rejects empty host", func(t *testing.T) {
+		repo := types.RepositoryDescriptor{Owner: "PROJ", Name: "repo1"}
+		params, err := server.GetCloneParams(context.Background(), types.OrganizationAndTeamData{
+			AuthToken: "super-secret-token",
+			IntegrationCredentials: map[string]any{
+				"host":     "https://bitbucket.example.com",
+				"username": "ci-user",
+			},
+		}, repo)
+		require.NoError(t, err)
+		assert.Equal(t, "https://bitbucket.example.com/scm/proj/repo1.git", params.URL)
+		assert.NotContains(t, params.URL, "super-secret-token")
+		assert.Equal(t, "super-secret-token", params.Auth.Token)
+
+		_, err = server.GetCloneParams(context.Background(), types.OrganizationAndTeamData{
+			AuthToken: "tok",
+			IntegrationCredentials: map[string]any{
+				"host": "invalid-no-scheme",
+			},
+		}, repo)
+		require.Error(t, err)
+	})
 }

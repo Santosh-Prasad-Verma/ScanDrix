@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/agentharness/infrastructure/policies"
@@ -28,7 +33,8 @@ var VerdictSchema = contracts.JSONSchema{
 		"keep":       {Type: "boolean", Description: "true ONLY when proven with verbatim code evidence, concrete trigger->outcome trace, and upstream guard verification; false otherwise"},
 		"rationale":  {Type: "string", Description: "Technical proof confirming (file:line + trigger->outcome + guard check) or dropping the issue"},
 		"evidence":   {Type: "string", Description: "Verbatim code snippet(s) re-fetched from the repository (never a summary)"},
-		"confidence": {Type: "string", Enum: []string{"high", "medium", "low"}},
+		"confidence":         {Type: "string", Enum: []string{"high", "medium", "low"}},
+		"context_sufficient": {Type: "boolean", Description: "false if required manifests (package.json/go.mod/pyproject.toml/Cargo.toml) or callers/consumers needed to prove the claim are missing from the snapshot"},
 	},
 	Required: []string{"keep", "rationale"},
 }
@@ -58,6 +64,9 @@ type BuildVerifierSpecParams struct {
 	PreviousReviewDecisions []PreviousReviewDecision
 	LaneFocus               string
 	DisableReadLineGate     bool
+	// Optional independent second verifier for 2-of-2 cross-family inline consensus.
+	SecondaryVerifier       contracts.Verifier[FinderSuggestion]
+	SecondaryModelID        string
 }
 
 // VerifyUsage tracks token usage across verification runs.
@@ -95,6 +104,11 @@ DROP (keep=false) whenever ANY of these holds:
 - The claim is factually wrong, unreachable, or already intended behavior.
 - The claim asserts a race/TOCTOU condition against a single runtime/stdlib-atomic operation (e.g., CPython dict.setdefault/get on built-in hashable keys under the GIL, Go sync.Map single-method calls, Java ConcurrentHashMap.computeIfAbsent, atomic primitives) with no multi-step interleaving that corrupts state.
 - An error-handler or cleanup complaint assumes state was registered before the failure when upstream assertions/early returns prevent registering that state in the first place.
+- Speculative "might break / consider adding / sync-vs-async tradeoff" advice when the diff does not introduce a concrete runtime error, crash, wrong output, or security bypass.
+- Fixed/original-code critique: if the PR diff REMOVED or FIXED the flaw on "-" (deleted) lines and the claim critiques "the original code", "previous code", or pre-fix behavior, DROP (keep=false) unless the defect STILL exists on "+" (added/current) lines.
+- Pre-existing unchanged code: if the cited issue is strictly in untouched code not introduced or worsened by this PR's "+" lines, DROP (keep=false).
+- Unproven security claims: DROP (keep=false) any security finding without a concrete untrusted-source -> sink dataflow trace in the PR's "+" lines (never keep speculative "consider hardening", trusted/static heredocs, or first-run clone/install advice without demonstrated exploitability).
+- Missing framework/manifest/consumer context: before asserting ORM/runtime/library/OS defaults (e.g., TypeORM null handling, GC/retain semantics, shell expansion, WinGet fallback) or claiming a symbol/hash is unused or unhandled, check manifests (package.json, go.mod, pyproject.toml, Cargo.toml, *.csproj) and callers via grep/getCallers. If required context is missing or unverifiable, set keep=false, context_sufficient=false, confidence="low" — never guess framework defaults from memory.
 
 Note: genuine cross-file bugs, concurrency races, and security flaws ARE valid when all 3 proofs hold. Do not trust the finder's self-reported confidence.
 
@@ -103,7 +117,7 @@ Return JSON only via submitVerdict.`
 	prompt = fmt.Sprintf(`%s
 
 Required verification sequence:
-1. Call readFile with exact startLine/endLine for the cited location and copy the verbatim faulty snippet into evidence.
+1. Call readFile with exact startLine/endLine for the cited location (and gitDiff when checking whether a finding critiques removed "-" lines vs new "+" lines) and copy the verbatim faulty snippet into evidence.
 2. Call getCallers / grep to inspect 1-2 hops of callers, middleware, or sanitization/validation guards.
 3. Verify the concrete trigger/input -> wrong outcome path is actually reachable.
 4. Submit final verdict via submitVerdict:
@@ -210,7 +224,7 @@ func BuildVerifierAgentSpec(params BuildVerifierSpecParams) contracts.AgentSpec 
 		policies.NewBudgetPolicy(policies.DefaultBudgetPolicyOptions()),
 		policies.NewForceFinalizePolicy(policies.ForceFinalizePolicyOptions{
 			DoneToolName:    VerifyDoneTool,
-			WithinLastSteps: 1,
+			WithinLastSteps: 2,
 		}),
 	}
 
@@ -316,8 +330,35 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 		}
 	}
 
+	contextInsufficient := extractContextInsufficient(state)
+
 	applyReadLineGate := func(verdict contracts.Verdict) contracts.Verdict {
-		if !verdict.Keep || !enforceLineGate {
+		if !verdict.Keep {
+			return verdict
+		}
+		if contextInsufficient {
+			verdict.Keep = false
+			verdict.Confidence = "unverified"
+			const prefix = "insufficient cross-file/manifest context reported by verifier (withheld from inline posting)"
+			if verdict.Rationale != "" {
+				verdict.Rationale = prefix + ": " + verdict.Rationale
+			} else {
+				verdict.Rationale = prefix
+			}
+			return verdict
+		}
+		if strings.EqualFold(strings.TrimSpace(verdict.Confidence), "low") {
+			verdict.Keep = false
+			verdict.Confidence = "low"
+			const prefix = "low-confidence verifier verdict withheld from inline posting (prove-to-post gate)"
+			if verdict.Rationale != "" {
+				verdict.Rationale = prefix + ": " + verdict.Rationale
+			} else {
+				verdict.Rationale = prefix
+			}
+			return verdict
+		}
+		if !enforceLineGate {
 			return verdict
 		}
 		if ok, reason := ledger.VerifyReadRangeGrounding(item.RelevantFile, item.RelevantLinesStart, item.RelevantLinesEnd); !ok {
@@ -328,24 +369,160 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 			} else {
 				verdict.Rationale = reason
 			}
+			return verdict
+		}
+		if disproved, reason := disproveSyntaxClaim(ctx, s.params.Tools, toolCtx, item); disproved {
+			verdict.Keep = false
+			verdict.Confidence = "high"
+			verdict.Rationale = reason
 		}
 		return verdict
 	}
 
-	// Extract verdict from state artifacts
+	// Reuse verify.ExtractVerdict so flexible booleans and final-text JSON fallback
+	// behave identically across all verifier paths while remaining fail-closed.
+	verdict := applyReadLineGate(verify.ExtractVerdict(state))
+	if !verdict.Keep || s.params.SecondaryVerifier == nil {
+		return verdict, nil
+	}
+	if pModel, sModel := strings.TrimSpace(s.params.ModelID), strings.TrimSpace(s.params.SecondaryModelID); pModel != "" && sModel != "" && strings.EqualFold(pModel, sModel) {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("secondary verifier must use a distinct model family (both set to %q)", pModel),
+		}, nil
+	}
+	secVerdict, secErr := s.params.SecondaryVerifier.Verify(ctx, item, toolCtx)
+	if secErr != nil {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("secondary cross-family verifier error — withheld from inline posting: %v", secErr),
+		}, nil
+	}
+	if !secVerdict.Keep {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: secVerdict.Confidence,
+			Rationale:  "secondary cross-family verifier dropped: " + secVerdict.Rationale,
+		}, nil
+	}
+	return verdict, nil
+}
+
+func isSyntaxErrorClaim(claim string) bool {
+	lower := strings.ToLower(claim)
+	for _, kw := range []string{
+		"syntax error",
+		"invalid syntax",
+		"syntaxerror",
+		"parse error",
+		"non-default argument",
+		"unterminated string",
+		"unexpected token",
+		"cannot compile",
+		"fails to compile",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// disproveSyntaxClaim reads the full file (never a partial hunk) and runs a real parser
+// for .go, .json, and .py files when a claim alleges a syntax/parse error. Any missing
+// tool, truncation, or read error returns false so findings are never dropped without proof.
+func disproveSyntaxClaim(ctx context.Context, reg contracts.ToolRegistry, toolCtx contracts.ToolContext, item FinderSuggestion) (bool, string) {
+	if reg == nil || !isSyntaxErrorClaim(item.SuggestionContent) {
+		return false, ""
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(item.RelevantFile)))
+	if ext != ".go" && ext != ".json" && ext != ".py" {
+		return false, ""
+	}
+	readTool, ok := reg.Get("readFile")
+	if !ok {
+		return false, ""
+	}
+	res, err := readTool.Execute(toolCtx, map[string]any{"path": item.RelevantFile})
+	if err != nil || res.IsError {
+		return false, ""
+	}
+	raw := stripOuterNoncedSandboxWrapper(res.Output)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "[OUTLINE-FIRST:") || strings.Contains(trimmed, "... [TRUNCATED:") {
+		return false, ""
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	allNumbered := true
+	plain := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			plain = append(plain, "")
+			continue
+		}
+		if m := numberedLinePrefixRe.FindStringSubmatch(l); len(m) == 3 {
+			plain = append(plain, m[2])
+		} else {
+			allNumbered = false
+			break
+		}
+	}
+	if allNumbered {
+		raw = strings.Join(plain, "\n")
+	}
+
+	switch ext {
+	case ".go":
+		if _, err := parser.ParseFile(token.NewFileSet(), item.RelevantFile, raw, 0); err == nil {
+			return true, fmt.Sprintf("execution-grounded gate: go/parser parsed full %s with zero syntax errors", item.RelevantFile)
+		}
+	case ".json":
+		if json.Valid([]byte(raw)) {
+			return true, fmt.Sprintf("execution-grounded gate: encoding/json validated full %s cleanly", item.RelevantFile)
+		}
+	case ".py":
+		pyBin, err := exec.LookPath("python3")
+		if err != nil {
+			return false, ""
+		}
+		pyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(pyCtx, pyBin, "-c", "import ast,sys; ast.parse(sys.stdin.read())")
+		cmd.Stdin = strings.NewReader(raw)
+		if err := cmd.Run(); err == nil {
+			return true, fmt.Sprintf("execution-grounded gate: python3 ast.parse parsed full %s with zero syntax errors", item.RelevantFile)
+		}
+	}
+	return false, ""
+}
+
+func extractContextInsufficient(state *contracts.RunState) bool {
+	if state == nil {
+		return false
+	}
 	for i := len(state.Artifacts) - 1; i >= 0; i-- {
 		art := state.Artifacts[i]
-		if art.Type == VerifyDoneTool && art.Payload != nil {
-			payloadBytes, err := json.Marshal(art.Payload)
-			if err == nil {
-				var verdict contracts.Verdict
-				if err := json.Unmarshal(payloadBytes, &verdict); err == nil {
-					return applyReadLineGate(verdict), nil
-				}
+		if art.Type != VerifyDoneTool || art.Payload == nil {
+			continue
+		}
+		b, err := json.Marshal(art.Payload)
+		if err != nil {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil {
+			continue
+		}
+		if raw, ok := m["context_sufficient"]; ok {
+			if val, isBool := raw.(bool); isBool {
+				return !val
+			}
+			if s, isStr := raw.(string); isStr && strings.EqualFold(strings.TrimSpace(s), "false") {
+				return true
 			}
 		}
 	}
-
-	// Fail-closed fallback using verify utility
-	return applyReadLineGate(verify.ExtractVerdict(state)), nil
+	return false
 }

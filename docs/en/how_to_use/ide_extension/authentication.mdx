@@ -51,7 +51,7 @@ If your browser runs on a different machine from a remote SSH, WSL, or Dev Conta
 ## Data Residency & Self-Hosted Servers
 
 - **ScanDrix Cloud US (default):** `https://api.scandrix.dev` / `https://app.scandrix.dev` (`scandrix.accountRegion: "us"`).
-- **ScanDrix Cloud EU:** `https://eu.api.scandrix.dev` / `https://eu.app.scandrix.dev` (`scandrix.accountRegion: "eu"`).
+- **ScanDrix Cloud EU (reserved — not yet provisioned):** `https://eu.api.scandrix.dev` / `https://eu.app.scandrix.dev` (`scandrix.accountRegion: "eu"`). Use `us` or a self-hosted instance until EU hosting is live.
 - **Self-Hosted Instances:** Run **`ScanDrix: Configure Self-Hosted URL & Sign In`** (`scandrix.signInSelfHosted`) or set `scandrix.apiBaseUrl` and `scandrix.webBaseUrl`.
 
 <Note>
@@ -62,7 +62,7 @@ If your browser runs on a different machine from a remote SSH, WSL, or Dev Conta
 
 | Behavior | How it works |
 | --- | --- |
-| **Proactive & 401 Refresh** | `AuthManager` refreshes automatically within 60 seconds of expiry—and retries once on HTTP `401` both for REST calls and mid-stream SSE reconnects. |
-| **Single-Flight Lock** | Concurrent requests hitting an expired token share a single `refreshInFlight` promise so rotating refresh tokens never trigger reuse detection. |
+| **Proactive & 401 Refresh** | `AuthManager` refreshes automatically within 120 seconds of expiry—and retries once on HTTP `401` both for REST calls and mid-stream SSE reconnects. |
+| **Single-Flight & Cross-Window Lock** | Concurrent requests share an in-window `refreshInFlight` promise and coordinate across VS Code windows with an exclusive OS temp lockfile, re-reading `SecretStorage` after acquiring the lock so rotating refresh tokens do not trigger reuse detection. |
 | **Reuse Detection** | Refreshing rotates the 30-day token via `POST /v1/auth/ide/refresh`. Replaying a previously rotated token returns `401 token_reuse_detected` and revokes the session family. |
-| **Sign Out** | Running **`ScanDrix: Sign Out`** (`scandrix.signOut`) calls `POST /v1/auth/ide/logout` to revoke the refresh token and active access tokens server-side, then clears all `SecretStorage` keys locally. |
+| **Sign Out** | Running **`ScanDrix: Sign Out`** (`scandrix.signOut`) calls `POST /v1/auth/ide/logout` to mark the IDE refresh token used (without signing out web/CLI/JetBrains sessions), clears all `SecretStorage` keys locally, cancels active streams, and clears rendered findings/diagnostics. |

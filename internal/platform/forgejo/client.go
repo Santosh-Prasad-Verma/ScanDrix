@@ -34,12 +34,9 @@ type Adapter struct {
 // NewAdapter creates an authenticated Forgejo/Gitea client.
 func NewAdapter(baseURL, token string) *Adapter {
 	return &Adapter{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   token,
-		httpClient: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: netguard.WrapBoundedTransport(nil, netguard.DefaultMaxDiffBytes),
-		},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		token:      token,
+		httpClient: netguard.NewClient(30, forgejoNetguardOptions()),
 	}
 }
 

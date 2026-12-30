@@ -356,11 +356,12 @@ func isPrivateOrLocal(host string) bool {
 		return isPrivateOrLocalIP(ip)
 	}
 	ips, err := net.LookupIP(host)
-	if err == nil {
-		for _, resolvedIP := range ips {
-			if isPrivateOrLocalIP(resolvedIP) {
-				return true
-			}
+	if err != nil {
+		return true
+	}
+	for _, resolvedIP := range ips {
+		if isPrivateOrLocalIP(resolvedIP) {
+			return true
 		}
 	}
 	return false

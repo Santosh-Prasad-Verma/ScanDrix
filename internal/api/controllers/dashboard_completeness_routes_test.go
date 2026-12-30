@@ -295,7 +295,7 @@ func TestSSOConfigController_TestAndDomainVerificationTenantScoped(t *testing.T)
 	router := ctrl.Routes()
 
 	// Start SSO test session
-	startReq := `{"protocol":"saml","providerConfig":{"entryPoint":"https://idp.example.com/sso","idpIssuer":"https://idp.example.com","cert":"-----BEGIN CERTIFICATE-----\nMII=\n-----END CERTIFICATE-----"},"domains":["acme.io"]}`
+	startReq := `{"protocol":"saml","providerConfig":{"entryPoint":"https://198.51.100.10/sso","idpIssuer":"https://198.51.100.10","cert":"-----BEGIN CERTIFICATE-----\nMII=\n-----END CERTIFICATE-----"},"domains":["acme.io"]}`
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, reqWithProfile(http.MethodPost, "/test/start", startReq, wsA, userID, models.RoleOwner, "o@acme.io"))
 	require.Equal(t, http.StatusOK, rec.Code)

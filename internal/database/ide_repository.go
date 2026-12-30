@@ -218,7 +218,7 @@ func (r *Repository) UpdateIDEReviewState(ctx context.Context, workspaceID, revi
 	}
 	return r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
 		var completedAt *time.Time
-		if state == "COMPLETED" || state == "FAILED" || state == "CANCELLED" {
+		if state == "COMPLETED" || state == "PARTIAL" || state == "FAILED" || state == "CANCELLED" {
 			now := time.Now().UTC()
 			completedAt = &now
 		}
@@ -296,7 +296,14 @@ func (r *Repository) RecordIDEFindingFeedback(ctx context.Context, workspaceID, 
 	feedbackID := uuid.New()
 	err := r.client.ExecWithTenant(ctx, workspaceID, func(tx pgx.Tx) error {
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ide_findings WHERE id = $1 AND workspace_id = $2)`, findingID, workspaceID).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM ide_findings f
+				JOIN ide_reviews r ON r.id = f.review_id
+				WHERE f.id = $1 AND f.workspace_id = $2 AND r.workspace_id = $2 AND r.user_id = $3
+			)
+		`, findingID, workspaceID, userID).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {

@@ -15,6 +15,9 @@ import (
 // ErrTeamCLIKeyNotFound indicates a requested CLI key does not exist in the caller's workspace.
 var ErrTeamCLIKeyNotFound = errors.New("team CLI key not found")
 
+// ErrTeamNotFoundInWorkspace indicates a supplied team_id does not belong to the caller's workspace.
+var ErrTeamNotFoundInWorkspace = errors.New("team not found in workspace")
+
 // CreateTeamCLIKey persists a new hashed CLI/team API key under workspace RLS (PROD-005).
 func (r *Repository) CreateTeamCLIKey(
 	ctx context.Context,
@@ -39,6 +42,15 @@ func (r *Repository) CreateTeamCLIKey(
 
 	var out models.TeamCLIKey
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		if teamID != nil && *teamID != uuid.Nil {
+			var exists bool
+			if qErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.teams WHERE id = $1 AND workspace_id = $2)`, *teamID, wsID).Scan(&exists); qErr != nil {
+				return qErr
+			}
+			if !exists {
+				return ErrTeamNotFoundInWorkspace
+			}
+		}
 		return tx.QueryRow(ctx, `
 			INSERT INTO public.team_cli_key (
 				workspace_id, team_id, name, "keyHash", "keyPrefix", active, config, "expiresAt"
@@ -123,4 +135,52 @@ func (r *Repository) RevokeTeamCLIKey(ctx context.Context, wsID, keyID uuid.UUID
 		r.InvalidateWorkspaceCache(ctx, wsID, "checklist")
 	}
 	return err
+}
+
+// VerifyTeamCLIKeyByHash validates an active, unexpired API key hash across workspaces using
+// ExecAsSystem (required because team_cli_key has FORCE RLS before workspace context is bound)
+// and updates lastUsedAt throttled to once per minute.
+func (r *Repository) VerifyTeamCLIKeyByHash(ctx context.Context, keyHash string) (*models.TeamCLIKey, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("database unavailable")
+	}
+	cleanHash := strings.TrimSpace(keyHash)
+	if cleanHash == "" {
+		return nil, ErrTeamCLIKeyNotFound
+	}
+
+	var out models.TeamCLIKey
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		if qErr := tx.QueryRow(ctx, `
+			SELECT k.uuid, k.workspace_id, k.team_id, k.name, k."keyPrefix", k.active, k.config, k."lastUsedAt", k."expiresAt", k."createdAt", k."updatedAt"
+			FROM public.team_cli_key k
+			JOIN public.workspaces w ON w.id = k.workspace_id
+			WHERE k."keyHash" = $1
+			  AND k.active = true
+			  AND (k."expiresAt" IS NULL OR k."expiresAt" > now())
+			  AND UPPER(COALESCE(w.status::text, 'ACTIVE')) = 'ACTIVE'
+			LIMIT 1
+		`, cleanHash).Scan(
+			&out.ID, &out.WorkspaceID, &out.TeamID, &out.Name, &out.KeyPrefix, &out.Active, &out.Config,
+			&out.LastUsedAt, &out.ExpiresAt, &out.CreatedAt, &out.UpdatedAt,
+		); qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return ErrTeamCLIKeyNotFound
+			}
+			return qErr
+		}
+		if _, updErr := tx.Exec(ctx, `
+			UPDATE public.team_cli_key
+			SET "lastUsedAt" = now(), "updatedAt" = now()
+			WHERE uuid = $1
+			  AND ("lastUsedAt" IS NULL OR "lastUsedAt" < now() - interval '1 minute')
+		`, out.ID); updErr != nil {
+			return updErr
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

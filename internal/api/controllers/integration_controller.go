@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/dtos"
+	apiservices "github.com/scandrix/backend/internal/api/services"
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
@@ -192,64 +193,65 @@ func (c *IntegrationController) handleConnectSCM(w http.ResponseWriter, r *http.
 		return
 	}
 
-	req.Provider = models.SCMProvider(strings.ToLower(strings.TrimSpace(string(req.Provider))))
+	normProv, ok := normalizeSCMProvider(string(req.Provider))
+	if !ok {
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported SCM provider", nil)
+		return
+	}
+	req.Provider = normProv
 
-	accountName := ""
-	externalAccountID := ""
-	repoCount := 0
-	verifiedScopes := ""
-
-	if req.Provider == models.ProviderGitLab || req.Provider == models.ProviderBitbucket {
-		expectedNamespace := ""
-		if req.RepositoryID != nil && *req.RepositoryID != uuid.Nil && c.repo != nil {
-			repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
-			if listErr != nil {
-				writeJSONError(w, r, http.StatusInternalServerError, "failed verifying repository ownership", nil)
-				return
-			}
-			found := false
-			for _, tr := range repos {
-				if tr.ID == *req.RepositoryID {
-					if !strings.EqualFold(string(tr.Provider), string(req.Provider)) {
-						writeJSONError(w, r, http.StatusBadRequest, "repository provider mismatch", nil)
-						return
-					}
-					expectedNamespace = tr.NamespacePath
-					found = true
-					break
-				}
-			}
-			if !found {
-				writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
-				return
-			}
-		}
-
-		validator := c.tokenValidator
-		if validator == nil {
-			validator = NewDefaultSCMCloneTokenValidator()
-		}
-		res, valErr := validator.ValidateReadOnlyToken(r.Context(), req.Provider, req.BaseURL, req.AccessToken, expectedNamespace)
-		if valErr != nil {
-			code := "UNSAFE_TOKEN_SCOPE"
-			if errors.Is(valErr, ErrDisallowedSCMHost) {
-				code = "DISALLOWED_SCM_HOST"
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": valErr.Error(),
-				"code":  code,
-			})
+	expectedNamespace := ""
+	if (req.Provider == models.ProviderGitLab || req.Provider == models.ProviderBitbucket) &&
+		req.RepositoryID != nil && *req.RepositoryID != uuid.Nil && c.repo != nil {
+		repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
+		if listErr != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "failed verifying repository ownership", nil)
 			return
 		}
-		accountName = res.AccountName
-		externalAccountID = res.ExternalAccountID
-		repoCount = res.RepoCount
-		verifiedScopes = strings.Join(res.Scopes, ",")
-	} else if req.Provider == models.ProviderGitHub {
-		accountName, externalAccountID, repoCount = c.resolveGitHubIdentity(r.Context(), req.AccessToken)
+		found := false
+		for _, tr := range repos {
+			if tr.ID == *req.RepositoryID {
+				if !strings.EqualFold(string(tr.Provider), string(req.Provider)) {
+					writeJSONError(w, r, http.StatusBadRequest, "repository provider mismatch", nil)
+					return
+				}
+				expectedNamespace = tr.NamespacePath
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+			return
+		}
 	}
+
+	resolved, fail := validateAndResolveSCM(
+		r.Context(),
+		nil,
+		nil,
+		c.tokenValidator,
+		req.Provider,
+		req.BaseURL,
+		req.Organization,
+		req.Username,
+		req.AccessToken,
+		expectedNamespace,
+	)
+	if fail != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(fail.Status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": fail.Message,
+			"code":  fail.Code,
+		})
+		return
+	}
+
+	accountName := resolved.AccountName
+	externalAccountID := resolved.ExternalAccountID
+	repoCount := resolved.RepoCount
+	verifiedScopes := resolved.VerifiedScopes
 	if accountName == "" {
 		accountName = "Connected Account"
 	}
@@ -316,6 +318,8 @@ func (c *IntegrationController) handleConnectSCM(w http.ResponseWriter, r *http.
 				})
 			}
 		}
+		saveWorkspaceSCMMetadata(r.Context(), c.repo, wsID, req.Provider, resolved.Meta)
+		c.invalidateIntegrationCache(r.Context(), wsID)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -800,6 +804,7 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 			writeJSONError(w, r, http.StatusInternalServerError, "failed loading connections", nil)
 			return
 		}
+		scmMeta := apiservices.LoadSCMMetadataMap(r.Context(), c.repo, wsID)
 		for _, conn := range conns {
 			if !conn.IsConnected {
 				continue
@@ -812,6 +817,14 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 				"accountName": conn.AccountName,
 				"repoCount":   fmt.Sprintf("%d", conn.RepoCount),
 				"authType":    authType,
+			}
+			if meta, ok := scmMeta[string(conn.Provider)]; ok {
+				if meta.BaseURL != "" {
+					cfg["url"] = meta.BaseURL
+				}
+				if meta.Organization != "" {
+					cfg["organization"] = meta.Organization
+				}
 			}
 			if conn.InstallationID > 0 {
 				cfg["installationId"] = fmt.Sprintf("%d", conn.InstallationID)
@@ -832,7 +845,7 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 				ConnectionID:     conn.ID.String(),
 				ConnectionName:   conn.AccountName,
 				ReviewEnabled:    reviewEnabled,
-				PlatformName:     strings.ToUpper(string(conn.Provider)),
+				PlatformName:     dashboardPlatformName(conn.Provider),
 				OrganizationName: conn.AccountName,
 				IsSetupComplete:  true,
 				HasConnection:    true,
@@ -851,7 +864,7 @@ func (c *IntegrationController) handleGetConnections(w http.ResponseWriter, r *h
 
 func categoryForProvider(provider models.SCMProvider) string {
 	switch strings.ToLower(string(provider)) {
-	case "github", "gitlab", "bitbucket", "azure_devops", "gitea", "forgejo":
+	case "github", "gitlab", "bitbucket", "azure", "azure_repos", "azure_devops", "gitea", "forgejo":
 		return "CODE_MANAGEMENT"
 	default:
 		return "PROJECT_MANAGEMENT"
@@ -876,6 +889,9 @@ func (c *IntegrationController) handleCheckConnectionPlatform(w http.ResponseWri
 	}
 
 	platformFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("platform")))
+	if normPlat, ok := normalizeSCMProvider(platformFilter); ok {
+		platformFilter = strings.ToUpper(string(normPlat))
+	}
 	categoryFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("category")))
 	hasConnection := false
 
@@ -1066,6 +1082,26 @@ func resolveSCMTokenIdentity(ctx context.Context, client *http.Client, provider 
 				extID = strconv.FormatInt(u.ID, 10)
 			}
 			return u.Username, extID, repoCount
+		}
+		return "", "", 0
+	case models.ProviderBitbucket:
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.bitbucket.org/2.0/user", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", "", 0
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", "", 0
+		}
+		var u struct {
+			Username string `json:"username"`
+			UUID     string `json:"uuid"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&u) == nil && u.Username != "" {
+			return u.Username, u.UUID, 0
 		}
 		return "", "", 0
 	default:

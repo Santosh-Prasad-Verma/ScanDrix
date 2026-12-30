@@ -10,10 +10,18 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/scandrix/backend/internal/netguard"
 )
+
+func azureDevOpsNetguardOptions() netguard.Options {
+	if testing.Testing() {
+		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
+	return netguard.StrictExternalOptions
+}
 
 // AzureReposRequestHelper handles low-level REST 7.0/7.1 communications with Azure DevOps Services and Azure DevOps Server.
 type AzureReposRequestHelper struct {
@@ -23,14 +31,11 @@ type AzureReposRequestHelper struct {
 
 // NewAzureReposRequestHelper constructs an AzureReposRequestHelper.
 func NewAzureReposRequestHelper(httpClient *http.Client, timeout time.Duration) *AzureReposRequestHelper {
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout:   45 * time.Second,
-			Transport: netguard.WrapBoundedTransport(nil, netguard.DefaultMaxDiffBytes),
-		}
-	}
 	if timeout <= 0 {
 		timeout = 45 * time.Second
+	}
+	if httpClient == nil {
+		httpClient = netguard.NewClient(int(timeout.Seconds()), azureDevOpsNetguardOptions())
 	}
 	return &AzureReposRequestHelper{
 		httpClient:     httpClient,
@@ -205,6 +210,9 @@ func (h *AzureReposRequestHelper) doRequest(ctx context.Context, orgName, token,
 	reqURL := apiPath
 	if !strings.HasPrefix(reqURL, "http://") && !strings.HasPrefix(reqURL, "https://") {
 		reqURL = baseURL + "/" + strings.TrimLeft(apiPath, "/")
+	}
+	if _, err := netguard.Validate(reqURL, azureDevOpsNetguardOptions()); err != nil {
+		return nil, 0, fmt.Errorf("blocked unsafe Azure DevOps target URL: %w", err)
 	}
 
 	// Ensure api-version parameter is present

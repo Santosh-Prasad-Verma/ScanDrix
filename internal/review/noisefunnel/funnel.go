@@ -11,11 +11,23 @@
 package noisefunnel
 
 import (
+	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 
 	"github.com/scandrix/backend/pkg/models"
+)
+
+var (
+	staticGoShellCmdRx  = regexp.MustCompile(`exec\.Command\(\s*["'](sh|bash|zsh)["']\s*,\s*["']-c["']\s*,\s*(?:"(?:[^"\\]|\\.)*"|` + "`[^`]*`" + `)\s*\)`)
+	anyGoShellCmdRx     = regexp.MustCompile(`exec\.Command\(\s*["'](sh|bash|zsh)["']\s*,\s*["']-c["']`)
+	mallocNullCheckRx   = regexp.MustCompile(`(?i)if\s*\(\s*!|(?:==|!=)\s*(?:NULL|nullptr)\b|\bassert\s*\(`)
+	javaReadObjectDeclR = regexp.MustCompile(`(?i)\bvoid\s+readobject\s*\(\s*objectinputstream\b`)
+	deserSinkRx         = regexp.MustCompile(`(?i)(?:pickle\.loads|yaml\.load\s*\(|unserialize\s*\(|readobject\s*\(\s*\))`)
+	anyPyShellRx        = regexp.MustCompile(`subprocess\.(?:Popen|call|run|check_output)\s*\([^)]*shell\s*=\s*True`)
+	staticPyShellRx     = regexp.MustCompile(`subprocess\.(?:Popen|call|run|check_output)\s*\(\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*,\s*shell\s*=\s*True\s*[,)]`)
 )
 
 // Verdict describes the funnel outcome for one finding.
@@ -171,6 +183,10 @@ func refute(f models.CodeFinding, cited string) (bool, Reason, string) {
 		return false, ReasonNone, ""
 	}
 
+	if IsAlreadyAppliedUnifiedDiff(f.SuggestedDiff, cited) {
+		return true, ReasonRefutedNoOpFix, "suggested fix is already applied verbatim in post-change code"
+	}
+
 	lowerTitle := strings.ToLower(f.Title + " " + f.Description)
 	lowerCited := strings.ToLower(cited)
 
@@ -194,7 +210,82 @@ func refute(f models.CodeFinding, cited string) (bool, Reason, string) {
 	if strings.Contains(lowerTitle, "path traversal") && hasPathContainmentGuard(cited, lowerCited) {
 		return true, ReasonRefutedInRangeEvidence, "cited range enforces canonical base-directory containment"
 	}
+
+	// Single-op stdlib/GIL atomic refutation: drop bogus TOCTOU / dictionary-changed-size
+	// claims when cited code performs a single atomic setdefault or sync.Map.LoadOrStore
+	// with no iteration or multi-step check-then-set sequence.
+	if refuted, detail := refutedByAtomicSingleOp(lowerTitle, cited, lowerCited); refuted {
+		return true, ReasonRefutedInRangeEvidence, detail
+	}
+
+	// Go HTTP response body close refutation: only drop when Body.Close() is visible in-range.
+	if strings.Contains(lowerTitle, "http response body not closed") && strings.Contains(lowerCited, "body.close()") {
+		return true, ReasonRefutedInRangeEvidence, "cited range closes the HTTP response body via Body.Close()"
+	}
+
+	// Go shell command injection refutation: only drop when every exec.Command(sh|bash|zsh, "-c", ...)
+	// in the cited range passes a single closed static string literal (no interpolation or concatenation).
+	if strings.Contains(lowerTitle, "shell command injection") && allGoShellCommandsStatic(cited) {
+		return true, ReasonRefutedInRangeEvidence, "cited exec.Command shell invocation uses a static string literal with no dynamic arguments"
+	}
+
+	// C/C++ malloc/calloc NULL-check refutation: only drop when an explicit NULL/!ptr/assert guard is in-range.
+	if strings.Contains(lowerTitle, "malloc / calloc") && mallocNullCheckRx.MatchString(cited) {
+		return true, ReasonRefutedInRangeEvidence, "cited range checks the allocation result against NULL/nullptr or asserts non-null"
+	}
+
+	// Java readObject(ObjectInputStream ...) method declaration is not a deserialization sink call site.
+	if strings.Contains(lowerTitle, "insecure deserialization") && javaReadObjectDeclR.MatchString(cited) && !deserSinkRx.MatchString(cited) {
+		return true, ReasonRefutedInRangeEvidence, "cited range is a Java readObject(ObjectInputStream) method declaration, not an untrusted deserialization call site"
+	}
+
+	// Python subprocess shell=True refutation: only drop when every call passes a single closed
+	// non-interpolated string literal directly before shell=True (no f-string, +, %, or .format).
+	if strings.Contains(lowerTitle, "subprocess invoked with shell=true") && allPyShellCommandsStatic(cited) {
+		return true, ReasonRefutedInRangeEvidence, "cited subprocess call uses a static string literal with no dynamic interpolation"
+	}
 	return false, ReasonNone, ""
+}
+
+func allPyShellCommandsStatic(cited string) bool {
+	total := len(anyPyShellRx.FindAllStringIndex(cited, -1))
+	if total == 0 {
+		return false
+	}
+	return len(staticPyShellRx.FindAllStringIndex(cited, -1)) == total
+}
+
+func allGoShellCommandsStatic(cited string) bool {
+	total := len(anyGoShellCmdRx.FindAllStringIndex(cited, -1))
+	if total == 0 {
+		return false
+	}
+	return len(staticGoShellCmdRx.FindAllStringIndex(cited, -1)) == total
+}
+
+func refutedByAtomicSingleOp(lowerClaim, cited, lowerCited string) (bool, string) {
+	claimsRace := strings.Contains(lowerClaim, "toctou") ||
+		strings.Contains(lowerClaim, "race") ||
+		strings.Contains(lowerClaim, "dictionary changed size")
+	if !claimsRace {
+		return false, ""
+	}
+	// Python dict.setdefault is atomic under the GIL for built-in hashable keys;
+	// it cannot raise "dictionary changed size during iteration" without iteration.
+	if strings.Contains(lowerClaim, "setdefault") &&
+		strings.Contains(lowerCited, ".setdefault(") &&
+		!strings.Contains(lowerCited, "for ") &&
+		!strings.Contains(lowerCited, "while ") &&
+		!(strings.Contains(lowerCited, " not in ") && strings.Contains(lowerCited, "if ")) {
+		return true, "cited single-op Python dict.setdefault is atomic under the GIL without dict iteration or check-then-set"
+	}
+	// Go sync.Map.LoadOrStore is safe for concurrent use without an external mutex.
+	if strings.Contains(lowerClaim, "loadorstore") &&
+		strings.Contains(cited, ".LoadOrStore(") &&
+		!(strings.Contains(cited, ".Load(") && strings.Contains(cited, ".Store(")) {
+		return true, "cited Go sync.Map.LoadOrStore is concurrency-safe as a single atomic operation"
+	}
+	return false, ""
 }
 
 func hasSQLInterpolationMarker(cited, lowerCited string) bool {
@@ -331,6 +422,76 @@ func IsNoOpUnifiedDiff(diff string) bool {
 	return true
 }
 
+// IsAlreadyAppliedUnifiedDiff reports whether a proposed unified diff's added lines
+// already appear verbatim (in exact contiguous order) inside the post-change cited code
+// and none of its deleted lines remain present in the cited code.
+func IsAlreadyAppliedUnifiedDiff(diff, cited string) bool {
+	if strings.TrimSpace(diff) == "" || strings.TrimSpace(cited) == "" {
+		return false
+	}
+	var added, removed []string
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			t := strings.TrimSpace(strings.TrimPrefix(line, "+"))
+			if t != "" {
+				added = append(added, t)
+			}
+		} else if strings.HasPrefix(line, "-") {
+			t := strings.TrimSpace(strings.TrimPrefix(line, "-"))
+			if t != "" {
+				removed = append(removed, t)
+			}
+		}
+	}
+	if len(added) == 0 || len(removed) == 0 {
+		return false
+	}
+	var citedLines []string
+	for _, line := range strings.Split(cited, "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			citedLines = append(citedLines, t)
+		}
+	}
+	if len(citedLines) < len(added) {
+		return false
+	}
+	// None of the net-removed lines (removed and not also present in added) may remain in citedLines.
+	addedSet := make(map[string]struct{}, len(added))
+	for _, al := range added {
+		addedSet[al] = struct{}{}
+	}
+	citedSet := make(map[string]struct{}, len(citedLines))
+	for _, cl := range citedLines {
+		citedSet[cl] = struct{}{}
+	}
+	for _, rl := range removed {
+		if _, readded := addedSet[rl]; readded {
+			continue
+		}
+		if _, stillThere := citedSet[rl]; stillThere {
+			return false
+		}
+	}
+	// Added lines must match a contiguous sequence in citedLines in exact order.
+	for i := 0; i <= len(citedLines)-len(added); i++ {
+		matched := true
+		for j := range added {
+			if citedLines[i+j] != added[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func deduplicate(results []Result) []Result {
 	var survivors []int
 	for i := range results {
@@ -447,6 +608,13 @@ func defectConcept(f models.CodeFinding) string {
 		return "nil_deref"
 	case strings.Contains(text, "mutex") || strings.Contains(text, "deadlock"):
 		return "mutex_race"
+	case strings.Contains(text, "toctou") || strings.Contains(text, "race condition") || strings.Contains(text, "data race") || strings.Contains(text, "time-of-check"):
+		return "race_toctou"
+	case strings.Contains(text, "resource leak") || strings.Contains(text, "connection leak") || strings.Contains(text, "file handle leak") || strings.Contains(text, "goroutine leak") || strings.Contains(text, "unclosed"):
+		return "resource_leak"
+	case (strings.Contains(text, "negative slice") || strings.Contains(text, "negative offset") || strings.Contains(text, "negative index")) &&
+		(strings.Contains(text, "paginat") || strings.Contains(text, "queryset") || strings.Contains(text, "cursor")):
+		return "pagination_negative_offset"
 	default:
 		return ""
 	}
@@ -521,6 +689,24 @@ func isDeterministicAnalyzerFinding(f models.CodeFinding) bool {
 	return false
 }
 
+func isHeuristicAnalyzerFinding(f models.CodeFinding) bool {
+	if f.Evidence == nil {
+		return false
+	}
+	rid := strings.ToLower(strings.TrimSpace(f.Evidence.RuleID))
+	return strings.HasPrefix(rid, "analyzer:semgrep:") || strings.HasPrefix(rid, "analyzer:ast-grep:")
+}
+
+func isVerifiedDeterministicAnalyzer(f models.CodeFinding) bool {
+	if !isDeterministicAnalyzerFinding(f) {
+		return false
+	}
+	if !isHeuristicAnalyzerFinding(f) {
+		return true
+	}
+	return f.Evidence != nil && strings.EqualFold(strings.TrimSpace(f.Evidence.VerifierVerdict), "verified")
+}
+
 func findingLineSpan(f models.CodeFinding) int {
 	if f.StartLine <= 0 && f.EndLine <= 0 {
 		return 1 << 30
@@ -537,8 +723,9 @@ func findingLineSpan(f models.CodeFinding) int {
 }
 
 func betterEvidence(a, b models.CodeFinding) bool {
-	// PreferAnalyzerKeep (Kodus pattern): deterministic scanner provenance beats LLM prose.
-	anA, anB := isDeterministicAnalyzerFinding(a), isDeterministicAnalyzerFinding(b)
+	// PreferAnalyzerKeep (Kodus pattern): verified deterministic scanner provenance beats LLM prose,
+	// while unverified heuristic Semgrep/AST alerts must not override verified LLM findings.
+	anA, anB := isVerifiedDeterministicAnalyzer(a), isVerifiedDeterministicAnalyzer(b)
 	if anA != anB {
 		return anA
 	}
@@ -565,19 +752,51 @@ func betterEvidence(a, b models.CodeFinding) bool {
 }
 
 // PartitionForPrecisionTiers separates findings into inline-eligible candidates
-// (deterministic-confirmed or evidence-verified CRITICAL/HIGH/MEDIUM) and collapsed
-// summary-only items (unverified candidates, LOW/INFO, style/perf hints).
+// (deterministic-confirmed or evidence-verified CRITICAL/HIGH/MEDIUM, or stricter when
+// SCANDRIX_INLINE_MIN_SEVERITY is set to "high" or "critical") and collapsed summary-only items.
 func PartitionForPrecisionTiers(findings []models.CodeFinding, maxInline int) (inline []models.CodeFinding, collapsed []models.CodeFinding) {
+	return PartitionForPrecisionTiersWithMinSeverity(findings, maxInline, inlineMinSeverityFromEnv())
+}
+
+func inlineMinSeverityFromEnv() models.FindingSeverity {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SCANDRIX_INLINE_MIN_SEVERITY"))) {
+	case "critical":
+		return models.SeverityCritical
+	case "high":
+		return models.SeverityHigh
+	default:
+		return models.SeverityMedium
+	}
+}
+
+// PartitionForPrecisionTiersWithMinSeverity applies the precision-tier split with an explicit
+// minimum inline severity floor (LOW/INFO are always collapsed).
+func PartitionForPrecisionTiersWithMinSeverity(findings []models.CodeFinding, maxInline int, minSeverity models.FindingSeverity) (inline []models.CodeFinding, collapsed []models.CodeFinding) {
+	minRank := severityRank(minSeverity)
+	if minRank < severityRank(models.SeverityMedium) {
+		minRank = severityRank(models.SeverityMedium)
+	}
 	eligible := make([]models.CodeFinding, 0, len(findings))
 	for _, f := range findings {
-		if f.Severity == models.SeverityLow || f.Severity == models.SeverityInfo {
+		if severityRank(f.Severity) < minRank {
 			collapsed = append(collapsed, f)
 			continue
 		}
-		// Only withhold when Evidence explicitly marks the finding unverified/pending.
+		cat := strings.ToLower(strings.TrimSpace(f.Category))
+		isPureDocOrStyle := cat == "documentation" || cat == "docs" || cat == "style" || cat == "formatting" || cat == "naming"
+		isAdvisoryArch := cat == "api-architecture" || cat == "refactor" || cat == "maintainability"
+		if isPureDocOrStyle && f.Severity != models.SeverityCritical {
+			collapsed = append(collapsed, f)
+			continue
+		}
+		if isAdvisoryArch && f.Severity == models.SeverityMedium {
+			collapsed = append(collapsed, f)
+			continue
+		}
+		// Collapse unverified findings AND unverified heuristic Semgrep/AST scanner alerts.
 		if f.Evidence != nil {
 			v := strings.ToLower(strings.TrimSpace(f.Evidence.VerifierVerdict))
-			if v == "unverified" && !isDeterministicAnalyzerFinding(f) {
+			if v == "unverified" && (!isDeterministicAnalyzerFinding(f) || isHeuristicAnalyzerFinding(f)) {
 				collapsed = append(collapsed, f)
 				continue
 			}

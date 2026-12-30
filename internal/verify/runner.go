@@ -265,14 +265,37 @@ func DiscoverJourneysFromRoutes(wsID, repoID uuid.UUID, actorUserID *uuid.UUID, 
 
 const playwrightNodeDriverJS = `
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 let playwright;
 try {
   playwright = await import('playwright');
 } catch {
-  console.log('ERR_PLAYWRIGHT_MISSING');
-  process.exit(2);
+  try {
+    playwright = await import('playwright-core');
+  } catch {
+    for (const candidate of [
+      process.env.VERIFY_RUNNER_PACKAGE_JSON,
+      '/app/verify-runner/package.json',
+      '/opt/scandrix-verify/package.json',
+    ].filter(Boolean)) {
+      try {
+        const req = createRequire(candidate);
+        try {
+          playwright = req('playwright');
+          break;
+        } catch {
+          playwright = req('playwright-core');
+          break;
+        }
+      } catch {}
+    }
+    if (!playwright) {
+      console.log('ERR_PLAYWRIGHT_MISSING');
+      process.exit(2);
+    }
+  }
 }
 
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -289,7 +312,12 @@ let actual = '';
 let videoFile = '';
 let a11ySnapshot = '';
 
-const browser = await playwright.chromium.launch({ headless: spec.headless !== false });
+const launchOpts = { headless: spec.headless !== false };
+if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+  launchOpts.executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  launchOpts.args = ['--disable-dev-shm-usage'];
+}
+const browser = await playwright.chromium.launch(launchOpts);
 const context = await browser.newContext({ recordVideo: { dir: spec.videoDir } });
 const page = await context.newPage();
 

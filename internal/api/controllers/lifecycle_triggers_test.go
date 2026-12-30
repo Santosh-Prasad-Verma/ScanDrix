@@ -165,10 +165,10 @@ func TestLifecycleControllerEmailTriggers(t *testing.T) {
 			"active":   true,
 			"domains":  []string{"acme.dev"},
 			"providerConfig": map[string]any{
-				"idpIssuer":    "https://idp.acme.dev",
+				"idpIssuer":    "https://198.51.100.10",
 				"clientId":     "client-1",
-				"authorizeUrl": "https://idp.acme.dev/auth",
-				"tokenUrl":     "https://idp.acme.dev/token",
+				"authorizeUrl": "https://198.51.100.10/auth",
+				"tokenUrl":     "https://198.51.100.10/token",
 			},
 		})
 		req := withAuthCtx(httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)), wsID, actorID, "admin@acme.dev")

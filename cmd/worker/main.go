@@ -24,10 +24,10 @@ import (
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/platform"
-	_ "github.com/scandrix/backend/internal/platform/azuredevops"
+	platformazuredevops "github.com/scandrix/backend/internal/platform/azuredevops"
 	platformbitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	platformcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
-	_ "github.com/scandrix/backend/internal/platform/forgejo"
+	platformforgejo "github.com/scandrix/backend/internal/platform/forgejo"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	platformgitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/scandrix/backend/internal/provenance/intoto"
@@ -881,6 +881,12 @@ func main() {
 				DefaultTimeout: 30 * time.Second,
 			}),
 			models.ProviderBitbucket: platformbitbucket.NewBitbucketService(nil, nil),
+			models.ProviderAzure: platformazuredevops.NewAzureDevOpsService(platformazuredevops.AzureDevOpsServiceConfig{
+				DefaultTimeout: 30 * time.Second,
+			}),
+			models.ProviderForgejo: platformforgejo.NewForgejoService(platformforgejo.ForgejoServiceConfig{
+				DefaultTimeout: 30 * time.Second,
+			}),
 		}
 		workerSCMResolver := apiservices.NewSCMContextResolver(repo, workerSCMProviders, ghTokenRotator)
 		setWorkerDeepScanRuntime(workerSCMResolver, aiGateway)

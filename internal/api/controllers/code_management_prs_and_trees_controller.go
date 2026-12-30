@@ -78,6 +78,8 @@ func (c *CodeManagementController) handleGetPullRequests(w http.ResponseWriter, 
 					fetched = c.fetchGitHubPullRequestsForRepoWithState(r.Context(), ghToken, tr.NamespacePath, tr.ExternalID, stateFilter)
 				} else if tr.Provider == models.ProviderGitLab && glToken != "" {
 					fetched = c.fetchGitLabMergeRequestsForProjectWithState(r.Context(), glToken, tr.NamespacePath, tr.ExternalID, glStateFilter)
+				} else if tr.Provider == models.ProviderBitbucket || tr.Provider == models.ProviderAzure || tr.Provider == models.ProviderForgejo {
+					fetched = c.fetchAdapterPullRequests(r.Context(), wsID, tr.Provider, tr.NamespacePath, tr.ExternalID, stateFilter)
 				}
 				if len(fetched) > 0 {
 					mu.Lock()

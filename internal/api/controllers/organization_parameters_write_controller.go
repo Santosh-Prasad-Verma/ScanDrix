@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // writableOrgParamKeys is the allow-list of configuration keys that
@@ -27,12 +28,13 @@ import (
 // blast radius of a single credential write confined to provider configuration.
 //
 // Keys that are deliberately absent are managed elsewhere or by the system:
-// license_key / license_assigned_users / license_key issuance, auto_license_assignment,
+// license_key / license_assigned_users / license_key issuance,
 // spend_limit_config (owned by the spend-limit routes), first_review_at (set by the
 // review pipeline), and global_rules_source_repositories (owned by repository rules).
 var writableOrgParamKeys = map[string]bool{
 	models.OrgParamKeyBYOKConfig:                 true,
 	models.OrgParamKeyCockpitMetricsVisibility:   true,
+	models.OrgParamKeyAutoLicenseAssignment:      true,
 	models.OrgParamKeyAutoLicenseAllowedUsers:    true,
 	models.OrgParamKeyModelOverrides:             true,
 	models.OrgParamKeyTimezoneConfig:             true,
@@ -123,6 +125,14 @@ func (c *OrganizationParametersController) handleCreateOrUpdate(w http.ResponseW
 			})
 			return
 		}
+	}
+	if key == models.OrgParamKeyAutoLicenseAssignment {
+		sanitizedBytes, alErr := validateAndNormalizeAutoLicenseAssignment(valBytes)
+		if alErr != nil {
+			writeJSONError(w, r, http.StatusBadRequest, alErr.Error(), nil)
+			return
+		}
+		valBytes = sanitizedBytes
 	}
 
 	// Referential integrity validation and secret encryption for BYOK
@@ -491,4 +501,109 @@ func (c *OrganizationParametersController) handleDeleteBYOK(w http.ResponseWrite
 			"success": true,
 		},
 	})
+}
+
+type autoLicenseConnectionLists struct {
+	IgnoredUsers []string `json:"ignoredUsers,omitempty"`
+	AllowedUsers []string `json:"allowedUsers,omitempty"`
+	SeededBotIDs []string `json:"seededBotIds,omitempty"`
+}
+
+type autoLicenseAssignmentPayload struct {
+	Enabled                bool                                  `json:"enabled"`
+	IgnoredUsers           []string                              `json:"ignoredUsers"`
+	AllowedUsers           []string                              `json:"allowedUsers,omitempty"`
+	AutoRevokeRemovedUsers bool                                  `json:"autoRevokeRemovedUsers,omitempty"`
+	RevokeGraceDays        int                                   `json:"revokeGraceDays,omitempty"`
+	PendingRevocations     map[string]string                     `json:"pendingRevocations,omitempty"`
+	SeededBotIDs           []string                              `json:"seededBotIds,omitempty"`
+	ManuallyAssignedIDs    []string                              `json:"manuallyAssignedIds,omitempty"`
+	Connections            map[string]autoLicenseConnectionLists `json:"connections,omitempty"`
+}
+
+func validateIDList(field string, items []string) ([]string, error) {
+	if len(items) > 500 {
+		return nil, fmt.Errorf("%s exceeds maximum 500 entries", field)
+	}
+	if items == nil {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, raw := range items {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if len(id) > 128 {
+			return nil, fmt.Errorf("%s entry exceeds 128 characters", field)
+		}
+		if !seen[id] {
+			seen[id] = true
+			cleaned = append(cleaned, id)
+		}
+	}
+	return cleaned, nil
+}
+
+// validateAndNormalizeAutoLicenseAssignment validates auto-license configuration bounds
+// and normalizes persisted fields so malformed values are rejected fail-closed.
+func validateAndNormalizeAutoLicenseAssignment(raw []byte) ([]byte, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, errors.New("invalid auto_license_assignment configValue: expected JSON object")
+	}
+	var cfg autoLicenseAssignmentPayload
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, errors.New("invalid auto_license_assignment configValue")
+	}
+	if cfg.RevokeGraceDays < 0 || cfg.RevokeGraceDays > 365 {
+		return nil, errors.New("revokeGraceDays must be between 0 and 365")
+	}
+	var err error
+	if cfg.IgnoredUsers, err = validateIDList("ignoredUsers", cfg.IgnoredUsers); err != nil {
+		return nil, err
+	}
+	if cfg.IgnoredUsers == nil {
+		cfg.IgnoredUsers = []string{}
+	}
+	if cfg.AllowedUsers, err = validateIDList("allowedUsers", cfg.AllowedUsers); err != nil {
+		return nil, err
+	}
+	if cfg.SeededBotIDs, err = validateIDList("seededBotIds", cfg.SeededBotIDs); err != nil {
+		return nil, err
+	}
+	if cfg.ManuallyAssignedIDs, err = validateIDList("manuallyAssignedIds", cfg.ManuallyAssignedIDs); err != nil {
+		return nil, err
+	}
+	if len(cfg.PendingRevocations) > 500 {
+		return nil, errors.New("pendingRevocations exceeds maximum 500 entries")
+	}
+	for k, v := range cfg.PendingRevocations {
+		if strings.TrimSpace(k) == "" || len(k) > 128 {
+			return nil, errors.New("invalid key in pendingRevocations map")
+		}
+		if _, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(v)); pErr != nil {
+			return nil, errors.New("pendingRevocations values must be RFC3339 timestamps")
+		}
+	}
+	if len(cfg.Connections) > 50 {
+		return nil, errors.New("connections exceeds maximum 50 entries")
+	}
+	for connID, cl := range cfg.Connections {
+		if strings.TrimSpace(connID) == "" || len(connID) > 128 {
+			return nil, errors.New("invalid connection id in connections map")
+		}
+		if cl.IgnoredUsers, err = validateIDList("connections.ignoredUsers", cl.IgnoredUsers); err != nil {
+			return nil, err
+		}
+		if cl.AllowedUsers, err = validateIDList("connections.allowedUsers", cl.AllowedUsers); err != nil {
+			return nil, err
+		}
+		if cl.SeededBotIDs, err = validateIDList("connections.seededBotIds", cl.SeededBotIDs); err != nil {
+			return nil, err
+		}
+		cfg.Connections[connID] = cl
+	}
+	return json.Marshal(cfg)
 }

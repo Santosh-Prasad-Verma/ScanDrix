@@ -45,6 +45,7 @@ type CodeManagementController struct {
 	webhookBaseURL string
 	githubAPIBase  string
 	httpClient     *http.Client
+	scmValidation  *scmValidationConfig
 	tokenValidator *SCMCloneTokenValidator
 	mailer         mailer.EmailSender
 	appBaseURL     string
@@ -506,7 +507,7 @@ func (c *CodeManagementController) fetchOrganizationMembers(ctx context.Context,
 		})
 	}
 
-	providersToCheck := []models.SCMProvider{models.ProviderGitHub, models.ProviderGitLab, models.ProviderBitbucket, models.ProviderAzure}
+	providersToCheck := []models.SCMProvider{models.ProviderGitHub, models.ProviderGitLab, models.ProviderBitbucket, models.ProviderAzure, models.ProviderForgejo}
 	if connectionID != "" && c.repo != nil {
 		if cid, err := uuid.Parse(strings.TrimSpace(connectionID)); err == nil {
 			if conn, gErr := c.repo.GetIntegrationConnectionByID(ctx, wsID, cid); gErr == nil && conn != nil {

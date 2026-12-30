@@ -48,6 +48,11 @@ func (c *Client) SetBaseURL(rawURL string) {
 	c.baseURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 }
 
+// Configured reports whether STRIPE_SECRET_KEY is configured on this client.
+func (c *Client) Configured() bool {
+	return c != nil && strings.TrimSpace(c.secretKey) != ""
+}
+
 // PriceSpec defines server-verified Stripe price metadata so checkout amounts and credit grants cannot be forged client-side.
 type PriceSpec struct {
 	PriceID            string `json:"priceId"`

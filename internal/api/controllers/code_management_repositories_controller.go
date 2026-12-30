@@ -46,6 +46,9 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 			}
 		}
 	}
+	if normPlat, ok := normalizeSCMProvider(platform); ok {
+		platform = string(normPlat)
+	}
 	syncRequested := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("sync")), "true")
 
 	// 2. Fetch tracked repositories to mark which ones are currently selected
@@ -99,6 +102,23 @@ func (c *CodeManagementController) handleListOrgRepositories(w http.ResponseWrit
 						_ = pu.UpdateProviderIntegrationRepoCount(r.Context(), wsID, models.ProviderGitLab, len(glRepos))
 					}
 				}
+			}
+		}
+	}
+	for _, adapterProv := range []models.SCMProvider{models.ProviderBitbucket, models.ProviderAzure, models.ProviderForgejo} {
+		if platform != string(adapterProv) && platform != "" {
+			continue
+		}
+		provRepos, status := c.fetchAdapterRepositories(r.Context(), wsID, adapterProv, trackedMap)
+		repos = append(repos, provRepos...)
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			authFailureCount++
+			if authFailureMsg == "" {
+				authFailureMsg = fmt.Sprintf("%s credentials were rejected. Please reconnect your integration.", adapterProv)
+			}
+		} else if syncRequested && status == http.StatusOK && c.repo != nil && len(provRepos) > 0 {
+			if pu, ok := c.repo.(providerUpdater); ok {
+				_ = pu.UpdateProviderIntegrationRepoCount(r.Context(), wsID, adapterProv, len(provRepos))
 			}
 		}
 	}
@@ -547,8 +567,10 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 
 	var req struct {
 		Code                    string `json:"code"`
-		IntegrationType         string `json:"integrationType"` // "GITHUB" | "GITLAB"
+		IntegrationType         string `json:"integrationType"` // "GITHUB" | "GITLAB" | "BITBUCKET" | "AZURE_REPOS" | "FORGEJO"
 		Token                   string `json:"token"`
+		Host                    string `json:"host"`
+		AuthMode                string `json:"authMode"`
 		Username                string `json:"username"`
 		Email                   string `json:"email"`
 		OrgName                 string `json:"orgName"`
@@ -562,12 +584,14 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 		return
 	}
 
-	providerType := strings.ToLower(strings.TrimSpace(req.IntegrationType))
-	provider := models.ProviderGitHub
-	if strings.Contains(providerType, "gitlab") {
-		provider = models.ProviderGitLab
-	} else if strings.Contains(providerType, "bitbucket") {
-		provider = models.ProviderBitbucket
+	provider, ok := normalizeSCMProvider(req.IntegrationType)
+	if !ok {
+		if strings.TrimSpace(req.IntegrationType) == "" {
+			provider = models.ProviderGitHub
+		} else {
+			writeJSONError(w, r, http.StatusBadRequest, "unsupported integrationType", nil)
+			return
+		}
 	}
 
 	token := req.Token
@@ -580,6 +604,8 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 			oauthProv := oauth.ProviderGitHub
 			if provider == models.ProviderGitLab {
 				oauthProv = oauth.ProviderGitLab
+			} else if provider == models.ProviderBitbucket {
+				oauthProv = oauth.ProviderBitbucket
 			}
 			exchangedToken, err := c.oauthService.ExchangeAccessToken(r.Context(), oauthProv, req.Code)
 			if err == nil && exchangedToken != "" {
@@ -594,29 +620,37 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 		return
 	}
 
-	// Enforce P0-08 read-only single-repo token scope check when saving a GitLab/Bitbucket PAT.
 	var accountName, externalAccountID string
 	repoCount := 0
-	if usingPAT && (provider == models.ProviderGitLab || provider == models.ProviderBitbucket) {
-		validator := c.tokenValidator
-		if validator == nil {
-			validator = NewDefaultSCMCloneTokenValidator()
-		}
-		res, valErr := validator.ValidateReadOnlyToken(r.Context(), provider, "", token, "")
-		if valErr != nil {
+	var resolved *scmResolvedIdentity
+	if usingPAT {
+		var fail *scmConnectFailure
+		resolved, fail = validateAndResolveSCM(
+			r.Context(),
+			c.httpClient,
+			c.scmValidation,
+			c.tokenValidator,
+			provider,
+			req.Host,
+			req.OrgName,
+			req.Username,
+			token,
+			"",
+		)
+		if fail != nil {
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(fail.Status)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": valErr.Error(),
-				"code":  "UNSAFE_TOKEN_SCOPE",
+				"error": fail.Message,
+				"code":  fail.Code,
 			})
 			return
 		}
-		accountName = res.AccountName
-		externalAccountID = res.ExternalAccountID
-		repoCount = res.RepoCount
+		accountName = resolved.AccountName
+		externalAccountID = resolved.ExternalAccountID
+		repoCount = resolved.RepoCount
 	} else {
-		// Query real user info from provider to avoid any hardcoded accounts
+		// Query real user info from provider for OAuth-exchanged tokens
 		accountName, externalAccountID, repoCount = resolveSCMTokenIdentity(r.Context(), c.httpClient, provider, token)
 	}
 
@@ -660,6 +694,9 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 					{Provider: string(provider), IdentityType: "oauth_user", ExternalID: externalAccountID},
 				})
 			}
+		}
+		if resolved != nil {
+			saveWorkspaceSCMMetadata(r.Context(), c.repo, wsID, provider, resolved.Meta)
 		}
 	}
 

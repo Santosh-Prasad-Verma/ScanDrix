@@ -312,3 +312,139 @@ func TestProcessDedup_CrossStreamAnalyzerVsLLMByDefectConcept(t *testing.T) {
 		t.Fatalf("expected deterministic analyzer finding to survive PreferAnalyzerKeep, got %+v", kept[0].Evidence)
 	}
 }
+
+func TestProcessRefutesOnlySingleOpAtomicRaceClaims(t *testing.T) {
+	bogusSetdefault := finding("TOCTOU race on dict.setdefault", models.SeverityMedium, 49)
+	bogusSetdefault.FilePath = "src/consumer.py"
+	bogusSetdefault.Description = "Concurrent setdefault can raise RuntimeError: dictionary changed size"
+
+	realCheckThenSet := finding("TOCTOU race before setdefault", models.SeverityMedium, 55)
+	realCheckThenSet.FilePath = "src/consumer.py"
+	realCheckThenSet.Description = "Concurrent check-then-set race on dict.setdefault"
+
+	iterRace := finding("Race condition on setdefault during iteration", models.SeverityMedium, 60)
+	iterRace.FilePath = "src/consumer.py"
+
+	bogusSyncMap := finding("Data race calling LoadOrStore", models.SeverityMedium, 70)
+	bogusSyncMap.FilePath = "pkg/cache.go"
+
+	res := Process([]Input{
+		{Finding: bogusSetdefault, CitedCode: `return self.partition_locks.setdefault(partition, threading.Lock())`},
+		{Finding: realCheckThenSet, CitedCode: "if partition not in self.partition_locks:\n    self.partition_locks.setdefault(partition, threading.Lock())"},
+		{Finding: iterRace, CitedCode: "for p in self.partition_locks:\n    self.partition_locks.setdefault(p, threading.Lock())"},
+		{Finding: bogusSyncMap, CitedCode: `actual, _ := m.LoadOrStore(key, val)`},
+	}, nil)
+
+	if r := resultByTitle(res, bogusSetdefault.Title); r.Verdict != VerdictDrop || r.Reason != ReasonRefutedInRangeEvidence {
+		t.Fatalf("expected bogus setdefault TOCTOU drop, got %+v", r)
+	}
+	if r := resultByTitle(res, realCheckThenSet.Title); r.Verdict == VerdictDrop {
+		t.Fatalf("real check-then-set must NOT be dropped, got %+v", r)
+	}
+	if r := resultByTitle(res, iterRace.Title); r.Verdict == VerdictDrop {
+		t.Fatalf("iteration mutation must NOT be dropped, got %+v", r)
+	}
+	if r := resultByTitle(res, bogusSyncMap.Title); r.Verdict != VerdictDrop || r.Reason != ReasonRefutedInRangeEvidence {
+		t.Fatalf("expected bogus sync.Map.LoadOrStore drop, got %+v", r)
+	}
+}
+
+func TestPartitionForPrecisionTiers_CollapsesDocStyleAndUnverifiedHeuristics(t *testing.T) {
+	semgrepUnverified := finding("[detect-non-literal-regexp] RegExp with variable", models.SeverityHigh, 15)
+	semgrepUnverified.Evidence = &models.FindingEvidence{RuleID: "analyzer:semgrep:js.detect-non-literal-regexp", VerifierVerdict: "unverified"}
+
+	gitleaksVerified := finding("[generic-api-key] API key detected", models.SeverityHigh, 5)
+	gitleaksVerified.Evidence = &models.FindingEvidence{RuleID: "analyzer:gitleaks:generic-api-key", VerifierVerdict: "verified"}
+
+	docMed := finding("Missing JSDoc on helper", models.SeverityMedium, 20)
+	docMed.Category = "documentation"
+	docMed.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+
+	archMed := finding("Consider splitting service module", models.SeverityMedium, 25)
+	archMed.Category = "api-architecture"
+	archMed.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+
+	bugMed := finding("Off-by-one slice bounds panic", models.SeverityMedium, 30)
+	bugMed.Category = "correctness"
+	bugMed.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+
+	inline, collapsed := PartitionForPrecisionTiers([]models.CodeFinding{semgrepUnverified, gitleaksVerified, docMed, archMed, bugMed}, 10)
+	if len(inline) != 2 {
+		t.Fatalf("expected only verified gitleaks + correctness bug inline, got %d: %+v", len(inline), inline)
+	}
+	if len(collapsed) != 3 {
+		t.Fatalf("expected unverified semgrep + doc + medium api-architecture collapsed, got %d", len(collapsed))
+	}
+}
+
+func TestIsAlreadyAppliedUnifiedDiff(t *testing.T) {
+	diffStr := "--- a/src/safe_worker.rs\n+++ b/src/safe_worker.rs\n@@ -1,3 +1,2 @@\n-let mut guard = queue.lock().expect(\"mutex poisoned\");\n-guard.push(task);\n-std::thread::spawn(move || { process_next(); });\n+{ let mut guard = queue.lock().expect(\"mutex poisoned\"); guard.push(task); }\n+std::thread::spawn(move || { process_next(); });\n"
+	postChange := "{ let mut guard = queue.lock().expect(\"mutex poisoned\"); guard.push(task); }\nstd::thread::spawn(move || { process_next(); });"
+	preChange := "let mut guard = queue.lock().expect(\"mutex poisoned\");\nguard.push(task);\nstd::thread::spawn(move || { process_next(); });"
+
+	f := finding("MutexGuard should be dropped before spawning thread", models.SeverityMedium, 30)
+	f.FilePath = "src/safe_worker.rs"
+	f.SuggestedDiff = diffStr
+
+	dropped := Process([]Input{{Finding: f, CitedCode: postChange}}, nil)
+	if dropped[0].Verdict != VerdictDrop || dropped[0].Reason != ReasonRefutedNoOpFix {
+		t.Fatalf("expected already-applied fix to be dropped, got %+v", dropped[0])
+	}
+	kept := Process([]Input{{Finding: f, CitedCode: preChange}}, nil)
+	if kept[0].Verdict == VerdictDrop {
+		t.Fatalf("unapplied fix on pre-change code must NOT be dropped, got %+v", kept[0])
+	}
+}
+
+func TestProcessRefutesNewDeterministicGuards(t *testing.T) {
+	httpClosed := finding("HTTP Response Body Not Closed", models.SeverityHigh, 10)
+	httpOpen := finding("HTTP Response Body Not Closed", models.SeverityHigh, 12)
+	shStatic := finding("Shell Command Injection Vulnerability", models.SeverityHigh, 20)
+	shDynamic := finding("Shell Command Injection Vulnerability", models.SeverityHigh, 22)
+	shConcat := finding("Shell Command Injection Vulnerability", models.SeverityHigh, 24)
+	mallocChecked := finding("malloc / calloc Return Value Used Without NULL Verification", models.SeverityHigh, 30)
+	mallocUnchecked := finding("malloc / calloc Return Value Used Without NULL Verification", models.SeverityHigh, 32)
+	javaDecl := finding("Insecure Deserialization of Untrusted Data", models.SeverityCritical, 40)
+	javaDecl.FilePath = "src/Foo.java"
+	javaCall := finding("Insecure Deserialization of Untrusted Data", models.SeverityCritical, 42)
+	javaCall.FilePath = "src/Bar.java"
+
+	check := func(f models.CodeFinding, code string, wantDrop bool, label string) {
+		t.Helper()
+		out := Process([]Input{{Finding: f, CitedCode: code}}, nil)
+		gotDrop := out[0].Verdict == VerdictDrop
+		if gotDrop != wantDrop {
+			t.Fatalf("%s: wantDrop=%v, got %s/%s (%s)", label, wantDrop, out[0].Verdict, out[0].Reason, out[0].Detail)
+		}
+	}
+	check(httpClosed, "resp, err := http.Get(url)\nif err == nil { defer resp.Body.Close() }", true, "httpClosed")
+	check(httpOpen, "resp, err := http.Get(url)\nreturn err", false, "httpOpen")
+	check(shStatic, `cmd := exec.Command("sh", "-c", "lsof -i tcp:10255 | awk '{print $2}'")`, true, "shStatic")
+	check(shDynamic, `cmd := exec.Command("bash", "-c", userInput)`, false, "shDynamic")
+	check(shConcat, `cmd := exec.Command("sh", "-c", "echo " + userInput)`, false, "shConcat")
+	check(mallocChecked, `if (!(wlr_dev = calloc(1, sizeof(struct dev)))) { return NULL; }`, true, "mallocChecked")
+	check(mallocUnchecked, "char *buf = malloc(sz);\nmemcpy(buf, src, sz);", false, "mallocUnchecked")
+	check(javaDecl, "private void readObject(ObjectInputStream in) throws IOException {", true, "javaDecl")
+	check(javaCall, "Object o = in.readObject();", false, "javaCall")
+	pyShell := finding("Subprocess Invoked with shell=True", models.SeverityCritical, 50)
+	pyShell.FilePath = "scripts/build.py"
+	check(pyShell, `subprocess.run("echo ok", shell=True)`, true, "pyShellStatic")
+	check(pyShell, `subprocess.run(f"echo {user_input}", shell=True)`, false, "pyShellFString")
+	check(pyShell, `subprocess.call('cmake ' + sourceDir, shell=True)`, false, "pyShellConcat")
+}
+
+func TestPartitionForPrecisionTiersWithMinSeverity_StrictHigh(t *testing.T) {
+	hi := finding("Auth bypass in handler", models.SeverityHigh, 10)
+	hi.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+	med := finding("Potential null deref", models.SeverityMedium, 20)
+	med.Category = "correctness"
+	med.Evidence = &models.FindingEvidence{VerifierVerdict: "verified"}
+
+	inline, collapsed := PartitionForPrecisionTiersWithMinSeverity([]models.CodeFinding{hi, med}, 10, models.SeverityHigh)
+	if len(inline) != 1 || inline[0].Severity != models.SeverityHigh {
+		t.Fatalf("expected only HIGH inline under strict mode, got %+v", inline)
+	}
+	if len(collapsed) != 1 || collapsed[0].Severity != models.SeverityMedium {
+		t.Fatalf("expected MEDIUM collapsed under strict mode, got %+v", collapsed)
+	}
+}

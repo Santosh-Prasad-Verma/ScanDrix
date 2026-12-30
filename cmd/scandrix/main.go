@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/ide"
 	"github.com/scandrix/backend/internal/pathguard"
 )
@@ -265,11 +266,11 @@ func buildGitReviewRequestInDir(ctx context.Context, workDir, scope, baseRef str
 	}
 
 	if scope == "committed" && baseSHA != "" {
-		for _, p := range collectChangedPaths("diff", "--no-ext-diff", "--name-only", baseSHA, "HEAD", "--") {
+		for _, p := range collectChangedPaths("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--name-only", baseSHA, "HEAD", "--") {
 			if !allowPathOnDisk(p) {
 				continue
 			}
-			d, _ := runHardenedGit(ctx, root, "diff", "--no-ext-diff", baseSHA, "HEAD", "--", p)
+			d, _ := runHardenedGit(ctx, root, "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", baseSHA, "HEAD", "--", p)
 			if !addDiff(p, "M", d, false) {
 				break
 			}
@@ -280,18 +281,18 @@ func buildGitReviewRequestInDir(ctx context.Context, workDir, scope, baseRef str
 			diffBase = baseSHA
 		}
 		if strings.TrimSpace(headSHA) != "" || diffBase != "HEAD" {
-			for _, p := range collectChangedPaths("diff", "--no-ext-diff", "--name-only", diffBase, "--") {
+			for _, p := range collectChangedPaths("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--name-only", diffBase, "--") {
 				if !allowPathOnDisk(p) {
 					continue
 				}
-				d, _ := runHardenedGit(ctx, root, "diff", "--no-ext-diff", diffBase, "--", p)
+				d, _ := runHardenedGit(ctx, root, "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", diffBase, "--", p)
 				if !addDiff(p, "M", d, false) {
 					break
 				}
 			}
 		}
 		if (scope == "all" || scope == "uncommitted") && len(files) < maxReviewFiles && totalBytes < maxTotalPayloadBytes {
-			for _, p := range collectChangedPaths("ls-files", "--others", "--exclude-standard", "--") {
+			for _, p := range collectChangedPaths("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "--") {
 				if _, skip := shouldSkipCandidatePath(p); skip {
 					continue
 				}
@@ -301,7 +302,8 @@ func buildGitReviewRequestInDir(ctx context.Context, workDir, scope, baseRef str
 				}
 				lines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
 				var b strings.Builder
-				fmt.Fprintf(&b, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", filepath.ToSlash(p), len(lines))
+				slashPath := filepath.ToSlash(p)
+				fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", slashPath, slashPath, slashPath, len(lines))
 				for _, l := range lines {
 					b.WriteByte('+')
 					b.WriteString(l)
@@ -336,6 +338,7 @@ func submitIDEReview(ctx context.Context, client *http.Client, apiURL, token str
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", uuid.NewString())
 
 	resp, err := client.Do(req)
 	if err != nil {

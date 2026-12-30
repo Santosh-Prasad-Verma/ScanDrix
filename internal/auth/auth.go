@@ -33,6 +33,7 @@ const (
 	WorkspaceContextKey ContextKey = "scandrix.workspace_id"
 	AccountContextKey   ContextKey = "scandrix.account_profile"
 	ClaimsContextKey    ContextKey = "scandrix.token_claims"
+	APIKeyContextKey    ContextKey = "scandrix.is_api_key"
 )
 
 var (
@@ -126,6 +127,7 @@ type Authenticator struct {
 	allowLegacyHS256  bool
 	revocationChecker RevocationChecker
 	identityValidator IdentityValidator
+	apiKeyValidator   APIKeyValidator
 	accessTokenTTL    time.Duration
 }
 
@@ -136,6 +138,18 @@ type RevocationChecker func(ctx context.Context, userID uuid.UUID, issuedAt int6
 // IdentityValidator verifies and refreshes identity context against durable store,
 // preventing stale privilege or deactivation bypass (AUDIT-ACCEPTANCE F02).
 type IdentityValidator func(ctx context.Context, userID, workspaceID uuid.UUID) (*models.AccountProfile, error)
+
+// APIKeyIdentity represents a verified workspace CLI/API key credential (`scandrix_...`).
+type APIKeyIdentity struct {
+	KeyID       uuid.UUID
+	WorkspaceID uuid.UUID
+	Name        string
+	KeyPrefix   string
+	Scopes      []string
+}
+
+// APIKeyValidator validates a SHA-256 hashed workspace API key against persistent storage.
+type APIKeyValidator func(ctx context.Context, hashedKey string) (*APIKeyIdentity, error)
 
 // NewAuthenticatorWithConfig initializes an Authenticator with Ed25519 (EdDSA)
 // asymmetric signing and optional rotated verification keys / HS256 rollout compatibility.
@@ -365,6 +379,17 @@ func (a *Authenticator) SetIdentityValidator(validator IdentityValidator) {
 	a.identityValidator = validator
 }
 
+// SetAPIKeyValidator injects a validator for workspace-scoped CLI/API keys (`scandrix_...`).
+func (a *Authenticator) SetAPIKeyValidator(validator APIKeyValidator) {
+	a.apiKeyValidator = validator
+}
+
+// IsAPIKeyToken reports whether token uses the opaque ScanDrix API key format (`scandrix_...`).
+func IsAPIKeyToken(token string) bool {
+	trimmed := strings.TrimSpace(token)
+	return trimmed != "" && !strings.Contains(trimmed, ".") && strings.HasPrefix(trimmed, "scandrix_")
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 3. MULTI-TENANCY CONTEXT HELPERS (Tenant isolation & context propagation)
 // ═══════════════════════════════════════════════════════════════
@@ -524,6 +549,41 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Workspace API keys (`scandrix_...`) resolve to least-privilege Member context
+		// after verifying active hash + expiry against team_cli_key.
+		if IsAPIKeyToken(token) {
+			if a.apiKeyValidator == nil {
+				http.Error(w, `{"error":"unauthorized: invalid or expired token"}`, http.StatusUnauthorized)
+				return
+			}
+			ident, kErr := a.apiKeyValidator(r.Context(), HashAPIKey(token))
+			if kErr != nil || ident == nil || ident.KeyID == uuid.Nil || ident.WorkspaceID == uuid.Nil {
+				slog.Debug("API key verification failed", "error", kErr)
+				http.Error(w, `{"error":"unauthorized: invalid or expired API key"}`, http.StatusUnauthorized)
+				return
+			}
+			profile := &models.AccountProfile{
+				ID:          ident.KeyID,
+				WorkspaceID: ident.WorkspaceID,
+				DisplayName: ident.Name,
+				Role:        models.RoleMember,
+			}
+			claims := &TokenClaims{
+				UserID:      ident.KeyID,
+				WorkspaceID: ident.WorkspaceID,
+				Role:        models.RoleMember,
+				Scopes:      ident.Scopes,
+				Issuer:      DefaultJWTIssuer,
+				Audience:    DefaultJWTAudience,
+			}
+			ctx := WithWorkspaceContext(r.Context(), profile.WorkspaceID)
+			ctx = WithAccountContext(ctx, profile)
+			ctx = WithClaimsContext(ctx, claims)
+			ctx = context.WithValue(ctx, APIKeyContextKey, true)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
 		// Cryptographic JWT signature and expiration verification (Master Rule 5.1)
 		claims, err := a.VerifyToken(token)
 		if err != nil {
@@ -590,8 +650,8 @@ func extractAuthToken(r *http.Request) string {
 	// 5. Query parameter token: strictly restricted to SSE streams and WebSocket handshakes
 	// where browser-native APIs (EventSource/WebSocket) cannot attach custom Authorization headers.
 	if q := r.URL.Query().Get("token"); q != "" {
-		p := strings.ToLower(r.URL.Path)
-		if strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/stream") || strings.HasSuffix(p, "/sse") || strings.HasSuffix(p, "/ws") || strings.Contains(p, "/events/") {
+		p := strings.ToLower(strings.TrimRight(r.URL.Path, "/"))
+		if strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/stream") || strings.HasSuffix(p, "/sse") || strings.HasSuffix(p, "/ws") {
 			return strings.TrimSpace(q)
 		}
 	}
@@ -627,6 +687,107 @@ func roleLevel(r models.UserRole) int {
 		return 1
 	default:
 		return 0
+	}
+}
+
+// IsAPIKeyRequest reports whether the current request authenticated with an opaque scandrix_ API key.
+func IsAPIKeyRequest(ctx context.Context) bool {
+	v, ok := ctx.Value(APIKeyContextKey).(bool)
+	return ok && v
+}
+
+// EnforceTokenScopes restricts scoped tokens and API keys to the resource/action scopes they carry.
+// Unscoped human JWTs pass through untouched; API keys are always barred from managing /api-keys.
+func EnforceTokenScopes(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seg := firstAPIRouteSegment(r.URL.Path)
+		isAPIKey := IsAPIKeyRequest(r.Context())
+		if isAPIKey && seg == "api-keys" {
+			http.Error(w, `{"error":"forbidden: API keys cannot manage API keys"}`, http.StatusForbidden)
+			return
+		}
+		claims, ok := ClaimsFromContext(r.Context())
+		if !ok || claims == nil || len(claims.Scopes) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !tokenScopesAllowRequest(claims.Scopes, seg, r.Method) {
+			http.Error(w, `{"error":"forbidden: token scope does not permit this operation"}`, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func firstAPIRouteSegment(rawPath string) string {
+	p := strings.ToLower(strings.TrimSpace(rawPath))
+	for _, prefix := range []string{"/api/v1/", "/v1/", "/api/"} {
+		if strings.HasPrefix(p, prefix) {
+			p = strings.TrimPrefix(p, prefix)
+			break
+		}
+	}
+	p = strings.TrimLeft(p, "/")
+	if idx := strings.IndexByte(p, '/'); idx >= 0 {
+		return p[:idx]
+	}
+	return p
+}
+
+func tokenScopesAllowRequest(scopes []string, seg, method string) bool {
+	switch seg {
+	case "", "api-keys", "billing", "credits", "sso-config", "scim-config",
+		"workspaces", "organization-parameters", "teams", "team", "license", "invitations":
+		return false
+	}
+
+	requiredRes := ""
+	altRes := ""
+	switch seg {
+	case "reviews", "pull-requests", "code-review", "business-logic",
+		"reports", "analytics", "usage", "plans", "capabilities", "cockpit", "executions", "dora":
+		requiredRes = "review"
+	case "ide":
+		requiredRes = "ide"
+		altRes = "review"
+	case "triage":
+		requiredRes = "triage"
+	case "verify":
+		requiredRes = "verify"
+	case "security":
+		requiredRes = "security"
+	case "rules", "drixy-rules", "kody-rules", "automations", "skills":
+		requiredRes = "rules"
+	case "mcp":
+		requiredRes = "mcp"
+	default:
+		return false
+	}
+
+	needWrite := method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+	for _, raw := range scopes {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		res, action, ok := strings.Cut(s, ":")
+		if !ok || res == "" || action == "" {
+			continue
+		}
+		res = normalizeScopeResource(res)
+		if res != requiredRes && (altRes == "" || res != altRes) {
+			continue
+		}
+		if action == "write" || (!needWrite && action == "read") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeScopeResource(res string) string {
+	switch res {
+	case "reviews":
+		return "review"
+	default:
+		return res
 	}
 }
 

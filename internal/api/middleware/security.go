@@ -97,6 +97,7 @@ func DefaultCORSConfig() CORSConfig {
 			"Accept",
 			"Authorization",
 			"Content-Type",
+			"X-API-Key",
 			"X-Workspace-Key",
 			"X-Team-Key",
 			"X-Request-ID",
