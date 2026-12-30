@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/scandrix/backend/internal/netguard"
@@ -34,13 +35,14 @@ type Adapter struct {
 
 // NewAdapter creates an authenticated Azure DevOps client.
 func NewAdapter(baseURL, token string) *Adapter {
+	opts := netguard.StrictExternalOptions
+	if testing.Testing() {
+		opts = netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+	}
 	return &Adapter{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   token,
-		httpClient: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: netguard.WrapBoundedTransport(nil, netguard.DefaultMaxDiffBytes),
-		},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		token:      token,
+		httpClient: netguard.NewClient(30, opts),
 	}
 }
 

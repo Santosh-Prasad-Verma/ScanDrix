@@ -26,13 +26,10 @@ type ServerClient struct {
 // NewServerClient creates a client for Bitbucket Server / Data Center.
 func NewServerClient(baseURL, token, username string) *ServerClient {
 	return &ServerClient{
-		baseURL:  strings.TrimRight(baseURL, "/"),
-		token:    token,
-		username: username,
-		httpClient: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: netguard.WrapBoundedTransport(nil, netguard.DefaultMaxDiffBytes),
-		},
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		token:      token,
+		username:   username,
+		httpClient: netguard.NewClient(30, bitbucketNetguardOptions()),
 	}
 }
 

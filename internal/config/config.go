@@ -495,6 +495,8 @@ func Load() (*Config, error) {
 		}
 	}
 
+	apiPublicURL := firstNonEmptyEnv("API_PUBLIC_URL", "API_URL")
+
 	cfg := &Config{
 		Environment:                     appEnv,
 		APIPort:                         apiPort,
@@ -569,7 +571,7 @@ func Load() (*Config, error) {
 			}
 			return v
 		}(),
-		APIPublicURL:               firstNonEmptyEnv("API_PUBLIC_URL", "API_URL"),
+		APIPublicURL:               apiPublicURL,
 		GitHubAppID:                strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
 		GitHubAppSlug:              strings.TrimSpace(os.Getenv("GITHUB_APP_SLUG")),
 		GitHubAppClientID:          strings.TrimSpace(os.Getenv("GITHUB_APP_CLIENT_ID")),
@@ -578,16 +580,16 @@ func Load() (*Config, error) {
 		WebhookPublicURL:           resolveWebhookPublicURL(),
 		GitHubOAuthClientID:        os.Getenv("GITHUB_OAUTH_CLIENT_ID"),
 		GitHubOAuthClientSecret:    os.Getenv("GITHUB_OAUTH_CLIENT_SECRET"),
-		GitLabOAuthClientID:        os.Getenv("GITLAB_OAUTH_CLIENT_ID"),
-		GitLabOAuthClientSecret:    os.Getenv("GITLAB_OAUTH_CLIENT_SECRET"),
+		GitLabOAuthClientID:        firstNonEmptyEnv("GITLAB_OAUTH_CLIENT_ID", "GLOBAL_GITLAB_CLIENT_ID"),
+		GitLabOAuthClientSecret:    firstNonEmptyEnv("GITLAB_OAUTH_CLIENT_SECRET", "GLOBAL_GITLAB_CLIENT_SECRET"),
 		BitbucketOAuthClientID:     os.Getenv("BITBUCKET_OAUTH_CLIENT_ID"),
 		BitbucketOAuthClientSecret: os.Getenv("BITBUCKET_OAUTH_CLIENT_SECRET"),
 		GoogleOAuthClientID:        firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_ID", "API_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
 		GoogleOAuthClientSecret:    firstNonEmptyEnv("GOOGLE_OAUTH_CLIENT_SECRET", "API_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
-		GitHubOAuthRedirectURI:     os.Getenv("GITHUB_OAUTH_REDIRECT_URI"),
-		GitLabOAuthRedirectURI:     getEnvOrDefault("GITLAB_OAUTH_REDIRECT_URI", os.Getenv("GLOBAL_GITLAB_REDIRECT_URL")),
-		BitbucketOAuthRedirectURI:  os.Getenv("BITBUCKET_OAUTH_REDIRECT_URI"),
-		GoogleOAuthRedirectURI:     firstNonEmptyEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"),
+		GitHubOAuthRedirectURI:     oauthRedirectOrDefault(os.Getenv("GITHUB_OAUTH_REDIRECT_URI"), apiPublicURL, "github"),
+		GitLabOAuthRedirectURI:     oauthRedirectOrDefault(firstNonEmptyEnv("GITLAB_OAUTH_REDIRECT_URI", "GLOBAL_GITLAB_REDIRECT_URL"), apiPublicURL, "gitlab"),
+		BitbucketOAuthRedirectURI:  oauthRedirectOrDefault(os.Getenv("BITBUCKET_OAUTH_REDIRECT_URI"), apiPublicURL, "bitbucket"),
+		GoogleOAuthRedirectURI:     oauthRedirectOrDefault(firstNonEmptyEnv("GOOGLE_OAUTH_REDIRECT_URI", "API_GOOGLE_REDIRECT_URI"), apiPublicURL, "google"),
 		NotificationEmailProvider:  notificationEmailProvider,
 		ResendAPIKey:               resendKey,
 		ResendTestEmail:            resendTestEmail,
@@ -951,6 +953,16 @@ func getBillingWebhookSecret() string {
 		return val
 	}
 	return os.Getenv("RAZORPAY_WEBHOOK_SECRET")
+}
+
+func oauthRedirectOrDefault(explicit, apiPublicURL, provider string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if base := strings.TrimRight(strings.TrimSpace(apiPublicURL), "/"); base != "" {
+		return base + "/api/v1/auth/oauth/" + provider + "/callback"
+	}
+	return ""
 }
 
 func parseCommaSeparated(val string) []string {

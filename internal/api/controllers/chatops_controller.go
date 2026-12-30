@@ -566,10 +566,14 @@ func (c *ChatOpsController) handleGetStatus(w http.ResponseWriter, r *http.Reque
 	if _, _, ok := requireWorkspaceAndActor(w, r); !ok {
 		return
 	}
+	teamsAppID := strings.TrimSpace(os.Getenv("MICROSOFT_APP_ID"))
+	if teamsAppID == "" {
+		teamsAppID = strings.TrimSpace(os.Getenv("TEAMS_APP_ID"))
+	}
 	writePlatformJSON(w, http.StatusOK, map[string]any{
 		"slack_configured":   strings.TrimSpace(c.slackSigningSecret) != "" && strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN")) != "",
 		"slack_signing_only": strings.TrimSpace(c.slackSigningSecret) != "",
-		"teams_configured":   strings.TrimSpace(c.teamsWebhookSecret) != "" || strings.TrimSpace(os.Getenv("MICROSOFT_APP_ID")) != "",
+		"teams_configured":   strings.TrimSpace(c.teamsWebhookSecret) != "" || teamsAppID != "",
 		"discord_configured": strings.TrimSpace(c.discordPublicKey) != "" && strings.TrimSpace(c.discordAppID) != "",
 	})
 }

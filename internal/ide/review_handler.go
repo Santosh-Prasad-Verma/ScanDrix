@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -92,6 +93,7 @@ func (h *ReviewHandler) HandleCreateReview(w http.ResponseWriter, r *http.Reques
 		_ = rdb.Expire(r.Context(), rateKey, 65*time.Minute).Err()
 	}
 	if count > h.cfg.HourlyReviewLimit {
+		_ = rdb.Decr(r.Context(), rateKey).Err()
 		w.Header().Set("Retry-After", "600")
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Hourly IDE review limit reached. Please retry later.")
 		return
@@ -107,6 +109,7 @@ func (h *ReviewHandler) HandleCreateReview(w http.ResponseWriter, r *http.Reques
 		Request:     req,
 	})
 	if err != nil {
+		_ = rdb.Decr(r.Context(), rateKey).Err()
 		writeJSONError(w, http.StatusInternalServerError, "encode_failed", "Failed encoding review job")
 		return
 	}
@@ -125,6 +128,7 @@ func (h *ReviewHandler) HandleCreateReview(w http.ResponseWriter, r *http.Reques
 		IDEPayload:    ideBytes,
 	})
 	if err != nil {
+		_ = rdb.Decr(r.Context(), rateKey).Err()
 		writeJSONError(w, http.StatusInternalServerError, "encode_failed", "Failed encoding outbox review job")
 		return
 	}
@@ -154,6 +158,7 @@ func (h *ReviewHandler) HandleCreateReview(w http.ResponseWriter, r *http.Reques
 	}
 
 	if err := h.repo.CreateIDEReviewWithOutboxTx(r.Context(), revRecord, outbox); err != nil {
+		_ = rdb.Decr(r.Context(), rateKey).Err()
 		slog.Error("Failed persisting IDE review transaction", "review_id", reviewID, "workspace_id", wsID, "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "persist_failed", "Failed queuing IDE review")
 		return
@@ -193,17 +198,38 @@ func (h *ReviewHandler) HandleStreamReview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	owns, err := h.repo.VerifyIDEReviewOwnership(r.Context(), wsID, userID, reviewUUID)
+	rev, err := h.repo.GetIDEReview(r.Context(), wsID, reviewUUID)
 	if err != nil {
+		if errors.Is(err, database.ErrIDEReviewNotFound) {
+			writeJSONError(w, http.StatusNotFound, "review_not_found", "Review not found")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "ownership_check_failed", "Failed verifying review ownership")
 		return
 	}
-	if !owns {
+	if rev == nil || rev.UserID != userID {
 		writeJSONError(w, http.StatusNotFound, "review_not_found", "Review not found")
 		return
 	}
 
-	ServeRedisStreamSSE(w, r, h.redisClient(), reviewUUID.String())
+	ServeRedisStreamSSEWithStateLookup(w, r, h.redisClient(), reviewUUID.String(), func() *TerminalStreamState {
+		current, gErr := h.repo.GetIDEReview(r.Context(), wsID, reviewUUID)
+		if gErr != nil || current == nil {
+			return nil
+		}
+		switch current.State {
+		case "COMPLETED", "PARTIAL", "FAILED", "CANCELLED":
+			return &TerminalStreamState{
+				ReviewID:      current.ID.String(),
+				Status:        current.State,
+				FindingsCount: current.FindingsCount,
+				NitpicksCount: current.NitpicksCount,
+				ErrorMessage:  current.ErrorMessage,
+			}
+		default:
+			return nil
+		}
+	})
 }
 
 // HandleCancelReview marks an active review cancelled and notifies both the worker and SSE stream.
@@ -286,9 +312,7 @@ func (h *ReviewHandler) HandleFindingFeedback(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadRequest, "invalid_reason", "reason must be one of: incorrect, wrong_lines, not_helpful, other")
 		return
 	}
-	if len(req.Comment) > 2000 {
-		req.Comment = req.Comment[:2000]
-	}
+	req.Comment = truncateString(req.Comment, 2000)
 
 	feedbackID, err := h.repo.RecordIDEFindingFeedback(r.Context(), wsID, userID, findingUUID, req.Reason, req.Comment)
 	if err != nil {
@@ -352,7 +376,7 @@ func validateReviewRequest(req *CreateReviewRequest) string {
 		return fmt.Sprintf("too many rule files (max %d)", maxRuleFilesPerIDEReview)
 	}
 	for i := range req.RuleFiles {
-		if !isSafeRelativeRepoPath(req.RuleFiles[i].Path) {
+		if !isSafeRelativeRepoPath(req.RuleFiles[i].Path) || !isAllowedRuleFilePath(req.RuleFiles[i].Path) {
 			return "invalid rule file path in review payload"
 		}
 		if len(req.RuleFiles[i].Content) > 64*1024 {
@@ -367,19 +391,48 @@ func validateReviewRequest(req *CreateReviewRequest) string {
 	return ""
 }
 
+var allowedRuleFilePaths = map[string]bool{
+	".scandrix/rules.yaml":           true,
+	".scandrix/rules.yml":            true,
+	".scandrix/rules.json":           true,
+	".drixy/rules.yaml":              true,
+	".drixy/rules.yml":               true,
+	".drixy/rules.json":              true,
+	"agents.md":                      true,
+	"claude.md":                      true,
+	".cursorrules":                   true,
+	".windsurfrules":                 true,
+	".github/copilot-instructions.md": true,
+}
+
+func isAllowedRuleFilePath(p string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	return allowedRuleFilePaths[norm]
+}
+
 func isSafeRelativeRepoPath(p string) bool {
 	clean := strings.TrimSpace(p)
-	if clean == "" || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, `\`) || strings.Contains(clean, "..") || strings.ContainsRune(clean, '\x00') {
+	if clean == "" || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, `\`) || strings.ContainsRune(clean, '\x00') {
 		return false
+	}
+	// Block Windows drive-letter prefixes such as C:\... or C:file.ts.
+	if len(clean) >= 2 && ((clean[0] >= 'A' && clean[0] <= 'Z') || (clean[0] >= 'a' && clean[0] <= 'z')) && clean[1] == ':' {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(clean, `\`, "/"), "/") {
+		if seg == ".." {
+			return false
+		}
 	}
 	return true
 }
 
 func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	if utf8.RuneCountInString(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	runes := []rune(s)
+	return string(runes[:maxLen])
 }
 
 func mustCallerIdentity(w http.ResponseWriter, r *http.Request) (uuid.UUID, uuid.UUID, string, models.UserRole, bool) {

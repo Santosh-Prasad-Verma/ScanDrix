@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -48,6 +49,60 @@ func NewSCMContextResolver(
 	}
 }
 
+// OrgParamKeySCMMetadata stores non-secret per-provider SCM metadata (self-hosted URL, Azure org, Bitbucket username).
+const OrgParamKeySCMMetadata = "scm_connection_metadata"
+
+// SCMConnectionMetadata holds non-secret connection attributes for an SCM provider.
+type SCMConnectionMetadata struct {
+	BaseURL      string `json:"base_url,omitempty"`
+	Organization string `json:"organization,omitempty"`
+	Project      string `json:"project,omitempty"`
+	Username     string `json:"username,omitempty"`
+}
+
+// LoadSCMMetadataMap reads non-secret SCM metadata keyed by canonical provider string.
+func LoadSCMMetadataMap(ctx context.Context, source any, wsID uuid.UUID) map[string]SCMConnectionMetadata {
+	out := make(map[string]SCMConnectionMetadata)
+	store, ok := source.(interface {
+		GetOrganizationParameter(ctx context.Context, wsID uuid.UUID, key string) (*models.OrganizationParameter, error)
+	})
+	if !ok || store == nil || wsID == uuid.Nil {
+		return out
+	}
+	param, err := store.GetOrganizationParameter(ctx, wsID, OrgParamKeySCMMetadata)
+	if err != nil || param == nil || len(param.ConfigValue) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(param.ConfigValue, &out)
+	if out == nil {
+		out = make(map[string]SCMConnectionMetadata)
+	}
+	return out
+}
+
+func buildSCMCredentials(conn *models.IntegrationConnection, token string, meta SCMConnectionMetadata) map[string]any {
+	creds := map[string]any{
+		"token": token,
+		"org":   conn.AccountName,
+	}
+	if meta.BaseURL != "" {
+		creds["host"] = meta.BaseURL
+		creds["baseURL"] = meta.BaseURL
+	}
+	if meta.Organization != "" {
+		creds["org"] = meta.Organization
+		creds["organization"] = meta.Organization
+	}
+	if meta.Project != "" {
+		creds["project"] = meta.Project
+	}
+	if meta.Username != "" {
+		creds["username"] = meta.Username
+		creds["appPassword"] = token
+	}
+	return creds
+}
+
 // ResolvedSCMContext bundles the tracked repository, adapter, and credentials for one call.
 type ResolvedSCMContext struct {
 	Tracked    *models.TrackedRepository
@@ -83,17 +138,15 @@ func (r *SCMContextResolver) Resolve(ctx context.Context, wsID, repositoryID uui
 		return nil, err
 	}
 	owner, name := splitNamespace(tracked.NamespacePath)
+	meta := LoadSCMMetadataMap(ctx, r.source, wsID)[string(tracked.Provider)]
 	return &ResolvedSCMContext{
 		Tracked: tracked,
 		OrgData: types.OrganizationAndTeamData{
-			OrganizationID: wsID.String(),
-			WorkspaceID:    wsID,
-			Provider:       string(tracked.Provider),
-			ProviderID:     tracked.ExternalID,
-			IntegrationCredentials: map[string]any{
-				"token": token,
-				"org":   conn.AccountName,
-			},
+			OrganizationID:         wsID.String(),
+			WorkspaceID:            wsID,
+			Provider:               string(tracked.Provider),
+			ProviderID:             tracked.ExternalID,
+			IntegrationCredentials: buildSCMCredentials(conn, token, meta),
 		},
 		Descriptor: types.RepositoryDescriptor{
 			ID:       tracked.ExternalID,
@@ -118,15 +171,13 @@ func (r *SCMContextResolver) ResolveProvider(ctx context.Context, wsID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
+	meta := LoadSCMMetadataMap(ctx, r.source, wsID)[string(provider)]
 	return &ResolvedSCMContext{
 		OrgData: types.OrganizationAndTeamData{
-			OrganizationID: wsID.String(),
-			WorkspaceID:    wsID,
-			Provider:       string(provider),
-			IntegrationCredentials: map[string]any{
-				"token": token,
-				"org":   conn.AccountName,
-			},
+			OrganizationID:         wsID.String(),
+			WorkspaceID:            wsID,
+			Provider:               string(provider),
+			IntegrationCredentials: buildSCMCredentials(conn, token, meta),
 		},
 		Adapter: adapter,
 	}, nil

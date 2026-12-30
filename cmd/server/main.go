@@ -33,8 +33,10 @@ import (
 	"github.com/scandrix/backend/internal/integrations/zoho"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/notifications"
+	azuredevops "github.com/scandrix/backend/internal/platform/azuredevops"
 	bitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	contracts "github.com/scandrix/backend/internal/platform/domain/contracts"
+	forgejo "github.com/scandrix/backend/internal/platform/forgejo"
 	github "github.com/scandrix/backend/internal/platform/github"
 	gitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/scandrix/backend/internal/platform/ipintel"
@@ -337,6 +339,13 @@ func main() {
 			DefaultTimeout: 30 * time.Second,
 		}),
 		models.ProviderBitbucket: bitbucket.NewBitbucketService(nil, nil),
+		models.ProviderAzure: azuredevops.NewAzureDevOpsService(azuredevops.AzureDevOpsServiceConfig{
+			DefaultTimeout: 30 * time.Second,
+		}),
+		models.ProviderForgejo: forgejo.NewForgejoService(forgejo.ForgejoServiceConfig{
+			BaseURL:        cfg.ForgejoBaseURL,
+			DefaultTimeout: 30 * time.Second,
+		}),
 	}
 
 	publicTrySvc := try.NewPublicReviewService(try.NewRateLimiter(2, 1*time.Hour), try.NewFeaturedRegistry(), evaluator)
@@ -462,7 +471,8 @@ func main() {
 	cronScheduler.Register(lease.NewIdleKillCronJob(sandboxReaper))
 	cronScheduler.Start(ctx)
 
-	ideExecutor := ide.NewWorkerExecutor(repo, cacheClient, aiGateway, evaluator, ide.ConfigFromEnv())
+	ideExecutor := ide.NewWorkerExecutor(repo, cacheClient, aiGateway, evaluator, ide.ConfigFromEnv()).
+		WithExecutionGate(license.NewExecutionGate(scimResolver))
 	go ideExecutor.StartLocalOutboxLoop(ctx)
 
 	// ═══════════════════════════════════════════════════════════════

@@ -23,6 +23,7 @@ import (
 	"github.com/scandrix/backend/internal/analytics/usage"
 	"github.com/scandrix/backend/internal/api/controllers"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
+	"github.com/scandrix/backend/internal/auth"
 
 	"github.com/scandrix/backend/internal/auth/oauth"
 
@@ -345,11 +346,43 @@ func buildRouterDeps(cfg RouterConfig, corsCfg scandrixMiddleware.CORSConfig, po
 					return nil, errors.New("user account is not active")
 				}
 				if userOrgID == nil || *userOrgID == uuid.Nil {
-					return nil, errors.New("user has no active workspace")
+					if workspaceID == uuid.Nil {
+						return nil, errors.New("user has no active workspace")
+					}
+				}
+
+				targetWS := uuid.Nil
+				targetRole := userRole
+				if workspaceID != uuid.Nil && (userOrgID == nil || workspaceID != *userOrgID) {
+					type workspaceMembershipReader interface {
+						ListUserWorkspaces(ctx context.Context, userID uuid.UUID, email string) ([]database.UserWorkspaceOption, error)
+					}
+					mr, ok := authRepo.(workspaceMembershipReader)
+					if !ok || mr == nil {
+						return nil, errors.New("user does not belong to workspace")
+					}
+					mCtx, mCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
+					memberships, mErr := mr.ListUserWorkspaces(mCtx, userUUID, userEmail)
+					mCancel()
+					if mErr != nil {
+						return nil, mErr
+					}
+					for _, m := range memberships {
+						if m.ID == workspaceID {
+							targetWS = m.ID
+							targetRole = m.Role
+							break
+						}
+					}
+					if targetWS == uuid.Nil {
+						return nil, errors.New("user does not belong to workspace")
+					}
+				} else {
+					targetWS = *userOrgID
 				}
 
 				wsCtx, wsCancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
-				ws, err := authRepo.GetWorkspaceByID(wsCtx, *userOrgID)
+				ws, err := authRepo.GetWorkspaceByID(wsCtx, targetWS)
 				wsCancel()
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
@@ -365,9 +398,9 @@ func buildRouterDeps(cfg RouterConfig, corsCfg scandrixMiddleware.CORSConfig, po
 				}
 				profile := &models.AccountProfile{
 					ID:          userUUID,
-					WorkspaceID: *userOrgID,
+					WorkspaceID: targetWS,
 					Email:       userEmail,
-					Role:        rbac.MapDatabaseRole(userRole),
+					Role:        rbac.MapDatabaseRole(targetRole),
 				}
 
 				identityMemCache.Set(rctx, memKey, profile, 15*time.Second)
@@ -386,6 +419,33 @@ func buildRouterDeps(cfg RouterConfig, corsCfg scandrixMiddleware.CORSConfig, po
 				return nil, errors.New("user not found")
 			}
 			return prof, nil
+		})
+		cfg.AuthService.SetAPIKeyValidator(func(rctx context.Context, hashedKey string) (*auth.APIKeyIdentity, error) {
+			if cfg.Repo == nil {
+				return nil, errors.New("API key store unavailable")
+			}
+			valCtx, cancel := context.WithTimeout(context.WithoutCancel(rctx), 5*time.Second)
+			defer cancel()
+			keyRec, kErr := cfg.Repo.VerifyTeamCLIKeyByHash(valCtx, hashedKey)
+			if kErr != nil || keyRec == nil || keyRec.WorkspaceID == nil || *keyRec.WorkspaceID == uuid.Nil {
+				return nil, errors.New("invalid or expired API key")
+			}
+			var scopes []string
+			if len(keyRec.Config) > 0 {
+				var keyCfg struct {
+					Scopes []string `json:"scopes"`
+				}
+				if json.Unmarshal(keyRec.Config, &keyCfg) == nil && len(keyCfg.Scopes) > 0 {
+					scopes = keyCfg.Scopes
+				}
+			}
+			return &auth.APIKeyIdentity{
+				KeyID:       keyRec.ID,
+				WorkspaceID: *keyRec.WorkspaceID,
+				Name:        keyRec.Name,
+				KeyPrefix:   keyRec.KeyPrefix,
+				Scopes:      scopes,
+			}, nil
 		})
 	} else if cfg.AuthService != nil {
 		slog.Warn("no repository available: access-token revocation cannot be enforced, tokens will be accepted without a revocation check")

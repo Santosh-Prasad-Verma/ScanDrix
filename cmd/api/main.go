@@ -28,8 +28,10 @@ import (
 	"github.com/scandrix/backend/internal/integrations/zoho"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/notifications"
+	platformazuredevops "github.com/scandrix/backend/internal/platform/azuredevops"
 	platformbitbucket "github.com/scandrix/backend/internal/platform/bitbucket"
 	platformcontracts "github.com/scandrix/backend/internal/platform/domain/contracts"
+	platformforgejo "github.com/scandrix/backend/internal/platform/forgejo"
 	platformgithub "github.com/scandrix/backend/internal/platform/github"
 	platformgitlab "github.com/scandrix/backend/internal/platform/gitlab"
 	"github.com/scandrix/backend/internal/platform/ipintel"
@@ -312,6 +314,13 @@ func main() {
 			DefaultTimeout: 30 * time.Second,
 		}),
 		models.ProviderBitbucket: platformbitbucket.NewBitbucketService(nil, nil),
+		models.ProviderAzure: platformazuredevops.NewAzureDevOpsService(platformazuredevops.AzureDevOpsServiceConfig{
+			DefaultTimeout: 30 * time.Second,
+		}),
+		models.ProviderForgejo: platformforgejo.NewForgejoService(platformforgejo.ForgejoServiceConfig{
+			BaseURL:        cfg.ForgejoBaseURL,
+			DefaultTimeout: 30 * time.Second,
+		}),
 	}
 
 	ipInspector := ipintel.NewBigDataCloudClient(ipintel.BigDataCloudConfig{

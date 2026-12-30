@@ -70,8 +70,83 @@ func IsStreamCancelled(ctx context.Context, rdb *redis.Client, reviewID string) 
 	return err == nil && val == "1"
 }
 
+// TerminalStreamState describes a terminal review state fetched from PostgreSQL when a Redis stream has expired.
+type TerminalStreamState struct {
+	ReviewID      string
+	Status        string
+	FindingsCount int
+	NitpicksCount int
+	ErrorMessage  string
+}
+
+func isValidRedisStreamID(id string) bool {
+	if id == "0-0" {
+		return true
+	}
+	parts := strings.Split(id, "-")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return false
+	}
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func emitTerminalFallback(w http.ResponseWriter, flusher http.Flusher, st *TerminalStreamState) error {
+	if st == nil {
+		return nil
+	}
+	eventName := "complete"
+	payload := map[string]any{
+		"review_id":      st.ReviewID,
+		"status":         st.Status,
+		"findings_count": st.FindingsCount,
+		"nitpicks_count": st.NitpicksCount,
+		"duration_ms":    0,
+	}
+	if st.Status == "FAILED" || st.Status == "CANCELLED" {
+		eventName = "error"
+		msg := st.ErrorMessage
+		if msg == "" {
+			if st.Status == "CANCELLED" {
+				msg = "Review cancelled by developer."
+			} else {
+				msg = "Review failed."
+			}
+		}
+		payload = map[string]any{
+			"review_id": st.ReviewID,
+			"status":    st.Status,
+			"message":   msg,
+		}
+	}
+	b, _ := json.Marshal(payload)
+	if err := writeSSEEvent(w, "0-0", eventName, string(b)); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
 // ServeRedisStreamSSE streams events from Redis Streams with Last-Event-ID replay and 15s heartbeats.
 func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Client, reviewID string) {
+	ServeRedisStreamSSEWithStateLookup(w, r, rdb, reviewID, nil)
+}
+
+// ServeRedisStreamSSEWithStateLookup streams events from Redis Streams and terminates cleanly if the
+// stream has expired while PostgreSQL holds a terminal review state.
+func ServeRedisStreamSSEWithStateLookup(
+	w http.ResponseWriter,
+	r *http.Request,
+	rdb *redis.Client,
+	reviewID string,
+	lookupTerminal func() *TerminalStreamState,
+) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSONError(w, http.StatusInternalServerError, "streaming_unsupported", "Streaming unsupported by server")
@@ -81,6 +156,17 @@ func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Clie
 		writeJSONError(w, http.StatusServiceUnavailable, "stream_unavailable", "Real-time stream store unavailable")
 		return
 	}
+
+	cursor := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if cursor == "" {
+		cursor = "0-0"
+	} else if !isValidRedisStreamID(cursor) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_cursor", "Invalid Last-Event-ID stream cursor")
+		return
+	}
+
+	ctx := r.Context()
+	streamKey := streamRedisKey(reviewID)
 
 	// Clear net/http WriteTimeout so long-lived SSE connections stay open safely.
 	rc := http.NewResponseController(w)
@@ -93,15 +179,23 @@ func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Clie
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	ctx := r.Context()
-	streamKey := streamRedisKey(reviewID)
-	cursor := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
-	if cursor == "" {
-		cursor = "0-0"
+	// If Redis stream already expired and DB is terminal, send terminal frame immediately instead of spinning forever.
+	if exists, exErr := rdb.Exists(ctx, streamKey).Result(); exErr == nil && exists == 0 && lookupTerminal != nil {
+		if st := lookupTerminal(); st != nil {
+			_ = emitTerminalFallback(w, flusher, st)
+			return
+		}
 	}
 
 	// First drain any already-queued events from cursor (handles reconnect replay & early events).
 	if terminal, nextCursor, err := replayStreamBacklog(ctx, w, flusher, rdb, streamKey, cursor); err != nil {
+		b, _ := json.Marshal(map[string]any{
+			"review_id": reviewID,
+			"status":    "ERROR",
+			"message":   "Failed replaying review stream events.",
+		})
+		_ = writeSSEEvent(w, cursor, "error", string(b))
+		flusher.Flush()
 		return
 	} else {
 		cursor = nextCursor
@@ -110,18 +204,11 @@ func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Clie
 		}
 	}
 
-	heartbeat := time.NewTicker(sseHeartbeatInterval)
-	defer heartbeat.Stop()
-
+	lastPing := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-heartbeat.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
-				return
-			}
-			flusher.Flush()
 		default:
 			streams, err := rdb.XRead(ctx, &redis.XReadArgs{
 				Streams: []string{streamKey, cursor},
@@ -130,10 +217,21 @@ func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Clie
 			}).Result()
 			if err != nil {
 				if errors.Is(err, redis.Nil) {
-					if _, pingErr := fmt.Fprint(w, ": ping\n\n"); pingErr != nil {
-						return
+					if lookupTerminal != nil {
+						if exists, exErr := rdb.Exists(ctx, streamKey).Result(); exErr == nil && exists == 0 {
+							if st := lookupTerminal(); st != nil {
+								_ = emitTerminalFallback(w, flusher, st)
+								return
+							}
+						}
 					}
-					flusher.Flush()
+					if time.Since(lastPing) >= sseHeartbeatInterval {
+						if _, pingErr := fmt.Fprint(w, ": ping\n\n"); pingErr != nil {
+							return
+						}
+						flusher.Flush()
+						lastPing = time.Now()
+					}
 					continue
 				}
 				return
@@ -146,6 +244,7 @@ func ServeRedisStreamSSE(w http.ResponseWriter, r *http.Request, rdb *redis.Clie
 						return
 					}
 					flusher.Flush()
+					lastPing = time.Now()
 					if eventName == "complete" || eventName == "error" {
 						return
 					}

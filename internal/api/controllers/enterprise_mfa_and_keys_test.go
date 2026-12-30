@@ -286,3 +286,52 @@ func TestLivePG16_TeamCLIKeysAndWorkspaceSecurityPolicy(t *testing.T) {
 		t.Fatalf("owner/admin DELETE expected 200, got %d: %s", delRec.Code, delRec.Body.String())
 	}
 }
+
+type stubAPIKeyValidationStore struct {
+	createErr error
+}
+
+func (s *stubAPIKeyValidationStore) CreateTeamCLIKey(context.Context, uuid.UUID, *uuid.UUID, string, string, string, []byte, *time.Time) (*models.TeamCLIKey, error) {
+	return nil, s.createErr
+}
+func (s *stubAPIKeyValidationStore) ListTeamCLIKeys(context.Context, uuid.UUID) ([]*models.TeamCLIKey, error) {
+	return nil, nil
+}
+func (s *stubAPIKeyValidationStore) RevokeTeamCLIKey(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+
+func TestAPIKeysController_ValidationAndCrossTenantTeam(t *testing.T) {
+	ctrl := NewAPIKeysController(&stubAPIKeyValidationStore{createErr: database.ErrTeamNotFoundInWorkspace})
+	router := ctrl.Routes()
+	wsID := uuid.New()
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		rctx := auth.WithWorkspaceContext(req.Context(), wsID)
+		rctx = auth.WithAccountContext(rctx, &models.AccountProfile{
+			ID:          uuid.New(),
+			WorkspaceID: wsID,
+			Email:       "admin@acme.dev",
+			Role:        models.RoleAdmin,
+		})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req.WithContext(rctx))
+		return rec
+	}
+
+	farFuture := time.Now().UTC().Add(400 * 24 * time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"unknown config key", `{"name":"CI","config":{"extra":true}}`},
+		{"invalid scope", `{"name":"CI","config":{"scopes":["BAD SCOPE!"]}}`},
+		{"expiry over 365d", `{"name":"CI","expires_at":"` + farFuture + `"}`},
+		{"cross-tenant team_id", `{"name":"CI","team_id":"` + uuid.NewString() + `"}`},
+	} {
+		rec := post(tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+}

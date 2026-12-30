@@ -47,6 +47,8 @@ type PurgeSummary struct {
 	CodeSymbolsDeleted             int64 `json:"codeSymbolsDeleted"`
 	CodeASTNodesDeleted            int64 `json:"codeAstNodesDeleted"`
 	SecurityMemoryDeleted          int64 `json:"securityMemoryDeleted"`
+	IDEOAuthCodesDeleted           int64 `json:"ideOAuthCodesDeleted"`
+	IDEReviewsDeleted              int64 `json:"ideReviewsDeleted"`
 	StreamEventsDeleted            int64 `json:"streamEventsDeleted"`
 	StorageObjectsDeleted          int64 `json:"storageObjectsDeleted"`
 	SuspendedWorkspacesHardDeleted int64 `json:"suspendedWorkspacesHardDeleted"`
@@ -751,6 +753,10 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 		}
 	}
 
+	if err := p.sweepIDETables(ctx, now, batches, &sum); err != nil {
+		return sum, err
+	}
+
 	if err := p.sweepStrictTenantTables(ctx, now, batches, &sum); err != nil {
 		return sum, err
 	}
@@ -760,6 +766,80 @@ func (p *Purger) SweepExpired(ctx context.Context, now time.Time) (PurgeSummary,
 	}
 
 	return sum, nil
+}
+
+// sweepIDETables removes expired/consumed PKCE auth codes and expired IDE reviews (cascading findings & feedback).
+func (p *Purger) sweepIDETables(ctx context.Context, now time.Time, maxBatches int, sum *PurgeSummary) error {
+	limit := int64(p.batchSize)
+	for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var deletedCodes int64
+		err := p.runner.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			tag, qErr := tx.Exec(ctx, `
+				WITH expired AS (
+					SELECT code_hash
+					FROM public.ide_oauth_codes
+					WHERE expires_at < $1::timestamptz
+					   OR (consumed_at IS NOT NULL AND consumed_at < ($1::timestamptz - interval '1 hour'))
+					ORDER BY expires_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.ide_oauth_codes c
+				USING expired e
+				WHERE c.code_hash = e.code_hash
+			`, now, p.batchSize)
+			if qErr != nil {
+				return qErr
+			}
+			deletedCodes = tag.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			slog.Warn("Scheduled IDE OAuth code purge failed", "batch", batchIdx, "error", err)
+			return err
+		}
+		sum.IDEOAuthCodesDeleted += deletedCodes
+		if deletedCodes < limit {
+			break
+		}
+	}
+
+	for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var deletedReviews int64
+		err := p.runner.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+			tag, qErr := tx.Exec(ctx, `
+				WITH expired AS (
+					SELECT id
+					FROM public.ide_reviews
+					WHERE created_at < ($1::timestamptz - interval '30 days')
+					ORDER BY created_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.ide_reviews r
+				USING expired e
+				WHERE r.id = e.id
+			`, now, p.batchSize)
+			if qErr != nil {
+				return qErr
+			}
+			deletedReviews = tag.RowsAffected()
+			return nil
+		})
+		if err != nil {
+			slog.Warn("Scheduled IDE review purge failed", "batch", batchIdx, "error", err)
+			return err
+		}
+		sum.IDEReviewsDeleted += deletedReviews
+		if deletedReviews < limit {
+			break
+		}
+	}
+	return nil
 }
 
 // sweepSuspendedWorkspaces hard-deletes workspaces that have remained in SUSPENDED state

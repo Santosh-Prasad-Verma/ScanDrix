@@ -17,12 +17,14 @@ import (
 	"github.com/scandrix/backend/internal/billing/ledger"
 	"github.com/scandrix/backend/internal/cache"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/queue/consumer"
 	"github.com/scandrix/backend/internal/review/configengine"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/docdiscovery"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/internal/rules"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -43,6 +45,13 @@ type WorkerExecutor struct {
 	configStore    *configengine.PostgresConfigStore
 	knowledgeStore *docdiscovery.PostgresKnowledgeRepoStore
 	creditLedger   *ledger.Service
+	executionGate  *license.ExecutionGate
+}
+
+// WithExecutionGate attaches the workspace entitlement gate checked before running local outbox IDE reviews.
+func (e *WorkerExecutor) WithExecutionGate(gate *license.ExecutionGate) *WorkerExecutor {
+	e.executionGate = gate
+	return e
 }
 
 // NewWorkerExecutor constructs a WorkerExecutor backed by ScanDrix's real rules evaluator and LLM gateway.
@@ -109,6 +118,12 @@ func (e *WorkerExecutor) StartLocalOutboxLoop(ctx context.Context) {
 			}
 			pollDelay = basePollDelay
 			for _, evt := range events {
+				if e.executionGate != nil && evt.WorkspaceID != uuid.Nil {
+					if decision := e.executionGate.CheckExecution(ctx, evt.WorkspaceID, ""); !decision.Allowed {
+						_ = e.repo.MarkOutboxEventFailed(ctx, evt.ID, decision.Message)
+						continue
+					}
+				}
 				if runErr := e.ExecuteOutboxPayload(ctx, evt.Payload); runErr != nil {
 					_ = e.repo.MarkOutboxEventFailed(ctx, evt.ID, runErr.Error())
 				} else {
@@ -189,8 +204,27 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 	if e.evaluator != nil && len(patches) > 0 {
 		e.publishProgress(ctx, rdb, job.ReviewID, "static_rules", "Running deterministic rules and pattern checks...", 0, totalFiles)
 		ruleFindings := e.evaluator.EvaluatePatches(reviewUUID, wsUUID, patches)
+		var ruleRecords []database.IDEFindingRecord
 		for _, rf := range ruleFindings {
-			addAndPublishFinding(buildFindingFromRule(reviewUUID, wsUUID, rf, fileByPath[rf.FilePath]))
+			normPath := normalizeFindingFilePath(rf.FilePath)
+			src, ok := fileByPath[normPath]
+			if !ok || !isSafeRelativeRepoPath(normPath) {
+				continue
+			}
+			rf.FilePath = normPath
+			ruleRecords = append(ruleRecords, buildFindingFromRule(reviewUUID, wsUUID, rf, src))
+		}
+		ruleRecords = filterIDENoise(job.ReviewID, patches, ruleRecords)
+		if e.repo != nil && len(ruleRecords) > 0 {
+			if insErr := e.repo.InsertIDEFindings(ctx, wsUUID, ruleRecords); insErr != nil {
+				errMsg := "Failed persisting rule findings."
+				slog.Error("Failed persisting IDE rule findings", "review_id", job.ReviewID, "error", insErr)
+				e.failJob(ctx, rdb, wsUUID, reviewUUID, errMsg, 0, 0)
+				return insErr
+			}
+		}
+		for _, rec := range ruleRecords {
+			addAndPublishFinding(rec)
 		}
 	}
 
@@ -200,19 +234,24 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 
 	// 2. Batched per-file AI synthesis pass via ScanDrix LLM Gateway
 	var lastBatchErrMsg string
+	var failedBatches int
+	var succeededBatches int
+	var failedFiles []string
+	var persistErr error
+	reservedUnits := int64(0)
 	if e.llmGateway == nil {
 		e.publishWarning(ctx, rdb, job.ReviewID, "AI LLM gateway is not configured; returning deterministic rule findings only.")
 	} else if len(reviewableFiles) > 0 {
 		batches := buildReviewBatches(reviewableFiles, maxFilesPerLLMBatch, maxDiffBytesPerBatch)
 		customRulesPrompt := buildCustomRulesPrompt(job.Request)
-		e.persistIDESnapshotAndReserve(ctx, wsUUID, reviewUUID, patches, &customRulesPrompt)
+		reservedUnits = e.persistIDESnapshotAndReserve(ctx, wsUUID, reviewUUID, patches, &customRulesPrompt)
 		contextTitle := buildIDEContextTitle(job.Request)
 
 		baseReq := llm.ReviewRequest{
-			WorkspaceID:   wsUUID,
-			RepoNamespace: job.Request.RepoRemote,
-			PullTitle:     contextTitle,
-			CustomRules:   customRulesPrompt,
+			WorkspaceID:           wsUUID,
+			RepoNamespace:         job.Request.RepoRemote,
+			PullTitle:             contextTitle,
+			UntrustedRepoGuidance: customRulesPrompt,
 		}
 		e.populateBYOKAndSovereignty(ctx, wsUUID, &baseReq)
 
@@ -236,8 +275,10 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 					return
 				}
 
+				batchFileSet := make(map[string]ReviewFile, len(filesBatch))
 				var batchDiff strings.Builder
 				for _, bf := range filesBatch {
+					batchFileSet[bf.Path] = bf
 					batchDiff.WriteString(bf.Diff)
 					if !strings.HasSuffix(bf.Diff, "\n") {
 						batchDiff.WriteByte('\n')
@@ -253,6 +294,10 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 					slog.Warn("IDE AI batch synthesis failed; preserving completed batches", "review_id", job.ReviewID, "batch", idx, "error", aiErr)
 					mu.Lock()
 					lastBatchErrMsg = msg
+					failedBatches++
+					for _, bf := range filesBatch {
+						failedFiles = append(failedFiles, bf.Path)
+					}
 					completedFiles += len(filesBatch)
 					doneCount := completedFiles
 					mu.Unlock()
@@ -261,16 +306,44 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 					return
 				}
 
+				var batchRecords []database.IDEFindingRecord
 				if aiResp != nil {
 					for _, cf := range aiResp.Findings {
 						if IsStreamCancelled(ctx, rdb, job.ReviewID) {
 							return
 						}
-						addAndPublishFinding(buildFindingFromCandidate(reviewUUID, wsUUID, cf, fileByPath[cf.FilePath]))
+						normPath := normalizeFindingFilePath(cf.FilePath)
+						src, ok := batchFileSet[normPath]
+						if !ok || !isSafeRelativeRepoPath(normPath) {
+							slog.Warn("Dropping IDE LLM finding with unexpected file_path", "review_id", job.ReviewID, "file_path", cf.FilePath)
+							continue
+						}
+						cf.FilePath = normPath
+						batchRecords = append(batchRecords, buildFindingFromCandidate(reviewUUID, wsUUID, cf, src))
 					}
+				}
+				batchRecords = filterIDENoise(job.ReviewID, patches, batchRecords)
+
+				if e.repo != nil && len(batchRecords) > 0 {
+					if insErr := e.repo.InsertIDEFindings(ctx, wsUUID, batchRecords); insErr != nil {
+						slog.Error("Failed persisting IDE AI batch findings", "review_id", job.ReviewID, "batch", idx, "error", insErr)
+						mu.Lock()
+						if persistErr == nil {
+							persistErr = insErr
+						}
+						mu.Unlock()
+						return
+					}
+				}
+				for _, rec := range batchRecords {
+					if IsStreamCancelled(ctx, rdb, job.ReviewID) {
+						return
+					}
+					addAndPublishFinding(rec)
 				}
 
 				mu.Lock()
+				succeededBatches++
 				completedFiles += len(filesBatch)
 				doneCount := completedFiles
 				mu.Unlock()
@@ -289,26 +362,37 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 	mu.Unlock()
 
 	findingsCount, nitpicksCount := countFindingsAndNitpicks(finalFindings)
-	if e.repo != nil && len(finalFindings) > 0 {
-		if insErr := e.repo.InsertIDEFindings(ctx, wsUUID, finalFindings); insErr != nil {
-			slog.Error("Failed persisting IDE findings", "review_id", job.ReviewID, "error", insErr)
-		}
+
+	if persistErr != nil {
+		e.failJob(ctx, rdb, wsUUID, reviewUUID, "Failed persisting IDE findings.", findingsCount, nitpicksCount)
+		return persistErr
 	}
 
-	if lastBatchErrMsg != "" && len(finalFindings) == 0 {
+	if failedBatches > 0 && succeededBatches == 0 && len(finalFindings) == 0 {
 		e.failJob(ctx, rdb, wsUUID, reviewUUID, lastBatchErrMsg, findingsCount, nitpicksCount)
 		return nil
 	}
 
+	finalStatus := "COMPLETED"
+	errMsg := ""
+	if failedBatches > 0 {
+		finalStatus = "PARTIAL"
+		errMsg = lastBatchErrMsg
+	} else if reservedUnits > 0 {
+		// shortcut: LedgerStore has no Release method yet; only settle when all batches succeeded.
+		e.settleIDEReservation(ctx, wsUUID, reviewUUID, reservedUnits)
+	}
+
 	if e.repo != nil {
-		_ = e.repo.UpdateIDEReviewState(ctx, wsUUID, reviewUUID, "COMPLETED", findingsCount, nitpicksCount, "")
+		_ = e.repo.UpdateIDEReviewState(ctx, wsUUID, reviewUUID, finalStatus, findingsCount, nitpicksCount, errMsg)
 	}
 	e.publishProgress(ctx, rdb, job.ReviewID, "completed", "Review complete", totalFiles, totalFiles)
 	_, _ = PublishStreamEvent(ctx, rdb, job.ReviewID, "complete", map[string]any{
 		"review_id":      job.ReviewID,
-		"status":         "COMPLETED",
+		"status":         finalStatus,
 		"findings_count": findingsCount,
 		"nitpicks_count": nitpicksCount,
+		"failed_files":   failedFiles,
 		"duration_ms":    time.Since(start).Milliseconds(),
 	}, e.cfg.StreamTTL)
 	return nil
@@ -465,14 +549,152 @@ func buildCustomRulesPrompt(req CreateReviewRequest) string {
 		b.WriteString("\n--- Repo Rule File: ")
 		b.WriteString(rf.Path)
 		b.WriteString(" ---\n")
-		content := rf.Content
-		if len(content) > 6000 {
-			content = content[:6000]
-		}
-		b.WriteString(content)
+		b.WriteString(truncateString(rf.Content, 6000))
 		b.WriteByte('\n')
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func filterIDENoise(reviewID string, patches []*diff.FilePatch, records []database.IDEFindingRecord) []database.IDEFindingRecord {
+	if len(records) == 0 {
+		return records
+	}
+	inputs := make([]noisefunnel.Input, 0, len(records))
+	for _, rec := range records {
+		cited := citedCodeFromPatches(patches, rec.FilePath, rec.StartLine, rec.EndLine)
+		inputs = append(inputs, noisefunnel.Input{
+			Finding: models.CodeFinding{
+				ID:            rec.ID,
+				ReviewID:      rec.ReviewID,
+				WorkspaceID:   rec.WorkspaceID,
+				FilePath:      rec.FilePath,
+				StartLine:     rec.StartLine,
+				EndLine:       rec.EndLine,
+				Severity:      models.FindingSeverity(rec.Severity),
+				Category:      rec.Category,
+				Title:         rec.Title,
+				Description:   rec.BodyMarkdown,
+				SuggestedDiff: rec.SuggestedDiff,
+				ExistingCode:  cited,
+			},
+			CitedCode: cited,
+		})
+	}
+
+	anchor := func(f models.CodeFinding) (models.CodeFinding, bool) {
+		if len(patches) == 0 {
+			return f, true
+		}
+		return f, findingOverlapsPatchHunk(patches, f.FilePath, f.StartLine, f.EndLine)
+	}
+
+	results := noisefunnel.Process(inputs, anchor)
+	keptIDs := make(map[uuid.UUID]bool, len(results))
+	for _, r := range results {
+		if r.Verdict == noisefunnel.VerdictDrop {
+			slog.Info("IDE noise funnel dropped finding",
+				"review_id", reviewID,
+				"file", r.Finding.FilePath,
+				"line", r.Finding.StartLine,
+				"reason", string(r.Reason),
+				"detail", r.Detail)
+			continue
+		}
+		keptIDs[r.Finding.ID] = true
+	}
+
+	kept := make([]database.IDEFindingRecord, 0, len(keptIDs))
+	for _, rec := range records {
+		if keptIDs[rec.ID] {
+			kept = append(kept, rec)
+		}
+	}
+	if len(records) > len(kept) {
+		slog.Info("IDE noise funnel summary",
+			"review_id", reviewID,
+			"candidates", len(records),
+			"kept", len(kept),
+			"dropped", len(records)-len(kept))
+	}
+	return kept
+}
+
+func findingOverlapsPatchHunk(patches []*diff.FilePatch, filePath string, startLine, endLine int) bool {
+	if startLine <= 0 && endLine <= 0 {
+		return false
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	for _, patch := range patches {
+		if patch == nil {
+			continue
+		}
+		if patch.NewPath != filePath && patch.OldPath != filePath {
+			continue
+		}
+		for _, hunk := range patch.Hunks {
+			for _, line := range hunk.Lines {
+				if line.Type == diff.LineDeletion {
+					continue
+				}
+				if line.NewLineNo >= startLine && line.NewLineNo <= endLine {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func citedCodeFromPatches(patches []*diff.FilePatch, filePath string, startLine, endLine int) string {
+	if startLine <= 0 || endLine <= 0 {
+		return ""
+	}
+	lo, hi := startLine-3, endLine+3
+	if lo < 1 {
+		lo = 1
+	}
+	var lines []string
+	for _, patch := range patches {
+		if patch == nil || (patch.NewPath != filePath && patch.OldPath != filePath) {
+			continue
+		}
+		for _, hunk := range patch.Hunks {
+			for _, line := range hunk.Lines {
+				if line.Type == diff.LineDeletion || line.NewLineNo < lo || line.NewLineNo > hi {
+					continue
+				}
+				lines = append(lines, line.Content)
+				if len(lines) >= 80 {
+					return strings.Join(lines, "\n")
+				}
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func normalizeFindingFilePath(raw string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	norm = strings.TrimPrefix(norm, "a/")
+	norm = strings.TrimPrefix(norm, "b/")
+	return norm
+}
+
+func sanitizeSuggestionReplacement(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "```") ||
+		strings.HasPrefix(trimmed, "diff --git ") ||
+		strings.HasPrefix(trimmed, "--- ") ||
+		strings.HasPrefix(trimmed, "+++ ") ||
+		strings.HasPrefix(trimmed, "@@ ") {
+		return ""
+	}
+	return raw
 }
 
 func buildFindingFromRule(reviewID, wsID uuid.UUID, f models.CodeFinding, src ReviewFile) database.IDEFindingRecord {
@@ -484,7 +706,7 @@ func buildFindingFromRule(reviewID, wsID uuid.UUID, f models.CodeFinding, src Re
 	}
 	isNitpick := sev == "LOW" || sev == "INFO"
 	body := formatBodyMarkdown(f.Title, f.Description, f.Remediation, "")
-	replacement := strings.TrimSpace(f.SuggestedDiff)
+	replacement := sanitizeSuggestionReplacement(f.SuggestedDiff)
 	targetHash := extractLinesHash(src.AfterSnippet, startLine, endLine, f.ExistingCode)
 	return database.IDEFindingRecord{
 		ID:            uuid.New(),
@@ -518,10 +740,8 @@ func buildFindingFromCandidate(reviewID, wsID uuid.UUID, cf llm.CandidateFinding
 	if remediation == "" {
 		remediation = strings.TrimSpace(cf.SuggestedFix)
 	}
-	replacement := strings.TrimSpace(cf.SuggestedFix)
-	if replacement == "" {
-		replacement = strings.TrimSpace(cf.SuggestedDiff)
-	}
+	// Match ConvertToModelFindings semantics: only SuggestedDiff carries replacement code, never prose SuggestedFix.
+	replacement := sanitizeSuggestionReplacement(cf.SuggestedDiff)
 	body := formatBodyMarkdown(cf.Title, cf.Description, remediation, cf.Impact)
 	targetHash := extractLinesHash(src.AfterSnippet, startLine, endLine, cf.ExistingCode)
 
@@ -650,9 +870,9 @@ func (e *WorkerExecutor) persistIDESnapshotAndReserve(
 	wsUUID, reviewUUID uuid.UUID,
 	patches []*diff.FilePatch,
 	customRulesPrompt *string,
-) {
+) int64 {
 	if e == nil || wsUUID == uuid.Nil {
-		return
+		return 0
 	}
 	if e.configStore != nil {
 		parser := configengine.NewInRepoConfigParser()
@@ -684,8 +904,8 @@ func (e *WorkerExecutor) persistIDESnapshotAndReserve(
 				sb.WriteString(c.FilePath)
 				sb.WriteString("] ")
 				snippet := strings.TrimSpace(c.Content)
-				if len(snippet) > 800 {
-					snippet = snippet[:800] + "..."
+				if len([]rune(snippet)) > 800 {
+					snippet = truncateString(snippet, 800) + "..."
 				}
 				sb.WriteString(snippet)
 				sb.WriteByte('\n')
@@ -712,14 +932,22 @@ func (e *WorkerExecutor) persistIDESnapshotAndReserve(
 				EstimatedUnits: units,
 			})
 			if err == nil {
-				_, _, _ = e.creditLedger.Settle(ctx, ledger.SettleRequest{
-					WorkspaceID:    wsUUID,
-					ReservationID:  reviewUUID,
-					IdempotencyKey: "ide-settle:" + reviewUUID.String(),
-					Operation:      ledger.OpIDECLIReview,
-					ActualUnits:    units,
-				})
+				return units
 			}
 		}
 	}
+	return 0
+}
+
+func (e *WorkerExecutor) settleIDEReservation(ctx context.Context, wsUUID, reviewUUID uuid.UUID, units int64) {
+	if e == nil || e.creditLedger == nil || units <= 0 {
+		return
+	}
+	_, _, _ = e.creditLedger.Settle(ctx, ledger.SettleRequest{
+		WorkspaceID:    wsUUID,
+		ReservationID:  reviewUUID,
+		IdempotencyKey: "ide-settle:" + reviewUUID.String(),
+		Operation:      ledger.OpIDECLIReview,
+		ActualUnits:    units,
+	})
 }

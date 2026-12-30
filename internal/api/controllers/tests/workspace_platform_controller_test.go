@@ -171,6 +171,10 @@ func TestWorkspacePlatformController_StripeWebhookCheckoutAndLedgerRoutes(t *tes
 	r.Group(func(authR chi.Router) {
 		ctrl.MountReadRoutes(authR)
 		ctrl.MountWriteRoutes(authR)
+		authR.Group(func(billRead chi.Router) {
+			billRead.Use(rbac.RequirePolicy(policyEngine, rbac.ActionRead, rbac.ResourceBilling))
+			ctrl.MountBillingReadRoutes(billRead)
+		})
 		authR.Group(func(billManage chi.Router) {
 			billManage.Use(rbac.RequirePolicy(policyEngine, rbac.ActionManage, rbac.ResourceBilling))
 			ctrl.MountBillingManageRoutes(billManage)
@@ -201,6 +205,28 @@ func TestWorkspacePlatformController_StripeWebhookCheckoutAndLedgerRoutes(t *tes
 		mac.Write(payload)
 		return fmt.Sprintf("t=%d,v1=%s", nowUnix, hex.EncodeToString(mac.Sum(nil)))
 	}
+
+	// 0. Billing catalog discovery reports configured Stripe state & Razorpay INR provider cleanly
+	catRec := httptest.NewRecorder()
+	r.ServeHTTP(catRec, withAdmin(httptest.NewRequest(http.MethodGet, "/billing/stripe/catalog", nil)))
+	require.Equal(t, http.StatusOK, catRec.Code)
+	require.Contains(t, catRec.Body.String(), `"stripe_configured":true`)
+	require.Contains(t, catRec.Body.String(), `"inr_provider":"razorpay"`)
+	require.Contains(t, catRec.Body.String(), `"price_1"`)
+
+	unconfiguredCtrl := controllers.NewWorkspacePlatformController(nil).
+		WithStripeOverrides(stripe.NewClient(""), "").
+		WithStripePriceCatalog(map[string]stripe.PriceSpec{})
+	unconfRouter := chi.NewRouter()
+	unconfiguredCtrl.MountBillingReadRoutes(unconfRouter)
+	unconfiguredCtrl.MountBillingManageRoutes(unconfRouter)
+	unconfCatRec := httptest.NewRecorder()
+	unconfRouter.ServeHTTP(unconfCatRec, withTenant(httptest.NewRequest(http.MethodGet, "/billing/stripe/catalog", nil)))
+	require.Equal(t, http.StatusOK, unconfCatRec.Code)
+	require.Contains(t, unconfCatRec.Body.String(), `"stripe_configured":false`)
+	unconfChkRec := httptest.NewRecorder()
+	unconfRouter.ServeHTTP(unconfChkRec, withTenant(httptest.NewRequest(http.MethodPost, "/billing/stripe/checkout", bytes.NewBufferString(`{"priceId":"price_1"}`))))
+	require.Equal(t, http.StatusServiceUnavailable, unconfChkRec.Code)
 
 	// 1. RBAC + input validation on Stripe checkout/invoice: ADMIN gets 403; OWNER succeeds
 	adminChk := withAdmin(httptest.NewRequest(http.MethodPost, "/billing/stripe/checkout", bytes.NewBufferString(`{"priceId":"price_1","quantity":2,"successUrl":"https://app.scandrix.dev/ok","cancelUrl":"https://app.scandrix.dev/cancel"}`)))

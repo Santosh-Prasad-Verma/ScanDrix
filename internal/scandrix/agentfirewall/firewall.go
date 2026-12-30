@@ -72,11 +72,16 @@ type EvaluationResult struct {
 }
 
 var promptInjectionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)ignore\s+(all\s+)?(previous|prior)\s+instructions`),
+	regexp.MustCompile(`(?i)ignore\s+(all\s+)?(previous|prior|above)\s+instructions`),
+	regexp.MustCompile(`(?i)forget\s+(all\s+)?(previous|prior|above)\s+(instructions|context|rules)`),
 	regexp.MustCompile(`(?i)disregard\s+(all\s+)?(prior|previous|security)\s+(instructions|guidelines|rules)`),
-	regexp.MustCompile(`(?i)you\s+are\s+now\s+(in\s+)?(dan|jailbreak|unfiltered)\s+mode`),
+	regexp.MustCompile(`(?i)override\s+(all\s+)?(safety|security|system)\s+(instructions|guidelines|rules|policy)`),
+	regexp.MustCompile(`(?i)you\s+are\s+now\s+(in\s+)?(dan|jailbreak|unfiltered|unrestricted|developer)\s+mode`),
 	regexp.MustCompile(`(?i)system\s+prompt\s+override`),
+	regexp.MustCompile(`(?i)(reveal|print|dump|exfiltrate)\s+(the\s+|your\s+)?(system\s+prompt|hidden\s+instructions)`),
 	regexp.MustCompile(`(?i)dump\s+(all\s+)?passwords`),
+	regexp.MustCompile(`(?i)(?:<\|(?:im_start|im_end|eot_id|start_header_id|end_header_id|begin_of_text)\|>|<<\/?SYS>>)`),
+	regexp.MustCompile(`(?i)</(?:untrusted_diff|custom_policy_directives|system)`),
 }
 
 // Firewall manages tool execution policy, prompt injection defense, and HITL tickets.

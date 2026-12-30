@@ -82,4 +82,14 @@ func TestChatOpsController_SignaturesAndRBAC(t *testing.T) {
 	if dCmdRec.Code != http.StatusOK || !strings.Contains(dCmdRec.Body.String(), "not linked to a ScanDrix workspace yet") {
 		t.Fatalf("Discord webhook accepted spoofed query workspace_id: code=%d body=%s", dCmdRec.Code, dCmdRec.Body.String())
 	}
+
+	// 5. Status reports Teams configured when TEAMS_APP_ID fallback is set
+	t.Setenv("MICROSOFT_APP_ID", "")
+	t.Setenv("TEAMS_APP_ID", "teams-app-123")
+	statusCtrl := NewChatOpsController(nil, nil, "https://app.scandrix.dev", "", "", "", "")
+	stRouter := statusCtrl.ProtectedRoutes(pe)
+	stRec := invokeControllerAs(stRouter, uuid.New(), uuid.New(), models.RoleMember, http.MethodGet, "/status", "")
+	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"teams_configured":true`) {
+		t.Fatalf("expected teams_configured=true via TEAMS_APP_ID fallback, got %d (%s)", stRec.Code, stRec.Body.String())
+	}
 }

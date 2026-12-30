@@ -32,7 +32,11 @@ var (
 // VerifyTeamsAuth checks authorization header or HMAC signature for incoming Teams bot invocations,
 // supporting Bot Framework OIDC RS256 Bearer JWTs when MICROSOFT_APP_ID is configured as well as HMAC/secret auth.
 func VerifyTeamsAuth(secret string, authHeader string, body []byte) error {
-	return VerifyTeamsAuthWithContext(context.Background(), secret, strings.TrimSpace(os.Getenv("MICROSOFT_APP_ID")), authHeader, body)
+	appID := strings.TrimSpace(os.Getenv("MICROSOFT_APP_ID"))
+	if appID == "" {
+		appID = strings.TrimSpace(os.Getenv("TEAMS_APP_ID"))
+	}
+	return VerifyTeamsAuthWithContext(context.Background(), secret, appID, authHeader, body)
 }
 
 // VerifyTeamsAuthWithContext verifies either Azure Bot Framework OIDC JWTs or Outgoing Webhook HMAC / Bearer secret.

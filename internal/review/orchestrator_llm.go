@@ -463,6 +463,9 @@ func verifyFindingsInSandbox(ctx context.Context, sandboxHandle contracts.Sandbo
 		}
 		candidateFix := strings.TrimSpace(f.Remediation)
 		if candidateFix == "" {
+			candidateFix = extractReplacementFromDiff(f.SuggestedDiff)
+		}
+		if candidateFix == "" {
 			verifiedFindings = append(verifiedFindings, f)
 			continue
 		}
@@ -489,6 +492,19 @@ func verifyFindingsInSandbox(ctx context.Context, sandboxHandle contracts.Sandbo
 		verifiedFindings = append(verifiedFindings, f)
 	}
 	return verifiedFindings
+}
+
+func extractReplacementFromDiff(rawDiff string) string {
+	var added []string
+	for _, line := range strings.Split(rawDiff, "\n") {
+		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "diff --git ") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			added = append(added, strings.TrimPrefix(line, "+"))
+		}
+	}
+	return strings.TrimSpace(strings.Join(added, "\n"))
 }
 
 func attachExploitVerificationNote(ctx context.Context, ev *verifier.ExploitVerifier, sandboxHandle contracts.SandboxInstance, f *models.CodeFinding, patchedFullSource string) {

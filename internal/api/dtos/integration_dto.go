@@ -11,6 +11,8 @@ import (
 type ConnectSCMRequest struct {
 	Provider      models.SCMProvider `json:"provider"`
 	BaseURL       string             `json:"base_url,omitempty"`
+	Organization  string             `json:"organization,omitempty"`
+	Username      string             `json:"username,omitempty"`
 	AccessToken   string             `json:"access_token"`
 	WebhookSecret string             `json:"webhook_secret"`
 	RepositoryID  *uuid.UUID         `json:"repository_id,omitempty"`

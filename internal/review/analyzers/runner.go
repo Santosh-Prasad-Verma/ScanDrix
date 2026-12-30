@@ -140,9 +140,17 @@ func makeAnalyzerEvidence(tool, ruleID string) *models.FindingEvidence {
 		rid = "default"
 	}
 	tag := "analyzer:" + tool + ":" + rid
+	// High-certainty detectors (secrets, compilers, type/vet checks) stay verified;
+	// heuristic AST/pattern scanners (semgrep, ast-grep) enter as unverified candidates
+	// so they must pass adversarial verification or stay in the summary tier.
+	verdict := "verified"
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "semgrep", "ast-grep":
+		verdict = "unverified"
+	}
 	return &models.FindingEvidence{
 		RuleID:          tag,
-		VerifierVerdict: "verified",
+		VerifierVerdict: verdict,
 		ASTSpans:        []string{tag},
 		Unavailable:     []string{"confidence"},
 	}

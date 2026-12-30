@@ -505,19 +505,23 @@ func (s *BitbucketServerService) GetCloneParams(ctx context.Context, orgData typ
 	}
 
 	baseURL := s.resolveBaseURL(orgData)
-	u, _ := url.Parse(baseURL)
-	token := s.extractToken(orgData)
-	host := u.Host
-	if host == "" {
-		host = "localhost:7990"
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("bitbucket server clone params: invalid or missing base URL")
 	}
-
+	token := s.extractToken(orgData)
 	user, _ := s.extractBasicAuth(orgData)
 	if user == "" {
 		user = "git"
 	}
 
-	cloneURL := fmt.Sprintf("https://%s:%s@%s/scm/%s/%s.git", user, token, host, strings.ToLower(projectKey), strings.ToLower(repoSlug))
+	// Credentials stay in Auth/Token/Username rather than embedded in the URL.
+	cloneURL := fmt.Sprintf("%s://%s/scm/%s/%s.git",
+		u.Scheme,
+		u.Host,
+		url.PathEscape(strings.ToLower(projectKey)),
+		url.PathEscape(strings.ToLower(repoSlug)),
+	)
 
 	return &types.GitCloneParams{
 		URL:      cloneURL,

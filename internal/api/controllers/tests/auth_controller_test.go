@@ -965,8 +965,8 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 		t.Fatalf("GetDomainStatus expected 200, got %d: %s", wStatus.Code, wStatus.Body.String())
 	}
 
-	// 3. Start SSO Connection Test (Owner only)
-	startBody := bytes.NewBufferString(`{"provider_type":"SAML2","sso_url":"https://idp.acme.corp/sso","domains":["acme.corp"]}`)
+	// 3. Start SSO Connection Test (Owner only; use RFC 5737 IP so test works offline with fail-closed netguard DNS)
+	startBody := bytes.NewBufferString(`{"provider_type":"SAML2","sso_url":"https://198.51.100.10/sso","domains":["acme.corp"]}`)
 	reqStart := httptest.NewRequest(http.MethodPost, "/sso/test-connection/start", startBody)
 	reqStart.Header.Set("Authorization", "Bearer "+ownerToken)
 	reqStart.Header.Set("Content-Type", "application/json")

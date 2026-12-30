@@ -161,10 +161,10 @@ func TestIDEFlowEndToEndWithLivePostgresRLS(t *testing.T) {
 		Scope:      "uncommitted",
 		Files: []ReviewFile{
 			{
-				Path:   "src/unsafe.ts",
+				Path:   "src/shell.go",
 				Status: "M",
 				SHA256: "abc123",
-				Diff:   "--- a/src/unsafe.ts\n+++ b/src/unsafe.ts\n@@ -1,1 +1,2 @@\n export function x(a: string) {\n+  eval(a);\n }\n",
+				Diff:   "diff --git a/src/shell.go b/src/shell.go\n--- a/src/shell.go\n+++ b/src/shell.go\n@@ -1,1 +1,2 @@\n func x(userInput string) {\n+\tcmd := exec.Command(\"bash\", \"-c\", userInput)\n }\n",
 			},
 		},
 	}
@@ -208,5 +208,6 @@ func TestIDEFlowEndToEndWithLivePostgresRLS(t *testing.T) {
 	recStream := httptest.NewRecorder()
 	r.ServeHTTP(recStream, reqStream)
 	require.Equal(t, http.StatusOK, recStream.Code)
+	require.Contains(t, recStream.Body.String(), "event: finding")
 	require.Contains(t, recStream.Body.String(), "event: complete")
 }

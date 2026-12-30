@@ -1,10 +1,13 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -83,6 +86,49 @@ func (c *APIKeysController) handleListKeys(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// maxAPIKeyLifetime caps workspace CLI/API key expiry to one year.
+const maxAPIKeyLifetime = 365 * 24 * time.Hour
+
+var apiKeyScopePattern = regexp.MustCompile(`^[a-z][a-z0-9:_-]{0,63}$`)
+
+func validateAPIKeyConfig(raw json.RawMessage) ([]byte, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	dec.DisallowUnknownFields()
+	var cfg struct {
+		Scopes []string `json:"scopes,omitempty"`
+	}
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, errors.New("config must be a JSON object with optional scopes array")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("config must contain a single JSON object")
+	}
+	if len(cfg.Scopes) > 32 {
+		return nil, errors.New("config.scopes exceeds maximum 32 entries")
+	}
+	if len(cfg.Scopes) == 0 {
+		return []byte("{}"), nil
+	}
+	cleaned := make([]string, 0, len(cfg.Scopes))
+	seen := make(map[string]bool, len(cfg.Scopes))
+	for _, s := range cfg.Scopes {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if !apiKeyScopePattern.MatchString(norm) {
+			return nil, errors.New("config.scopes contains an invalid scope name")
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			cleaned = append(cleaned, norm)
+		}
+	}
+	cfg.Scopes = cleaned
+	return json.Marshal(cfg)
+}
+
 func (c *APIKeysController) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
@@ -108,9 +154,16 @@ func (c *APIKeysController) handleCreateKey(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, r, http.StatusBadRequest, "key name must be 1-80 safe characters", nameErr)
 		return
 	}
-	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now().UTC()) {
-		writeJSONError(w, r, http.StatusBadRequest, "expires_at must be in the future", nil)
-		return
+	now := time.Now().UTC()
+	if req.ExpiresAt != nil {
+		if !req.ExpiresAt.After(now) {
+			writeJSONError(w, r, http.StatusBadRequest, "expires_at must be in the future", nil)
+			return
+		}
+		if req.ExpiresAt.After(now.Add(maxAPIKeyLifetime)) {
+			writeJSONError(w, r, http.StatusBadRequest, "expires_at must be within 365 days", nil)
+			return
+		}
 	}
 	var teamID *uuid.UUID
 	if trimmedTeam := strings.TrimSpace(req.TeamID); trimmedTeam != "" {
@@ -121,8 +174,9 @@ func (c *APIKeysController) handleCreateKey(w http.ResponseWriter, r *http.Reque
 		}
 		teamID = &tid
 	}
-	if len(req.Config) > 0 && !json.Valid(req.Config) {
-		writeJSONError(w, r, http.StatusBadRequest, "config must be valid JSON", nil)
+	cleanConfig, cfgErr := validateAPIKeyConfig(req.Config)
+	if cfgErr != nil {
+		writeJSONError(w, r, http.StatusBadRequest, cfgErr.Error(), nil)
 		return
 	}
 
@@ -136,8 +190,12 @@ func (c *APIKeysController) handleCreateKey(w http.ResponseWriter, r *http.Reque
 		prefix = prefix[:16]
 	}
 
-	created, err := c.store.CreateTeamCLIKey(r.Context(), wsID, teamID, cleanName, hashedKey, prefix, req.Config, req.ExpiresAt)
+	created, err := c.store.CreateTeamCLIKey(r.Context(), wsID, teamID, cleanName, hashedKey, prefix, cleanConfig, req.ExpiresAt)
 	if err != nil {
+		if errors.Is(err, database.ErrTeamNotFoundInWorkspace) {
+			writeJSONError(w, r, http.StatusBadRequest, "team_id does not belong to this workspace", nil)
+			return
+		}
 		writeJSONError(w, r, http.StatusInternalServerError, "failed persisting API key", err)
 		return
 	}

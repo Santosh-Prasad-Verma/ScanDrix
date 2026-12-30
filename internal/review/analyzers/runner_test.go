@@ -77,6 +77,10 @@ func TestRunSandboxAnalyzers_ParsesStructuredAndSkipsMissing(t *testing.T) {
 	for _, f := range report.Findings {
 		require.NotNil(t, f.Evidence)
 		assert.True(t, strings.HasPrefix(f.Evidence.RuleID, "analyzer:"))
-		assert.Equal(t, "verified", f.Evidence.VerifierVerdict)
+		if strings.HasPrefix(f.Evidence.RuleID, "analyzer:semgrep:") || strings.HasPrefix(f.Evidence.RuleID, "analyzer:ast-grep:") {
+			assert.Equal(t, "unverified", f.Evidence.VerifierVerdict)
+		} else {
+			assert.Equal(t, "verified", f.Evidence.VerifierVerdict)
+		}
 	}
 }

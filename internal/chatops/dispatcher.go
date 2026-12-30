@@ -556,7 +556,13 @@ func (d *Dispatcher) PostSlackResponseURL(ctx context.Context, responseURL strin
 // using MICROSOFT_APP_ID / MICROSOFT_APP_PASSWORD client_credentials when configured.
 func (d *Dispatcher) PostTeamsProactiveReply(ctx context.Context, serviceURL, conversationID, replyToActivityID string, reply ReplyPayload) error {
 	appID := strings.TrimSpace(os.Getenv("MICROSOFT_APP_ID"))
+	if appID == "" {
+		appID = strings.TrimSpace(os.Getenv("TEAMS_APP_ID"))
+	}
 	appSecret := strings.TrimSpace(os.Getenv("MICROSOFT_APP_PASSWORD"))
+	if appSecret == "" {
+		appSecret = strings.TrimSpace(os.Getenv("TEAMS_APP_PASSWORD"))
+	}
 	if appID == "" || appSecret == "" || strings.TrimSpace(serviceURL) == "" || strings.TrimSpace(conversationID) == "" {
 		return nil
 	}

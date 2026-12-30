@@ -195,4 +195,34 @@ func TestUnauthorizedRequestsStillRejected(t *testing.T) {
 	}
 }
 
+func TestOrganizationParameters_AutoLicenseAssignmentValidationAndAuthz(t *testing.T) {
+	const secret = "authz-test-secret-key-abcdefghijklmnop"
+	router := newAuthzTestRouter(t, secret)
+
+	validPayload := `{"key":"auto_license_assignment","configValue":{"enabled":true,"autoRevokeRemovedUsers":true,"revokeGraceDays":7,"ignoredUsers":["bot[bot]"],"connections":{"conn-1":{"ignoredUsers":["u1"]}}}}`
+	for _, role := range []models.UserRole{models.RoleViewer, models.RoleMember} {
+		rec := authzRequest(t, router, secret, role, http.MethodPost, "/api/v1/organization-parameters/create-or-update", validPayload)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s expected 403 on auto_license_assignment write, got %d", role, rec.Code)
+		}
+	}
+
+	okRec := authzRequest(t, router, secret, models.RoleAdmin, http.MethodPost, "/api/v1/organization-parameters/create-or-update", validPayload)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("ADMIN expected 200 on valid auto_license_assignment, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	for _, bad := range []string{
+		`{"key":"auto_license_assignment","configValue":"not-an-object"}`,
+		`{"key":"auto_license_assignment","configValue":{"enabled":true,"revokeGraceDays":999}}`,
+		`{"key":"auto_license_assignment","configValue":{"enabled":true,"pendingRevocations":{"user-1":"not-a-timestamp"}}}`,
+		`{"key":"license_key","configValue":{"key":"spoofed"}}`,
+	} {
+		badRec := authzRequest(t, router, secret, models.RoleOwner, http.MethodPost, "/api/v1/organization-parameters/create-or-update", bad)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("OWNER expected 400 for %s, got %d (%s)", bad, badRec.Code, badRec.Body.String())
+		}
+	}
+}
+
 var _ = license.FeatureSSOSAML

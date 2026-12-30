@@ -82,6 +82,19 @@ func (v *SCMCloneTokenValidator) ValidateReadOnlyToken(
 	token string,
 	expectedRepoNamespace string,
 ) (*SCMTokenScopeValidation, error) {
+	return v.ValidateReadOnlyTokenWithUsername(ctx, provider, baseURL, "", token, expectedRepoNamespace)
+}
+
+// ValidateReadOnlyTokenWithUsername validates provider host rules and read-only scopes,
+// using HTTP Basic Auth for Bitbucket when username is provided alongside an App Password.
+func (v *SCMCloneTokenValidator) ValidateReadOnlyTokenWithUsername(
+	ctx context.Context,
+	provider models.SCMProvider,
+	baseURL string,
+	username string,
+	token string,
+	expectedRepoNamespace string,
+) (*SCMTokenScopeValidation, error) {
 	if v == nil {
 		v = NewDefaultSCMCloneTokenValidator()
 	}
@@ -108,7 +121,7 @@ func (v *SCMCloneTokenValidator) ValidateReadOnlyToken(
 		if bbBase == "" {
 			bbBase = "https://api.bitbucket.org"
 		}
-		return v.validateBitbucketToken(ctx, bbBase, cleanToken, expectedRepoNamespace)
+		return v.validateBitbucketToken(ctx, bbBase, strings.TrimSpace(username), cleanToken, expectedRepoNamespace)
 	default:
 		return nil, fmt.Errorf("scope check only applies to gitlab/bitbucket (got %s)", cleanProv)
 	}
@@ -272,9 +285,18 @@ func (v *SCMCloneTokenValidator) validateGitLabToken(
 	}, nil
 }
 
+func applyBitbucketAuth(req *http.Request, username, token string) {
+	if u := strings.TrimSpace(username); u != "" {
+		req.SetBasicAuth(u, token)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+}
+
 func (v *SCMCloneTokenValidator) validateBitbucketToken(
 	ctx context.Context,
 	baseURL string,
+	username string,
 	token string,
 	expectedRepoNamespace string,
 ) (*SCMTokenScopeValidation, error) {
@@ -285,7 +307,7 @@ func (v *SCMCloneTokenValidator) validateBitbucketToken(
 	if err != nil {
 		return nil, err
 	}
-	permReq.Header.Set("Authorization", "Bearer "+token)
+	applyBitbucketAuth(permReq, username, token)
 	permReq.Header.Set("Accept", "application/json")
 	permResp, err := httpClient.Do(permReq)
 	if err != nil {
@@ -351,7 +373,7 @@ func (v *SCMCloneTokenValidator) validateBitbucketToken(
 	acctName, extID := "", ""
 	userReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/2.0/user", nil)
 	if err == nil {
-		userReq.Header.Set("Authorization", "Bearer "+token)
+		applyBitbucketAuth(userReq, username, token)
 		if uResp, uErr := httpClient.Do(userReq); uErr == nil {
 			uBody, _ := io.ReadAll(io.LimitReader(uResp.Body, 128<<10))
 			_ = uResp.Body.Close()

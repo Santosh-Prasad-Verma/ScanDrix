@@ -9,6 +9,7 @@ import (
 
 	"github.com/scandrix/backend/internal/api/controllers"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
+	"github.com/scandrix/backend/internal/auth"
 
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/enterprise/license"
@@ -158,6 +159,7 @@ func mountAPIRoutes(target chi.Router, cfg RouterConfig, policyEngine *rbac.Poli
 	// Authenticated routes with RBAC Policy Guards (@CheckPolicies)
 	target.Group(func(authGroup chi.Router) {
 		authGroup.Use(cfg.AuthService.Middleware)
+		authGroup.Use(auth.EnforceTokenScopes)
 		if cfg.Repo != nil && cfg.Repo.Client() != nil {
 			authGroup.Use(scandrixMiddleware.IdempotencyKeyMiddleware(cfg.Repo.Client()))
 		}

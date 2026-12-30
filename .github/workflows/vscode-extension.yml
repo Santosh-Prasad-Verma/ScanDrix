@@ -50,3 +50,22 @@ jobs:
 
       - name: Run Unit Tests
         run: npm test
+
+      - name: Audit Dependencies
+        run: npm audit --audit-level=high
+
+      - name: Verify Package Manifest & Bundled Assets
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            for (const p of ['LICENSE', 'README.md', 'dist/extension.js', 'dist/webview.js', pkg.icon]) {
+              if (!fs.existsSync(p)) throw new Error('Missing package asset: ' + p);
+            }
+            const restricted = pkg.capabilities?.untrustedWorkspaces?.restrictedConfigurations ?? [];
+            for (const key of ['scandrix.apiBaseUrl', 'scandrix.webBaseUrl', 'scandrix.respectGitIgnore']) {
+              if (!restricted.includes(key)) throw new Error('Missing restrictedConfigurations entry: ' + key);
+            }
+            const readme = fs.readFileSync('README.md', 'utf8');
+            if (!readme.includes(pkg.license)) throw new Error('README license does not match package.json license: ' + pkg.license);
+          "

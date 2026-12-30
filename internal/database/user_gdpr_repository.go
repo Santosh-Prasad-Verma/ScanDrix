@@ -1028,9 +1028,35 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 			`DELETE FROM public.in_app_notifications WHERE user_id = $1;`, userID); err != nil {
 			return err
 		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_ide_finding_feedback", `
+			DELETE FROM public.ide_finding_feedback
+			WHERE user_id = $1
+			   OR finding_id IN (
+			       SELECT f.id FROM public.ide_findings f
+			       JOIN public.ide_reviews r ON r.id = f.review_id
+			       WHERE r.user_id = $1
+			   );
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_ide_findings", `
+			UPDATE public.ide_findings
+			SET before_text = '',
+			    after_text = '',
+			    body_markdown = '[REDACTED_GDPR_ERASURE]',
+			    fix_prompt = '',
+			    suggested_diff = ''
+			WHERE review_id IN (SELECT id FROM public.ide_reviews WHERE user_id = $1);
+		`, userID); err != nil {
+			return err
+		}
 		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_ide_reviews", `
 			UPDATE public.ide_reviews
-			SET user_email = $2
+			SET user_email = $2,
+			    repo_remote = '',
+			    branch = '',
+			    base_ref = '',
+			    error_message = ''
 			WHERE user_id = $1 OR ($3 <> '' AND LOWER(user_email) = LOWER($3));
 		`, userID, pseudoEmail, existingEmail); err != nil {
 			return err

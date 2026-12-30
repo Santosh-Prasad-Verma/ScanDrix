@@ -27,33 +27,55 @@ object ScanDrixDiffSafety {
     )
 
     private val secretFilePatterns = listOf(
-        Regex("""(^|/)\.env(\..+)?$""", RegexOption.IGNORE_CASE),
-        Regex("""\.(pem|key|p12|pfx|jks|keystore)$""", RegexOption.IGNORE_CASE),
-        Regex("""(^|/)id_(rsa|ed25519|ecdsa)$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.env(\.(?!example$|template$|sample$).+)?$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)[^/]+\.env$""", RegexOption.IGNORE_CASE),
+        Regex("""\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|gpg|ovpn|tfstate(?:\.backup)?|tfvars)$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)id_(rsa|dsa|ed25519|ecdsa)$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.aws/credentials$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.docker/config\.json$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.git-credentials$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.pgpass$""", RegexOption.IGNORE_CASE),
         Regex("""(^|/)\.npmrc$""", RegexOption.IGNORE_CASE),
-        Regex("""(^|/)\.pypirc$""", RegexOption.IGNORE_CASE)
+        Regex("""(^|/)\.pypirc$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)\.netrc$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)kubeconfig$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|/)(?:credentials\.json|service[-_]?account[^/]*\.json|secrets?\.(?:ya?ml|json))$""", RegexOption.IGNORE_CASE)
     )
 
     private val secretValuePatterns: List<Pair<String, Regex>> = listOf(
-        "private_key" to Regex("""-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"""),
+        "private_key" to Regex("""-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----|$)"""),
         "aws_access_key" to Regex("""\bAKIA[0-9A-Z]{16}\b"""),
+        "google_api_key" to Regex("""\bAIza[0-9A-Za-z_-]{35}\b"""),
         "github_token" to Regex("""\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"""),
         "github_pat" to Regex("""\bgithub_pat_[A-Za-z0-9_]{22,}\b"""),
         "gitlab_pat" to Regex("""\bglpat-[A-Za-z0-9_-]{20,}\b"""),
         "stripe_secret" to Regex("""\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"""),
         "anthropic_key" to Regex("""\bsk-ant-[A-Za-z0-9_-]{20,}\b"""),
         "openai_key" to Regex("""\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b"""),
+        "sendgrid_key" to Regex("""\bSG\.[A-Za-z0-9._-]{20,}\b"""),
+        "hf_token" to Regex("""\bhf_[A-Za-z0-9]{20,}\b"""),
+        "resend_key" to Regex("""\bre_[A-Za-z0-9_]{20,}\b"""),
+        "groq_key" to Regex("""\bgsk_[A-Za-z0-9]{20,}\b"""),
         "slack_token" to Regex("""\bxox[baprs]-[0-9A-Za-z-]{10,}\b"""),
+        "slack_webhook" to Regex("""https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"""),
         "jwt_token" to Regex("""\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"""),
         "db_connection_uri" to Regex("""\b(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb(?:\+srv)?):\/\/[^:\s/'"]+:[^@\s'"]+@[^\s'"]+""", RegexOption.IGNORE_CASE)
     )
 
     private val gcpPrivateKeyIdPattern = Regex("""("private_key_id"\s*:\s*")([a-f0-9]{20,})(")""", RegexOption.IGNORE_CASE)
-    private val genericSecretAssignPattern = Regex("""((?:api[_-]?key|secret[_-]?key|password|passwd|auth[_-]?token|client[_-]?secret)\s*[:=]\s*['"])([^'"\n]{12,})(['"])""", RegexOption.IGNORE_CASE)
+    private val awsSecretKeyPattern = Regex("""(AWS_SECRET_ACCESS_KEY\s*[:=]\s*['"]?)([A-Za-z0-9/+=]{32,})(['"]?)""", RegexOption.IGNORE_CASE)
+    private val bearerTokenPattern = Regex("""(Authorization\s*:\s*Bearer\s+)([A-Za-z0-9._~+/=-]{12,})""", RegexOption.IGNORE_CASE)
+    private val genericSecretAssignPattern = Regex("""((?:api[_-]?key|secret[_-]?key|password|passwd|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret)\s*[:=]\s*['"]?)([^\s'",;\n}]{6,})(['"]?)""", RegexOption.IGNORE_CASE)
 
     fun shouldSkipCandidatePath(relPath: String): Pair<Boolean, String?> {
         val normalized = relPath.replace('\\', '/').trim()
-        if (normalized.isEmpty() || normalized.startsWith("/") || normalized.contains("..") || normalized.contains('\u0000')) {
+        if (
+            normalized.isEmpty() ||
+            normalized.startsWith("/") ||
+            normalized.contains('\u0000') ||
+            Regex("""^[A-Za-z]:""").containsMatchIn(normalized) ||
+            normalized.split('/').any { it == ".." }
+        ) {
             return true to "invalid_path"
         }
         for (pat in secretFilePatterns) {
@@ -100,6 +122,14 @@ object ScanDrixDiffSafety {
             count++
             "${mr.groupValues[1]}[REDACTED_BY_SCANDRIX_LOCAL_GUARD]${mr.groupValues[3]}"
         }
+        out = awsSecretKeyPattern.replace(out) { mr ->
+            count++
+            "${mr.groupValues[1]}[REDACTED_BY_SCANDRIX_LOCAL_GUARD]${mr.groupValues[3]}"
+        }
+        out = bearerTokenPattern.replace(out) { mr ->
+            count++
+            "${mr.groupValues[1]}[REDACTED_BY_SCANDRIX_LOCAL_GUARD]"
+        }
         out = genericSecretAssignPattern.replace(out) { mr ->
             count++
             "${mr.groupValues[1]}[REDACTED_BY_SCANDRIX_LOCAL_GUARD]${mr.groupValues[3]}"
@@ -119,11 +149,11 @@ object ScanDrixDiffSafety {
 
         if (status == "A" || status == "U") {
             val body = afterLines.joinToString("\n") { "+$it" }
-            return "--- /dev/null\n+++ b/$cleanPath\n@@ -0,0 +1,${afterLines.size} @@\n$body\n"
+            return "diff --git a/$cleanPath b/$cleanPath\nnew file mode 100644\n--- /dev/null\n+++ b/$cleanPath\n@@ -0,0 +1,${afterLines.size} @@\n$body\n"
         }
         if (status == "D") {
             val body = beforeLines.joinToString("\n") { "-$it" }
-            return "--- a/$cleanPath\n+++ /dev/null\n@@ -1,${beforeLines.size} +0,0 @@\n$body\n"
+            return "diff --git a/$cleanPath b/$cleanPath\ndeleted file mode 100644\n--- a/$cleanPath\n+++ /dev/null\n@@ -1,${beforeLines.size} +0,0 @@\n$body\n"
         }
 
         // Trim unchanged prefix/suffix to emit a compact unified diff hunk with 3 context lines.
@@ -154,6 +184,7 @@ object ScanDrixDiffSafety {
         val newCount = ctxAfterNewEnd - ctxBefore
 
         val sb = StringBuilder()
+        sb.append("diff --git a/").append(cleanPath).append(" b/").append(cleanPath).append('\n')
         sb.append("--- a/").append(cleanPath).append('\n')
         sb.append("+++ b/").append(cleanPath).append('\n')
         sb.append("@@ -").append(oldStart).append(',').append(oldCount)

@@ -77,7 +77,11 @@ class ScanDrixAuthService : ScanDrixSessionClient {
         val raw = mdm.enforcedWebUrl
             ?: System.getenv("SCANDRIX_WEB_URL")?.trim()?.ifEmpty { null }
             ?: "https://app.scandrix.dev"
-        return raw.trimEnd('/')
+        val clean = raw.trimEnd('/')
+        if (mdm.requireTls && !clean.startsWith("https://")) {
+            error("MDM policy require_tls rejects non-HTTPS web URL: $clean")
+        }
+        return clean
     }
 
     override fun currentAccessToken(): String? {
@@ -169,6 +173,10 @@ class ScanDrixAuthService : ScanDrixSessionClient {
             .POST(HttpRequest.BodyPublishers.ofString(bodyObj.toString()))
             .build()
         val resp = runCatching { http.send(req, HttpResponse.BodyHandlers.ofString()) }.getOrNull() ?: return null
+        if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+            signOut()
+            return null
+        }
         if (resp.statusCode() !in 200..299) {
             return null
         }

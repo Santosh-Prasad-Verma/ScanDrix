@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/review/diff"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -199,4 +201,20 @@ func TestIsAllowedRedirectURI(t *testing.T) {
 	for _, uri := range rejected {
 		require.False(t, handler.isAllowedRedirectURI(uri), "expected rejected URI: %s", uri)
 	}
+}
+
+func TestFilterIDENoiseDropsUnanchoredAndDuplicateFindings(t *testing.T) {
+	rawDiff := "diff --git a/src/shell.go b/src/shell.go\n--- a/src/shell.go\n+++ b/src/shell.go\n@@ -1,2 +1,3 @@\n func run(userInput string) {\n+\tcmd := exec.Command(\"bash\", \"-c\", userInput)\n }\n"
+	patches, err := diff.ParseUnifiedDiff(strings.NewReader(rawDiff))
+	require.NoError(t, err)
+
+	records := []database.IDEFindingRecord{
+		{ID: uuid.New(), FilePath: "src/shell.go", StartLine: 2, EndLine: 2, Severity: "HIGH", Category: "Security", Title: "Command Injection"},
+		{ID: uuid.New(), FilePath: "src/shell.go", StartLine: 2, EndLine: 2, Severity: "HIGH", Category: "Security", Title: "Command Injection"},
+		{ID: uuid.New(), FilePath: "src/shell.go", StartLine: 999, EndLine: 999, Severity: "MEDIUM", Category: "Bug", Title: "Hallucinated line"},
+	}
+	kept := filterIDENoise("r-noise", patches, records)
+	require.Len(t, kept, 1)
+	require.Equal(t, 2, kept[0].StartLine)
+	require.Equal(t, "Command Injection", kept[0].Title)
 }
