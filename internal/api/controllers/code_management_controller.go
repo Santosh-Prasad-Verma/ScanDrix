@@ -45,6 +45,7 @@ type CodeManagementController struct {
 	webhookBaseURL string
 	githubAPIBase  string
 	httpClient     *http.Client
+	scmValidation  *scmValidationConfig
 	tokenValidator *SCMCloneTokenValidator
 	mailer         mailer.EmailSender
 	appBaseURL     string

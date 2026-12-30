@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/google/uuid"
@@ -71,9 +70,17 @@ func dashboardRepoProvider(p models.SCMProvider) string {
 	return strings.ToLower(string(p))
 }
 
-func forgejoValidationNetguardOpts() netguard.Options {
-	if testing.Testing() {
-		return netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false}
+// scmValidationConfig holds test-only overrides for SCM credential validation.
+// Production callers always pass nil so netguard.StrictExternalOptions and
+// netguard.NewClient cannot be bypassed.
+type scmValidationConfig struct {
+	httpClient          *http.Client
+	forgejoNetguardOpts *netguard.Options
+}
+
+func forgejoValidationNetguardOpts(cfg *scmValidationConfig) netguard.Options {
+	if cfg != nil && cfg.forgejoNetguardOpts != nil {
+		return *cfg.forgejoNetguardOpts
 	}
 	return netguard.StrictExternalOptions
 }
@@ -121,9 +128,9 @@ func saveWorkspaceSCMMetadata(
 	}
 }
 
-func pickHTTPClient(injected *http.Client, opts netguard.Options) *http.Client {
-	if injected != nil && injected.Transport != nil {
-		return injected
+func resolveSCMValidationClient(cfg *scmValidationConfig, opts netguard.Options) *http.Client {
+	if cfg != nil && cfg.httpClient != nil {
+		return cfg.httpClient
 	}
 	return netguard.NewClient(10, opts)
 }
@@ -131,6 +138,7 @@ func pickHTTPClient(injected *http.Client, opts netguard.Options) *http.Client {
 func validateAndResolveSCM(
 	ctx context.Context,
 	httpClient *http.Client,
+	validationCfg *scmValidationConfig,
 	validator *SCMCloneTokenValidator,
 	provider models.SCMProvider,
 	baseURL, orgName, username, token, expectedNamespace string,
@@ -168,7 +176,7 @@ func validateAndResolveSCM(
 				Message: "Azure DevOps organization name is required",
 			}
 		}
-		client := pickHTTPClient(httpClient, netguard.Options{
+		client := resolveSCMValidationClient(validationCfg, netguard.Options{
 			AllowedHosts:         []string{"dev.azure.com"},
 			BlockPrivateNetworks: true,
 			DisableRedirects:     true,
@@ -213,7 +221,7 @@ func validateAndResolveSCM(
 		if cleanURL == "" {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "FORGEJO_URL_REQUIRED", Message: "Forgejo/Gitea instance base URL is required"}
 		}
-		opts := forgejoValidationNetguardOpts()
+		opts := forgejoValidationNetguardOpts(validationCfg)
 		parsed, vErr := netguard.Validate(cleanURL, opts)
 		if vErr != nil {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "DISALLOWED_SCM_HOST", Message: vErr.Error()}
@@ -230,7 +238,7 @@ func validateAndResolveSCM(
 		if _, epErr := netguard.Validate(userEndpoint.String(), opts); epErr != nil {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "DISALLOWED_SCM_HOST", Message: epErr.Error()}
 		}
-		client := pickHTTPClient(httpClient, opts)
+		client := resolveSCMValidationClient(validationCfg, opts)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, userEndpoint.String(), nil)
 		if err != nil {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "INVALID_BASE_URL", Message: "invalid Forgejo instance URL"}

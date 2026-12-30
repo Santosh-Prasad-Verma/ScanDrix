@@ -229,6 +229,7 @@ func (c *IntegrationController) handleConnectSCM(w http.ResponseWriter, r *http.
 	resolved, fail := validateAndResolveSCM(
 		r.Context(),
 		nil,
+		nil,
 		c.tokenValidator,
 		req.Provider,
 		req.BaseURL,

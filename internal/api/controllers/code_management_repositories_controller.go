@@ -628,6 +628,7 @@ func (c *CodeManagementController) handleAuthIntegration(w http.ResponseWriter, 
 		resolved, fail = validateAndResolveSCM(
 			r.Context(),
 			c.httpClient,
+			c.scmValidation,
 			c.tokenValidator,
 			provider,
 			req.Host,

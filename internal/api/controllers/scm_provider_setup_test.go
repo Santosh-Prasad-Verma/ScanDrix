@@ -14,6 +14,7 @@ import (
 	"github.com/scandrix/backend/internal/auth"
 	"github.com/scandrix/backend/internal/codeanalysis/graph"
 	"github.com/scandrix/backend/internal/database"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/pkg/models"
 	"github.com/stretchr/testify/require"
 )
@@ -227,6 +228,10 @@ func TestSCMProviders_AzureForgejoBitbucketSetupAndRepoListing(t *testing.T) {
 
 	cmCtrl := NewCodeManagementController(repo)
 	cmCtrl.httpClient = mockClient
+	cmCtrl.scmValidation = &scmValidationConfig{
+		httpClient:          mockClient,
+		forgejoNetguardOpts: &netguard.Options{AllowHTTPLoopback: true, BlockPrivateNetworks: false},
+	}
 	cmCtrl.SetTokenValidator(NewTestSCMCloneTokenValidator(mockClient, "https://gitlab.com", "https://api.bitbucket.org"))
 	cmRoutes := cmCtrl.Routes()
 
@@ -279,4 +284,40 @@ func TestSCMProviders_AzureForgejoBitbucketSetupAndRepoListing(t *testing.T) {
 	bbReposRec := doReq(cmRoutes, http.MethodGet, "/repositories/org?provider=bitbucket", "")
 	require.Equal(t, http.StatusOK, bbReposRec.Code, bbReposRec.Body.String())
 	require.Contains(t, bbReposRec.Body.String(), `"full_name":"acme/bb-service"`)
+}
+
+func TestSCMValidation_EnforcesStrictNetguardByDefault(t *testing.T) {
+	require.Equal(t, netguard.StrictExternalOptions, forgejoValidationNetguardOpts(nil))
+
+	client := resolveSCMValidationClient(nil, netguard.StrictExternalOptions)
+	require.NotNil(t, client)
+	require.NotNil(t, client.Transport)
+	require.NotNil(t, client.CheckRedirect)
+	require.Error(t, client.CheckRedirect(httptest.NewRequest(http.MethodGet, "https://example.com", nil), nil))
+
+	sentinelCalled := false
+	sentinelClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			sentinelCalled = true
+			return jsonHTTPResponse(http.StatusOK, map[string]any{"id": 1, "username": "nope"}), nil
+		}),
+	}
+	for _, blockedURL := range []string{"http://127.0.0.1:8080", "https://169.254.169.254"} {
+		_, fail := validateAndResolveSCM(
+			context.Background(),
+			sentinelClient,
+			nil,
+			nil,
+			models.ProviderForgejo,
+			blockedURL,
+			"",
+			"",
+			"tok",
+			"",
+		)
+		require.NotNil(t, fail)
+		require.Equal(t, http.StatusBadRequest, fail.Status)
+		require.Equal(t, "DISALLOWED_SCM_HOST", fail.Code)
+	}
+	require.False(t, sentinelCalled)
 }
