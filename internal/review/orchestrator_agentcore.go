@@ -105,22 +105,7 @@ func (o *Orchestrator) resolveAgentRunnerForReview(
 }
 
 func modelFamily(provider, model string) string {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	m := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(p, "anthropic") || strings.Contains(m, "claude"):
-		return "anthropic"
-	case strings.Contains(p, "openai") || strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
-		return "openai"
-	case strings.Contains(p, "gemini") || strings.Contains(p, "vertex") || strings.Contains(m, "gemini"):
-		return "google"
-	case strings.Contains(p, "deepseek") || strings.Contains(m, "deepseek"):
-		return "deepseek"
-	case p != "":
-		return p
-	default:
-		return m
-	}
+	return agentcore.ModelFamily(provider, model)
 }
 
 // resolveVerifierRunnerForReview selects a cross-family AgentRunner from the workspace's
@@ -505,17 +490,26 @@ func (o *Orchestrator) runAgentCoreReview(
 		summary += fmt.Sprintf("; surfaced %d finding(s) (%d verified).", len(candidates), verifiedCount)
 	}
 
+	usage := report.Usage
+	if sv, ok := secondaryVerifier.(*agentcore.SuggestionVerifier); ok {
+		su := sv.Usage()
+		usage.InputTokens += int(su.InputTokens)
+		usage.OutputTokens += int(su.OutputTokens)
+		usage.ReasoningTokens += int(su.ReasoningTokens)
+		usage.CacheReadTokens += int(su.CacheReadTokens)
+	}
+
 	return &llm.ReviewResponse{
 		Summary:       summary,
 		ReviewVerdict: verdictFromCandidates(candidates),
 		Findings:      candidates,
 		Usage: tokens.TokenUsage{
-			InputTokens:           report.Usage.InputTokens,
-			OutputTokens:          report.Usage.OutputTokens,
-			OutputReasoningTokens: report.Usage.ReasoningTokens,
-			CacheReadTokens:       report.Usage.CacheReadTokens,
-			CacheWriteTokens:      report.Usage.CacheWriteTokens,
-			TotalTokens:           report.Usage.Total(),
+			InputTokens:           usage.InputTokens,
+			OutputTokens:          usage.OutputTokens,
+			OutputReasoningTokens: usage.ReasoningTokens,
+			CacheReadTokens:       usage.CacheReadTokens,
+			CacheWriteTokens:      usage.CacheWriteTokens,
+			TotalTokens:           usage.Total(),
 		},
 		Model:           modelName,
 		SemanticSkipped: report.ProvidersExecuted == 0,

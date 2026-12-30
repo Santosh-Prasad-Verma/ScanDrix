@@ -549,6 +549,45 @@ func TestResolveSecondaryVerifierForReview_EnvAndDistinctFamily(t *testing.T) {
 		assert.Equal(t, 1, factoryCalls)
 		assert.Equal(t, "gemini-2.5-pro", lastModel)
 	})
+
+	t.Run("prefixed_same_family_returns_nil", func(t *testing.T) {
+		t.Setenv("SCANDRIX_SECONDARY_VERIFIER_MODEL", "openai/gpt-4o")
+		factoryCalls = 0
+		sv, sm := orch.resolveSecondaryVerifierForReview(llm.ReviewRequest{}, "openai/gpt-4.1", false, nil, false, nil)
+		assert.Nil(t, sv)
+		assert.Empty(t, sm)
+		assert.Equal(t, 0, factoryCalls)
+	})
+
+	t.Run("openrouter_prefixed_same_family_factory_returns_nil", func(t *testing.T) {
+		t.Setenv("SCANDRIX_SECONDARY_VERIFIER_MODEL", "openrouter-route-alias")
+		factoryCalls = 0
+		orchWithOpenAI := NewOrchestrator(nil, nil, nil, nil)
+		orchWithOpenAI.SetAgentRunnerFactory(func(_ llm.ReviewRequest, _ bool) (harnessContracts.AgentRunner, string, error) {
+			factoryCalls++
+			return runner.NewGoAgentRunner(func(_ context.Context, _ runner.ModelTurnRequest) (*runner.ModelTurnResult, error) {
+				return &runner.ModelTurnResult{}, nil
+			}), "openai/gpt-4.1", nil
+		})
+		sv, sm := orchWithOpenAI.resolveSecondaryVerifierForReview(llm.ReviewRequest{}, "gpt-4o", false, nil, false, nil)
+		assert.Nil(t, sv)
+		assert.Empty(t, sm)
+		assert.Equal(t, 1, factoryCalls)
+	})
+}
+
+func TestModelFamily_PrefixedAndAggregatorIDs(t *testing.T) {
+	assert.Equal(t, "openai", modelFamily("", "openai/gpt-4.1"))
+	assert.Equal(t, "openai", modelFamily("", "openai/gpt-4o"))
+	assert.Equal(t, "openai", modelFamily("openrouter", "openai/gpt-4.1"))
+	assert.Equal(t, "openai", modelFamily("", "openai/o3-mini"))
+	assert.Equal(t, "anthropic", modelFamily("openrouter", "anthropic/claude-sonnet-4"))
+	assert.Equal(t, "anthropic", modelFamily("bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0"))
+	assert.Equal(t, "anthropic", modelFamily("vertex", "claude-3-7-sonnet"))
+	assert.Equal(t, "google", modelFamily("vertex", "gemini-2.5-pro"))
+	assert.NotEqual(t, modelFamily("", "gemma-4"), modelFamily("", "gemini-2.5"))
+	assert.NotEqual(t, "openai", modelFamily("", "o1x-custom"))
+	assert.NotEqual(t, modelFamily("openrouter", "acme/alpha"), modelFamily("openrouter", "acme/beta"))
 }
 
 func TestSuggestionVerifier_SecondaryConsensus_CriticalHighOnly(t *testing.T) {
@@ -653,6 +692,44 @@ func TestSuggestionVerifier_SecondaryConsensus_CriticalHighOnly(t *testing.T) {
 		v := agentcore.NewSuggestionVerifier(primaryKeep, agentcore.BuildVerifierSpecParams{
 			ModelID:             "claude-sonnet-4",
 			SecondaryModelID:    "CLAUDE-SONNET-4",
+			SecondaryVerifier:   sec,
+			DisableReadLineGate: true,
+		})
+		vd, err := v.Verify(context.Background(), agentcore.FinderSuggestion{Severity: "HIGH", RelevantFile: "a.go"}, harnessContracts.ToolContext{})
+		require.NoError(t, err)
+		assert.False(t, vd.Keep)
+		assert.Equal(t, "unverified", vd.Confidence)
+	})
+
+	t.Run("same_family_different_model_fails_closed", func(t *testing.T) {
+		sec := &recordingVerifierDouble{
+			decideFn: func(_ agentcore.FinderSuggestion) (harnessContracts.Verdict, error) {
+				t.Fatal("secondary must not run when model shares primary family")
+				return harnessContracts.Verdict{}, nil
+			},
+		}
+		v := agentcore.NewSuggestionVerifier(primaryKeep, agentcore.BuildVerifierSpecParams{
+			ModelID:             "gpt-4o",
+			SecondaryModelID:    "gpt-4.1",
+			SecondaryVerifier:   sec,
+			DisableReadLineGate: true,
+		})
+		vd, err := v.Verify(context.Background(), agentcore.FinderSuggestion{Severity: "HIGH", RelevantFile: "a.go"}, harnessContracts.ToolContext{})
+		require.NoError(t, err)
+		assert.False(t, vd.Keep)
+		assert.Equal(t, "unverified", vd.Confidence)
+	})
+
+	t.Run("prefixed_same_family_fails_closed", func(t *testing.T) {
+		sec := &recordingVerifierDouble{
+			decideFn: func(_ agentcore.FinderSuggestion) (harnessContracts.Verdict, error) {
+				t.Fatal("secondary must not run for prefixed same-family models")
+				return harnessContracts.Verdict{}, nil
+			},
+		}
+		v := agentcore.NewSuggestionVerifier(primaryKeep, agentcore.BuildVerifierSpecParams{
+			ModelID:             "openai/gpt-4.1",
+			SecondaryModelID:    "openai/gpt-4o",
 			SecondaryVerifier:   sec,
 			DisableReadLineGate: true,
 		})
