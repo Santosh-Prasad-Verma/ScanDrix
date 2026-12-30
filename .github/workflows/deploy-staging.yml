@@ -172,20 +172,17 @@ jobs:
             --query 'taskDefinition' \
             --output json)
 
-          NEW_CONTAINER_DEFS=$(echo "$TASK_DEF_JSON" | jq \
+          TASK_DEF_FILE=$(mktemp)
+          trap 'rm -f "$TASK_DEF_FILE"' EXIT
+          jq \
             --arg IMAGE "$IMAGE_URI" \
             --arg CONTAINER "$SERVICE_NAME" \
-            '.containerDefinitions | map(if .name == $CONTAINER then .image = $IMAGE else . end)')
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+             | .containerDefinitions |= map(if .name == $CONTAINER then .image = $IMAGE else . end)' \
+            <<< "$TASK_DEF_JSON" > "$TASK_DEF_FILE"
 
           NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
-            --family "$(echo "$TASK_DEF_JSON" | jq -r '.family')" \
-            --task-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.taskRoleArn // empty')" \
-            --execution-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.executionRoleArn // empty')" \
-            --network-mode "$(echo "$TASK_DEF_JSON" | jq -r '.networkMode // empty')" \
-            --cpu "$(echo "$TASK_DEF_JSON" | jq -r '.cpu // empty')" \
-            --memory "$(echo "$TASK_DEF_JSON" | jq -r '.memory // empty')" \
-            --requires-compatibilities "$(echo "$TASK_DEF_JSON" | jq -r '.requiresCompatibilities // empty | join(" ")')" \
-            --container-definitions "$NEW_CONTAINER_DEFS" \
+            --cli-input-json "file://${TASK_DEF_FILE}" \
             --region "${AWS_REGION}" \
             --query 'taskDefinition.taskDefinitionArn' \
             --output text)
@@ -272,16 +269,16 @@ jobs:
             exit 0
           fi
           TASK_DEF_JSON=$(aws ecs describe-task-definition --task-definition "${ECS_SERVICE}" --region "${AWS_REGION}" --query 'taskDefinition' --output json)
-          NEW_CONTAINER_DEFS=$(echo "$TASK_DEF_JSON" | jq --arg IMAGE "$IMAGE_URI" --arg CONTAINER "$SERVICE_NAME" '.containerDefinitions | map(if .name == $CONTAINER then .image = $IMAGE else . end)')
+          TASK_DEF_FILE=$(mktemp)
+          trap 'rm -f "$TASK_DEF_FILE"' EXIT
+          jq \
+            --arg IMAGE "$IMAGE_URI" \
+            --arg CONTAINER "$SERVICE_NAME" \
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+             | .containerDefinitions |= map(if .name == $CONTAINER then .image = $IMAGE else . end)' \
+            <<< "$TASK_DEF_JSON" > "$TASK_DEF_FILE"
           NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
-            --family "$(echo "$TASK_DEF_JSON" | jq -r '.family')" \
-            --task-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.taskRoleArn // empty')" \
-            --execution-role-arn "$(echo "$TASK_DEF_JSON" | jq -r '.executionRoleArn // empty')" \
-            --network-mode "$(echo "$TASK_DEF_JSON" | jq -r '.networkMode // empty')" \
-            --cpu "$(echo "$TASK_DEF_JSON" | jq -r '.cpu // empty')" \
-            --memory "$(echo "$TASK_DEF_JSON" | jq -r '.memory // empty')" \
-            --requires-compatibilities "$(echo "$TASK_DEF_JSON" | jq -r '.requiresCompatibilities // empty | join(" ")')" \
-            --container-definitions "$NEW_CONTAINER_DEFS" \
+            --cli-input-json "file://${TASK_DEF_FILE}" \
             --region "${AWS_REGION}" \
             --query 'taskDefinition.taskDefinitionArn' \
             --output text)

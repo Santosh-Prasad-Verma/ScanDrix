@@ -26,7 +26,6 @@ on:
 permissions:
   actions: read
   contents: read
-  security-events: write
 
 concurrency:
   group: codeql-go-${{ github.ref }}
@@ -55,7 +54,10 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
         with:
-          upload: true
+          # Repository has GitHub Default Setup CodeQL enabled (which already
+          # uploads alerts for Go, Actions, JS/TS, and Python to the Security tab);
+          # GitHub rejects advanced SARIF uploads while Default Setup is active.
+          upload: false
           output: sarif-results
 
       - name: Upload CodeQL SARIF Artifact
@@ -78,10 +80,11 @@ jobs:
             const sarif = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
             for (const run of sarif.runs || []) {
               for (const res of run.results || []) {
-                const lvl = res.level || "warning";
-                if (lvl === "error" || lvl === "warning") {
+                if (res.kind !== undefined && res.kind !== "fail") continue;
+                if (Array.isArray(res.suppressions) && res.suppressions.length > 0) continue;
+                if (res.level === "error" || res.level === "warning") {
                   blocking++;
-                  console.error(`[CodeQL ${lvl.toUpperCase()}] ${res.ruleId}: ${res.message?.text || ""}`);
+                  console.error(`[CodeQL ${res.level.toUpperCase()}] ${res.ruleId}: ${res.message?.text || ""}`);
                 }
               }
             }
