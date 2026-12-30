@@ -53,20 +53,27 @@ type familyMetrics struct {
 	TriggeredDetails []string
 }
 
-func (m familyMetrics) precision() float64 {
+func (m familyMetrics) precision() (float64, bool) {
 	denom := m.TP + m.FP
 	if denom == 0 {
-		return 100.0
+		return 0, false
 	}
-	return 100.0 * float64(m.TP) / float64(denom)
+	return 100.0 * float64(m.TP) / float64(denom), true
 }
 
-func (m familyMetrics) recall() float64 {
+func (m familyMetrics) recall() (float64, bool) {
 	denom := m.TP + m.FN
 	if denom == 0 {
-		return 100.0
+		return 0, false
 	}
-	return 100.0 * float64(m.TP) / float64(denom)
+	return 100.0 * float64(m.TP) / float64(denom), true
+}
+
+func formatPct(val float64, ok bool) string {
+	if !ok {
+		return "N/A"
+	}
+	return fmt.Sprintf("%.1f%%", val)
 }
 
 func (c precisionEvalCase) toPatch() *diff.FilePatch {
@@ -762,23 +769,26 @@ func TestPrecisionEval_RuleCatalogAndNoiseFunnel(t *testing.T) {
 	t.Logf("%-20s %4s %4s %4s %9s %8s %7s %8s %8s", "FAMILY", "TP", "FP", "FN", "PRECISION", "RECALL", "RAW_FP", "EXTRA_TP", "INL_FP")
 	for _, fam := range families {
 		m := perFamily[fam]
-		t.Logf("%-20s %4d %4d %4d %8.1f%% %7.1f%% %7d %8d %8d",
-			fam, m.TP, m.FP, m.FN, m.precision(), m.recall(), m.RawFPFindings, m.ExtraTPFindings, m.InlineFP)
+		t.Logf("%-20s %4d %4d %4d %9s %8s %7d %8d %8d",
+			fam, m.TP, m.FP, m.FN, formatPct(m.precision()), formatPct(m.recall()), m.RawFPFindings, m.ExtraTPFindings, m.InlineFP)
 		for _, detail := range m.TriggeredDetails {
 			t.Logf("  -> %s", detail)
 		}
 	}
-	t.Logf("%-20s %4d %4d %4d %8.1f%% %7.1f%% %7d %8d %8d",
-		"OVERALL", overall.TP, overall.FP, overall.FN, overall.precision(), overall.recall(), overall.RawFPFindings, overall.ExtraTPFindings, overall.InlineFP)
-	t.Logf("BASELINE_TP=%d BASELINE_FP=%d BASELINE_FN=%d BASELINE_PRECISION=%.1f%% BASELINE_RECALL=%.1f%%",
-		overall.TP, overall.FP, overall.FN, overall.precision(), overall.recall())
+	overallPrecStr := formatPct(overall.precision())
+	overallRec, overallRecOK := overall.recall()
+	overallRecStr := formatPct(overallRec, overallRecOK)
+	t.Logf("%-20s %4d %4d %4d %9s %8s %7d %8d %8d",
+		"OVERALL", overall.TP, overall.FP, overall.FN, overallPrecStr, overallRecStr, overall.RawFPFindings, overall.ExtraTPFindings, overall.InlineFP)
+	t.Logf("BASELINE_TP=%d BASELINE_FP=%d BASELINE_FN=%d BASELINE_PRECISION=%s BASELINE_RECALL=%s",
+		overall.TP, overall.FP, overall.FN, overallPrecStr, overallRecStr)
 	t.Logf("INLINE_TP=%d INLINE_FP=%d COLLAPSED_TP=%d COLLAPSED_FP=%d RAW_FP_FINDINGS=%d EXTRA_TP_FINDINGS=%d",
 		overall.InlineTP, overall.InlineFP, overall.CollapsedTP, overall.CollapsedFP, overall.RawFPFindings, overall.ExtraTPFindings)
 
 	// Guard against catastrophic recall regression while tolerating known base-commit gaps
 	// (e.g., GOLANG-UNHANDLED-ERROR regex on 6c47504 misses bare `_ = err`).
-	if overall.recall() < 80.0 {
-		t.Fatalf("overall recall dropped below 80%% safety floor: %.1f%% (TP=%d, FN=%d)", overall.recall(), overall.TP, overall.FN)
+	if !overallRecOK || overallRec < 80.0 {
+		t.Fatalf("overall recall dropped below 80%% safety floor: %s (TP=%d, FN=%d)", overallRecStr, overall.TP, overall.FN)
 	}
 
 	// Optional subtest for inline suppression syntax (implemented in fix/fp-rules-lexer).
@@ -874,4 +884,20 @@ func TestPrecisionEval_RuleCatalogAndNoiseFunnel(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPrecisionEval_ZeroDenominatorIsNA(t *testing.T) {
+	empty := familyMetrics{FN: 1}
+	if _, ok := empty.precision(); ok {
+		t.Fatal("expected precision ok=false when TP+FP==0")
+	}
+	if got := formatPct(empty.precision()); got != "N/A" {
+		t.Fatalf("expected N/A for undefined precision, got %q", got)
+	}
+	if _, ok := (familyMetrics{FP: 1}).recall(); ok {
+		t.Fatal("expected recall ok=false when TP+FN==0")
+	}
+	if got := formatPct((familyMetrics{FP: 1}).recall()); got != "N/A" {
+		t.Fatalf("expected N/A for undefined recall, got %q", got)
+	}
 }
