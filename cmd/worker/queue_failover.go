@@ -210,6 +210,11 @@ func buildWorkerEnvelopeHandler(
 			return handleIssueWebhookEvent(ctx, repo, rotator, env.Payload)
 		}
 
+		// 5c. Push events are informational only and must never enter the PR review queue (pr: 0 retries)
+		if strings.HasPrefix(topic, "scm.push.") {
+			return nil
+		}
+
 		// 5. Code Review task (default fallback route for scandrix.reviews.v1 / review.* / scm.pull_request.*)
 		if reviewConsumer == nil {
 			return fmt.Errorf("review consumer unavailable")
@@ -500,6 +505,9 @@ func dispatchOutboxEventInProcess(
 
 	case evt.EventType == "scm.pull_request.issue_event" || strings.HasPrefix(evt.EventType, "scm.issue."):
 		return handleIssueWebhookEvent(ctx, repo, rotator, evt.Payload)
+
+	case strings.HasPrefix(evt.EventType, "scm.push."):
+		return nil
 
 	case strings.HasPrefix(evt.EventType, "scm.pull_request.") ||
 		strings.HasPrefix(evt.EventType, "github.pull_request.") ||
