@@ -25,17 +25,17 @@ func ReviewSHAMarker(headSHA string) string {
 func severityBadgeLabel(sev models.FindingSeverity) string {
 	switch sev {
 	case models.SeverityCritical:
-		return "🔴 Critical"
+		return "🔴 Crit"
 	case models.SeverityHigh:
-		return "🟠 Major"
+		return "🟠 High"
 	case models.SeverityMedium:
-		return "🟡 Moderate"
+		return "🟡 Med"
 	case models.SeverityLow:
-		return "🔵 Minor"
+		return "🔵 Low"
 	case models.SeverityInfo:
 		return "ℹ️ Info"
 	default:
-		return "🟡 Moderate"
+		return "🟡 Med"
 	}
 }
 
@@ -373,7 +373,7 @@ func FormatPullRequestReviewBodyWithDecision(
 		if maxListed > 10 {
 			maxListed = 10
 		}
-		sb.WriteString("| Severity | Finding | Location | Recommended Fix |\n")
+		sb.WriteString("| Level | Finding | Location | Fix |\n")
 		sb.WriteString("| :--- | :--- | :--- | :--- |\n")
 		for _, f := range findings[:maxListed] {
 			lineRef := fmt.Sprintf("`%s`", sanitizeTableCell(f.FilePath))

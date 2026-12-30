@@ -191,7 +191,7 @@ func DefaultCodeReviewConfig() CodeReviewConfig {
 		MaxFilesPerReview: 100,
 		FileSizeLimits: FileSizeLimits{
 			MaxLines: 1500,
-			MaxBytes: 250 * 1024,
+			MaxBytes: 1024 * 1024,
 		},
 		ReviewHeavyMode:      false,
 		RequireTicketContext: false,

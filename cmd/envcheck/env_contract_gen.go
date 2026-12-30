@@ -488,6 +488,7 @@ var envContractNames = []envContract{
 	{Name: "SCANDRIX_FINDER_MAX_STEPS", Required: false},
 	{Name: "SCANDRIX_MASTER_ENCRYPTION_KEY", Required: false},
 	{Name: "SCANDRIX_MAX_CONCURRENT_AGENTS", Required: false},
+	{Name: "SCANDRIX_MAX_DIFF_BYTES", Required: false},
 	{Name: "SCANDRIX_MAX_FILE_READ_BYTES", Required: false},
 	{Name: "SCANDRIX_MCP_MANAGER_URL", Required: false},
 	{Name: "SCANDRIX_MCP_SERVER_ENABLED", Required: false},

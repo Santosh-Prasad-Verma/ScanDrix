@@ -52,7 +52,6 @@ func formatBotSkippedStickyComment(task ExecutionTask) string {
 	}
 	var sb strings.Builder
 	sb.WriteString(stickyProgressMarker + "\n")
-	sb.WriteString("<img src=\"https://www.scandrix.dev/drixy/drixy_hugging_knees_waiting.png\" alt=\"Drixy\" width=\"48\" align=\"right\" />\n\n")
 	sb.WriteString("> [!NOTE]\n")
 	sb.WriteString("> ### ⏭️ ScanDrix Review Skipped — Bot Author Detected\n>\n")
 	sb.WriteString(fmt.Sprintf("> Pull request **#%d** was authored by automated account **`@%s`** and skipped automatically to save review credits.\n>\n", task.PullNumber, SanitizeMarkdownComment(authorDisplay)))
@@ -194,16 +193,8 @@ func formatScanDrixSummaryCommentWithDecision(
 		}
 	}
 
-	mascotURL := "https://www.scandrix.dev/drixy/drixy_happy_celebrating.png"
-	if aiSynthesisFailed || ev.LowCoverage || (fileCount > 0 && !ev.SemanticRan) {
-		mascotURL = "https://www.scandrix.dev/drixy/drixy_shocked_alert.png"
-	} else if len(findings) > 0 {
-		mascotURL = "https://www.scandrix.dev/drixy/drixy_thinking_analyzing.png"
-	}
-
 	var sb strings.Builder
 	sb.WriteString(stickyProgressMarker + "\n")
-	sb.WriteString(fmt.Sprintf("<img src=\"%s\" alt=\"Drixy\" width=\"54\" align=\"right\" />\n\n", mascotURL))
 
 	switch {
 	case aiSynthesisFailed:
@@ -266,19 +257,7 @@ func formatScanDrixSummaryCommentWithDecision(
 	}
 
 	if diffTruncated {
-		sb.WriteString("> [!NOTE]\n> Diff size exceeded the 250KB context window; highest blast-radius files and security paths were prioritized.\n\n")
-	}
-
-	if aiSynthesisFailed && strings.TrimSpace(aiErrorMsg) != "" {
-		sb.WriteString("> [!WARNING]\n> **Synthesis Diagnostics:**\n")
-		for _, line := range strings.Split(SanitizeMarkdownComment(strings.TrimSpace(aiErrorMsg)), "\n") {
-			if strings.TrimSpace(line) == "" {
-				sb.WriteString(">\n")
-			} else {
-				sb.WriteString("> " + line + "\n")
-			}
-		}
-		sb.WriteString("\n")
+		sb.WriteString("> [!NOTE]\n> Diff size exceeded the active model context threshold; highest blast-radius files and security paths were prioritized.\n\n")
 	}
 
 	if len(findings) > 0 {
@@ -293,8 +272,8 @@ func formatScanDrixSummaryCommentWithDecision(
 			if len(sorted) <= 8 {
 				openAttr = " open"
 			}
-			sb.WriteString(fmt.Sprintf("<details%s>\n<summary>🔎 Verified Inline Findings (%d)</summary>\n\n", openAttr, len(sorted)))
-			sb.WriteString("| Severity | Rule / Finding | Location |\n|---|---|---|\n")
+			sb.WriteString(fmt.Sprintf("<details%s>\n<summary>Findings (%d)</summary>\n\n", openAttr, len(sorted)))
+			sb.WriteString("| Level | Finding | Location |\n| :--- | :--- | :--- |\n")
 			limit := len(sorted)
 			if limit > 25 {
 				limit = 25
@@ -308,7 +287,7 @@ func formatScanDrixSummaryCommentWithDecision(
 				if title == "" {
 					title = strings.TrimSpace(f.Category)
 				}
-				sb.WriteString(fmt.Sprintf("| **%s** | %s | %s |\n", strings.ToUpper(string(f.Severity)), SanitizeMarkdownComment(title), loc))
+				sb.WriteString(fmt.Sprintf("| %s | %s | %s |\n", severityBadgeLabel(f.Severity), SanitizeMarkdownComment(title), loc))
 			}
 			if len(sorted) > limit {
 				sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d findings._\n", limit, len(sorted)))
@@ -351,20 +330,13 @@ func formatScanDrixSummaryCommentWithDecision(
 		sb.WriteString("\n")
 	}
 
-	if len(patches) > 0 {
-		sb.WriteString(RenderCollapsibleWalkthrough(patches))
-		sb.WriteString("\n")
-		sb.WriteString(RenderChangeSummaryAccordion(patches))
-		sb.WriteString("\n")
-	}
-
 	if skippedMD := RenderSkippedFilesAccordion(task.SkippedFiles); skippedMD != "" {
 		sb.WriteString(skippedMD)
 		sb.WriteString("\n")
 	}
 
 	if len(positives) > 0 {
-		sb.WriteString(fmt.Sprintf("<details>\n<summary>✨ Highlights & Verified Good Patterns (%d)</summary>\n\n", len(positives)))
+		sb.WriteString(fmt.Sprintf("<details>\n<summary>Highlights (%d)</summary>\n\n", len(positives)))
 		for _, p := range positives {
 			if trimmed := strings.TrimSpace(p); trimmed != "" {
 				sb.WriteString("- " + SanitizeMarkdownComment(trimmed) + "\n")
@@ -376,24 +348,6 @@ func formatScanDrixSummaryCommentWithDecision(
 	sb.WriteString(FormatReviewEvidenceSection(decision, ev))
 	sb.WriteString("\n")
 
-	// Exact Kodus configuration & usage guide accordion adapted for Drixy & ScanDrix
-	sb.WriteString("<details>\n<summary>Drixy Guide: Usage and Configuration</summary>\n\n")
-	sb.WriteString("<details>\n<summary>Interacting with Drixy</summary>\n\n")
-	sb.WriteString("- **Request a Review:** Ask Drixy to review your PR manually by adding a comment with the `@scandrix review` (or `@drixy start-review`) command at the root of your PR.\n\n")
-	sb.WriteString("- **Security or Targeted Commands:** Ask for security focus with `@scandrix security`, PR walkthrough with `@scandrix explain`, or fix suggestions with `@scandrix fix`.\n\n")
-	sb.WriteString("- **Provide Feedback:** Help Drixy learn and improve by reacting to its comments with a 👍 for helpful suggestions or a 👎 if improvements are needed.\n\n")
-	sb.WriteString("</details>\n\n")
-	sb.WriteString("<details>\n<summary>Current ScanDrix Configuration</summary>\n\n")
-	sb.WriteString("The following review checks are active for this repository:\n\n")
-	sb.WriteString("| Options | Enabled |\n|---|---|\n")
-	sb.WriteString("| **Security & Secrets** | ✅ |\n")
-	sb.WriteString("| **Bug & Logic Detection** | ✅ |\n")
-	sb.WriteString("| **Performance & Reliability** | ✅ |\n")
-	sb.WriteString("| **AST Call-Graph Analysis** | ✅ |\n\n")
-	sb.WriteString("**[Access your configuration settings here.](https://app.scandrix.dev/settings/code-review/global/general)**\n\n")
-	sb.WriteString("</details>\n\n")
-	sb.WriteString("</details>\n\n")
-
 	reviewIDText := "pending"
 	if task.ReviewID != uuid.Nil {
 		reviewIDText = task.ReviewID.String()
@@ -403,9 +357,9 @@ func formatScanDrixSummaryCommentWithDecision(
 		shortSHA = shortSHA[:7]
 	}
 	if shortSHA != "" {
-		sb.WriteString(fmt.Sprintf("<sub>Review ID: `%s` · Commit: `%s` · Powered by [ScanDrix](https://scandrix.dev)</sub>", reviewIDText, SanitizeMarkdownComment(shortSHA)))
+		sb.WriteString(fmt.Sprintf("<sub>Review ID: `%s` · Commit: `%s` · [Settings](https://app.scandrix.dev/settings/code-review/global/general) · Comment `@scandrix review` to re-run</sub>", reviewIDText, SanitizeMarkdownComment(shortSHA)))
 	} else {
-		sb.WriteString(fmt.Sprintf("<sub>Review ID: `%s` · Powered by [ScanDrix](https://scandrix.dev)</sub>", reviewIDText))
+		sb.WriteString(fmt.Sprintf("<sub>Review ID: `%s` · [Settings](https://app.scandrix.dev/settings/code-review/global/general) · Comment `@scandrix review` to re-run</sub>", reviewIDText))
 	}
 	return sb.String()
 }

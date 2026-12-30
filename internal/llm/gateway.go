@@ -802,7 +802,7 @@ Respond ONLY with valid JSON conforming to this canonical contract:
   "engine_version": "3.0",
   "review_verdict": "APPROVE | COMMENT_ONLY | REQUEST_CHANGES",
   "risk_score": <int 0-100>,
-  "summary": "<high-level executive summary of the review>",
+  "summary": "<concise, high-signal GitHub-flavored Markdown summary tailored to this PR (short bullets for simple/docs PRs; optionally include a compact Markdown table or small Mermaid diagram when it genuinely clarifies architecture, flow, or risk — never pad with boilerplate)>",
   "positive_observations": ["<security/quality improvements observed>"],
   "statistics": {
     "files_analyzed": <int>,

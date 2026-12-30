@@ -105,7 +105,7 @@ func (o *Orchestrator) publishReviewOutcomes(
 	}
 
 	if synth.diffTruncated {
-		summaryText += "\n\n> ℹ️ **Notice:** PR diff size exceeded the 250KB context threshold; high blast-radius files and critical call-graph paths were prioritized."
+		summaryText += fmt.Sprintf("\n\n> ℹ️ **Notice:** PR diff size exceeded the %s context threshold; high blast-radius files and critical call-graph paths were prioritized.", formatDiffBudgetLabel(synth.diffBudgetBytes))
 	}
 
 	summaryMarkdown := formatScanDrixSummaryCommentWithDecision(
@@ -669,9 +669,9 @@ func (o *Orchestrator) publishGitHubReviewAndChecks(
 	if event == "" {
 		event = "COMMENT"
 	}
-	if hasCriticalOrHigh || synth.failed {
+	if hasCriticalOrHigh {
 		event = "REQUEST_CHANGES"
-	} else if len(inlineComments) > 0 || len(allFindings) > 0 {
+	} else if synth.failed || len(inlineComments) > 0 || len(allFindings) > 0 {
 		event = "COMMENT"
 	}
 	if strings.EqualFold(strings.TrimSpace(event), "APPROVE") && (autoApproveCleanPRsKillSwitch || ev.SandboxUnavailable || !ev.SandboxVerified) {

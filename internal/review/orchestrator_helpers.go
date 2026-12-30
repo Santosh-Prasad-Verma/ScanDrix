@@ -409,7 +409,7 @@ func formatScanDrixSummaryComment(
 	}
 
 	if diffTruncated {
-		sb.WriteString("> ℹ️ **Notice:** PR diff size exceeded the 250KB context threshold; high blast-radius files were prioritized.\n\n")
+		sb.WriteString("> ℹ️ **Notice:** PR diff size exceeded the active model context threshold; high blast-radius files were prioritized.\n\n")
 	}
 
 	sb.WriteString(fmt.Sprintf("_Review ID: `%s` • Trigger a re-scan anytime by commenting `@scandrix review`._", task.ReviewID.String()))

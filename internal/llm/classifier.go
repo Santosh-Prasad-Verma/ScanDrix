@@ -492,6 +492,15 @@ func ClassifyLLMError(err error, httpStatus int, provider ...string) (res Classi
 			FriendlyMessage: "Network connection blip or empty provider response while communicating with AI provider.",
 			RawMessage:      raw,
 		}
+	case strings.Contains(lower, "byok provider key could not be decrypted"):
+		return ClassifiedError{
+			Category:        CategoryAuthInvalid,
+			IsTerminal:      true,
+			IsTransient:     false,
+			HTTPStatus:      httpStatus,
+			FriendlyMessage: "Configured BYOK provider key could not be decrypted; re-save your API key in Settings -> AI providers.",
+			RawMessage:      raw,
+		}
 	default:
 		return ClassifiedError{
 			Category:        CategoryUnknown,

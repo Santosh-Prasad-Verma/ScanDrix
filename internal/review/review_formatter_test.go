@@ -23,7 +23,7 @@ func TestFormatRichInlineCommentIncludesSuggestionAndAgentPrompt(t *testing.T) {
 	}, true)
 
 	for _, want := range []string{
-		"🟠 Major · `bug`",
+		"🟠 High · `bug`",
 		"**Date.now() for ID generation can cause collisions**",
 		"```suggestion",
 		"id: crypto.randomUUID(),",

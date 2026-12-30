@@ -225,8 +225,8 @@ func TestOrchestratorLLMErrorUpdatesStickyCommentAsIncomplete(t *testing.T) {
 	if !strings.Contains(stickyPub.updatedComments[0].Body, "Code Review Could Not Complete") {
 		t.Fatalf("expected explicit incomplete error notice in sticky comment, got:\n%s", stickyPub.updatedComments[0].Body)
 	}
-	if len(stickyPub.submittedReviews) != 1 || stickyPub.submittedReviews[0].Event != "REQUEST_CHANGES" {
-		t.Fatalf("expected REQUEST_CHANGES on incomplete review, got %+v", stickyPub.submittedReviews)
+	if len(stickyPub.submittedReviews) != 1 || stickyPub.submittedReviews[0].Event != "COMMENT" {
+		t.Fatalf("expected COMMENT on incomplete review with no blocking findings, got %+v", stickyPub.submittedReviews)
 	}
 }
 
