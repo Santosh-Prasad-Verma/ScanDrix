@@ -55,12 +55,15 @@ func detectDatabaseRuntimeEnv() string {
 }
 
 func resolveMasterIntegrationKey(allowDevOverride bool) ([32]byte, error) {
+	// Keep precedence aligned with kms.NewFallbackMasterKeyFromEnv and byok.CanonicalMasterKeyEnvOrder
+	// so API, worker, webhooks, and lazy repository fallbacks derive the same platform master key.
 	for _, envName := range []string{
-		"INTEGRATION_ENCRYPTION_KEY",
 		"KMS_MASTER_KEY",
 		"SCANDRIX_MASTER_ENCRYPTION_KEY",
-		"DATABASE_ENCRYPTION_KEY",
 		"SCANDRIX_ENCRYPTION_KEY",
+		"INTEGRATION_ENCRYPTION_KEY",
+		"DATABASE_ENCRYPTION_KEY",
+		"APP_ENCRYPTION_KEY",
 	} {
 		if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
 			return sha256.Sum256([]byte(raw)), nil

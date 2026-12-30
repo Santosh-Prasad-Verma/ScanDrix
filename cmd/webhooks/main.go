@@ -21,6 +21,7 @@ import (
 	"github.com/scandrix/backend/internal/queue"
 	"github.com/scandrix/backend/internal/queue/failover"
 	"github.com/scandrix/backend/internal/queue/relay"
+	"github.com/scandrix/backend/internal/security/kms"
 	"github.com/scandrix/backend/internal/telemetry"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
@@ -67,6 +68,12 @@ func main() {
 	defer dbClient.Close()
 
 	repo := database.NewRepository(dbClient)
+	kmsFallback, kmsErr := kms.NewFallbackMasterKeyFromEnv(string(cfg.Environment))
+	if kmsErr != nil {
+		slog.Error("Platform KMS fallback initialization failed", "error", kmsErr)
+		os.Exit(1)
+	}
+	repo.SetTenantKMSRouter(kms.NewTenantKMSRouter(database.NewPgKMSBindingStore(dbClient), kmsFallback, kms.NewCloudProviderFromEnv))
 
 	// ═══════════════════════════════════════════════════════════════
 	// 3. SECRET RESOLVER & INGESTION HANDLER (Dynamic SCM signature verification)
