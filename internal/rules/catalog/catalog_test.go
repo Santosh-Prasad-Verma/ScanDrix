@@ -99,3 +99,20 @@ func TestGolangNilContextRuleAvoidsMockReturnFalsePositives(t *testing.T) {
 		t.Fatal("GOLANG-NIL-CONTEXT-PASSED should match http.NewRequestWithContext(nil, ...)")
 	}
 }
+
+func TestCatalogNoLanguageSpecificWildcardPathPatterns(t *testing.T) {
+	allowedWildcardSecrets := map[string]bool{
+		"SEC-OWASP-HARDCODED-SECRET":       true,
+		"SEC-CLOUD-AWS-ACCESS-KEY":         true,
+		"SEC-CLOUD-GITHUB-PAT":             true,
+		"SEC-CLOUD-PRIVATE-KEY-BLOCK":      true,
+		"SEC-CLOUD-GCP-SERVICE-ACCOUNT-KEY": true,
+	}
+	for _, r := range catalog.GetAllCatalogRules() {
+		if r.PathPattern == "*" || r.PathPattern == "" || r.PathPattern == "**/*" {
+			if !allowedWildcardSecrets[r.Code] {
+				t.Errorf("non-secret rule %s (%s) must not use wildcard PathPattern %q", r.Code, r.Category, r.PathPattern)
+			}
+		}
+	}
+}
