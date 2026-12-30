@@ -140,7 +140,7 @@ func TestReviewVerdict_CleanDefaultVsOptInBlockedByKillSwitch(t *testing.T) {
 	sticky := pubDefault.updatedComments[len(pubDefault.updatedComments)-1]
 	assert.Contains(t, sticky, "Review Evidence & Verdict Audit")
 	assert.Contains(t, sticky, "Comment-Only (Passed)")
-	assert.Contains(t, sticky, "| Model Used |")
+	assert.Contains(t, sticky, "- **Model:** `custom-model`")
 	assert.NotContains(t, sticky, "none / deterministic")
 	require.Len(t, pubDefault.updatedCheckRuns, 1)
 	assert.Equal(t, "success", pubDefault.updatedCheckRuns[0].Conclusion)
@@ -538,7 +538,8 @@ func TestPublishReviewOutcomes_AbstainsAndCollapsesUnverifiedHintsOnAIFailure(t 
 	require.NotEmpty(t, pub.updatedComments)
 	sticky := pub.updatedComments[len(pub.updatedComments)-1]
 	assert.Contains(t, sticky, "Unverified Static Hints (1, non-blocking")
-	assert.Contains(t, sticky, "| Critical | `analyzer:rule:SECURITY_INJECTION` | Regex exec hint |")
+	assert.Contains(t, sticky, "- Critical · `analyzer:rule:SECURITY_INJECTION` · `pkg/cmd.go:2` — Regex exec hint")
+	assert.NotContains(t, sticky, "| Hint Level |")
 	assert.NotContains(t, sticky, "**CRITICAL**")
 	assert.NotContains(t, sticky, "<summary>Findings (1)</summary>")
 }

@@ -399,8 +399,9 @@ func FormatPullRequestReviewBodyWithDecision(
 		}
 	}
 
-	if section := behavior.FormatPRSection(behaviorAnalysis); section != "" {
-		sb.WriteString(section)
+	behaviorSection := behavior.FormatPRSection(behaviorAnalysis)
+	if behaviorSection != "" {
+		sb.WriteString(behaviorSection)
 		sb.WriteString("\n")
 	}
 
@@ -419,7 +420,7 @@ func FormatPullRequestReviewBodyWithDecision(
 		sb.WriteString("\n")
 	}
 
-	if len(patches) > 0 {
+	if len(patches) > 0 && behaviorSection == "" {
 		sb.WriteString(fmt.Sprintf("Reviewed %d changed file(s).\n\n", len(patches)))
 	}
 

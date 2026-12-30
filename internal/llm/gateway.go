@@ -816,7 +816,7 @@ Respond ONLY with valid JSON conforming to this canonical contract:
   "engine_version": "3.0",
   "review_verdict": "APPROVE | COMMENT_ONLY | REQUEST_CHANGES",
   "risk_score": <int 0-100>,
-  "summary": "<concise, high-signal GitHub-flavored Markdown summary tailored to this PR (short bullets for simple/docs PRs; optionally include a compact Markdown table or small Mermaid diagram when it genuinely clarifies architecture, flow, or risk — never pad with boilerplate)>",
+  "summary": "<short, high-signal summary (1-2 crisp sentences or up to 3 brief bullets) tailored to this PR; avoid wide Markdown tables and file-name lists so PR comments and email alerts stay readable on mobile>",
   "positive_observations": ["<security/quality improvements observed>"],
   "statistics": {
     "files_analyzed": <int>,

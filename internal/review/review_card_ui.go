@@ -52,15 +52,8 @@ func formatBotSkippedStickyComment(task ExecutionTask) string {
 	}
 	var sb strings.Builder
 	sb.WriteString(stickyProgressMarker + "\n")
-	sb.WriteString("> [!NOTE]\n")
-	sb.WriteString("> ### ⏭️ ScanDrix Review Skipped — Bot Author Detected\n>\n")
-	sb.WriteString(fmt.Sprintf("> Pull request **#%d** was authored by automated account **`@%s`** and skipped automatically to save review credits.\n>\n", task.PullNumber, SanitizeMarkdownComment(authorDisplay)))
-	sb.WriteString("> To run a single on-demand review anyway, comment **`@scandrix review`** or **`@drixy review`** on this PR.\n\n")
-	sb.WriteString("<details>\n<summary>⚙️ Bot Filtering & Configuration</summary>\n\n")
-	sb.WriteString("- **Why skipped:** Repository setting `IgnoreBots` excludes automated dependency and CI PRs unless explicitly requested.\n")
-	sb.WriteString("- **Trigger single review:** Comment `@scandrix review` or `@drixy review`\n")
-	sb.WriteString("- **Review bot PRs automatically:** Disable **Ignore Bots** in [Repository Settings](https://app.scandrix.dev/settings/git) inside ScanDrix.\n")
-	sb.WriteString("\n</details>\n")
+	sb.WriteString(fmt.Sprintf("**ScanDrix Review Skipped** — PR **#%d** was opened by `@%s`.\n\n", task.PullNumber, SanitizeMarkdownComment(authorDisplay)))
+	sb.WriteString("Comment `@scandrix review` to run a one-time review, or disable **Ignore Bots** in [Repository Settings](https://app.scandrix.dev/settings/git).\n")
 	return sb.String()
 }
 
@@ -199,16 +192,14 @@ func formatScanDrixSummaryCommentWithDecision(
 	switch {
 	case aiSynthesisFailed:
 		sb.WriteString("## Code Review Could Not Complete ⚠️\n\n")
-		sb.WriteString("The review failed before deep semantic synthesis could complete.\n\n")
 		if errText := strings.TrimSpace(aiErrorMsg); errText != "" {
 			sb.WriteString("**Reason:** " + SanitizeMarkdownComment(strings.ReplaceAll(errText, "\n", " ")) + "\n\n")
 		}
-		sb.WriteString("After fixing the issue, comment `@scandrix review` on this PR to re-run the review.\n\n")
+		sb.WriteString("Comment `@scandrix review` to re-run once resolved.\n\n")
 	case len(findings) > 0:
 		sb.WriteString("## Code Review Completed! 🔥\n\n")
-		sb.WriteString("The code review was successfully completed based on your current configurations.\n\n")
 		sb.WriteString(fmt.Sprintf(
-			"**Verdict:** `%s` · **Files Reviewed:** `%d` · **Critical:** `%d` · **High:** `%d` · **Medium:** `%d` · **Low / Info:** `%d`\n\n",
+			"**Verdict:** `%s` · **Files:** `%d` · **Critical:** `%d` · **High:** `%d` · **Medium:** `%d` · **Low / Info:** `%d`\n\n",
 			verdictLabel, fileCount, critical, high, medium, low,
 		))
 		sb.WriteString(fmt.Sprintf("> [!%s]\n", alertKind))
@@ -287,7 +278,6 @@ func formatScanDrixSummaryCommentWithDecision(
 					openAttr = " open"
 				}
 				sb.WriteString(fmt.Sprintf("<details%s>\n<summary>Findings (%d)</summary>\n\n", openAttr, len(sorted)))
-				sb.WriteString("| Level | Finding | Location |\n| :--- | :--- | :--- |\n")
 				limit := len(sorted)
 				if limit > 25 {
 					limit = 25
@@ -301,7 +291,7 @@ func formatScanDrixSummaryCommentWithDecision(
 					if title == "" {
 						title = strings.TrimSpace(f.Category)
 					}
-					sb.WriteString(fmt.Sprintf("| %s | %s | %s |\n", cardSeverityBadgeLabel(f.Severity), SanitizeMarkdownComment(title), loc))
+					sb.WriteString(fmt.Sprintf("- %s · %s — **%s**\n", cardSeverityBadgeLabel(f.Severity), loc, SanitizeMarkdownComment(title)))
 				}
 				if len(sorted) > limit {
 					sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d findings._\n", limit, len(sorted)))
@@ -310,7 +300,6 @@ func formatScanDrixSummaryCommentWithDecision(
 			}
 			if len(collapsedTier) > 0 {
 				sb.WriteString(fmt.Sprintf("<details>\n<summary>📝 Additional Notes & Unverified Candidates (%d, non-blocking)</summary>\n\n", len(collapsedTier)))
-				sb.WriteString("| Severity | Status | Note | Location |\n|---|---|---|---|\n")
 				limit := len(collapsedTier)
 				if limit > 25 {
 					limit = 25
@@ -330,7 +319,7 @@ func formatScanDrixSummaryCommentWithDecision(
 					if title == "" {
 						title = strings.TrimSpace(f.Category)
 					}
-					sb.WriteString(fmt.Sprintf("| %s | `%s` | %s | %s |\n", cardSeverityBadgeLabel(f.Severity), status, SanitizeMarkdownComment(title), loc))
+					sb.WriteString(fmt.Sprintf("- %s · `%s` · %s — %s\n", cardSeverityBadgeLabel(f.Severity), status, loc, SanitizeMarkdownComment(title)))
 				}
 				if len(collapsedTier) > limit {
 					sb.WriteString(fmt.Sprintf("\n_Showing top %d of %d additional notes._\n", limit, len(collapsedTier)))
@@ -341,8 +330,7 @@ func formatScanDrixSummaryCommentWithDecision(
 
 		if len(unverifiedHints) > 0 {
 			sb.WriteString(fmt.Sprintf("<details>\n<summary>⚠️ Unverified Static Hints (%d, non-blocking — AI verification did not complete)</summary>\n\n", len(unverifiedHints)))
-			sb.WriteString("_These pattern/heuristic matches were not verified by AI synthesis and do not block merge or trigger `REQUEST_CHANGES`._\n\n")
-			sb.WriteString("| Hint Level | Source | Hint | Location |\n| :--- | :--- | :--- | :--- |\n")
+			sb.WriteString("_Pattern/heuristic matches not verified by AI synthesis; non-blocking._\n\n")
 			limit := len(unverifiedHints)
 			if limit > 25 {
 				limit = 25
@@ -360,11 +348,11 @@ func formatScanDrixSummaryCommentWithDecision(
 				if f.Evidence != nil && strings.TrimSpace(f.Evidence.RuleID) != "" {
 					source = strings.TrimSpace(f.Evidence.RuleID)
 				}
-				sb.WriteString(fmt.Sprintf("| %s | `%s` | %s | %s |\n",
+				sb.WriteString(fmt.Sprintf("- %s · `%s` · %s — %s\n",
 					cardSeverityLabel(f.Severity),
 					SanitizeMarkdownComment(source),
-					SanitizeMarkdownComment(title),
 					loc,
+					SanitizeMarkdownComment(title),
 				))
 			}
 			if len(unverifiedHints) > limit {

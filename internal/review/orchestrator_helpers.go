@@ -85,17 +85,9 @@ func formatInitialProgressComment(task ExecutionTask) string {
 		shaNote = fmt.Sprintf(" (`%s`)", shortSHA)
 	}
 	return fmt.Sprintf(`%s
-<img src="https://www.scandrix.dev/drixy/drixy_scanning_pages.png" alt="Drixy" width="52" align="right" />
+**Code Review Started!** · PR **#%d**%s
 
-# PR Summary (Comment created by [Drixy](https://scandrix.dev) 🤖)
-
-## Code Review Started! 🚀
-
-✋ Hi, team! I'm already looking at the changed files%s for PR **#%d** and starting the review to ensure everything is in order. If you need more details, I'm here! [Drixy](https://scandrix.dev)
-
-**Automatic Review**: Drixy reviews this PR automatically on every push.
-
-_This comment will update automatically once the review finishes._`, stickyProgressMarker, shaNote, task.PullNumber)
+_This comment updates automatically once the review finishes._`, stickyProgressMarker, task.PullNumber, shaNote)
 }
 
 func (o *Orchestrator) upsertStickyComment(ctx context.Context, sticky StickyCommentPublisher, owner, repoName string, prNumber int, existingID int64, body string) int64 {

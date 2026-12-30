@@ -77,10 +77,10 @@ func RenderInfoTable(rows []InfoRow) string {
 		}
 		sb.WriteString(fmt.Sprintf(`
 			<tr>
-				<td style="padding: 10px 16px; width: 34%%; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; %s">
+				<td class="info-cell info-label" style="padding: 10px 16px; width: 34%%; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; vertical-align: top; %s">
 					%s
 				</td>
-				<td style="padding: 10px 16px; font-size: 13px; font-weight: 500; color: #ffffff; %s">
+				<td class="info-cell info-value" style="padding: 10px 16px; font-size: 13px; font-weight: 500; color: #ffffff; overflow-wrap: anywhere; word-break: break-word; %s">
 					%s
 				</td>
 			</tr>
@@ -105,7 +105,7 @@ func RenderStatGrid(stats []StatItem) string {
 
 		// Left item
 		sb.WriteString(fmt.Sprintf(`
-			<td style="width: 48%%; vertical-align: top; padding: 0 4px 10px 0;">
+			<td class="stat-cell" style="width: 48%%; vertical-align: top; padding: 0 4px 10px 0;">
 				<div style="background-color: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 14px 12px; text-align: center;">
 					<div style="font-size: 22px; font-weight: 800; color: #ffffff; line-height: 1.2; letter-spacing: -0.02em;">%s</div>
 					<div style="font-size: 12px; font-weight: 500; color: #94a3b8; margin-top: 4px;">%s</div>
@@ -116,7 +116,7 @@ func RenderStatGrid(stats []StatItem) string {
 		// Right item (if exists)
 		if i+1 < len(stats) {
 			sb.WriteString(fmt.Sprintf(`
-				<td style="width: 48%%; vertical-align: top; padding: 0 0 10px 4px;">
+				<td class="stat-cell" style="width: 48%%; vertical-align: top; padding: 0 0 10px 4px;">
 					<div style="background-color: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 14px 12px; text-align: center;">
 						<div style="font-size: 22px; font-weight: 800; color: #ffffff; line-height: 1.2; letter-spacing: -0.02em;">%s</div>
 						<div style="font-size: 12px; font-weight: 500; color: #94a3b8; margin-top: 4px;">%s</div>
@@ -124,7 +124,7 @@ func RenderStatGrid(stats []StatItem) string {
 				</td>
 			`, html.EscapeString(stats[i+1].Value), html.EscapeString(stats[i+1].Label)))
 		} else {
-			sb.WriteString(`<td style="width: 48%%; padding: 0 0 10px 4px;"></td>`)
+			sb.WriteString(`<td class="stat-cell" style="width: 48%%; padding: 0 0 10px 4px;"></td>`)
 		}
 
 		sb.WriteString(`</tr>`)

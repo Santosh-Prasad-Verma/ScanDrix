@@ -130,9 +130,13 @@ func RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaU
 		a { color: #f97316; text-decoration: none; }
 		@media only screen and (max-width: 620px) {
 			.card-table { width: 100%% !important; max-width: 100%% !important; }
-			.card-body { padding: 24px 20px !important; }
-			.card-footer { padding: 22px 20px !important; }
+			.card-body { padding: 24px 18px !important; }
+			.card-footer { padding: 20px 18px !important; }
 			.banner-img { width: 100%% !important; height: auto !important; }
+			.info-cell { display: block !important; width: 100%% !important; box-sizing: border-box !important; padding: 6px 14px !important; }
+			.info-label { padding-bottom: 2px !important; }
+			.info-value { padding-top: 0 !important; padding-bottom: 10px !important; }
+			.stat-cell { display: block !important; width: 100%% !important; box-sizing: border-box !important; padding: 0 0 10px 0 !important; }
 		}
 	</style>
 </head>

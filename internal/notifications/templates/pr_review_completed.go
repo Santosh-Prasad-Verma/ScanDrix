@@ -198,8 +198,6 @@ func RenderPRReviewCompleted(d PRReviewCompletedDetails) (subject, htmlBody stri
 		ctaURL,
 		footnote,
 		EmailLayoutOptions{
-			DrixyImage:      DrixyMascotScanningPages,
-			DrixyAlt:        "Drixy Code Reviewer",
 			ShowUnsubscribe: true,
 			PreferencesURL:  d.PreferencesURL,
 		},
