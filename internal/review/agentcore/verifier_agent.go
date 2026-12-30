@@ -3,7 +3,6 @@ package agentcore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -58,6 +57,9 @@ type BuildVerifierSpecParams struct {
 	PreviousReviewDecisions []PreviousReviewDecision
 	LaneFocus               string
 	DisableReadLineGate     bool
+	// Optional independent second verifier for 2-of-2 cross-family consensus on CRITICAL/HIGH findings.
+	SecondaryVerifier contracts.Verifier[FinderSuggestion]
+	SecondaryModelID  string
 }
 
 // VerifyUsage tracks token usage across verification runs.
@@ -332,20 +334,56 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 		return verdict
 	}
 
-	// Extract verdict from state artifacts
-	for i := len(state.Artifacts) - 1; i >= 0; i-- {
-		art := state.Artifacts[i]
-		if art.Type == VerifyDoneTool && art.Payload != nil {
-			payloadBytes, err := json.Marshal(art.Payload)
-			if err == nil {
-				var verdict contracts.Verdict
-				if err := json.Unmarshal(payloadBytes, &verdict); err == nil {
-					return applyReadLineGate(verdict), nil
-				}
-			}
+	// Reuse verify.ExtractVerdict so flexible payload parsing, verbatim evidence attachment,
+	// and fail-closed "unverified" defaults stay consistent across all verifier paths.
+	verdict := applyReadLineGate(verify.ExtractVerdict(state))
+	if !verdict.Keep || s.params.SecondaryVerifier == nil || !isHighOrCriticalSeverity(item.Severity) {
+		return verdict, nil
+	}
+	if pModel, sModel := strings.TrimSpace(s.params.ModelID), strings.TrimSpace(s.params.SecondaryModelID); pModel != "" && sModel != "" && strings.EqualFold(pModel, sModel) {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("secondary verifier must use a distinct model family (both set to %q)", pModel),
+		}, nil
+	}
+	secVerdict, secErr := s.params.SecondaryVerifier.Verify(ctx, item, toolCtx)
+	if secErr != nil {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("secondary cross-family verifier error — withheld from inline posting: %v", secErr),
+		}, nil
+	}
+	if !secVerdict.Keep {
+		if strings.EqualFold(strings.TrimSpace(secVerdict.Confidence), "unverified") {
+			return contracts.Verdict{
+				Keep:       false,
+				Confidence: "unverified",
+				Rationale:  "secondary cross-family verifier unverified: " + secVerdict.Rationale,
+			}, nil
+		}
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: secVerdict.Confidence,
+			Rationale:  "secondary cross-family verifier dropped: " + secVerdict.Rationale,
+		}, nil
+	}
+	if sModel := strings.TrimSpace(s.params.SecondaryModelID); sModel != "" {
+		if verdict.Rationale != "" {
+			verdict.Rationale += fmt.Sprintf("\nSecondary verifier (%s): confirmed", sModel)
+		} else {
+			verdict.Rationale = fmt.Sprintf("Secondary verifier (%s): confirmed", sModel)
 		}
 	}
+	return verdict, nil
+}
 
-	// Fail-closed fallback using verify utility
-	return applyReadLineGate(verify.ExtractVerdict(state)), nil
+func isHighOrCriticalSeverity(sev string) bool {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL", "HIGH":
+		return true
+	default:
+		return false
+	}
 }
