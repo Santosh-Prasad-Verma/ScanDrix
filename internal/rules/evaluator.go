@@ -133,6 +133,12 @@ func resolveRuleMatchMode(spec RuleSpec, code string) matchMode {
 	if spec.MatchStrings || catalog.RuleMatchesStrings(spec.ID) {
 		return matchModeOutsideStringStart
 	}
+	// Custom (non-catalog) rules written without MatchStrings may still match quoted
+	// literals such as exec\.Command\("sh",\s*"-c". Run against the raw line while
+	// still requiring the match start to lie outside strings and comments.
+	if code == "" && strings.ContainsAny(spec.RegexRule, "\"'`") {
+		return matchModeOutsideStringStart
+	}
 	return matchModeStripStrings
 }
 

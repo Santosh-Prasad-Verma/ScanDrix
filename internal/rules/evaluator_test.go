@@ -371,3 +371,40 @@ func TestEvaluatorInlineSuppressionsFailClosed(t *testing.T) {
 		t.Fatalf("expected Shell Command Injection Vulnerability not suppressed by unrelated rule ignore, got %+v", mixed)
 	}
 }
+
+func TestEvaluatorCustomRuleWithQuotedLiterals(t *testing.T) {
+	eval, err := NewEvaluator([]RuleSpec{
+		{
+			ID:          uuid.New(),
+			Name:        "Custom Shell Exec",
+			PathPattern: "*.go",
+			RegexRule:   `exec\.Command\("sh",\s*"-c"`,
+			Severity:    models.SeverityHigh,
+			Category:    "security",
+			Description: "Custom rule without explicit MatchStrings",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEvaluator failed: %v", err)
+	}
+
+	realHit := eval.EvaluatePatches(uuid.New(), uuid.New(), []*diff.FilePatch{{
+		NewPath: "cmd/run.go",
+		Hunks: []diff.Hunk{{Lines: []diff.DiffLine{
+			{Type: diff.LineAddition, NewLineNo: 3, Content: `	exec.Command("sh", "-c", arg)`},
+		}}},
+	}})
+	if len(realHit) != 1 {
+		t.Fatalf("expected custom quoted-literal rule to match real call, got %+v", realHit)
+	}
+
+	strFP := eval.EvaluatePatches(uuid.New(), uuid.New(), []*diff.FilePatch{{
+		NewPath: "cmd/log.go",
+		Hunks: []diff.Hunk{{Lines: []diff.DiffLine{
+			{Type: diff.LineAddition, NewLineNo: 4, Content: `	log.Printf("example: exec.Command(\"sh\", \"-c\", arg)")`},
+		}}},
+	}})
+	if len(strFP) != 0 {
+		t.Fatalf("expected custom quoted-literal rule not to match inside string literal, got %+v", strFP)
+	}
+}

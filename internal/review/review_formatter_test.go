@@ -123,6 +123,7 @@ func TestFormatPullRequestReviewBodyKeepsConciseDigestAndSHAMarker(t *testing.T)
 		"## Changes requested",
 		"Drixy takes this request back once the findings above are resolved.",
 		"Reviewed 1 changed file(s).",
+		"**Summary:** 🔴 0 Critical · 🟠 1 High · 🟡 0 Medium · 🔵 0 Low",
 		"Node version constraint incompatible with vitest 5",
 		"Raise engines.node to >=20.0.0.",
 		"@scandrix review",
@@ -131,7 +132,9 @@ func TestFormatPullRequestReviewBodyKeepsConciseDigestAndSHAMarker(t *testing.T)
 			t.Fatalf("expected review body to contain %q, got:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, "Changed Files") || strings.Contains(body, "Review Evidence & Verdict Audit") {
-		t.Fatalf("expected the review body to omit bulky tables, got:\n%s", body)
+	for _, unwanted := range []string{"Changed Files", "Review Evidence & Verdict Audit", "Major", "Moderate", "Minor", "🔴 Crit", "🟡 Med"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("expected the review body to omit %q, got:\n%s", unwanted, body)
+		}
 	}
 }

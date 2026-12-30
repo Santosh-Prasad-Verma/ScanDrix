@@ -502,6 +502,7 @@ var envContractNames = []envContract{
 	{Name: "SCANDRIX_RULES_AUTO_DISCOVER", Required: false},
 	{Name: "SCANDRIX_RULES_LLM_MIN_CONFIDENCE", Required: false},
 	{Name: "SCANDRIX_RULES_MAX_PER_FILE", Required: false},
+	{Name: "SCANDRIX_SECONDARY_VERIFIER_MODEL", Required: false},
 	{Name: "SCANDRIX_SERVER_URL", Required: false},
 	{Name: "SCANDRIX_SETTINGS_BROWSER_CHECK", Required: false},
 	{Name: "SCANDRIX_SKILLS_DIR", Required: false},

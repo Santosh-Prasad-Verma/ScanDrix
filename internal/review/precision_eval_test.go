@@ -790,6 +790,10 @@ func TestPrecisionEval_RuleCatalogAndNoiseFunnel(t *testing.T) {
 	if !overallRecOK || overallRec < 80.0 {
 		t.Fatalf("overall recall dropped below 80%% safety floor: %s (TP=%d, FN=%d)", overallRecStr, overall.TP, overall.FN)
 	}
+	if overall.FP > 0 {
+		t.Fatalf("expected zero false positives on benchmark hard negatives, got FP=%d (precision=%s, RAW_FP=%d, INLINE_FP=%d)",
+			overall.FP, overallPrecStr, overall.RawFPFindings, overall.InlineFP)
+	}
 
 	// Optional subtest for inline suppression syntax (implemented in fix/fp-rules-lexer).
 	// On base 6c47504 this logs current behavior honestly without failing on justified comments,

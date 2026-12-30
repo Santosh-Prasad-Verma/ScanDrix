@@ -18,6 +18,7 @@ import (
 	"github.com/scandrix/backend/internal/llm/tokens"
 	"github.com/scandrix/backend/internal/review/agentcore"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/internal/review/priority"
 	"github.com/scandrix/backend/internal/review/suggestdiff"
 	sandboxContracts "github.com/scandrix/backend/internal/sandbox/contracts"
@@ -35,23 +36,8 @@ const (
 // isHeuristicStaticCandidate reports whether a finding comes from a heuristic static/regex
 // source that must pass the prove-to-post verifier before being treated as verified.
 // Verified deterministic analyzers (go vet, gosec, CodeQL, govulncheck, etc.) return false.
-// TODO(integrator): optionally deduplicate onto noisefunnel.IsHeuristicAnalyzerFinding once merged.
 func isHeuristicStaticCandidate(f models.CodeFinding) bool {
-	if f.Evidence == nil {
-		return false
-	}
-	ruleID := strings.ToLower(strings.TrimSpace(f.Evidence.RuleID))
-	for _, prefix := range []string{
-		"analyzer:rule:",
-		"analyzer:t0:",
-		"analyzer:semgrep:",
-		"analyzer:ast-grep:",
-	} {
-		if strings.HasPrefix(ruleID, prefix) {
-			return true
-		}
-	}
-	return false
+	return noisefunnel.IsHeuristicAnalyzerFinding(f)
 }
 
 // AgentRunnerFactory constructs a slot- and sovereignty-aware AgentRunner for a review request.
@@ -154,7 +140,8 @@ func (o *Orchestrator) resolveSecondaryVerifierForReview(
 	forceFull bool,
 	priorDecisions []agentcore.PreviousReviewDecision,
 ) (contracts.Verifier[agentcore.FinderSuggestion], string) {
-	secModel := strings.TrimSpace(os.Getenv(secondaryVerifierModelEnv))
+	// Read the literal env name directly so cmd/envcheck's AST scanner registers it.
+	secModel := strings.TrimSpace(os.Getenv("SCANDRIX_SECONDARY_VERIFIER_MODEL"))
 	if secModel == "" {
 		return nil, ""
 	}

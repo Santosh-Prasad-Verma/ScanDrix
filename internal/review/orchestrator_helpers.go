@@ -554,7 +554,7 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 	for _, f := range out.Findings {
 		verVerdict := "unverified"
 		if strings.EqualFold(f.ArbiterVerdict, "CONFIRMED") || strings.EqualFold(f.ArbiterVerdict, "ENHANCED") ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.AgentName)), "analyzer") {
+			isVerifiedDeterministicAnalyzerAgent(f.AgentName) {
 			verVerdict = "verified"
 		}
 		resp.Findings = append(resp.Findings, llm.CandidateFindingJSON{
@@ -574,6 +574,26 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 		})
 	}
 	return resp, nil
+}
+
+// isVerifiedDeterministicAnalyzerAgent returns true only for non-heuristic analyzer
+// agents; heuristic regex/rule/semgrep/ast-grep streams stay unverified until confirmed.
+func isVerifiedDeterministicAnalyzerAgent(agentName string) bool {
+	name := strings.ToLower(strings.TrimSpace(agentName))
+	if !strings.HasPrefix(name, "analyzer") {
+		return false
+	}
+	for _, prefix := range []string{
+		"analyzer:rule",
+		"analyzer:t0",
+		"analyzer:semgrep",
+		"analyzer:ast-grep",
+	} {
+		if name == prefix || strings.HasPrefix(name, prefix+":") {
+			return false
+		}
+	}
+	return true
 }
 
 func candidateFindingsToModels(task ExecutionTask, candidates []llm.CandidateFindingJSON) []models.CodeFinding {
