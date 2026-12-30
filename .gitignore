@@ -259,6 +259,9 @@ zap_report.md
 .test-companion/
 .neon
 .wrangler/
+**/.wrangler/
+.open-next/
+**/.open-next/
 *.tsbuildinfo
 /scandrix-cli
 skills-lock.json
