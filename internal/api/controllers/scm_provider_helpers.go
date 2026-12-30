@@ -218,12 +218,20 @@ func validateAndResolveSCM(
 		if vErr != nil {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "DISALLOWED_SCM_HOST", Message: vErr.Error()}
 		}
-		if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
-			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "INVALID_BASE_URL", Message: "Forgejo/Gitea base URL must not include query strings or fragments"}
+		if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" || parsed.User != nil {
+			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "INVALID_BASE_URL", Message: "Forgejo/Gitea base URL must not include credentials, query strings, or fragments"}
 		}
 		cleanURL = strings.TrimRight(parsed.String(), "/")
+		userEndpoint := url.URL{
+			Scheme: parsed.Scheme,
+			Host:   parsed.Host,
+			Path:   strings.TrimRight(parsed.Path, "/") + "/api/v1/user",
+		}
+		if _, epErr := netguard.Validate(userEndpoint.String(), opts); epErr != nil {
+			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "DISALLOWED_SCM_HOST", Message: epErr.Error()}
+		}
 		client := pickHTTPClient(httpClient, opts)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL+"/api/v1/user", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, userEndpoint.String(), nil)
 		if err != nil {
 			return nil, &scmConnectFailure{Status: http.StatusBadRequest, Code: "INVALID_BASE_URL", Message: "invalid Forgejo instance URL"}
 		}

@@ -121,8 +121,8 @@ func TestSSOConfigSavePersistsAndMasksSecret(t *testing.T) {
 			"idpIssuer": "https://idp.acme.test",
 			"clientId": "scandrix",
 			"clientSecret": "super-secret-value",
-			"authorizeUrl": "https://idp.acme.test/authorize",
-			"tokenUrl": "https://idp.acme.test/token"
+			"authorizeUrl": "https://198.51.100.10/authorize",
+			"tokenUrl": "https://198.51.100.10/token"
 		}
 	}`
 
@@ -201,7 +201,7 @@ func TestSSOConfigRefusesEnforcementWithoutVerification(t *testing.T) {
 
 	body := `{
 		"protocol":"SAML","active":true,"samlRequired":true,
-		"providerConfig":{"idpIssuer":"https://idp","entryPoint":"https://idp/sso","cert":"CERT"}
+		"providerConfig":{"idpIssuer":"https://198.51.100.10","entryPoint":"https://198.51.100.10/sso","cert":"CERT"}
 	}`
 	rr := httptest.NewRecorder()
 	ctrl.handleCreateOrUpdateSSOConfig(rr, requestWithWorkspace(t, http.MethodPost, "/", body))
@@ -220,8 +220,8 @@ func TestSSOConfigPartialUpdateKeepsStoredSecret(t *testing.T) {
 			Issuer:       "https://idp.acme.test",
 			ClientID:     "scandrix",
 			ClientSecret: "already-stored-secret",
-			AuthorizeURL: "https://idp.acme.test/authorize",
-			TokenURL:     "https://idp.acme.test/token",
+			AuthorizeURL: "https://198.51.100.10/authorize",
+			TokenURL:     "https://198.51.100.10/token",
 		},
 		Active:  true,
 		Domains: []string{"acme.com"},
@@ -233,7 +233,7 @@ func TestSSOConfigPartialUpdateKeepsStoredSecret(t *testing.T) {
 	// erase the stored one.
 	body := `{
 		"protocol":"OIDC","active":true,
-		"providerConfig":{"idpIssuer":"https://idp.acme.test","clientId":"scandrix","authorizeUrl":"https://idp.acme.test/authorize","tokenUrl":"https://idp.acme.test/token"}
+		"providerConfig":{"idpIssuer":"https://198.51.100.10","clientId":"scandrix","authorizeUrl":"https://198.51.100.10/authorize","tokenUrl":"https://198.51.100.10/token"}
 	}`
 	rr := httptest.NewRecorder()
 	ctrl.handleCreateOrUpdateSSOConfig(rr, requestWithWorkspace(t, http.MethodPost, "/", body))
@@ -262,7 +262,7 @@ func TestSSOConfigProtocolSwitchClearsVerification(t *testing.T) {
 	// Switching SAML -> OIDC has not been proven against the IdP, so the previous
 	// handshake must not carry over and enforcement must be dropped.
 	body := `{"protocol":"OIDC","active":true,"samlRequired":true,
-		"providerConfig":{"idpIssuer":"https://idp","clientId":"c","authorizeUrl":"https://a","tokenUrl":"https://t"}}`
+		"providerConfig":{"idpIssuer":"https://198.51.100.10","clientId":"c","authorizeUrl":"https://198.51.100.10/a","tokenUrl":"https://198.51.100.10/t"}}`
 	rr := httptest.NewRecorder()
 	ctrl.handleCreateOrUpdateSSOConfig(rr, requestWithWorkspace(t, http.MethodPost, "/", body))
 
@@ -310,8 +310,8 @@ func TestSSOConfigRejectsUnverifiedActiveDomains(t *testing.T) {
 			"idpIssuer": "https://evil.idp.test",
 			"clientId": "scandrix",
 			"clientSecret": "sec",
-			"authorizeUrl": "https://evil.idp.test/authorize",
-			"tokenUrl": "https://evil.idp.test/token"
+			"authorizeUrl": "https://198.51.100.11/authorize",
+			"tokenUrl": "https://198.51.100.11/token"
 		}
 	}`
 	rr := httptest.NewRecorder()

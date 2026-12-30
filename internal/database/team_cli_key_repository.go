@@ -169,12 +169,14 @@ func (r *Repository) VerifyTeamCLIKeyByHash(ctx context.Context, keyHash string)
 			}
 			return qErr
 		}
-		_, _ = tx.Exec(ctx, `
+		if _, updErr := tx.Exec(ctx, `
 			UPDATE public.team_cli_key
 			SET "lastUsedAt" = now(), "updatedAt" = now()
 			WHERE uuid = $1
 			  AND ("lastUsedAt" IS NULL OR "lastUsedAt" < now() - interval '1 minute')
-		`, out.ID)
+		`, out.ID); updErr != nil {
+			return updErr
+		}
 		return nil
 	})
 	if err != nil {
