@@ -3,7 +3,6 @@ package agentcore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -58,6 +57,9 @@ type BuildVerifierSpecParams struct {
 	PreviousReviewDecisions []PreviousReviewDecision
 	LaneFocus               string
 	DisableReadLineGate     bool
+	// Optional independent second verifier for 2-of-2 cross-family consensus on CRITICAL/HIGH findings.
+	SecondaryVerifier contracts.Verifier[FinderSuggestion]
+	SecondaryModelID  string
 }
 
 // VerifyUsage tracks token usage across verification runs.
@@ -332,20 +334,117 @@ func (s *SuggestionVerifier) Verify(ctx context.Context, item FinderSuggestion, 
 		return verdict
 	}
 
-	// Extract verdict from state artifacts
-	for i := len(state.Artifacts) - 1; i >= 0; i-- {
-		art := state.Artifacts[i]
-		if art.Type == VerifyDoneTool && art.Payload != nil {
-			payloadBytes, err := json.Marshal(art.Payload)
-			if err == nil {
-				var verdict contracts.Verdict
-				if err := json.Unmarshal(payloadBytes, &verdict); err == nil {
-					return applyReadLineGate(verdict), nil
-				}
-			}
+	// Reuse verify.ExtractVerdict so flexible payload parsing, verbatim evidence attachment,
+	// and fail-closed "unverified" defaults stay consistent across all verifier paths.
+	verdict := applyReadLineGate(verify.ExtractVerdict(state))
+	if !verdict.Keep || s.params.SecondaryVerifier == nil || !isHighOrCriticalSeverity(item.Severity) {
+		return verdict, nil
+	}
+	if pModel, sModel := strings.TrimSpace(s.params.ModelID), strings.TrimSpace(s.params.SecondaryModelID); pModel != "" && sModel != "" {
+		if strings.EqualFold(pModel, sModel) || ModelFamily("", pModel) == ModelFamily("", sModel) {
+			return contracts.Verdict{
+				Keep:       false,
+				Confidence: "unverified",
+				Rationale:  fmt.Sprintf("secondary verifier must use a distinct model family (primary=%q, secondary=%q, family=%q)", pModel, sModel, ModelFamily("", pModel)),
+			}, nil
 		}
 	}
+	secVerdict, secErr := s.params.SecondaryVerifier.Verify(ctx, item, toolCtx)
+	if secErr != nil {
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: "unverified",
+			Rationale:  fmt.Sprintf("secondary cross-family verifier error — withheld from inline posting: %v", secErr),
+		}, nil
+	}
+	if !secVerdict.Keep {
+		if strings.EqualFold(strings.TrimSpace(secVerdict.Confidence), "unverified") {
+			return contracts.Verdict{
+				Keep:       false,
+				Confidence: "unverified",
+				Rationale:  "secondary cross-family verifier unverified: " + secVerdict.Rationale,
+			}, nil
+		}
+		return contracts.Verdict{
+			Keep:       false,
+			Confidence: secVerdict.Confidence,
+			Rationale:  "secondary cross-family verifier dropped: " + secVerdict.Rationale,
+		}, nil
+	}
+	if sModel := strings.TrimSpace(s.params.SecondaryModelID); sModel != "" {
+		if verdict.Rationale != "" {
+			verdict.Rationale += fmt.Sprintf("\nSecondary verifier (%s): confirmed", sModel)
+		} else {
+			verdict.Rationale = fmt.Sprintf("Secondary verifier (%s): confirmed", sModel)
+		}
+	}
+	return verdict, nil
+}
 
-	// Fail-closed fallback using verify utility
-	return applyReadLineGate(verify.ExtractVerdict(state)), nil
+func isHighOrCriticalSeverity(sev string) bool {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL", "HIGH":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenAIReasoningModel(bare string) bool {
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if bare == prefix ||
+			strings.HasPrefix(bare, prefix+"-") ||
+			strings.HasPrefix(bare, prefix+".") ||
+			strings.HasPrefix(bare, prefix+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+func isAggregatorProvider(p string) bool {
+	switch p {
+	case "openrouter", "bedrock", "azure", "vertex", "together", "fireworks", "groq", "litellm":
+		return true
+	default:
+		return false
+	}
+}
+
+// ModelFamily normalizes provider and model identifiers (including prefixed/aggregator IDs
+// such as "openai/gpt-4.1" or provider="openrouter") into a canonical model family so
+// cross-family consensus guards cannot be bypassed by model aliases or routing layers.
+func ModelFamily(provider, model string) string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	bare := m
+	if idx := strings.LastIndexByte(m, '/'); idx >= 0 && idx+1 < len(m) {
+		bare = m[idx+1:]
+	}
+	switch {
+	case strings.Contains(m, "claude") || strings.HasPrefix(m, "anthropic/") || strings.Contains(m, "/anthropic/") || strings.Contains(p, "anthropic"):
+		return "anthropic"
+	case strings.HasPrefix(bare, "gpt-") || strings.HasPrefix(bare, "chatgpt-") || isOpenAIReasoningModel(bare) || strings.HasPrefix(m, "openai/") || strings.Contains(m, "/openai/") || strings.Contains(p, "openai"):
+		return "openai"
+	case strings.Contains(m, "gemini") || strings.HasPrefix(m, "google/") || strings.Contains(m, "/google/") || strings.Contains(p, "gemini") || strings.Contains(p, "google"):
+		return "google"
+	case strings.Contains(m, "deepseek") || strings.HasPrefix(m, "deepseek/") || strings.Contains(m, "/deepseek/") || strings.Contains(p, "deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "mistral") || strings.Contains(m, "codestral") || strings.Contains(m, "pixtral") || strings.Contains(p, "mistral"):
+		return "mistral"
+	case strings.Contains(m, "llama") || strings.HasPrefix(m, "meta/") || strings.Contains(m, "/meta/"):
+		return "meta"
+	case strings.Contains(m, "qwen"):
+		return "qwen"
+	case strings.Contains(m, "cohere") || strings.HasPrefix(bare, "command-"):
+		return "cohere"
+	case strings.Contains(m, "grok") || strings.HasPrefix(m, "x-ai/") || strings.HasPrefix(m, "xai/"):
+		return "xai"
+	case p != "" && !isAggregatorProvider(p):
+		return p
+	case bare != "":
+		return bare
+	default:
+		return m
+	}
 }
