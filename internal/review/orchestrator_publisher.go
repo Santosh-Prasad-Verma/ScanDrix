@@ -74,7 +74,7 @@ func (o *Orchestrator) publishReviewOutcomes(
 	initialCommentID int64,
 	checkRunCompleted *bool,
 ) {
-	scoringFindings := filterNonAbstainedFindings(allFindings, synth.failed)
+	scoringFindings := filterNonAbstainedFindings(allFindings)
 	criticalCount, highCount := countSevereFindings(scoringFindings)
 	hasCriticalOrHigh := criticalCount > 0 || highCount > 0
 
@@ -165,9 +165,9 @@ func (o *Orchestrator) publishReviewOutcomes(
 		if linkedIssuesMD != "" {
 			summaryMarkdown = strings.TrimSpace(summaryMarkdown) + "\n\n" + linkedIssuesMD
 		}
-		publishPlatformAdapterReview(ctx, adapter, task, filterNonAbstainedFindings(allFindings, synth.failed), summaryMarkdown, summaryText, conclusion, commitStatusState)
+		publishPlatformAdapterReview(ctx, adapter, task, filterNonAbstainedFindings(allFindings), summaryMarkdown, summaryText, conclusion, commitStatusState)
 	}
-	o.syncTriageSignals(ctx, task, patches, filterNonAbstainedFindings(allFindings, synth.failed), riskAssessment, archReport)
+	o.syncTriageSignals(ctx, task, patches, filterNonAbstainedFindings(allFindings), riskAssessment, archReport)
 }
 
 func (o *Orchestrator) syncTriageSignals(
@@ -305,7 +305,7 @@ func (o *Orchestrator) evaluateHarnessAssessments(
 		PullNumber:               task.PullNumber,
 		HeadSHA:                  task.HeadSHA,
 		Patches:                  patches,
-		Findings:                 filterNonAbstainedFindings(allFindings, synth.failed),
+		Findings:                 filterNonAbstainedFindings(allFindings),
 		SecurityRiskInstructions: secInstructions,
 		SymbolIndex:              symIdx,
 		CallGraph:                callGraph,
@@ -845,7 +845,7 @@ func (o *Orchestrator) attestReviewProvenance(ctx context.Context, task Executio
 		attestor = intoto.NewProvenanceAttestor(keyID, privKey, pubKey)
 	}
 
-	criticalCount, highCount := countSevereFindings(filterNonAbstainedFindings(allFindings, outcomeDecision.ReviewStatus == "INCOMPLETE"))
+	criticalCount, highCount := countSevereFindings(filterNonAbstainedFindings(allFindings))
 	decision := outcomeDecision.ProvenanceDecision
 	if decision == "" {
 		decision = intoto.DecisionCommentOnly
@@ -919,8 +919,8 @@ func (o *Orchestrator) saveAttestation(ctx context.Context, task ExecutionTask, 
 	}
 }
 
-func filterNonAbstainedFindings(allFindings []models.CodeFinding, synthFailed bool) []models.CodeFinding {
-	if !synthFailed || len(allFindings) == 0 {
+func filterNonAbstainedFindings(allFindings []models.CodeFinding) []models.CodeFinding {
+	if len(allFindings) == 0 {
 		return allFindings
 	}
 	out := make([]models.CodeFinding, 0, len(allFindings))

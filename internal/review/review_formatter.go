@@ -368,8 +368,6 @@ func FormatPullRequestReviewBodyWithDecision(
 		if maxListed > 10 {
 			maxListed = 10
 		}
-		sb.WriteString("| Level | Finding | Location | Fix |\n")
-		sb.WriteString("| :--- | :--- | :--- | :--- |\n")
 		for _, f := range findings[:maxListed] {
 			lineRef := fmt.Sprintf("`%s`", sanitizeTableCell(f.FilePath))
 			if f.StartLine > 0 {
@@ -383,12 +381,14 @@ func FormatPullRequestReviewBodyWithDecision(
 			if rem == "" {
 				rem = strings.TrimSpace(f.Description)
 			}
-			sb.WriteString(fmt.Sprintf("| %s | **%s** | %s | %s |\n",
+			sb.WriteString(fmt.Sprintf("- %s · %s — **%s**\n",
 				severityBadgeLabel(f.Severity),
-				sanitizeTableCell(f.Title),
 				lineRef,
-				sanitizeTableCell(rem),
+				sanitizeTableCell(f.Title),
 			))
+			if rem != "" {
+				sb.WriteString(fmt.Sprintf("  %s\n", SanitizeMarkdownComment(rem)))
+			}
 		}
 		if len(findings) > maxListed {
 			sb.WriteString(fmt.Sprintf("\n*(Showing top %d of %d findings. See inline review comments for the rest.)*\n", maxListed, len(findings)))

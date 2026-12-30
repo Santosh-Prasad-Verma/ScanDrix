@@ -124,7 +124,7 @@ func TestFormatPullRequestReviewBodyKeepsConciseDigestAndSHAMarker(t *testing.T)
 		"Drixy takes this request back once the findings above are resolved.",
 		"Reviewed 1 changed file(s).",
 		"**Summary:** 🔴 0 Critical · 🟠 1 High · 🟡 0 Medium · 🔵 0 Low",
-		"Node version constraint incompatible with vitest 5",
+		"🟠 High · `package.json:57` — **Node version constraint incompatible with vitest 5**",
 		"Raise engines.node to >=20.0.0.",
 		"@scandrix review",
 	} {
@@ -132,7 +132,7 @@ func TestFormatPullRequestReviewBodyKeepsConciseDigestAndSHAMarker(t *testing.T)
 			t.Fatalf("expected review body to contain %q, got:\n%s", want, body)
 		}
 	}
-	for _, unwanted := range []string{"Changed Files", "Review Evidence & Verdict Audit", "Major", "Moderate", "Minor", "🔴 Crit", "🟡 Med"} {
+	for _, unwanted := range []string{"Changed Files", "Review Evidence & Verdict Audit", "| Level | Finding | Location | Fix |", "Major", "Moderate", "Minor", "🔴 Crit ·", "🟡 Med ·"} {
 		if strings.Contains(body, unwanted) {
 			t.Fatalf("expected the review body to omit %q, got:\n%s", unwanted, body)
 		}

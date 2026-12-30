@@ -599,12 +599,12 @@ func scanCodeLine(filePath, line string, state lexerState) (scannedLine, lexerSt
 		i++
 	}
 
-	commentOnly := strings.HasPrefix(trimmed, "//") ||
+	commentOnly := !enteredInMultilineString && (strings.HasPrefix(trimmed, "//") ||
 		strings.HasPrefix(trimmed, "/*") ||
 		strings.HasPrefix(trimmed, "*") ||
 		strings.HasPrefix(trimmed, "#") ||
 		strings.HasPrefix(trimmed, "<!--") ||
-		(enteredInBlockComment && !sawCode)
+		(enteredInBlockComment && !sawCode))
 
 	inMultilineStr := enteredInMultilineString && !sawCode
 	// Preserve existing behavior when a comment line uses a prefix in a language

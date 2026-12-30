@@ -575,3 +575,41 @@ func TestRenderStickySummaryCommentPreview_ConsistentSeverityLabels(t *testing.T
 	assert.NotContains(t, md, "Major")
 	assert.NotContains(t, md, "Moderate")
 }
+
+func TestResolveReviewOutcomeDecision_UnverifiedHeuristicNonBlockingOnSuccessfulReview(t *testing.T) {
+	rawDiff := "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n@@ -1 +1,2 @@\n package pkg\n+var x = 1\n"
+	patches, err := diff.ParseUnifiedDiff(strings.NewReader(rawDiff))
+	require.NoError(t, err)
+
+	findings := []models.CodeFinding{
+		{
+			ID:        uuid.New(),
+			FilePath:  "pkg/a.go",
+			StartLine: 2,
+			Severity:  models.SeverityCritical,
+			Category:  "SECURITY_INJECTION",
+			Title:     "Unverified heuristic regex alert",
+			Evidence:  &models.FindingEvidence{RuleID: "analyzer:rule:SECURITY_INJECTION", VerifierVerdict: "unverified"},
+		},
+	}
+
+	decision, _ := ResolveReviewOutcomeDecision(
+		patches,
+		findings,
+		0,
+		aiSynthesisOutcome{failed: false, semanticRan: true, sandboxVerified: true},
+		false,
+	)
+	assert.NotEqual(t, "REQUEST_CHANGES", decision.GitHubEvent)
+	assert.NotEqual(t, "CHANGES_REQUESTED", decision.ReviewStatus)
+
+	risk, err := EvaluateMergeRisk(context.Background(), MergeRiskInput{
+		WorkspaceID:       uuid.New(),
+		AISynthesisFailed: false,
+		Findings:          findings,
+	}, MergeRiskPolicyConfig{Enabled: true}, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, risk.RiskScore)
+	assert.Equal(t, 0, *risk.RiskScore)
+	assert.NotEqual(t, RiskCritical, risk.RiskLevel)
+}

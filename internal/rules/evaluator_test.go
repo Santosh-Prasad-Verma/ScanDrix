@@ -408,3 +408,83 @@ func TestEvaluatorCustomRuleWithQuotedLiterals(t *testing.T) {
 		t.Fatalf("expected custom quoted-literal rule not to match inside string literal, got %+v", strFP)
 	}
 }
+
+func TestEvaluatorMultilineStringDoesNotHonorInlineSuppression(t *testing.T) {
+	ruleID := uuid.New()
+	eval, err := NewEvaluator([]RuleSpec{
+		{
+			ID:          ruleID,
+			Name:        "Dangerous Exec",
+			PathPattern: "*.{go,py,js}",
+			RegexRule:   `\bdangerExec\(`,
+			Severity:    models.SeverityHigh,
+			Category:    "security",
+			Description: "Avoid dangerExec",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEvaluator failed: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		path  string
+		lines []string
+	}{
+		{
+			name: "go_raw_backtick_string",
+			path: "pkg/a.go",
+			lines: []string{
+				"s := `hello",
+				"// scandrix-ignore Dangerous Exec -- smuggled inside raw string",
+				"`",
+				"dangerExec(userInput)",
+			},
+		},
+		{
+			name: "python_triple_quote_string",
+			path: "pkg/a.py",
+			lines: []string{
+				`msg = """hello`,
+				"# scandrix-ignore Dangerous Exec -- smuggled inside triple quote",
+				`"""`,
+				"dangerExec(user_input)",
+			},
+		},
+		{
+			name: "js_template_literal",
+			path: "pkg/a.js",
+			lines: []string{
+				"const msg = `hello",
+				"// scandrix-ignore Dangerous Exec -- smuggled inside template",
+				"`;",
+				"dangerExec(userInput);",
+			},
+		},
+		{
+			name: "go_raw_string_closing_line",
+			path: "pkg/b.go",
+			lines: []string{
+				"s := `hello",
+				"// scandrix-ignore Dangerous Exec -- closing line`",
+				"dangerExec(userInput)",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diffLines := make([]diff.DiffLine, 0, len(tc.lines))
+			for i, l := range tc.lines {
+				diffLines = append(diffLines, diff.DiffLine{Type: diff.LineAddition, NewLineNo: i + 1, Content: l})
+			}
+			got := eval.EvaluatePatches(uuid.New(), uuid.New(), []*diff.FilePatch{{
+				NewPath: tc.path,
+				Hunks:   []diff.Hunk{{Lines: diffLines}},
+			}})
+			if len(got) != 1 {
+				t.Fatalf("%s: expected 1 finding (multiline string must not suppress next line), got %+v", tc.name, got)
+			}
+		})
+	}
+}

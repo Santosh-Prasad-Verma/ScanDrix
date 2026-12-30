@@ -388,7 +388,7 @@ func EvaluateMergeRisk(
 	score := 0
 	var critCount, highCount, medCount, secCount, skippedHeuristic int
 	for _, f := range in.Findings {
-		if in.AISynthesisFailed && noisefunnel.IsUnverifiedHeuristicFinding(f) {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
 			skippedHeuristic++
 			continue
 		}
@@ -567,7 +567,7 @@ func EvaluateAutoApproval5Gates(
 
 	hasCriticalOrHigh := false
 	for _, f := range in.Findings {
-		if in.AISynthesisFailed && noisefunnel.IsUnverifiedHeuristicFinding(f) {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
 			continue
 		}
 		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))

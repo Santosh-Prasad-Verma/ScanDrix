@@ -127,7 +127,7 @@ func ResolveReviewOutcomeDecision(
 
 	blockingCritical, blockingHigh := 0, 0
 	for _, f := range allFindings {
-		if synth.failed && noisefunnel.IsUnverifiedHeuristicFinding(f) {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
 			continue
 		}
 		switch f.Severity {
