@@ -176,7 +176,7 @@ Every credential is read from the environment. **Never commit a real value.**
 | Trigger | Result | Workflow |
 |---|---|---|
 | Push to `main` | Backend image published to GHCR | `docker-publish.yml` |
-| Push to `main` | Deploy to the EC2 host | `deploy-ec2.yml` |
+| Manual dispatch (`workflow_dispatch`) | Deploy to the EC2 host | `deploy-ec2.yml` |
 | Push to `staging` | Deploy to the staging ECS cluster | `deploy-staging.yml` |
 | Published GitHub release | Deploy to the production ECS cluster | `deploy-production.yml` |
 

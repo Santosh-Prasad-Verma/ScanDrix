@@ -24,12 +24,12 @@ concurrency:
 
 jobs:
   neon-backup-restore-drill:
-    name: "Neon pg_dump -> Ephemeral PG16 Restore & Integrity Drill"
+    name: "Neon pg_dump -> Ephemeral PG18 Restore & Integrity Drill"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
       restore-pg:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_USER: scandrix_restore
           POSTGRES_PASSWORD: restore_test_password

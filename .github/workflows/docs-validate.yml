@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'docs/**'
+      - 'README*.md'
       - '.github/workflows/docs-validate.yml'
   pull_request:
     branches: [ main, develop ]
     paths:
       - 'docs/**'
+      - 'README*.md'
       - '.github/workflows/docs-validate.yml'
   workflow_dispatch:
 
@@ -44,3 +46,23 @@ jobs:
 
       - name: Check Broken Documentation Links
         run: npx --yes mint@4.3.196 broken-links
+
+      - name: Validate Root README Translations Relative Links
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys
+          link_re = re.compile(r'\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]*)?\)')
+          missing = []
+          for md in sorted(glob.glob("README*.md")):
+              text = open(md, encoding="utf-8").read()
+              for target in link_re.findall(text):
+                  if target.startswith(("http://", "https://", "mailto:", "data:")):
+                      continue
+                  if not os.path.exists(os.path.normpath(target)):
+                      missing.append(f"{md} -> {target}")
+          if missing:
+              print("Broken relative links in root README files:", *missing, sep="\n  ")
+              sys.exit(1)
+          print(f"Checked {len(glob.glob('README*.md'))} root README file(s): all relative links exist.")
+          PY

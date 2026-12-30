@@ -35,6 +35,8 @@ func IsReviewTriggerComment(body, sender string) bool {
 		"@scandrix-code-review full review",
 		"@drixy review",
 		"@drixy full review",
+		"@drixy re-review",
+		"@drixy rescan",
 		"/scandrix review",
 		"/review",
 	}

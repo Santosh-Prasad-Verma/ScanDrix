@@ -1,4 +1,4 @@
-name: "ScanDrix Containers: Build Test & Trivy Vulnerability Scan"
+name: "ScanDrix Containers: Image Build & Trivy Vulnerability Scan"
 
 on:
   pull_request:
@@ -34,6 +34,21 @@ jobs:
           - name: "backend"
             dockerfile: "./Dockerfile"
             image: "scandrix/backend:scan-test"
+          - name: "api"
+            dockerfile: "./docker/api.Dockerfile"
+            image: "scandrix/api:scan-test"
+          - name: "worker"
+            dockerfile: "./docker/worker.Dockerfile"
+            image: "scandrix/worker:scan-test"
+          - name: "webhooks"
+            dockerfile: "./docker/webhooks.Dockerfile"
+            image: "scandrix/webhooks:scan-test"
+          - name: "server"
+            dockerfile: "./docker/server.Dockerfile"
+            image: "scandrix/server:scan-test"
+          - name: "mcp-manager"
+            dockerfile: "./docker/mcp-manager.Dockerfile"
+            image: "scandrix/mcp-manager:scan-test"
           - name: "clone-enclave"
             dockerfile: "./docker/clone-enclave.Dockerfile"
             image: "scandrix/clone-enclave:scan-test"
