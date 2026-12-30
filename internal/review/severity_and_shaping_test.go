@@ -27,15 +27,25 @@ func TestReclassifyFindingsSeverity_ProtectsAnalyzersAndDowngradesNits(t *testin
 			Description: "Deterministic rule hit.",
 			Evidence:    &models.FindingEvidence{RuleID: "analyzer:semgrep:sql-concat", VerifierVerdict: "verified"},
 		},
+		{
+			FilePath:    "c.go",
+			Severity:    models.SeverityCritical,
+			Category:    "security",
+			Title:       "Unverified Rule Hit",
+			Description: "Heuristic regex hit.",
+			Evidence:    &models.FindingEvidence{RuleID: "analyzer:rule:SECURITY_SQLI", VerifierVerdict: "unverified"},
+		},
 	}
 
 	got := ReclassifyFindingsSeverity(context.Background(), findings, func(_ context.Context, _, user string) (string, error) {
-		assert.NotContains(t, user, "Semgrep SQLi", "analyzer findings must not be sent for severity override")
-		return `{"items":[{"index":0,"severity":"LOW"}]}`, nil
+		assert.NotContains(t, user, "Semgrep SQLi", "verified analyzer findings must not be sent for severity override")
+		assert.Contains(t, user, "Unverified Rule Hit", "unverified heuristic findings must be eligible for reclassification")
+		return `{"items":[{"index":0,"severity":"LOW"},{"index":1,"severity":"MEDIUM"}]}`, nil
 	})
-	require.Len(t, got, 2)
+	require.Len(t, got, 3)
 	assert.Equal(t, models.SeverityLow, got[0].Severity)
 	assert.Equal(t, models.SeverityHigh, got[1].Severity)
+	assert.Equal(t, models.SeverityMedium, got[2].Severity)
 }
 
 func TestShapeFindingForComment_AndFixSimplicity(t *testing.T) {
@@ -61,4 +71,30 @@ func TestShapeFindingForComment_AndFixSimplicity(t *testing.T) {
 	simple, reason := CheckFixSimplicity(models.CodeFinding{SuggestedDiff: bigDiff})
 	assert.False(t, simple)
 	assert.Equal(t, "rewrite_too_large", reason)
+}
+
+func TestIsVerifiedDeterministicAnalyzerAgent(t *testing.T) {
+	cases := []struct {
+		agent string
+		want  bool
+	}{
+		{"analyzer:rule", false},
+		{"analyzer:rule:SECURITY_SQLI", false},
+		{"analyzer:t0", false},
+		{"analyzer:t0:secret-scan", false},
+		{"analyzer:semgrep", false},
+		{"analyzer:semgrep:sql-concat", false},
+		{"analyzer:ast-grep", false},
+		{"analyzer:ast-grep:go.err", false},
+		{" Analyzer:Rule:UPPER ", false},
+		{"analyzer:gosec", true},
+		{"analyzer:gosec:G201", true},
+		{"analyzer:govet", true},
+		{"analyzer:codeql", true},
+		{"security", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, isVerifiedDeterministicAnalyzerAgent(tc.agent), "agent=%q", tc.agent)
+	}
 }

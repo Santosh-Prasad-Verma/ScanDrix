@@ -14,6 +14,7 @@ import (
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/gates"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/internal/rules/drixy/domain/utils"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -385,8 +386,12 @@ func EvaluateMergeRisk(
 
 	files := collectChangedFilePaths(in)
 	score := 0
-	var critCount, highCount, medCount, secCount int
+	var critCount, highCount, medCount, secCount, skippedHeuristic int
 	for _, f := range in.Findings {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			skippedHeuristic++
+			continue
+		}
 		switch strings.ToUpper(strings.TrimSpace(string(f.Severity))) {
 		case "CRITICAL":
 			critCount++
@@ -402,6 +407,13 @@ func EvaluateMergeRisk(
 		if strings.Contains(cat, "sec") || strings.Contains(cat, "auth") || strings.Contains(cat, "inj") {
 			secCount++
 		}
+	}
+	if skippedHeuristic > 0 {
+		out.Factors = append(out.Factors, MergeRiskFactor{
+			Name:   "unverified_heuristic_findings_excluded",
+			Impact: "info",
+			Detail: fmt.Sprintf("%d unverified heuristic static hint(s) excluded from risk scoring during AI synthesis failure", skippedHeuristic),
+		})
 	}
 	if critCount > 0 {
 		out.Factors = append(out.Factors, MergeRiskFactor{Name: "critical_findings", Impact: "critical", Detail: fmt.Sprintf("%d critical finding(s)", critCount)})
@@ -555,6 +567,9 @@ func EvaluateAutoApproval5Gates(
 
 	hasCriticalOrHigh := false
 	for _, f := range in.Findings {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			continue
+		}
 		sev := strings.ToUpper(strings.TrimSpace(string(f.Severity)))
 		if sev == "CRITICAL" || sev == "HIGH" {
 			hasCriticalOrHigh = true

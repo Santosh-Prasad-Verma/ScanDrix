@@ -41,8 +41,12 @@ diff --git a/api/handler.go b/api/handler.go
 	assert.Equal(t, "behavior_llm_unconfigured", astOnly.UnavailableReason)
 	require.Len(t, astOnly.Scope, 2)
 	require.NotEmpty(t, astOnly.CallerImpacts)
-	assert.Contains(t, FormatPRSection(astOnly), "Runtime Behavior & Caller Impact")
-	assert.Contains(t, FormatPRSection(astOnly), "VerifyToken")
+	assert.Contains(t, astOnly.Markdown, "VerifyToken")
+	prSection := FormatPRSection(astOnly)
+	assert.Contains(t, prSection, "Runtime Behavior & Caller Impact")
+	assert.Contains(t, prSection, "Modified 2 file(s)")
+	assert.NotContains(t, prSection, "auth/session.go")
+	assert.NotContains(t, prSection, "Caller & Symbol Impact")
 
 	// 2. LLM mode with grounded citation + stripping of hallucinated observation IDs
 	groundedObsID := astOnly.Observations[0].ID

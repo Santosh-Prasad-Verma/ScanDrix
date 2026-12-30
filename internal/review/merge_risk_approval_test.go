@@ -117,3 +117,106 @@ func TestEvaluateMergeRiskAnd5GateApprovals(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ActionRequestChanges, chkApproval.Action)
 }
+
+func TestEvaluateMergeRisk_AbstainsOnUnverifiedHeuristicDuringAIFailure(t *testing.T) {
+	ctx := context.Background()
+	wsID := uuid.New()
+	policy := MergeRiskPolicyConfig{
+		Enabled:            true,
+		AutoApproveEnabled: false,
+		MaxAutoApproveRisk: RiskLow,
+	}
+
+	baseIn := MergeRiskInput{
+		WorkspaceID:       wsID,
+		HeadSHA:           "sha-ai-fail",
+		AISynthesisFailed: true,
+		ChangedFiles:      []string{"pkg/handler.go"},
+	}
+
+	// 1. Only unverified heuristic CRITICAL/HIGH findings during AI synthesis failure:
+	// risk must NOT inflate to 100/100 critical and approval action must be COMMENT.
+	heuristicIn := baseIn
+	heuristicIn.Findings = []models.CodeFinding{
+		{
+			Severity: models.SeverityCritical,
+			Category: "security",
+			Title:    "Regex SQL injection hit",
+			Evidence: &models.FindingEvidence{RuleID: "analyzer:rule:SECURITY_INJECTION", VerifierVerdict: "unverified"},
+		},
+		{
+			Severity: models.SeverityCritical,
+			Category: "security",
+			Title:    "Custom T0 hit",
+			Evidence: &models.FindingEvidence{RuleID: "analyzer:t0:CustomDetector", VerifierVerdict: "unverified"},
+		},
+		{
+			Severity: models.SeverityHigh,
+			Category: "security",
+			Title:    "Semgrep heuristic hit",
+			Evidence: &models.FindingEvidence{RuleID: "analyzer:semgrep:go.exec", VerifierVerdict: ""},
+		},
+		{
+			Severity: models.SeverityHigh,
+			Category: "security",
+			Title:    "ast-grep heuristic hit",
+			Evidence: &models.FindingEvidence{RuleID: "analyzer:ast-grep:go.cmd", VerifierVerdict: "unverified"},
+		},
+	}
+
+	hRisk, err := EvaluateMergeRisk(ctx, heuristicIn, policy, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, hRisk.RiskScore)
+	assert.Equal(t, 0, *hRisk.RiskScore)
+	assert.Equal(t, RiskLow, hRisk.RiskLevel)
+	assert.Equal(t, RiskLow, hRisk.SecurityRisk)
+
+	hasExcludedFactor := false
+	for _, f := range hRisk.Factors {
+		if f.Name == "unverified_heuristic_findings_excluded" {
+			hasExcludedFactor = true
+		}
+	}
+	assert.True(t, hasExcludedFactor, "expected audit factor recording excluded unverified heuristic hints")
+
+	hApproval, err := EvaluateAutoApproval5Gates(ctx, heuristicIn, policy, hRisk, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ActionComment, hApproval.Action)
+	require.GreaterOrEqual(t, len(hApproval.Gates), 2)
+	assert.False(t, hApproval.Gates[1].Passed, "Gate 2 coverage must fail on AI synthesis failure")
+
+	// 2. Verified deterministic analyzer (gosec) during AI synthesis failure STILL blocks.
+	detIn := baseIn
+	detIn.Findings = append(append([]models.CodeFinding(nil), heuristicIn.Findings...), models.CodeFinding{
+		Severity: models.SeverityHigh,
+		Category: "security",
+		Title:    "Hardcoded credential",
+		Evidence: &models.FindingEvidence{RuleID: "analyzer:gosec:G101", VerifierVerdict: "verified"},
+	})
+	dRisk, err := EvaluateMergeRisk(ctx, detIn, policy, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, dRisk.RiskScore)
+	assert.Equal(t, 22, *dRisk.RiskScore)
+	assert.Equal(t, RiskHigh, dRisk.RiskLevel)
+	assert.Equal(t, RiskHigh, dRisk.SecurityRisk)
+	dApproval, err := EvaluateAutoApproval5Gates(ctx, detIn, policy, dRisk, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ActionRequestChanges, dApproval.Action)
+
+	// 3. Heuristic rule explicitly promoted to VerifierVerdict="verified" STILL blocks.
+	promotedIn := baseIn
+	promotedIn.Findings = []models.CodeFinding{
+		{
+			Severity: models.SeverityCritical,
+			Category: "security",
+			Title:    "Verified SQL injection",
+			Evidence: &models.FindingEvidence{RuleID: "analyzer:rule:SECURITY_INJECTION", VerifierVerdict: "verified"},
+		},
+	}
+	pRisk, err := EvaluateMergeRisk(ctx, promotedIn, policy, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, RiskCritical, pRisk.RiskLevel)
+	pApproval, err := EvaluateAutoApproval5Gates(ctx, promotedIn, policy, pRisk, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ActionRequestChanges, pApproval.Action)
+}

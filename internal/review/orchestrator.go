@@ -463,6 +463,7 @@ func (o *Orchestrator) ProcessReview(ctx context.Context, task ExecutionTask) er
 	sandboxTierReal := sandboxHandle != nil && sandboxHandle.GetTier() != contracts.TierNull
 	synth.sandboxVerified = sandboxTierReal
 	synth.sandboxUnavailable = o.sandboxLeaseMgr != nil && len(patches) > 0 && !sandboxTierReal
+	allFindings = o.verifyOrDowngradeHeuristicFindings(ctx, task, patches, allFindings, synth)
 	allFindings = append(allFindings, synth.findings...)
 	allFindings = o.applyNoiseFunnel(ctx, task, patches, allFindings)
 

@@ -431,7 +431,7 @@ func (o *Orchestrator) runStaticAndASTAnalysis(ctx context.Context, task Executi
 			} else if !strings.HasPrefix(strings.ToLower(ruleFindings[i].Evidence.RuleID), "analyzer:") {
 				ruleFindings[i].Evidence.RuleID = "analyzer:rule:" + ruleFindings[i].Evidence.RuleID
 			}
-			ruleFindings[i].Evidence.VerifierVerdict = "verified"
+			ruleFindings[i].Evidence.VerifierVerdict = "unverified"
 		}
 		allFindings = append(allFindings, ruleFindings...)
 		slog.Info("Rule evaluation finished", "findings", len(ruleFindings))
@@ -447,7 +447,7 @@ func (o *Orchestrator) runStaticAndASTAnalysis(ctx context.Context, task Executi
 			if !strings.HasPrefix(strings.ToLower(customFindings[i].Evidence.RuleID), "analyzer:") {
 				customFindings[i].Evidence.RuleID = "analyzer:t0:" + customFindings[i].Title
 			}
-			customFindings[i].Evidence.VerifierVerdict = "verified"
+			customFindings[i].Evidence.VerifierVerdict = "unverified"
 		}
 		allFindings = append(allFindings, customFindings...)
 		slog.Info("Custom Drixy detector evaluation finished", "detectors", len(customDetectors), "findings", len(customFindings))

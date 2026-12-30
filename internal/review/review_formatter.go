@@ -23,20 +23,7 @@ func ReviewSHAMarker(headSHA string) string {
 }
 
 func severityBadgeLabel(sev models.FindingSeverity) string {
-	switch sev {
-	case models.SeverityCritical:
-		return "🔴 Crit"
-	case models.SeverityHigh:
-		return "🟠 High"
-	case models.SeverityMedium:
-		return "🟡 Med"
-	case models.SeverityLow:
-		return "🔵 Low"
-	case models.SeverityInfo:
-		return "ℹ️ Info"
-	default:
-		return "🟡 Med"
-	}
+	return cardSeverityBadgeLabel(sev)
 }
 
 // extractCommittableSuggestion returns replacement code and optional tightened 1-based line
@@ -354,7 +341,7 @@ func FormatPullRequestReviewBodyWithDecision(
 	}
 
 	if len(findings) > 0 {
-		var critCnt, highCnt, medCnt, lowCnt int
+		var critCnt, highCnt, medCnt, lowCnt, infoCnt int
 		for _, f := range findings {
 			switch f.Severity {
 			case models.SeverityCritical:
@@ -363,18 +350,24 @@ func FormatPullRequestReviewBodyWithDecision(
 				highCnt++
 			case models.SeverityMedium:
 				medCnt++
-			default:
+			case models.SeverityLow:
 				lowCnt++
+			case models.SeverityInfo:
+				infoCnt++
+			default:
+				medCnt++
 			}
 		}
-		sb.WriteString(fmt.Sprintf("**Summary:** 🔴 %d Critical · 🟠 %d Major · 🟡 %d Moderate · 🔵 %d Minor\n\n", critCnt, highCnt, medCnt, lowCnt))
+		summaryLine := fmt.Sprintf("**Summary:** 🔴 %d Critical · 🟠 %d High · 🟡 %d Medium · 🔵 %d Low", critCnt, highCnt, medCnt, lowCnt)
+		if infoCnt > 0 {
+			summaryLine += fmt.Sprintf(" · ℹ️ %d Info", infoCnt)
+		}
+		sb.WriteString(summaryLine + "\n\n")
 
 		maxListed := len(findings)
 		if maxListed > 10 {
 			maxListed = 10
 		}
-		sb.WriteString("| Level | Finding | Location | Fix |\n")
-		sb.WriteString("| :--- | :--- | :--- | :--- |\n")
 		for _, f := range findings[:maxListed] {
 			lineRef := fmt.Sprintf("`%s`", sanitizeTableCell(f.FilePath))
 			if f.StartLine > 0 {
@@ -388,12 +381,14 @@ func FormatPullRequestReviewBodyWithDecision(
 			if rem == "" {
 				rem = strings.TrimSpace(f.Description)
 			}
-			sb.WriteString(fmt.Sprintf("| %s | **%s** | %s | %s |\n",
+			sb.WriteString(fmt.Sprintf("- %s · %s — **%s**\n",
 				severityBadgeLabel(f.Severity),
-				sanitizeTableCell(f.Title),
 				lineRef,
-				sanitizeTableCell(rem),
+				sanitizeTableCell(f.Title),
 			))
+			if rem != "" {
+				sb.WriteString(fmt.Sprintf("  %s\n", SanitizeMarkdownComment(rem)))
+			}
 		}
 		if len(findings) > maxListed {
 			sb.WriteString(fmt.Sprintf("\n*(Showing top %d of %d findings. See inline review comments for the rest.)*\n", maxListed, len(findings)))
@@ -404,8 +399,9 @@ func FormatPullRequestReviewBodyWithDecision(
 		}
 	}
 
-	if section := behavior.FormatPRSection(behaviorAnalysis); section != "" {
-		sb.WriteString(section)
+	behaviorSection := behavior.FormatPRSection(behaviorAnalysis)
+	if behaviorSection != "" {
+		sb.WriteString(behaviorSection)
 		sb.WriteString("\n")
 	}
 
@@ -424,7 +420,7 @@ func FormatPullRequestReviewBodyWithDecision(
 		sb.WriteString("\n")
 	}
 
-	if len(patches) > 0 {
+	if len(patches) > 0 && behaviorSection == "" {
 		sb.WriteString(fmt.Sprintf("Reviewed %d changed file(s).\n\n", len(patches)))
 	}
 

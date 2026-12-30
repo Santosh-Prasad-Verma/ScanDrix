@@ -9,6 +9,7 @@ import (
 	"github.com/scandrix/backend/internal/platform"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -124,7 +125,19 @@ func ResolveReviewOutcomeDecision(
 		AutoApproveEnabled: effectiveAutoApprove,
 	}
 
-	hasBlocking := critical > 0 || high > 0
+	blockingCritical, blockingHigh := 0, 0
+	for _, f := range allFindings {
+		if noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			continue
+		}
+		switch f.Severity {
+		case models.SeverityCritical:
+			blockingCritical++
+		case models.SeverityHigh:
+			blockingHigh++
+		}
+	}
+	hasBlocking := blockingCritical > 0 || blockingHigh > 0
 	nonEmptyDiffNoSemantic := len(patches) > 0 && !synth.semanticRan
 
 	switch {
@@ -142,7 +155,7 @@ func ResolveReviewOutcomeDecision(
 
 	case hasBlocking:
 		prov := intoto.DecisionChangesRequested
-		if critical > 0 {
+		if blockingCritical > 0 {
 			prov = intoto.DecisionBlockedCritical
 		}
 		return ReviewOutcomeDecision{
@@ -255,53 +268,45 @@ func (o *Orchestrator) resolveTaskOutcomeDecision(
 	return ResolveReviewOutcomeDecision(patches, allFindings, inlineCommentCount, synth, autoApprove)
 }
 
-// FormatReviewEvidenceSection renders an auditable collapsible summary of the model,
-// coverage checks, findings breakdown, and GitHub review event behind a verdict.
+// FormatReviewEvidenceSection renders a compact, mobile- and email-friendly
+// audit summary of the model, coverage checks, findings breakdown, and review event.
 func FormatReviewEvidenceSection(decision ReviewOutcomeDecision, ev ReviewOutcomeEvidence) string {
 	var sb strings.Builder
 	sb.WriteString("<details>\n<summary>📋 Review Evidence & Verdict Audit</summary>\n\n")
-	sb.WriteString("| Field | Recorded Value |\n")
-	sb.WriteString("| :--- | :--- |\n")
-	sb.WriteString(fmt.Sprintf("| Verdict Label | `%s` |\n", SanitizeMarkdownComment(decision.VerdictLabel)))
-	sb.WriteString(fmt.Sprintf("| GitHub Review Event | `%s` |\n", decision.GitHubEvent))
+	sb.WriteString(fmt.Sprintf("- **Verdict:** `%s` (`%s`)\n", SanitizeMarkdownComment(decision.VerdictLabel), decision.GitHubEvent))
 
 	semanticLabel := "Executed"
 	if !ev.SemanticRan {
-		semanticLabel = "Not Executed (Deterministic / AST only)"
+		semanticLabel = "Not executed (deterministic/AST only)"
 	}
-	sb.WriteString(fmt.Sprintf("| Semantic AI Review | `%s` |\n", semanticLabel))
+	sb.WriteString(fmt.Sprintf("- **Semantic AI:** %s\n", semanticLabel))
 
 	if ev.ModelUsed != "" {
-		sb.WriteString(fmt.Sprintf("| Model Used | `%s` |\n", SanitizeMarkdownComment(ev.ModelUsed)))
+		sb.WriteString(fmt.Sprintf("- **Model:** `%s`\n", SanitizeMarkdownComment(ev.ModelUsed)))
 	} else {
-		sb.WriteString("| Model Used | `none / deterministic` |\n")
+		sb.WriteString("- **Model:** `none / deterministic`\n")
 	}
 
-	coverageLabel := fmt.Sprintf("%d/%d file(s) covered", ev.TouchedTargets, ev.TotalTargets)
+	coverageLabel := fmt.Sprintf("%d/%d file(s)", ev.TouchedTargets, ev.TotalTargets)
 	if ev.LowCoverage {
-		coverageLabel += " (Incomplete)"
+		coverageLabel += " (incomplete)"
 	}
-	sb.WriteString(fmt.Sprintf("| Diff Coverage | `%s` |\n", coverageLabel))
-	sb.WriteString(fmt.Sprintf("| Findings Surfaced | `%d` (`CRITICAL`: %d, `HIGH`: %d, `MEDIUM`: %d, `LOW/INFO`: %d) |\n",
+	sb.WriteString(fmt.Sprintf("- **Diff coverage:** %s\n", coverageLabel))
+	sb.WriteString(fmt.Sprintf("- **Findings:** %d (`Critical`: %d, `High`: %d, `Medium`: %d, `Low/Info`: %d)\n",
 		ev.FindingsCount, ev.CriticalCount, ev.HighCount, ev.MediumCount, ev.LowCount))
-	sandboxStatus := "Not Executed"
+	sandboxStatus := "Not executed"
 	switch {
 	case ev.SandboxVerified:
-		sandboxStatus = "Verified (Isolated Sandbox)"
+		sandboxStatus = "Verified"
 	case ev.SandboxUnavailable:
-		sandboxStatus = "Unverified (Sandbox Unavailable)"
+		sandboxStatus = "Unverified (sandbox unavailable)"
 	}
-	sb.WriteString(fmt.Sprintf("| Sandbox Verification | `%s` |\n", sandboxStatus))
-	sb.WriteString(fmt.Sprintf("| Clean-PR Auto-Approve | `%t` |\n", ev.AutoApproveEnabled))
+	sb.WriteString(fmt.Sprintf("- **Sandbox:** %s · **Auto-approve:** `%t`\n", sandboxStatus, ev.AutoApproveEnabled))
 	if decision.ApproveBlockedReason != "" {
-		sb.WriteString(fmt.Sprintf("| Approval Note | %s |\n", SanitizeMarkdownComment(decision.ApproveBlockedReason)))
+		sb.WriteString(fmt.Sprintf("- **Approval note:** %s\n", SanitizeMarkdownComment(decision.ApproveBlockedReason)))
 	}
 	if len(ev.PendingFiles) > 0 {
-		limit := len(ev.PendingFiles)
-		if limit > 8 {
-			limit = 8
-		}
-		sb.WriteString(fmt.Sprintf("\n**Uncovered Diff Files (%d):** `%s`\n", len(ev.PendingFiles), strings.Join(ev.PendingFiles[:limit], "`, `")))
+		sb.WriteString(fmt.Sprintf("- **Uncovered files:** %d file(s)\n", len(ev.PendingFiles)))
 	}
 	sb.WriteString("\n</details>\n")
 	return sb.String()

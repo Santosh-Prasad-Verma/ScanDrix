@@ -429,12 +429,41 @@ func renderBehaviorMarkdown(analysis *BehaviorAnalysis) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// FormatPRSection renders a collapsible Markdown accordion ready for PR summaries.
+// FormatPRSection renders a concise, mobile- and email-friendly impact summary
+// without dumping file lists or raw caller symbol references into PR threads.
+// Full analysis remains in analysis.Markdown for dashboard/API consumers.
 func FormatPRSection(analysis *BehaviorAnalysis) string {
-	if analysis == nil || strings.TrimSpace(analysis.Markdown) == "" {
+	if analysis == nil {
 		return ""
 	}
-	return fmt.Sprintf("<details open>\n<summary>🧭 Runtime Behavior & Caller Impact</summary>\n\n%s\n\n</details>\n", strings.TrimSpace(analysis.Markdown))
+	summary := strings.TrimSpace(analysis.ExecutiveSummary)
+	if summary == "" && len(analysis.Scope) > 0 {
+		summary = fmt.Sprintf(
+			"Modified %d file(s) touching %d symbol definition/caller relationship(s).",
+			len(analysis.Scope), len(analysis.CallerImpacts),
+		)
+	}
+	if summary == "" && len(analysis.BreakingRisks) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("**Runtime Behavior & Caller Impact**\n")
+	if summary != "" {
+		sb.WriteString(summary + "\n")
+	}
+	if len(analysis.BreakingRisks) > 0 {
+		limit := len(analysis.BreakingRisks)
+		if limit > 3 {
+			limit = 3
+		}
+		sb.WriteString("\n")
+		for _, r := range analysis.BreakingRisks[:limit] {
+			if trimmed := strings.TrimSpace(r); trimmed != "" {
+				fmt.Fprintf(&sb, "- **Risk:** %s\n", trimmed)
+			}
+		}
+	}
+	return sb.String()
 }
 
 func minInt(a, b int) int {
