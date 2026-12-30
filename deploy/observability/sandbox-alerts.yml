@@ -1,5 +1,5 @@
 # P0-09: ScanDrix Sandbox Security & Production Reliability Alert Rules
-# Matches thresholds defined in docs/architecture/sandbox-security-design.md Section 3.1.
+# Matches thresholds defined in docs/operations/sandbox-alerts-runbook.md.
 
 groups:
   - name: scandrix-sandbox-p0-security
@@ -12,7 +12,7 @@ groups:
           ticket: P0-09
         annotations:
           summary: "SEV-1: Sandbox pre-flight failures tripped global_paused kill switch"
-          runbook: "docs/architecture/sandbox-security-design.md#32-kill-switches--incident-runbook"
+          runbook: "docs/operations/sandbox-alerts-runbook.md#incident-runbook-sev-1"
 
       - alert: SandboxPreflightSingleHostRetry
         expr: increase(scandrix_sandbox_preflight_retries_total{outcome="recovered"}[10m]) > 0
