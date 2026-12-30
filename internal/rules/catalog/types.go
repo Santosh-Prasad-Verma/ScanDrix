@@ -16,9 +16,10 @@ type RuleDefinition struct {
 	Severity    models.FindingSeverity `json:"severity"`
 	CWE         string                 `json:"cwe,omitempty"`
 	OWASP       string                 `json:"owasp,omitempty"`
-	RegexRule   string                 `json:"regex_rule"`
-	Description string                 `json:"description"`
-	Remediation string                 `json:"remediation"`
+	RegexRule    string                 `json:"regex_rule"`
+	MatchStrings bool                   `json:"match_strings,omitempty"`
+	Description  string                 `json:"description"`
+	Remediation  string                 `json:"remediation"`
 }
 
 // GenerateDeterministicUUID generates a fixed deterministic UUID based on rule code.
