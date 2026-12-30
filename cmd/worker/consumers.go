@@ -577,17 +577,21 @@ func fetchInstallationRepoCount(ctx context.Context, rotator *platformgithub.App
 // Non-reviewable informational events (such as ignored/closed PR markers) return shouldPublish=false
 // so the relay marks them published without enqueueing dead review jobs.
 func resolveOutboxTargetQueue(eventType string) (targetQueue string, shouldPublish bool) {
-	switch strings.TrimSpace(eventType) {
+	trimmed := strings.TrimSpace(eventType)
+	switch trimmed {
 	case "scm.pull_request.ignored", "scm.pull_request.closed":
 		return "", false
 	}
-	if strings.HasPrefix(eventType, "billing.") {
+	if strings.HasPrefix(trimmed, "scm.push.") {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "billing.") {
 		return queue.BillingEventQueue, true
 	}
-	if strings.HasPrefix(eventType, "scm.lifecycle.") || strings.HasPrefix(eventType, "workflow.") {
+	if strings.HasPrefix(trimmed, "scm.lifecycle.") || strings.HasPrefix(trimmed, "workflow.") {
 		return queue.LifecycleEventQueue, true
 	}
-	if q, lane := ResolveExecutionLane(eventType, ""); lane == LaneFast {
+	if q, lane := ResolveExecutionLane(trimmed, ""); lane == LaneFast {
 		return q, true
 	}
 	return queue.ReviewTaskQueue, true
