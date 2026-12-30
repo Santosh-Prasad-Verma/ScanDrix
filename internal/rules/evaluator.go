@@ -81,6 +81,24 @@ func NewEvaluator(specs []RuleSpec) (*Evaluator, error) {
 // 4. DIFF PATCH RULE ENGINE (Diff hunks traversal & finding fingerprinting)
 // ═══════════════════════════════════════════════════════════════
 
+// isTestSourceFile returns true for unit-test and fixture files where regex
+// security rules routinely match intentional attack strings or test stubs.
+func isTestSourceFile(path string) bool {
+	lower := strings.ToLower(filepath.ToSlash(strings.TrimSpace(path)))
+	base := filepath.Base(lower)
+	return strings.HasSuffix(lower, "_test.go") ||
+		strings.HasSuffix(lower, ".test.ts") ||
+		strings.HasSuffix(lower, ".test.tsx") ||
+		strings.HasSuffix(lower, ".spec.ts") ||
+		strings.HasSuffix(lower, ".spec.tsx") ||
+		strings.HasSuffix(lower, ".test.js") ||
+		strings.HasSuffix(lower, ".spec.js") ||
+		strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py") ||
+		strings.HasSuffix(lower, "_test.py") ||
+		strings.Contains(lower, "/fixtures/") ||
+		strings.Contains(lower, "/testdata/")
+}
+
 // EvaluatePatches runs all active rules against changed hunks in a pull request.
 func (e *Evaluator) EvaluatePatches(reviewID, workspaceID uuid.UUID, patches []*diff.FilePatch) []models.CodeFinding {
 	var findings []models.CodeFinding
@@ -91,6 +109,9 @@ func (e *Evaluator) EvaluatePatches(reviewID, workspaceID uuid.UUID, patches []*
 		}
 
 		targetPath := patch.NewPath
+		if isTestSourceFile(targetPath) {
+			continue
+		}
 		for _, cr := range e.compiledRules {
 			// Check if file path matches rule glob pattern
 			if cr.spec.PathPattern != "" {

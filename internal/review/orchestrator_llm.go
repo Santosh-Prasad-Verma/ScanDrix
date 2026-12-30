@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/scandrix/backend/internal/enterprise/license"
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/byok"
+	"github.com/scandrix/backend/internal/llm/contextwin"
 	"github.com/scandrix/backend/internal/llm/tokens"
 	"github.com/scandrix/backend/internal/review/behavior"
 	"github.com/scandrix/backend/internal/review/diff"
@@ -27,7 +29,45 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
-const maxDiffBytesForLLM = 250 * 1024
+const (
+	minDiffBytesForLLM     = 250 * 1024
+	defaultDiffBytesForLLM = 1024 * 1024
+	maxDiffBytesCapForLLM  = 4 * 1024 * 1024
+)
+
+func resolveMaxDiffBytesForLLM(modelName string) int {
+	if raw := strings.TrimSpace(os.Getenv("SCANDRIX_MAX_DIFF_BYTES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 64*1024 {
+			return n
+		}
+	}
+	if ctxTokens := contextwin.ResolveContextWindow(0, modelName); ctxTokens > 0 {
+		// Reserve ~45% of context for system prompts, rules, tool traces, and output.
+		budget := (ctxTokens * 55 / 100) * 3
+		if budget < minDiffBytesForLLM {
+			return minDiffBytesForLLM
+		}
+		if budget > maxDiffBytesCapForLLM {
+			return maxDiffBytesCapForLLM
+		}
+		return budget
+	}
+	return defaultDiffBytesForLLM
+}
+
+func formatDiffBudgetLabel(bytes int) string {
+	if bytes <= 0 {
+		bytes = defaultDiffBytesForLLM
+	}
+	if bytes >= 1024*1024 {
+		mb := float64(bytes) / float64(1024*1024)
+		if mb == float64(int(mb)) {
+			return fmt.Sprintf("%dMB", int(mb))
+		}
+		return fmt.Sprintf("%.1fMB", mb)
+	}
+	return fmt.Sprintf("%dKB", bytes/1024)
+}
 
 type aiSynthesisOutcome struct {
 	failed             bool
@@ -35,6 +75,7 @@ type aiSynthesisOutcome struct {
 	summary            string
 	positives          []string
 	diffTruncated      bool
+	diffBudgetBytes    int
 	findings           []models.CodeFinding
 	behavior           *behavior.BehaviorAnalysis
 	semanticRan        bool
@@ -102,10 +143,6 @@ func (o *Orchestrator) runAISynthesisStage(
 	est := grouping.EstimateReview(allFilePaths, len(diffForLLM))
 	slog.Info("Pre-flight review token estimation", "files", est.Files, "estimated_tokens", est.TotalTokens, "summary", est.String())
 
-	if len(diffForLLM) > maxDiffBytesForLLM {
-		diffForLLM, out.diffTruncated = buildPrioritizedDiffWindow(diffForLLM, scoredFiles, patchMap)
-	}
-
 	customRules := task.CustomRules
 	if o.docSearchSvc != nil {
 		if groundedDocs := o.retrieveGroundedDocsForReview(ctx, task, patches); groundedDocs != "" {
@@ -130,6 +167,13 @@ func (o *Orchestrator) runAISynthesisStage(
 		Sovereignty:   sovereigntyPolicy,
 	}
 	o.populateBYOKCredentials(ctx, task.WorkspaceID, &llmReq)
+
+	budgetBytes := resolveMaxDiffBytesForLLM(llmReq.Model)
+	out.diffBudgetBytes = budgetBytes
+	if len(diffForLLM) > budgetBytes {
+		diffForLLM, out.diffTruncated = buildPrioritizedDiffWindow(diffForLLM, scoredFiles, patchMap, budgetBytes)
+		llmReq.DiffContent = diffForLLM
+	}
 
 	// Run factual behavior & caller impact pass IN PARALLEL with AI review synthesis
 	// (OCR workflow/run.go pattern) so factual behavior tracking never blocks defect review.
@@ -341,7 +385,10 @@ func (o *Orchestrator) isSupplyChainCooldownEnabledForWorkspace(ctx context.Cont
 	return true
 }
 
-func buildPrioritizedDiffWindow(rawDiff string, scoredFiles []priority.ScoredFileChange, patchMap map[string]*diff.FilePatch) (string, bool) {
+func buildPrioritizedDiffWindow(rawDiff string, scoredFiles []priority.ScoredFileChange, patchMap map[string]*diff.FilePatch, budgetBytes int) (string, bool) {
+	if budgetBytes <= 0 {
+		budgetBytes = defaultDiffBytesForLLM
+	}
 	var b strings.Builder
 	truncated := false
 	for _, sf := range scoredFiles {
@@ -363,16 +410,17 @@ func buildPrioritizedDiffWindow(rawDiff string, scoredFiles []priority.ScoredFil
 				patchBuf.WriteString(prefix + line.Content + "\n")
 			}
 		}
-		if b.Len()+patchBuf.Len() > maxDiffBytesForLLM {
+		if b.Len()+patchBuf.Len() > budgetBytes {
 			truncated = true
 			break
 		}
 		b.WriteString(patchBuf.String())
 	}
+	label := formatDiffBudgetLabel(budgetBytes)
 	if b.Len() > 0 {
-		return b.String() + "\n\n[... Diff truncated by ScanDrix: prioritized high blast-radius files within 250KB threshold ...]\n", truncated
+		return b.String() + fmt.Sprintf("\n\n[... Diff truncated by ScanDrix: prioritized high blast-radius files within %s threshold ...]\n", label), truncated
 	}
-	return rawDiff[:maxDiffBytesForLLM] + "\n\n[... Diff truncated by ScanDrix: exceeded 250KB context threshold ...]\n", true
+	return rawDiff[:budgetBytes] + fmt.Sprintf("\n\n[... Diff truncated by ScanDrix: exceeded %s context threshold ...]\n", label), true
 }
 
 func (o *Orchestrator) shouldRequireBYOKForCloudCommunity(ctx context.Context, wsID uuid.UUID, isTrial bool) bool {

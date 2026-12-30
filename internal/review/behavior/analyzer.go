@@ -369,27 +369,18 @@ func finalizeDeterministicBehavior(analysis *BehaviorAnalysis) {
 		)
 	}
 	if len(analysis.RuntimeChanges) == 0 && len(analysis.Scope) > 0 {
-		areas := make(map[string][]string)
+		areas := make(map[string]struct{})
 		for _, s := range analysis.Scope {
 			area := "core"
 			if parts := strings.Split(strings.Trim(s.NewPath, "/"), "/"); len(parts) > 1 {
 				area = strings.Join(parts[:minInt(2, len(parts))], "/")
 			}
-			areas[area] = append(areas[area], fmt.Sprintf("`%s` (%s +%d/-%d)", s.NewPath, s.Status, s.Additions, s.Deletions))
+			areas[area] = struct{}{}
 		}
-		var areaKeys []string
-		for k := range areas {
-			areaKeys = append(areaKeys, k)
-		}
-		sort.Strings(areaKeys)
-		for _, area := range areaKeys {
-			items := areas[area]
-			analysis.RuntimeChanges = append(analysis.RuntimeChanges, BehaviorDelta{
-				Area:        area,
-				Summary:     fmt.Sprintf("Updated %s", strings.Join(items, ", ")),
-				EntryPoints: items,
-			})
-		}
+		analysis.RuntimeChanges = append(analysis.RuntimeChanges, BehaviorDelta{
+			Area:    "scope",
+			Summary: fmt.Sprintf("Modified %d file(s) across %d area(s) — no caller or symbol impact detected.", len(analysis.Scope), len(areas)),
+		})
 	}
 	analysis.Markdown = renderBehaviorMarkdown(analysis)
 }

@@ -643,12 +643,12 @@ func EvaluateAutoApproval5Gates(
 
 	// Resolve deterministic state machine transition:
 	// REQUEST_CHANGES > APPROVE / DISMISS > WITHHELD > COMMENT
-	if hasCriticalOrHigh || in.AISynthesisFailed || hasFailedEnforcedCheck {
+	if hasCriticalOrHigh || hasFailedEnforcedCheck {
 		st.Action = ActionRequestChanges
 		st.WithheldReason = g3.Reason
-		if in.AISynthesisFailed {
-			st.WithheldReason = g2.Reason
-		}
+	} else if in.AISynthesisFailed {
+		st.Action = ActionComment
+		st.WithheldReason = g2.Reason
 	} else if g1.Passed && g2.Passed && g3.Passed && g4.Passed && g5.Passed {
 		if in.PriorBlockingRevID > 0 {
 			st.Action = ActionDismiss

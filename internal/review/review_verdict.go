@@ -128,12 +128,12 @@ func ResolveReviewOutcomeDecision(
 	nonEmptyDiffNoSemantic := len(patches) > 0 && !synth.semanticRan
 
 	switch {
-	case synth.failed:
+	case synth.failed && !hasBlocking:
 		return ReviewOutcomeDecision{
-			GitHubEvent:         "REQUEST_CHANGES",
-			VerdictLabel:        "Action Required",
-			NotificationVerdict: "Action Required",
-			ReviewStatus:        "CHANGES_REQUESTED",
+			GitHubEvent:         "COMMENT",
+			VerdictLabel:        "Incomplete",
+			NotificationVerdict: "Incomplete",
+			ReviewStatus:        "INCOMPLETE",
 			AlertKind:           "WARNING",
 			CheckConclusion:     platform.ConclusionFailure,
 			CommitStatusState:   platform.StatusFailure,
