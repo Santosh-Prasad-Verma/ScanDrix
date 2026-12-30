@@ -6,7 +6,10 @@ package review
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/agentharness/contracts"
@@ -15,11 +18,21 @@ import (
 	"github.com/scandrix/backend/internal/llm/tokens"
 	"github.com/scandrix/backend/internal/review/agentcore"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/internal/review/priority"
 	"github.com/scandrix/backend/internal/review/suggestdiff"
 	sandboxContracts "github.com/scandrix/backend/internal/sandbox/contracts"
-	"log/slog"
+	"github.com/scandrix/backend/pkg/models"
 )
+
+const maxHeuristicVerifyConcurrency = 4
+
+// isHeuristicStaticCandidate reports whether a finding comes from a heuristic static/regex
+// source that must pass the prove-to-post verifier before being treated as verified.
+// Verified deterministic analyzers (go vet, gosec, CodeQL, govulncheck, etc.) return false.
+func isHeuristicStaticCandidate(f models.CodeFinding) bool {
+	return noisefunnel.IsHeuristicAnalyzerFinding(f)
+}
 
 // AgentRunnerFactory constructs a slot- and sovereignty-aware AgentRunner for a review request.
 type AgentRunnerFactory func(llmReq llm.ReviewRequest, zeroRetention bool) (contracts.AgentRunner, string, error)
@@ -72,22 +85,7 @@ func (o *Orchestrator) resolveAgentRunnerForReview(
 }
 
 func modelFamily(provider, model string) string {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	m := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(p, "anthropic") || strings.Contains(m, "claude"):
-		return "anthropic"
-	case strings.Contains(p, "openai") || strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4"):
-		return "openai"
-	case strings.Contains(p, "gemini") || strings.Contains(p, "vertex") || strings.Contains(m, "gemini"):
-		return "google"
-	case strings.Contains(p, "deepseek") || strings.Contains(m, "deepseek"):
-		return "deepseek"
-	case p != "":
-		return p
-	default:
-		return m
-	}
+	return agentcore.ModelFamily(provider, model)
 }
 
 // resolveVerifierRunnerForReview selects a cross-family AgentRunner from the workspace's
@@ -125,6 +123,113 @@ func (o *Orchestrator) resolveVerifierRunnerForReview(
 	return finderRunner, finderModel
 }
 
+// resolveSecondaryVerifierForReview builds an optional independent second verifier ONLY when
+// SCANDRIX_SECONDARY_VERIFIER_MODEL is explicitly configured with a distinct model family
+// from the primary verifier. Returns (nil, "") cleanly whenever unset or unavailable.
+func (o *Orchestrator) resolveSecondaryVerifierForReview(
+	llmReq llm.ReviewRequest,
+	primaryVerifierModel string,
+	zeroRetention bool,
+	toolRegistry contracts.ToolRegistry,
+	forceFull bool,
+	priorDecisions []agentcore.PreviousReviewDecision,
+) (contracts.Verifier[agentcore.FinderSuggestion], string) {
+	// Read the literal env name directly so cmd/envcheck's AST scanner registers it.
+	secModel := strings.TrimSpace(os.Getenv("SCANDRIX_SECONDARY_VERIFIER_MODEL"))
+	if secModel == "" {
+		return nil, ""
+	}
+	primaryTrim := strings.TrimSpace(primaryVerifierModel)
+	if primaryTrim != "" && (strings.EqualFold(secModel, primaryTrim) || modelFamily("", secModel) == modelFamily("", primaryTrim)) {
+		slog.Warn("Ignoring secondary verifier model: must use a distinct model family from primary verifier",
+			"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "primary_model", primaryTrim, "secondary_model", secModel)
+		return nil, ""
+	}
+
+	secReq := llmReq
+	secReq.Model = secModel
+
+	var (
+		secRunner        contracts.AgentRunner
+		resolvedSecModel string
+	)
+	if o != nil && o.llmGateway != nil && o.llmGateway.Engine() != nil {
+		candidates, err := o.llmGateway.ResolveReviewSlotCandidates(secReq)
+		if err != nil || len(candidates) == 0 {
+			slog.Warn("Configured secondary verifier model unavailable in authorized slots; skipping secondary consensus",
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
+			return nil, ""
+		}
+		primaryFam := modelFamily("", primaryTrim)
+		for _, slot := range candidates {
+			if slot == nil || !strings.EqualFold(strings.TrimSpace(slot.Model), secModel) {
+				continue
+			}
+			if primaryTrim != "" && modelFamily(string(slot.Provider), slot.Model) == primaryFam {
+				continue
+			}
+			vr, buildErr := o.llmGateway.Engine().BuildAgentRunnerWithOptions(*slot, zeroRetention)
+			if buildErr == nil && vr != nil {
+				secRunner = vr
+				resolvedSecModel = strings.TrimSpace(slot.Model)
+				break
+			}
+		}
+		if secRunner == nil {
+			slog.Warn("Configured secondary verifier model did not match any authorized distinct-family slot; skipping secondary consensus",
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
+			return nil, ""
+		}
+	} else if o != nil && o.agentRunnerFactory != nil {
+		sr, actualModel, err := o.agentRunnerFactory(secReq, zeroRetention)
+		if err != nil || sr == nil {
+			slog.Warn("Configured secondary verifier runner factory failed; skipping secondary consensus",
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel, "error", err)
+			return nil, ""
+		}
+		actualTrim := strings.TrimSpace(actualModel)
+		if actualTrim == "" || (primaryTrim != "" && (strings.EqualFold(actualTrim, primaryTrim) || modelFamily("", actualTrim) == modelFamily("", primaryTrim))) {
+			slog.Warn("Secondary verifier factory returned empty or same-family model; skipping secondary consensus",
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "primary_model", primaryTrim, "secondary_model", actualTrim)
+			return nil, ""
+		}
+		secRunner = sr
+		resolvedSecModel = actualTrim
+	} else {
+		slog.Debug("No LLM gateway or runner factory available for configured secondary verifier model",
+			"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
+		return nil, ""
+	}
+
+	slog.Info("Using secondary cross-family verifier for CRITICAL/HIGH consensus",
+		"primary_verifier_model", primaryTrim, "secondary_verifier_model", resolvedSecModel)
+	return agentcore.NewSuggestionVerifier(secRunner, agentcore.BuildVerifierSpecParams{
+		ModelID:                 resolvedSecModel,
+		AgentName:               "secondary-cross-family-verifier",
+		Tools:                   toolRegistry,
+		ForceFull:               forceFull,
+		PreviousReviewDecisions: priorDecisions,
+	}), resolvedSecModel
+}
+
+func (o *Orchestrator) loadPriorReviewDecisions(ctx context.Context, task ExecutionTask) []agentcore.PreviousReviewDecision {
+	var priorDecisions []agentcore.PreviousReviewDecision
+	if o != nil && o.repo != nil && task.WorkspaceID != uuid.Nil && task.RepositoryID != uuid.Nil && task.PullNumber > 0 {
+		if rows, hErr := o.repo.ListPriorPRFindingDecisions(ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, task.ReviewID, 50); hErr == nil {
+			for _, r := range rows {
+				priorDecisions = append(priorDecisions, agentcore.PreviousReviewDecision{
+					FilePath: r.FilePath,
+					Line:     r.Line,
+					Title:    r.Title,
+					Status:   r.Status,
+					Reason:   r.Reason,
+				})
+			}
+		}
+	}
+	return priorDecisions
+}
+
 func (o *Orchestrator) runAgentCoreReview(
 	ctx context.Context,
 	task ExecutionTask,
@@ -132,16 +237,16 @@ func (o *Orchestrator) runAgentCoreReview(
 	llmReq llm.ReviewRequest,
 	resolved resolvedReviewGuidance,
 	sandboxHandle sandboxContracts.SandboxInstance,
-) (*llm.ReviewResponse, error) {
+) (*llm.ReviewResponse, contracts.Verifier[agentcore.FinderSuggestion], string, error) {
 	zeroRetention := llmReq.Sovereignty != nil && llmReq.Sovereignty.ZeroDiffRetention
 	agentRunner, modelName, err := o.resolveAgentRunnerForReview(llmReq, zeroRetention)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
 
 	changedFiles := convertPatchesToAgentCoreFiles(patches)
 	if len(changedFiles) == 0 {
-		return nil, fmt.Errorf("no changed files in PR diff")
+		return nil, nil, "", fmt.Errorf("no changed files in PR diff")
 	}
 
 	repoFS := NewOrchestratorRepositoryFS(
@@ -211,19 +316,43 @@ func (o *Orchestrator) runAgentCoreReview(
 			"reasons", deepRisk.Reasons)
 	}
 
-	var priorDecisions []agentcore.PreviousReviewDecision
-	if o != nil && o.repo != nil && task.WorkspaceID != uuid.Nil && task.RepositoryID != uuid.Nil && task.PullNumber > 0 {
-		if rows, hErr := o.repo.ListPriorPRFindingDecisions(ctx, task.WorkspaceID, task.RepositoryID, task.PullNumber, task.ReviewID, 50); hErr == nil {
-			for _, r := range rows {
-				priorDecisions = append(priorDecisions, agentcore.PreviousReviewDecision{
-					FilePath: r.FilePath,
-					Line:     r.Line,
-					Title:    r.Title,
-					Status:   r.Status,
-					Reason:   r.Reason,
-				})
+	priorDecisions := o.loadPriorReviewDecisions(ctx, task)
+
+	var (
+		heuristicVerifier contracts.Verifier[agentcore.FinderSuggestion]
+		secondaryVerifier contracts.Verifier[agentcore.FinderSuggestion]
+		secondaryModel    string
+	)
+	if enableVerifier {
+		changedPaths := make([]string, 0, len(changedFiles))
+		for _, cf := range changedFiles {
+			if cf.Filename != "" {
+				changedPaths = append(changedPaths, cf.Filename)
 			}
 		}
+		toolRegistry, _ := agentcore.BuildFinderToolRegistry(agentcore.FinderToolRegistryOptions{
+			FS:            repoFS,
+			EnableOutline: true,
+			ChangedFiles:  changedPaths,
+			SkillsDir:     o.skillsDir,
+		})
+		secondaryVerifier, secondaryModel = o.resolveSecondaryVerifierForReview(
+			llmReq,
+			verifierModel,
+			zeroRetention,
+			toolRegistry,
+			deepRisk.ShouldTriggerDeepGate,
+			priorDecisions,
+		)
+		heuristicVerifier = agentcore.NewSuggestionVerifier(verifierRunner, agentcore.BuildVerifierSpecParams{
+			ModelID:                 verifierModel,
+			AgentName:               "heuristic-static-verifier",
+			Tools:                   toolRegistry,
+			ForceFull:               deepRisk.ShouldTriggerDeepGate,
+			PreviousReviewDecisions: priorDecisions,
+			SecondaryVerifier:       secondaryVerifier,
+			SecondaryModelID:        secondaryModel,
+		})
 	}
 
 	orch := agentcore.NewMultiAgentReviewOrchestrator(cfg)
@@ -252,11 +381,16 @@ func (o *Orchestrator) runAgentCoreReview(
 		},
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
 	suggestions := report.Findings
 
+	toolCtx := contracts.ToolContext{
+		RunID:   task.ReviewID.String(),
+		Context: ctx,
+	}
 	candidates := make([]llm.CandidateFindingJSON, 0, len(suggestions))
+	verifiedCount := 0
 	for _, s := range suggestions {
 		sev := strings.ToUpper(strings.TrimSpace(s.Severity))
 		switch sev {
@@ -290,6 +424,26 @@ func (o *Orchestrator) runAgentCoreReview(
 		verdictLabel := "unverified"
 		if enableVerifier {
 			verdictLabel = "verified"
+			if secondaryVerifier != nil && (sev == "CRITICAL" || sev == "HIGH") {
+				secVerdict, secErr := secondaryVerifier.Verify(ctx, s, toolCtx)
+				if secErr != nil {
+					slog.Warn("Secondary cross-family verifier error; keeping finding unverified",
+						"review_id", task.ReviewID, "file", s.RelevantFile, "line", startLine, "error", secErr)
+					verdictLabel = "unverified"
+				} else if !secVerdict.Keep {
+					if strings.EqualFold(strings.TrimSpace(secVerdict.Confidence), "unverified") {
+						verdictLabel = "unverified"
+					} else {
+						slog.Info("Secondary cross-family verifier dropped finding",
+							"review_id", task.ReviewID, "file", s.RelevantFile, "line", startLine,
+							"secondary_model", secondaryModel, "rationale", secVerdict.Rationale)
+						continue
+					}
+				}
+			}
+		}
+		if verdictLabel == "verified" {
+			verifiedCount++
 		}
 		candidates = append(candidates, llm.CandidateFindingJSON{
 			FilePath:        s.RelevantFile,
@@ -311,8 +465,19 @@ func (o *Orchestrator) runAgentCoreReview(
 	summary := fmt.Sprintf("Agentic multi-pass review inspected %d file(s)", len(changedFiles))
 	if len(candidates) == 0 {
 		summary += "; no actionable issues reported after inspection."
-	} else {
+	} else if verifiedCount == len(candidates) {
 		summary += fmt.Sprintf("; surfaced %d verified finding(s).", len(candidates))
+	} else {
+		summary += fmt.Sprintf("; surfaced %d finding(s) (%d verified).", len(candidates), verifiedCount)
+	}
+
+	usage := report.Usage
+	if sv, ok := secondaryVerifier.(*agentcore.SuggestionVerifier); ok {
+		su := sv.Usage()
+		usage.InputTokens += int(su.InputTokens)
+		usage.OutputTokens += int(su.OutputTokens)
+		usage.ReasoningTokens += int(su.ReasoningTokens)
+		usage.CacheReadTokens += int(su.CacheReadTokens)
 	}
 
 	return &llm.ReviewResponse{
@@ -320,12 +485,12 @@ func (o *Orchestrator) runAgentCoreReview(
 		ReviewVerdict: verdictFromCandidates(candidates),
 		Findings:      candidates,
 		Usage: tokens.TokenUsage{
-			InputTokens:           report.Usage.InputTokens,
-			OutputTokens:          report.Usage.OutputTokens,
-			OutputReasoningTokens: report.Usage.ReasoningTokens,
-			CacheReadTokens:       report.Usage.CacheReadTokens,
-			CacheWriteTokens:      report.Usage.CacheWriteTokens,
-			TotalTokens:           report.Usage.Total(),
+			InputTokens:           usage.InputTokens,
+			OutputTokens:          usage.OutputTokens,
+			OutputReasoningTokens: usage.ReasoningTokens,
+			CacheReadTokens:       usage.CacheReadTokens,
+			CacheWriteTokens:      usage.CacheWriteTokens,
+			TotalTokens:           usage.Total(),
 		},
 		Model:           modelName,
 		SemanticSkipped: report.ProvidersExecuted == 0,
@@ -335,7 +500,186 @@ func (o *Orchestrator) runAgentCoreReview(
 			PendingFiles:   report.CoverageSummary.PendingFiles,
 			LowCoverage:    report.LowCoverage,
 		},
-	}, nil
+	}, heuristicVerifier, verifierModel, nil
+}
+
+// verifyOrDowngradeHeuristicFindings routes heuristic static/regex candidates through the
+// prove-to-post verifier when AI synthesis succeeded with an active verifier. Verified
+// deterministic analyzers (go vet, gosec, CodeQL, govulncheck, etc.) are never routed
+// through the LLM dropper. When synthesis failed or no verifier ran, heuristic candidates
+// are kept "unverified" (never silently promoted to "verified").
+func (o *Orchestrator) verifyOrDowngradeHeuristicFindings(
+	ctx context.Context,
+	task ExecutionTask,
+	patches []*diff.FilePatch,
+	findings []models.CodeFinding,
+	synth aiSynthesisOutcome,
+) []models.CodeFinding {
+	if len(findings) == 0 {
+		return findings
+	}
+
+	if synth.failed || synth.heuristicVerifier == nil {
+		out := make([]models.CodeFinding, len(findings))
+		copy(out, findings)
+		for i := range out {
+			if !isHeuristicStaticCandidate(out[i]) {
+				continue
+			}
+			if out[i].Evidence == nil {
+				out[i].Evidence = &models.FindingEvidence{}
+			}
+			out[i].Evidence.VerifierVerdict = "unverified"
+		}
+		return out
+	}
+
+	type verifyOutcome struct {
+		drop    bool
+		finding models.CodeFinding
+	}
+	outcomes := make([]verifyOutcome, len(findings))
+	var heuristicIdx []int
+	for i, f := range findings {
+		if !isHeuristicStaticCandidate(f) {
+			outcomes[i] = verifyOutcome{finding: f}
+			continue
+		}
+		heuristicIdx = append(heuristicIdx, i)
+	}
+
+	toolCtx := contracts.ToolContext{
+		RunID:   task.ReviewID.String(),
+		Context: ctx,
+	}
+	sem := make(chan struct{}, maxHeuristicVerifyConcurrency)
+	var wg sync.WaitGroup
+	for _, idx := range heuristicIdx {
+		f := findings[idx]
+		if f.Evidence == nil {
+			f.Evidence = &models.FindingEvidence{}
+		}
+		if ctx.Err() != nil {
+			f.Evidence.VerifierVerdict = "unverified"
+			f.Evidence.DeliberationSummary = "heuristic verifier skipped due to canceled/timed-out context"
+			outcomes[idx] = verifyOutcome{finding: f}
+			continue
+		}
+		wg.Add(1)
+		go func(i int, item models.CodeFinding) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				item.Evidence.VerifierVerdict = "unverified"
+				item.Evidence.DeliberationSummary = "heuristic verifier skipped due to canceled/timed-out context"
+				outcomes[i] = verifyOutcome{finding: item}
+				return
+			}
+
+			suggestion := findingToFinderSuggestion(patches, item)
+			verdict, err := synth.heuristicVerifier.Verify(ctx, suggestion, toolCtx)
+			if err != nil {
+				slog.Warn("Prove-to-post verifier error for heuristic static finding; keeping unverified",
+					"review_id", task.ReviewID,
+					"rule_id", item.Evidence.RuleID,
+					"file", item.FilePath,
+					"line", item.StartLine,
+					"error", err)
+				item.Evidence.VerifierVerdict = "unverified"
+				item.Evidence.DeliberationSummary = "heuristic verifier failed; kept unverified"
+				outcomes[i] = verifyOutcome{finding: item}
+				return
+			}
+			if verdict.Keep {
+				item.Evidence.VerifierVerdict = "verified"
+				if r := strings.TrimSpace(verdict.Rationale); r != "" {
+					item.Evidence.DeliberationSummary = r
+				}
+				outcomes[i] = verifyOutcome{finding: item}
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(verdict.Confidence), "unverified") {
+				item.Evidence.VerifierVerdict = "unverified"
+				if r := strings.TrimSpace(verdict.Rationale); r != "" {
+					item.Evidence.DeliberationSummary = r
+				}
+				slog.Info("Prove-to-post verifier could not verify heuristic static finding; keeping unverified",
+					"review_id", task.ReviewID,
+					"rule_id", item.Evidence.RuleID,
+					"file", item.FilePath,
+					"line", item.StartLine,
+					"rationale", verdict.Rationale)
+				outcomes[i] = verifyOutcome{finding: item}
+				return
+			}
+
+			slog.Info("Prove-to-post verifier dropped heuristic static finding",
+				"review_id", task.ReviewID,
+				"rule_id", item.Evidence.RuleID,
+				"file", item.FilePath,
+				"line", item.StartLine,
+				"confidence", verdict.Confidence,
+				"rationale", verdict.Rationale)
+			outcomes[i] = verifyOutcome{drop: true, finding: item}
+		}(idx, f)
+	}
+	wg.Wait()
+
+	if sv, ok := synth.heuristicVerifier.(*agentcore.SuggestionVerifier); ok {
+		u := sv.Usage()
+		if u.InputTokens+u.OutputTokens+u.ReasoningTokens+u.CacheReadTokens > 0 {
+			o.recordSynthesisTokenUsage(ctx, task, &llm.ReviewResponse{
+				Model: synth.verifierModelUsed,
+				Usage: tokens.TokenUsage{
+					InputTokens:           int(u.InputTokens),
+					OutputTokens:          int(u.OutputTokens),
+					OutputReasoningTokens: int(u.ReasoningTokens),
+					CacheReadTokens:       int(u.CacheReadTokens),
+					TotalTokens:           int(u.InputTokens + u.OutputTokens + u.ReasoningTokens + u.CacheReadTokens),
+				},
+			})
+		}
+	}
+
+	kept := make([]models.CodeFinding, 0, len(findings))
+	for _, oc := range outcomes {
+		if oc.drop {
+			continue
+		}
+		kept = append(kept, oc.finding)
+	}
+	return kept
+}
+
+func findingToFinderSuggestion(patches []*diff.FilePatch, f models.CodeFinding) agentcore.FinderSuggestion {
+	endLine := f.EndLine
+	if endLine < f.StartLine {
+		endLine = f.StartLine
+	}
+	existing := strings.TrimSpace(f.ExistingCode)
+	if existing == "" {
+		existing = citedCodeForFinding(patches, f)
+	}
+	content := strings.TrimSpace(f.Title)
+	desc := strings.TrimSpace(f.Description)
+	if content != "" && desc != "" {
+		content = content + ": " + desc
+	} else if content == "" {
+		content = desc
+	}
+	return agentcore.FinderSuggestion{
+		RelevantFile:       f.FilePath,
+		Label:              f.Category,
+		Severity:           string(f.Severity),
+		OneSentenceSummary: f.Title,
+		SuggestionContent:  content,
+		ExistingCode:       existing,
+		ImprovedCode:       f.Remediation,
+		RelevantLinesStart: f.StartLine,
+		RelevantLinesEnd:   endLine,
+	}
 }
 
 func convertPatchesToAgentCoreFiles(patches []*diff.FilePatch) []agentcore.ChangedFile {

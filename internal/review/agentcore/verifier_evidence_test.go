@@ -306,7 +306,7 @@ func TestSuggestionVerifier_SyntaxDisproveAndDualConsensus(t *testing.T) {
 		ModelID: "gemma-4", SecondaryModelID: "gemini-2.5", SecondaryVerifier: secDrop, Tools: reg, FullMaxSteps: 6,
 	})
 	vd, err := vDrop.Verify(context.Background(), FinderSuggestion{
-		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug",
+		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug", Severity: "high",
 	}, contracts.ToolContext{RunID: "c1"})
 	require.NoError(t, err)
 	assert.False(t, vd.Keep)
@@ -317,7 +317,7 @@ func TestSuggestionVerifier_SyntaxDisproveAndDualConsensus(t *testing.T) {
 		ModelID: "gemma-4", SecondaryModelID: "gemini-2.5", SecondaryVerifier: secKeep, Tools: reg, FullMaxSteps: 6,
 	})
 	vd, err = vKeep.Verify(context.Background(), FinderSuggestion{
-		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug",
+		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug", Severity: "high",
 	}, contracts.ToolContext{RunID: "c2"})
 	require.NoError(t, err)
 	assert.True(t, vd.Keep)
@@ -329,7 +329,7 @@ func TestSuggestionVerifier_SyntaxDisproveAndDualConsensus(t *testing.T) {
 		ModelID: "gemma-4", SecondaryModelID: "gemini-2.5", SecondaryVerifier: secSkip, Tools: reg, FullMaxSteps: 6,
 	})
 	vd, err = vSkip.Verify(context.Background(), FinderSuggestion{
-		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug",
+		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug", Severity: "high",
 	}, contracts.ToolContext{RunID: "c3"})
 	require.NoError(t, err)
 	assert.False(t, vd.Keep)
@@ -341,7 +341,7 @@ func TestSuggestionVerifier_SyntaxDisproveAndDualConsensus(t *testing.T) {
 		ModelID: "gemma-4", SecondaryModelID: "gemini-2.5", SecondaryVerifier: secErr, Tools: reg, FullMaxSteps: 6,
 	})
 	vd, err = vErr.Verify(context.Background(), FinderSuggestion{
-		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug",
+		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug", Severity: "high",
 	}, contracts.ToolContext{RunID: "c4"})
 	require.NoError(t, err)
 	assert.False(t, vd.Keep)
@@ -353,7 +353,7 @@ func TestSuggestionVerifier_SyntaxDisproveAndDualConsensus(t *testing.T) {
 		ModelID: "gemma-4", SecondaryModelID: "GEMMA-4", SecondaryVerifier: secSame, Tools: reg, FullMaxSteps: 6,
 	})
 	vd, err = vSame.Verify(context.Background(), FinderSuggestion{
-		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug",
+		RelevantFile: "ok.go", RelevantLinesStart: 1, RelevantLinesEnd: 1, SuggestionContent: "logic bug", Severity: "high",
 	}, contracts.ToolContext{RunID: "c5"})
 	require.NoError(t, err)
 	assert.False(t, vd.Keep)

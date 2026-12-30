@@ -78,11 +78,11 @@ func TestOrchestratorSCMReviewDispatch(t *testing.T) {
 	}
 
 	sub := mockPub.submittedReviews[0]
-	if sub.Event != "REQUEST_CHANGES" {
-		t.Errorf("expected REQUEST_CHANGES event due to security finding, got %s", sub.Event)
+	if sub.Event != "COMMENT" {
+		t.Errorf("expected COMMENT event when AI synthesis fails with only unverified heuristic findings, got %s", sub.Event)
 	}
-	if len(sub.Comments) == 0 {
-		t.Error("expected inline comments in submitted review")
+	if len(sub.Comments) != 0 {
+		t.Errorf("expected unverified heuristic findings withheld from inline comments during AI failure, got %+v", sub.Comments)
 	}
 
 	if len(mockPub.updatedCheckRuns) == 0 {
@@ -92,7 +92,7 @@ func TestOrchestratorSCMReviewDispatch(t *testing.T) {
 	if chk.Conclusion != "failure" {
 		t.Errorf("expected failure conclusion for check run, got %s", chk.Conclusion)
 	}
-	if chk.Output == nil || !strings.Contains(chk.Output.Summary, "actionable findings") {
+	if chk.Output == nil || !strings.Contains(chk.Output.Summary, "unverified static hint") {
 		t.Errorf("unexpected check run output: %+v", chk.Output)
 	}
 }

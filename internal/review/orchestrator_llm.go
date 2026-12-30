@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	harnessContracts "github.com/scandrix/backend/internal/agentharness/contracts"
 	"github.com/scandrix/backend/internal/analytics/pricing"
 	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/enterprise/license"
@@ -19,6 +20,7 @@ import (
 	"github.com/scandrix/backend/internal/llm/byok"
 	"github.com/scandrix/backend/internal/llm/contextwin"
 	"github.com/scandrix/backend/internal/llm/tokens"
+	"github.com/scandrix/backend/internal/review/agentcore"
 	"github.com/scandrix/backend/internal/review/behavior"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/docdiscovery"
@@ -87,6 +89,8 @@ type aiSynthesisOutcome struct {
 	totalTargets       int
 	touchedTargets     int
 	pendingFiles       []string
+	heuristicVerifier  harnessContracts.Verifier[agentcore.FinderSuggestion]
+	verifierModelUsed  string
 }
 
 func (o *Orchestrator) runAISynthesisStage(
@@ -195,8 +199,13 @@ func (o *Orchestrator) runAISynthesisStage(
 	flags := o.resolveReviewFeatureFlags(ctx, task.WorkspaceID)
 	switch {
 	case o.agentRunner != nil || flags.AgenticReview:
-		aiResp, err = o.runAgentCoreReview(ctx, task, patches, llmReq, resolved, sandboxHandle)
-		if err != nil && o.llmGateway != nil {
+		var hv harnessContracts.Verifier[agentcore.FinderSuggestion]
+		var vm string
+		aiResp, hv, vm, err = o.runAgentCoreReview(ctx, task, patches, llmReq, resolved, sandboxHandle)
+		if err == nil {
+			out.heuristicVerifier = hv
+			out.verifierModelUsed = vm
+		} else if o.llmGateway != nil {
 			slog.Warn("AgentCore PR review fell back to specialist/gateway synthesis", "review_id", task.ReviewID, "error", err)
 			if flags.MultiAgentReview {
 				aiResp, err = o.runMultiAgentSpecialistReview(ctx, task, patches, llmReq, resolved)

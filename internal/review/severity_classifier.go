@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -46,8 +47,8 @@ func ReclassifyFindingsSeverity(
 	var refs []itemRef
 	batchPayload := make([]map[string]any, 0, len(out))
 	for i, f := range out {
-		if f.Evidence != nil && strings.HasPrefix(strings.ToLower(f.Evidence.RuleID), "analyzer:") {
-			continue // Never let LLM override deterministic scanner severity.
+		if f.Evidence != nil && strings.HasPrefix(strings.ToLower(f.Evidence.RuleID), "analyzer:") && !noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			continue // Never let LLM override verified deterministic scanner severity.
 		}
 		entry := map[string]any{
 			"index":       len(refs),

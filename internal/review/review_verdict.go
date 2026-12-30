@@ -9,6 +9,7 @@ import (
 	"github.com/scandrix/backend/internal/platform"
 	"github.com/scandrix/backend/internal/provenance/intoto"
 	"github.com/scandrix/backend/internal/review/diff"
+	"github.com/scandrix/backend/internal/review/noisefunnel"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -124,7 +125,19 @@ func ResolveReviewOutcomeDecision(
 		AutoApproveEnabled: effectiveAutoApprove,
 	}
 
-	hasBlocking := critical > 0 || high > 0
+	blockingCritical, blockingHigh := 0, 0
+	for _, f := range allFindings {
+		if synth.failed && noisefunnel.IsUnverifiedHeuristicFinding(f) {
+			continue
+		}
+		switch f.Severity {
+		case models.SeverityCritical:
+			blockingCritical++
+		case models.SeverityHigh:
+			blockingHigh++
+		}
+	}
+	hasBlocking := blockingCritical > 0 || blockingHigh > 0
 	nonEmptyDiffNoSemantic := len(patches) > 0 && !synth.semanticRan
 
 	switch {
@@ -142,7 +155,7 @@ func ResolveReviewOutcomeDecision(
 
 	case hasBlocking:
 		prov := intoto.DecisionChangesRequested
-		if critical > 0 {
+		if blockingCritical > 0 {
 			prov = intoto.DecisionBlockedCritical
 		}
 		return ReviewOutcomeDecision{
