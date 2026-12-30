@@ -72,3 +72,29 @@ func TestShapeFindingForComment_AndFixSimplicity(t *testing.T) {
 	assert.False(t, simple)
 	assert.Equal(t, "rewrite_too_large", reason)
 }
+
+func TestIsVerifiedDeterministicAnalyzerAgent(t *testing.T) {
+	cases := []struct {
+		agent string
+		want  bool
+	}{
+		{"analyzer:rule", false},
+		{"analyzer:rule:SECURITY_SQLI", false},
+		{"analyzer:t0", false},
+		{"analyzer:t0:secret-scan", false},
+		{"analyzer:semgrep", false},
+		{"analyzer:semgrep:sql-concat", false},
+		{"analyzer:ast-grep", false},
+		{"analyzer:ast-grep:go.err", false},
+		{" Analyzer:Rule:UPPER ", false},
+		{"analyzer:gosec", true},
+		{"analyzer:gosec:G201", true},
+		{"analyzer:govet", true},
+		{"analyzer:codeql", true},
+		{"security", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, isVerifiedDeterministicAnalyzerAgent(tc.agent), "agent=%q", tc.agent)
+	}
+}

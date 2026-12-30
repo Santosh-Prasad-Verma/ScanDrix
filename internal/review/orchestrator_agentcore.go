@@ -25,13 +25,7 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
-const (
-	// secondaryVerifierModelEnv configures an optional distinct model for 2-of-2
-	// cross-family consensus on CRITICAL/HIGH findings. Unset disables secondary consensus.
-	secondaryVerifierModelEnv = "SCANDRIX_SECONDARY_VERIFIER_MODEL"
-
-	maxHeuristicVerifyConcurrency = 4
-)
+const maxHeuristicVerifyConcurrency = 4
 
 // isHeuristicStaticCandidate reports whether a finding comes from a heuristic static/regex
 // source that must pass the prove-to-post verifier before being treated as verified.
@@ -148,7 +142,7 @@ func (o *Orchestrator) resolveSecondaryVerifierForReview(
 	primaryTrim := strings.TrimSpace(primaryVerifierModel)
 	if primaryTrim != "" && (strings.EqualFold(secModel, primaryTrim) || modelFamily("", secModel) == modelFamily("", primaryTrim)) {
 		slog.Warn("Ignoring secondary verifier model: must use a distinct model family from primary verifier",
-			"env", secondaryVerifierModelEnv, "primary_model", primaryTrim, "secondary_model", secModel)
+			"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "primary_model", primaryTrim, "secondary_model", secModel)
 		return nil, ""
 	}
 
@@ -163,7 +157,7 @@ func (o *Orchestrator) resolveSecondaryVerifierForReview(
 		candidates, err := o.llmGateway.ResolveReviewSlotCandidates(secReq)
 		if err != nil || len(candidates) == 0 {
 			slog.Warn("Configured secondary verifier model unavailable in authorized slots; skipping secondary consensus",
-				"env", secondaryVerifierModelEnv, "secondary_model", secModel)
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
 			return nil, ""
 		}
 		primaryFam := modelFamily("", primaryTrim)
@@ -183,27 +177,27 @@ func (o *Orchestrator) resolveSecondaryVerifierForReview(
 		}
 		if secRunner == nil {
 			slog.Warn("Configured secondary verifier model did not match any authorized distinct-family slot; skipping secondary consensus",
-				"env", secondaryVerifierModelEnv, "secondary_model", secModel)
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
 			return nil, ""
 		}
 	} else if o != nil && o.agentRunnerFactory != nil {
 		sr, actualModel, err := o.agentRunnerFactory(secReq, zeroRetention)
 		if err != nil || sr == nil {
 			slog.Warn("Configured secondary verifier runner factory failed; skipping secondary consensus",
-				"env", secondaryVerifierModelEnv, "secondary_model", secModel, "error", err)
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel, "error", err)
 			return nil, ""
 		}
 		actualTrim := strings.TrimSpace(actualModel)
 		if actualTrim == "" || (primaryTrim != "" && (strings.EqualFold(actualTrim, primaryTrim) || modelFamily("", actualTrim) == modelFamily("", primaryTrim))) {
 			slog.Warn("Secondary verifier factory returned empty or same-family model; skipping secondary consensus",
-				"env", secondaryVerifierModelEnv, "primary_model", primaryTrim, "secondary_model", actualTrim)
+				"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "primary_model", primaryTrim, "secondary_model", actualTrim)
 			return nil, ""
 		}
 		secRunner = sr
 		resolvedSecModel = actualTrim
 	} else {
 		slog.Debug("No LLM gateway or runner factory available for configured secondary verifier model",
-			"env", secondaryVerifierModelEnv, "secondary_model", secModel)
+			"env", "SCANDRIX_SECONDARY_VERIFIER_MODEL", "secondary_model", secModel)
 		return nil, ""
 	}
 
