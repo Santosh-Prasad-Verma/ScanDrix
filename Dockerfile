@@ -38,10 +38,12 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-try ./cmd/try && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -ldflags="-s -w" -o /build/bin/scandrix ./cmd/scandrix && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-worker ./cmd/worker
 
-# Stage 2: Minimal Production Image
-FROM alpine:3.21 AS runner
+# Stage 2: Minimal Shared Runtime Base (no Node/npm/Chromium)
+FROM alpine:3.21 AS runner-base
 
 RUN apk add --no-cache ca-certificates tzdata git wget && \
     addgroup -g 10001 -S scandrix && \
@@ -73,3 +75,29 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/bin/sh", "-c", "wget -qO- \"http://localhost:${HEALTH_PROBE_PORT:-8080}/healthz\" || exit 1"]
 
 ENTRYPOINT ["/app/bin/scandrix-api"]
+
+# Stage 3 (opt-in target): Verify worker image with headless Playwright Chromium
+# Build with: docker build --target verify-runner .
+FROM runner-base AS verify-runner
+
+USER root
+
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser \
+    VERIFY_RUNNER_PACKAGE_JSON=/app/verify-runner/package.json
+
+RUN apk add --no-cache nodejs npm chromium nss freetype harfbuzz ttf-freefont && \
+    test -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}" && \
+    "${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}" --version && \
+    mkdir -p /app/verify-runner && \
+    printf '{"name":"scandrix-verify-runner","private":true}\n' > /app/verify-runner/package.json && \
+    npm install --prefix /app/verify-runner --no-save --no-audit --no-fund playwright-core@1.52.0 && \
+    npm cache clean --force && \
+    chown -R scandrix:scandrix /app/verify-runner
+
+USER scandrix:scandrix
+
+# Stage 4 (default): Minimal Production Image without browser dependencies
+FROM runner-base AS runner
+
+USER scandrix:scandrix
