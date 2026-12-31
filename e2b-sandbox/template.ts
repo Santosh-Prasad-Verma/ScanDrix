@@ -64,7 +64,7 @@ export const scandrixStaticVmTemplate = createHardenedTemplateBuilder()
     .aptInstall(['ca-certificates', 'curl', 'git', 'ripgrep', 'gnupg'])
     .runCmd([
         installVerifiedGoCmd,
-        `GOTOOLCHAIN=local /usr/local/go/bin/go install github.com/gitleaks/gitleaks/v8@${GITLEAKS_VERSION} && cp /root/go/bin/gitleaks /usr/local/bin/gitleaks && rm -rf /root/go`,
+        `GOTOOLCHAIN=local /usr/local/go/bin/go install github.com/zricethezav/gitleaks/v8@${GITLEAKS_VERSION} && cp /root/go/bin/gitleaks /usr/local/bin/gitleaks && rm -rf /root/go`,
         installVerifiedNodeCmd,
         `pip install --no-cache-dir semgrep==${SEMGREP_VERSION} ruff==${RUFF_VERSION} ast-grep-cli==${AST_GREP_VERSION} && npm install -g --no-audit --no-fund typescript@${TYPESCRIPT_VERSION} eslint@${ESLINT_VERSION}`,
         ...commonHardeningCmds,

@@ -65,7 +65,7 @@ if [ "$MODE" = "static" ]; then
       echo "error: install Go or place a verified gitleaks binary at /usr/local/bin/gitleaks before snapshotting" >&2
       exit 1
     fi
-    GOBIN=/usr/local/bin go install "github.com/gitleaks/gitleaks/v8@${GITLEAKS_VERSION}"
+    GOBIN=/usr/local/bin go install "github.com/zricethezav/gitleaks/v8@${GITLEAKS_VERSION}"
   fi
   mkdir -p /opt/scandrix/rules
   cp -a "${BOOTSTRAP_DIR}/rules/." /opt/scandrix/rules/

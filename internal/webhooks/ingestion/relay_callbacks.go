@@ -94,8 +94,9 @@ func NewCloudflareWorkflowCallbackHandler(
 		}
 
 		if repo != nil {
+			dedupID := uuid.NewSHA1(uuid.NameSpaceOID, append([]byte(evtType+":"+tsHeader+":"), rawBody...))
 			err := repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
-				ID:          uuid.New(),
+				ID:          dedupID,
 				WorkspaceID: wsID,
 				EventType:   evtType,
 				Payload:     rawBody,

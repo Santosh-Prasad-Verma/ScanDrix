@@ -146,12 +146,12 @@ func (c *MCPClient) postJSONRPC(ctx context.Context, id int, method string, para
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respBytes, _ := io.ReadAll(resp.Body)
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return nil, fmt.Errorf("remote MCP server error (HTTP %d): %s", resp.StatusCode, string(respBytes))
 	}
 
 	var jsonRPCResp JSONRPCResponse
-	if err := json.NewDecoder(resp.Body).Decode(&jsonRPCResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&jsonRPCResp); err != nil {
 		return nil, fmt.Errorf("failed decoding JSON-RPC response: %w", err)
 	}
 

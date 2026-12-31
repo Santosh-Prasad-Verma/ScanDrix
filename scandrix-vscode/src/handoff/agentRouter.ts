@@ -169,7 +169,16 @@ async function dispatchToAgent(prompt: string, agentType: AgentType, autoStart: 
     const term = vscode.window.createTerminal(terminalOptions);
     trackTerminalTempFile(term, tempPath);
     term.show(true);
-    term.sendText(cmd, autoStart);
+    let shouldAutoExecute = false;
+    if (autoStart) {
+      const choice = await vscode.window.showWarningMessage(
+        `Run ScanDrix fix prompt in ${cliBin}? Review the prompt before executing untrusted AI output.`,
+        { modal: true },
+        'Run Command',
+      );
+      shouldAutoExecute = choice === 'Run Command';
+    }
+    term.sendText(cmd, shouldAutoExecute);
     return;
   }
 

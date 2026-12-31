@@ -86,21 +86,15 @@ func validateVerifyTargets(targetBaseURL string, steps []JourneyStep) error {
 		if rawStepURL == "" {
 			continue
 		}
-		lower := strings.ToLower(rawStepURL)
-		if strings.Contains(rawStepURL, "://") ||
-			strings.HasPrefix(rawStepURL, "//") ||
-			strings.HasPrefix(lower, "file:") ||
-			strings.HasPrefix(lower, "javascript:") ||
-			strings.HasPrefix(lower, "data:") ||
-			strings.HasPrefix(lower, "chrome:") {
+		ref, rErr := url.Parse(rawStepURL)
+		if rErr != nil {
+			return fmt.Errorf("step %d URL invalid: %w", i, rErr)
+		}
+		if ref.Scheme != "" || strings.HasPrefix(rawStepURL, "//") {
 			if _, sErr := netguard.Validate(rawStepURL, opts); sErr != nil {
 				return fmt.Errorf("step %d URL rejected by SSRF policy: %w", i, sErr)
 			}
 			continue
-		}
-		ref, rErr := url.Parse(rawStepURL)
-		if rErr != nil {
-			return fmt.Errorf("step %d URL invalid: %w", i, rErr)
 		}
 		resolved := baseURL.ResolveReference(ref)
 		if _, sErr := netguard.Validate(resolved.String(), opts); sErr != nil {

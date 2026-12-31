@@ -199,8 +199,14 @@ func (h *HTTPServer) processRequest(w http.ResponseWriter, r *http.Request, hand
 			effective = narrowed
 		}
 		ctx = WithMCPScopes(ctx, effective)
-	} else if len(hdrScopes) > 0 {
-		ctx = WithMCPScopes(ctx, hdrScopes)
+	} else if hasClaims && claims != nil {
+		// Unscoped human JWT: X-MCP-Scopes may only narrow role-derived scopes (never widen).
+		if len(hdrScopes) > 0 {
+			ctx = WithMCPScopes(ctx, hdrScopes)
+		}
+	} else if _, hasProfile := auth.AccountProfileFromContext(ctx); !hasProfile {
+		// Fail closed when neither JWT claims nor authenticated profile are present.
+		ctx = WithMCPScopes(ctx, []string{})
 	}
 	doneChan := make(chan struct{})
 	go func() {

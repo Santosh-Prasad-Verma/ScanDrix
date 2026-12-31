@@ -5,7 +5,7 @@
 FROM golang:1.26.0-bookworm AS go-tools
 ENV GOTOOLCHAIN=local
 
-RUN go install github.com/gitleaks/gitleaks/v8@v8.30.1
+RUN go install github.com/zricethezav/gitleaks/v8@v8.30.1
 
 FROM python:3.12-slim-bookworm
 

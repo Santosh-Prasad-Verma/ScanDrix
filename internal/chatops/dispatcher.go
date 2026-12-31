@@ -706,13 +706,11 @@ func (d *Dispatcher) SendDiscordInteractionFollowup(ctx context.Context, appID, 
 
 func (d *Dispatcher) resolveSlackBotToken(ctx context.Context, wsID uuid.UUID) string {
 	if d.repo != nil && wsID != uuid.Nil {
-		if conn, err := d.repo.GetIntegrationConnection(ctx, wsID, models.SCMProvider("slack")); err == nil && conn != nil {
-			if tok := strings.TrimSpace(conn.AccessTokenEnc); tok != "" {
-				return tok
-			}
+		if tok, err := d.repo.GetDecryptedIntegrationToken(ctx, wsID, models.SCMProvider("slack")); err == nil && strings.TrimSpace(tok) != "" {
+			return strings.TrimSpace(tok)
 		}
 	}
-	return strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
+	return ""
 }
 
 // TriggerAppHomePublish handles Slack `app_home_opened` events by computing Focus Lanes & publishing `views.publish`.

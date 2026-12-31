@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -166,11 +165,12 @@ func (c *triageMaintenanceCron) executeQueuedRuleAction(ctx context.Context, exe
 
 func (c *triageMaintenanceCron) deliverDailyDigest(ctx context.Context, sub triage.SlackSubscription) {
 	botToken := ""
-	if conn, err := c.repo.GetIntegrationConnection(ctx, sub.WorkspaceID, models.SCMProvider("slack")); err == nil && conn != nil {
-		botToken = strings.TrimSpace(conn.AccessTokenEnc)
+	if tok, err := c.repo.GetDecryptedIntegrationToken(ctx, sub.WorkspaceID, models.SCMProvider("slack")); err == nil {
+		botToken = strings.TrimSpace(tok)
 	}
 	if botToken == "" {
-		botToken = strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
+		slog.Warn("Skipping Slack daily digest: workspace Slack bot token unavailable", "workspace_id", sub.WorkspaceID)
+		return
 	}
 	target := ""
 	if sub.TargetChannelID != nil {

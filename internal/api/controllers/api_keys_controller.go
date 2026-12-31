@@ -91,6 +91,25 @@ const maxAPIKeyLifetime = 365 * 24 * time.Hour
 
 var apiKeyScopePattern = regexp.MustCompile(`^[a-z][a-z0-9:_-]{0,63}$`)
 
+var allowedAPIKeyScopes = map[string]bool{
+	"review:read":    true,
+	"review:write":   true,
+	"reviews:read":   true,
+	"reviews:write":  true,
+	"ide:read":       true,
+	"ide:write":      true,
+	"triage:read":    true,
+	"triage:write":   true,
+	"verify:read":    true,
+	"verify:write":   true,
+	"security:read":  true,
+	"security:write": true,
+	"rules:read":     true,
+	"rules:write":    true,
+	"mcp:read":       true,
+	"mcp:write":      true,
+}
+
 func validateAPIKeyConfig(raw json.RawMessage) ([]byte, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -117,8 +136,8 @@ func validateAPIKeyConfig(raw json.RawMessage) ([]byte, error) {
 	seen := make(map[string]bool, len(cfg.Scopes))
 	for _, s := range cfg.Scopes {
 		norm := strings.ToLower(strings.TrimSpace(s))
-		if !apiKeyScopePattern.MatchString(norm) {
-			return nil, errors.New("config.scopes contains an invalid scope name")
+		if !apiKeyScopePattern.MatchString(norm) || !allowedAPIKeyScopes[norm] {
+			return nil, errors.New("config.scopes contains an invalid or unsupported scope name")
 		}
 		if !seen[norm] {
 			seen[norm] = true
