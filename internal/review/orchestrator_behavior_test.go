@@ -103,11 +103,11 @@ index 1111111..2222222 100644
 		require.NoError(t, err)
 		require.NotEmpty(t, pub.updatedComments, "sticky PR summary comment must be posted")
 		stickyBody := pub.updatedComments[len(pub.updatedComments)-1]
-		assert.Contains(t, stickyBody, "🧭 Runtime Behavior & Caller Impact")
+		assert.Contains(t, stickyBody, "**Runtime Behavior & Caller Impact**")
 		assert.Contains(t, stickyBody, "ChargeInvoice now requires an explicit idempotencyKey parameter.")
-		assert.Contains(t, stickyBody, "[[obs-000001]]")
-		assert.NotContains(t, stickyBody, "[[obs-999999]]")
 		assert.Contains(t, stickyBody, "Existing two-argument call sites fail compilation")
+		assert.NotContains(t, stickyBody, "Caller & Symbol Impact")
+		assert.NotContains(t, stickyBody, "billing/charge.go")
 	})
 
 	t.Run("non-sticky publisher still includes deterministic AST behavior pass without LLM", func(t *testing.T) {
@@ -129,8 +129,9 @@ index 1111111..2222222 100644
 		require.NoError(t, err)
 		require.Len(t, nonStickyPub.submittedReviews, 1)
 		reviewBody := nonStickyPub.submittedReviews[0].Body
-		assert.Contains(t, reviewBody, "🧭 Runtime Behavior & Caller Impact")
-		assert.Contains(t, reviewBody, "billing/charge.go")
-		assert.Contains(t, reviewBody, "ChargeInvoice")
+		assert.Contains(t, reviewBody, "**Runtime Behavior & Caller Impact**")
+		assert.Contains(t, reviewBody, "Modified 1 file(s)")
+		assert.NotContains(t, reviewBody, "billing/charge.go")
+		assert.NotContains(t, reviewBody, "Caller & Symbol Impact")
 	})
 }

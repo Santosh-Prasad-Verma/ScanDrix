@@ -247,7 +247,14 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
 		assert.Equal(t, http.StatusAccepted, w.Code)
-		assert.Contains(t, rec.PublishedChannels(), "cancel:pr:acme/repo:7")
+		require.Eventually(t, func() bool {
+			for _, ch := range rec.PublishedChannels() {
+				if ch == "cancel:pr:acme/repo:7" {
+					return true
+				}
+			}
+			return false
+		}, 2*time.Second, 10*time.Millisecond, "expected async cancellation signal on cancel:pr:acme/repo:7")
 	})
 }
 

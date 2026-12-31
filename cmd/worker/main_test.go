@@ -26,6 +26,7 @@ func TestResolveOutboxTargetQueue(t *testing.T) {
 		{"scm.lifecycle.installation_created", queue.LifecycleEventQueue, true},
 		{"scm.pull_request.ignored", "", false},
 		{"scm.pull_request.closed", "", false},
+		{"scm.push.pushed", "", false},
 	}
 
 	for _, tc := range cases {

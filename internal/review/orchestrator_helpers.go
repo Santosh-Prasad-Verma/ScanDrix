@@ -85,17 +85,9 @@ func formatInitialProgressComment(task ExecutionTask) string {
 		shaNote = fmt.Sprintf(" (`%s`)", shortSHA)
 	}
 	return fmt.Sprintf(`%s
-<img src="https://www.scandrix.dev/drixy/drixy_scanning_pages.png" alt="Drixy" width="52" align="right" />
+**Code Review Started!** · PR **#%d**%s
 
-# PR Summary (Comment created by [Drixy](https://scandrix.dev) 🤖)
-
-## Code Review Started! 🚀
-
-✋ Hi, team! I'm already looking at the changed files%s for PR **#%d** and starting the review to ensure everything is in order. If you need more details, I'm here! [Drixy](https://scandrix.dev)
-
-**Automatic Review**: Drixy reviews this PR automatically on every push.
-
-_This comment will update automatically once the review finishes._`, stickyProgressMarker, shaNote, task.PullNumber)
+_This comment updates automatically once the review finishes._`, stickyProgressMarker, task.PullNumber, shaNote)
 }
 
 func (o *Orchestrator) upsertStickyComment(ctx context.Context, sticky StickyCommentPublisher, owner, repoName string, prNumber int, existingID int64, body string) int64 {
@@ -554,7 +546,7 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 	for _, f := range out.Findings {
 		verVerdict := "unverified"
 		if strings.EqualFold(f.ArbiterVerdict, "CONFIRMED") || strings.EqualFold(f.ArbiterVerdict, "ENHANCED") ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.AgentName)), "analyzer") {
+			isVerifiedDeterministicAnalyzerAgent(f.AgentName) {
 			verVerdict = "verified"
 		}
 		resp.Findings = append(resp.Findings, llm.CandidateFindingJSON{
@@ -574,6 +566,26 @@ func (o *Orchestrator) runMultiAgentSpecialistReview(
 		})
 	}
 	return resp, nil
+}
+
+// isVerifiedDeterministicAnalyzerAgent returns true only for non-heuristic analyzer
+// agents; heuristic regex/rule/semgrep/ast-grep streams stay unverified until confirmed.
+func isVerifiedDeterministicAnalyzerAgent(agentName string) bool {
+	name := strings.ToLower(strings.TrimSpace(agentName))
+	if !strings.HasPrefix(name, "analyzer") {
+		return false
+	}
+	for _, prefix := range []string{
+		"analyzer:rule",
+		"analyzer:t0",
+		"analyzer:semgrep",
+		"analyzer:ast-grep",
+	} {
+		if name == prefix || strings.HasPrefix(name, prefix+":") {
+			return false
+		}
+	}
+	return true
 }
 
 func candidateFindingsToModels(task ExecutionTask, candidates []llm.CandidateFindingJSON) []models.CodeFinding {

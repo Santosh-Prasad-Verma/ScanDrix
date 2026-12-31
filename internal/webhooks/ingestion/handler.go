@@ -48,6 +48,36 @@ type IngestionHandler struct {
 	azurePlainToken string
 	pushDriftFn     PushDriftHandler
 	triageStore     *triage.PostgresStore
+	asyncSem        chan struct{}
+}
+
+const webhookAsyncMaxInFlight = 64
+
+func (h *IngestionHandler) runAsync(label string, timeout time.Duration, fn func(ctx context.Context)) {
+	if h == nil || fn == nil {
+		return
+	}
+	if h.asyncSem != nil {
+		select {
+		case h.asyncSem <- struct{}{}:
+		default:
+			slog.Warn("Webhook async side-effect pool full; skipping non-critical task", "task", label)
+			return
+		}
+	}
+	go func() {
+		if h.asyncSem != nil {
+			defer func() { <-h.asyncSem }()
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("Recovered panic in webhook async side-effect", "task", label, "panic", rec)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		fn(ctx)
+	}()
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -76,6 +106,7 @@ func NewIngestionHandler(resolver SecretResolver, outbox *relay.OutboxStore, rep
 		ipLimiter:   newWebhookMemoryLimiter(120, 30), // generous per-IP front-door cap without background goroutine leaks
 		instLimiter: newWebhookMemoryLimiter(60, 15),  // per-installation burst cap
 		triageStore: tStore,
+		asyncSem:    make(chan struct{}, webhookAsyncMaxInFlight),
 	}
 }
 
@@ -168,7 +199,9 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 	// 0. Per-IP front-door rate limit BEFORE reading up-to-10 MiB payload bodies (P0-07 Vector 5).
 	if h.ipLimiter != nil {
 		clientIP := webhookClientIP(r)
-		res, lErr := h.ipLimiter.Allow(r.Context(), "wh_ip:"+clientIP, 1)
+		limCtx, limCancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+		res, lErr := h.ipLimiter.Allow(limCtx, "wh_ip:"+clientIP, 1)
+		limCancel()
 		if lErr != nil {
 			slog.Warn("Webhook IP rate limiter error", "provider", forcedProvider, "error", lErr)
 			if limiter.DistributedRequired() {
@@ -271,7 +304,10 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 			instKey = fmt.Sprintf("wh_repo:%s:%s", provider, strings.ToLower(ns))
 		}
 		if instKey != "" {
-			if res, lErr := h.instLimiter.Allow(r.Context(), instKey, 1); lErr == nil && res != nil && !res.Allowed {
+			limCtx, limCancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+			res, lErr := h.instLimiter.Allow(limCtx, instKey, 1)
+			limCancel()
+			if lErr == nil && res != nil && !res.Allowed {
 				telemetry.GetMetrics().RecordWebhookRateLimited("installation", string(provider))
 				w.Header().Set("Retry-After", "10")
 				http.Error(w, "installation webhook rate limit exceeded", http.StatusTooManyRequests)
@@ -308,16 +344,21 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 	} else {
 		event.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(string(provider)+":"+deliveryID))
 	}
-	if h.replayGuard != nil && h.replayGuard.CheckRedisFastPath(r.Context(), provider, deliveryID) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(IngestionResult{
-			Status:     "duplicate",
-			EventID:    event.ID,
-			Message:    "duplicate webhook delivery ignored",
-			ReceivedAt: time.Now().UTC(),
-		})
-		return
+	if h.replayGuard != nil {
+		fastCtx, fastCancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		isDup := h.replayGuard.CheckRedisFastPath(fastCtx, provider, deliveryID)
+		fastCancel()
+		if isDup {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(IngestionResult{
+				Status:     "duplicate",
+				EventID:    event.ID,
+				Message:    "duplicate webhook delivery ignored",
+				ReceivedAt: time.Now().UTC(),
+			})
+			return
+		}
 	}
 
 	// Ignore events that don't affect review or PR lifecycle metrics
@@ -326,22 +367,6 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ignored", "reason": "action does not trigger review"})
 		return
-	}
-
-	// Publish pre-review cancellation signal after authentication and dedup when a PR receives new commits.
-	if event.Action == ActionSynchronize && h.cancelRedis != nil && event.PullRequestNumber > 0 && event.HeadSHA != "" {
-		cancelRepoNS := event.RepoNamespace
-		if cancelRepoNS == "" {
-			cancelRepoNS = repo
-		}
-		_ = cancellation.PublishSuperseded(
-			r.Context(),
-			h.cancelRedis,
-			cancelRepoNS,
-			extractNumericRepoID(body),
-			event.PullRequestNumber,
-			event.HeadSHA,
-		)
 	}
 
 	// Read-only workspace and repository lookup BEFORE claiming durable deduplication so ClaimDurable
@@ -397,6 +422,21 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 		}
 	}
 
+	// Publish pre-review cancellation signal asynchronously after auth + durable dedup so
+	// Redis latency never delays the HTTP 202 response past GitHub's 10s webhook timeout.
+	if event.Action == ActionSynchronize && h.cancelRedis != nil && event.PullRequestNumber > 0 && event.HeadSHA != "" {
+		cancelRepoNS := event.RepoNamespace
+		if cancelRepoNS == "" {
+			cancelRepoNS = repo
+		}
+		numericRepoID := extractNumericRepoID(body)
+		prNum := event.PullRequestNumber
+		headSHA := event.HeadSHA
+		h.runAsync("cancel_superseded", 3*time.Second, func(ctx context.Context) {
+			_ = cancellation.PublishSuperseded(ctx, h.cancelRedis, cancelRepoNS, numericRepoID, prNum, headSHA)
+		})
+	}
+
 	closedRecorded := false
 	isReviewTrigger := event.Action == ActionOpened || event.Action == ActionSynchronize || event.Action == ActionReopened || event.Action == ActionCommentCreated
 	if h.repo != nil {
@@ -418,7 +458,7 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 					reviewStatus = "CLOSED"
 				}
 			}
-			if err := h.repo.UpsertPlatformPullRequestAndEvent(r.Context(), database.PlatformPRTelemetryInput{
+			telemetryIn := database.PlatformPRTelemetryInput{
 				WorkspaceID:    event.WorkspaceID,
 				RepositoryID:   repoID,
 				RepoNamespace:  targetRepo,
@@ -439,36 +479,52 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 				OpenedAt:       event.OpenedAt,
 				ClosedAt:       event.ClosedAt,
 				MergedAt:       event.MergedAt,
-			}); err == nil && event.Action == ActionClosed {
-				closedRecorded = true
 			}
-			// Project live PR state into CodeRabbit Triage read-model synchronously.
-			if h.triageStore != nil {
-				tState := "open"
-				if event.Action == ActionClosed {
-					if event.Merged {
-						tState = "merged"
-					} else {
-						tState = "closed"
-					}
+			tState := "open"
+			if event.Action == ActionClosed {
+				if event.Merged {
+					tState = "merged"
+				} else {
+					tState = "closed"
 				}
-				_, _ = h.triageStore.ProjectPullRequestEvent(r.Context(), triage.TriagePR{
-					WorkspaceID:   event.WorkspaceID,
-					RepositoryID:  repoID,
-					Provider:      string(provider),
-					ExternalPRID:  fmt.Sprintf("%d", event.PullRequestNumber),
-					PRNumber:      event.PullRequestNumber,
-					PRURL:         event.PRURL,
-					HeadSHA:       event.HeadSHA,
-					BaseBranch:    event.BaseBranch,
-					State:         tState,
-					IsDraft:       event.IsDraft,
-					IsTracked:     true,
-					AuthorGitID:   event.Sender,
-					Title:         event.Title,
-					Additions:     event.Additions,
-					Deletions:     event.Deletions,
-					ModifiedPaths: event.PushedFiles,
+			}
+			triagePR := triage.TriagePR{
+				WorkspaceID:   event.WorkspaceID,
+				RepositoryID:  repoID,
+				Provider:      string(provider),
+				ExternalPRID:  fmt.Sprintf("%d", event.PullRequestNumber),
+				PRNumber:      event.PullRequestNumber,
+				PRURL:         event.PRURL,
+				HeadSHA:       event.HeadSHA,
+				BaseBranch:    event.BaseBranch,
+				State:         tState,
+				IsDraft:       event.IsDraft,
+				IsTracked:     true,
+				AuthorGitID:   event.Sender,
+				Title:         event.Title,
+				Additions:     event.Additions,
+				Deletions:     event.Deletions,
+				ModifiedPaths: event.PushedFiles,
+			}
+			if event.Action == ActionClosed {
+				if err := h.repo.UpsertPlatformPullRequestAndEvent(r.Context(), telemetryIn); err == nil {
+					closedRecorded = true
+				}
+				if h.triageStore != nil {
+					_, _ = h.triageStore.ProjectPullRequestEvent(r.Context(), triagePR)
+				}
+			} else {
+				// Non-critical telemetry and triage projections run detached after auth/dedup
+				// so bursty PR pushes return 202 well inside GitHub's 10s webhook timeout.
+				h.runAsync("pr_telemetry_and_triage", 10*time.Second, func(ctx context.Context) {
+					if err := h.repo.UpsertPlatformPullRequestAndEvent(ctx, telemetryIn); err != nil {
+						slog.Warn("Async PR telemetry upsert failed", "repo", targetRepo, "pr", telemetryIn.PRNumber, "error", err)
+					}
+					if h.triageStore != nil {
+						if _, err := h.triageStore.ProjectPullRequestEvent(ctx, triagePR); err != nil {
+							slog.Warn("Async triage PR projection failed", "repo", targetRepo, "pr", telemetryIn.PRNumber, "error", err)
+						}
+					}
 				})
 			}
 		}
@@ -550,7 +606,7 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 			return
 		}
 
-		// Emit sandbox.invalidate event when a PR closes or is superseded by new commits.
+		// Emit sandbox.invalidate event asynchronously after the durable outbox commit.
 		if event.PullRequestNumber > 0 && event.WorkspaceID != uuid.Nil &&
 			(event.Action == ActionClosed || event.Action == ActionSynchronize) {
 			reason := contracts.ReasonPRClosed
@@ -561,17 +617,23 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 			if repoNS == "" {
 				repoNS = targetRepo
 			}
-			if prKey, keyErr := contracts.BuildPrKey(event.WorkspaceID.String(), repoNS, event.PullRequestNumber); keyErr == nil {
+			wsID := event.WorkspaceID
+			prNum := event.PullRequestNumber
+			if prKey, keyErr := contracts.BuildPrKey(wsID.String(), repoNS, prNum); keyErr == nil {
 				invalPayload, _ := json.Marshal(contracts.SandboxInvalidatePayload{
 					PrKey:  prKey,
 					Reason: reason,
 				})
-				_ = h.repo.InsertOutboxEvent(r.Context(), &models.OutboxRecord{
-					ID:          uuid.New(),
-					WorkspaceID: event.WorkspaceID,
-					EventType:   contracts.RoutingKeySandboxInvalidate,
-					Payload:     invalPayload,
-					Status:      models.OutboxPending,
+				h.runAsync("sandbox_invalidate", 5*time.Second, func(ctx context.Context) {
+					if err := h.repo.InsertOutboxEvent(ctx, &models.OutboxRecord{
+						ID:          uuid.New(),
+						WorkspaceID: wsID,
+						EventType:   contracts.RoutingKeySandboxInvalidate,
+						Payload:     invalPayload,
+						Status:      models.OutboxPending,
+					}); err != nil {
+						slog.Warn("Async sandbox.invalidate outbox insert failed", "pr_key", prKey, "error", err)
+					}
 				})
 			}
 		}
@@ -590,10 +652,20 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 		if branch == "" {
 			branch = event.BaseBranch
 		}
-		_, _ = h.triageStore.WithdrawSignalsOnPush(r.Context(), event.WorkspaceID, repoID, branch, event.HeadSHA)
+		wsID := event.WorkspaceID
+		rID := repoID
+		headSHA := event.HeadSHA
+		h.runAsync("triage_withdraw_push", 10*time.Second, func(ctx context.Context) {
+			_, _ = h.triageStore.WithdrawSignalsOnPush(ctx, wsID, rID, branch, headSHA)
+		})
 	}
 	if event.Action == ActionPush && h.pushDriftFn != nil && repoID != uuid.Nil && event.WorkspaceID != uuid.Nil && len(event.PushedFiles) > 0 {
-		h.pushDriftFn(r.Context(), event.WorkspaceID, repoID, event)
+		wsID := event.WorkspaceID
+		rID := repoID
+		evCopy := event
+		h.runAsync("push_drift", 10*time.Second, func(ctx context.Context) {
+			h.pushDriftFn(ctx, wsID, rID, evCopy)
+		})
 	}
 
 	// 6. Return 202 Accepted immediately

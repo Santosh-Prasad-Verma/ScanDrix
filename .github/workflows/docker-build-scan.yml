@@ -33,27 +33,39 @@ jobs:
         target:
           - name: "backend"
             dockerfile: "./Dockerfile"
+            stage: "runner"
             image: "scandrix/backend:scan-test"
+          - name: "verify-runner"
+            dockerfile: "./Dockerfile"
+            stage: "verify-runner"
+            image: "scandrix/verify-runner:scan-test"
           - name: "api"
             dockerfile: "./docker/api.Dockerfile"
+            stage: ""
             image: "scandrix/api:scan-test"
           - name: "worker"
             dockerfile: "./docker/worker.Dockerfile"
+            stage: ""
             image: "scandrix/worker:scan-test"
           - name: "webhooks"
             dockerfile: "./docker/webhooks.Dockerfile"
+            stage: ""
             image: "scandrix/webhooks:scan-test"
           - name: "server"
             dockerfile: "./docker/server.Dockerfile"
+            stage: ""
             image: "scandrix/server:scan-test"
           - name: "mcp-manager"
             dockerfile: "./docker/mcp-manager.Dockerfile"
+            stage: ""
             image: "scandrix/mcp-manager:scan-test"
           - name: "clone-enclave"
             dockerfile: "./docker/clone-enclave.Dockerfile"
+            stage: ""
             image: "scandrix/clone-enclave:scan-test"
           - name: "clone-egress-proxy"
             dockerfile: "./docker/clone-egress-proxy.Dockerfile"
+            stage: ""
             image: "scandrix/clone-egress-proxy:scan-test"
     steps:
       - name: Checkout Code
@@ -67,6 +79,7 @@ jobs:
         with:
           context: .
           file: ${{ matrix.target.dockerfile }}
+          target: ${{ matrix.target.stage }}
           load: true
           tags: ${{ matrix.target.image }}
           cache-from: type=gha
