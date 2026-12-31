@@ -9,7 +9,7 @@ ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /build/bin/scandrix-webhooks ./cmd/webhooks
 
-FROM alpine:3.21 AS runner
+FROM alpine:3.25 AS runner
 RUN apk add --no-cache ca-certificates tzdata git && \
     addgroup -g 10001 -S scandrix && \
     adduser -u 10001 -S scandrix -G scandrix -h /home/scandrix
