@@ -43,7 +43,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /build/bin/scandrix-worker ./cmd/worker
 
 # Stage 2: Minimal Shared Runtime Base (no Node/npm/Chromium)
-FROM alpine:3.21 AS runner-base
+FROM alpine:3.25 AS runner-base
 
 RUN apk add --no-cache ca-certificates tzdata git wget nodejs npm chromium nss freetype harfbuzz ttf-freefont && \
     addgroup -g 10001 -S scandrix && \
