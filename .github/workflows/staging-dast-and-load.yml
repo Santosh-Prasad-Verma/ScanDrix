@@ -301,7 +301,7 @@ jobs:
           fi
 
       - name: Run OWASP ZAP Baseline Scan (API)
-        uses: zaproxy/action-baseline@9bc383d5ae83eabf38a8c94da709e2d614d701eb # master
+        uses: zaproxy/action-baseline@1355148dda559b29fb67296652cf58de654715c6 # master
         with:
           target: ${{ needs.resolve-target.outputs.api_url }}
           cmd_options: "-j"
