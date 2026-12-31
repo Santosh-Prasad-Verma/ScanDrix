@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ENVIRONMENT: staging
@@ -154,13 +158,53 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Deploy to Amazon ECS Fargate
+      - name: Register New Task Definition Revision
+        id: task-def
+        env:
+          SERVICE_NAME: ${{ matrix.service.name }}
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:staging-${{ steps.vars.outputs.SHA_SHORT }}
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
         run: |
+          set -euo pipefail
+          TASK_DEF_JSON=$(aws ecs describe-task-definition \
+            --task-definition "${ECS_SERVICE}" \
+            --region "${AWS_REGION}" \
+            --query 'taskDefinition' \
+            --output json)
+
+          TASK_DEF_FILE=$(mktemp)
+          trap 'rm -f "$TASK_DEF_FILE"' EXIT
+          jq \
+            --arg IMAGE "$IMAGE_URI" \
+            --arg CONTAINER "$SERVICE_NAME" \
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+             | .containerDefinitions |= map(if .name == $CONTAINER then .image = $IMAGE else . end)' \
+            <<< "$TASK_DEF_JSON" > "$TASK_DEF_FILE"
+
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "file://${TASK_DEF_FILE}" \
+            --region "${AWS_REGION}" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "task_def_arn=${NEW_TASK_DEF_ARN}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Amazon ECS Fargate
+        env:
+          ECS_SERVICE: ${{ matrix.service.ecs_service }}
+          TASK_DEF_ARN: ${{ steps.task-def.outputs.task_def_arn }}
+        run: |
+          set -euo pipefail
           aws ecs update-service \
-            --cluster ${{ env.ECS_CLUSTER }} \
-            --service ${{ matrix.service.ecs_service }} \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_SERVICE}" \
+            --task-definition "${TASK_DEF_ARN}" \
             --force-new-deployment \
-            --region ${{ env.AWS_REGION }}
+            --region "${AWS_REGION}"
+          aws ecs wait services-stable \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --region "${AWS_REGION}"
 
   deploy-enclave:
     name: "Build, Push & Roll Staging Clone Enclave + Proxy"
@@ -214,12 +258,29 @@ jobs:
 
       - name: Update Enclave ECS Service When Provisioned
         env:
+          SERVICE_NAME: ${{ matrix.service.name }}
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/scandrix-${{ matrix.service.name }}:staging-${{ steps.vars.outputs.SHA_SHORT }}
           ECS_SERVICE: ${{ matrix.service.ecs_service }}
         run: |
           set -euo pipefail
           SVC_STATUS=$(aws ecs describe-services --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}" --query 'services[0].status' --output text 2>/dev/null || true)
           if [ "$SVC_STATUS" != "ACTIVE" ]; then
-            echo "Service ${ECS_SERVICE} status=${SVC_STATUS}; pushed ECR image and skipped ECS rollout until enable_clone_enclave=true."
+            echo "Service ${ECS_SERVICE} status=${SVC_STATUS}; pushed ECR image ${IMAGE_URI} and skipped ECS rollout until enable_clone_enclave=true."
             exit 0
           fi
-          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --force-new-deployment --region "${AWS_REGION}"
+          TASK_DEF_JSON=$(aws ecs describe-task-definition --task-definition "${ECS_SERVICE}" --region "${AWS_REGION}" --query 'taskDefinition' --output json)
+          TASK_DEF_FILE=$(mktemp)
+          trap 'rm -f "$TASK_DEF_FILE"' EXIT
+          jq \
+            --arg IMAGE "$IMAGE_URI" \
+            --arg CONTAINER "$SERVICE_NAME" \
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+             | .containerDefinitions |= map(if .name == $CONTAINER then .image = $IMAGE else . end)' \
+            <<< "$TASK_DEF_JSON" > "$TASK_DEF_FILE"
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "file://${TASK_DEF_FILE}" \
+            --region "${AWS_REGION}" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${NEW_TASK_DEF_ARN}" --force-new-deployment --region "${AWS_REGION}"
+          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"

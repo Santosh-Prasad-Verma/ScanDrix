@@ -47,6 +47,8 @@ jobs:
           - webhooks
           - mcp-manager
           - server
+          - clone-enclave
+          - clone-egress-proxy
 
     steps:
       - name: Checkout Code

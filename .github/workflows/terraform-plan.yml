@@ -33,6 +33,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   TF_ROOT: infra/terraform
@@ -92,7 +96,6 @@ jobs:
     permissions:
       contents: read
       id-token: write   # required for the AWS OIDC role
-      pull-requests: write
     steps:
       - name: Checkout base ref (pull_request_target)
         if: github.event_name == 'pull_request_target'

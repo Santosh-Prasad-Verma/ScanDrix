@@ -17,6 +17,10 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   ENVIRONMENT: production
@@ -349,3 +353,32 @@ jobs:
             --output text)
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${NEW_TASK_DEF_ARN}" --force-new-deployment --region "${AWS_REGION}"
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
+
+  smoke-test:
+    name: "Post-Deploy /healthz & JWKS Smoke Probe"
+    needs: deploy-production
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify Production /healthz & JWKS
+        env:
+          PROD_API_URL: ${{ vars.PROD_API_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_API_URL}" ]; then
+            echo "::notice::vars.PROD_API_URL is not configured; skipping external /healthz and JWKS smoke probe."
+            exit 0
+          fi
+          BASE="${PROD_API_URL%/}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsS --max-time 10 "${BASE}/healthz" >/dev/null && \
+               curl -fsS --max-time 10 "${BASE}/.well-known/jwks.json" | grep -q '"EdDSA"'; then
+              echo "Production smoke probe passed for ${BASE} (/healthz + JWKS EdDSA)."
+              exit 0
+            fi
+            echo "Smoke probe attempt ${attempt}/5 failed; retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Production smoke probe failed for ${BASE} after 5 attempts."
+          exit 1
