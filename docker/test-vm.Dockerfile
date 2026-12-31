@@ -5,7 +5,7 @@
 FROM golang:1.26.0-bookworm AS go-tools
 ENV GOTOOLCHAIN=local
 
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
