@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Secretless isolated Git Clone Enclave (P0-05)
 # Build context: repository root (docker build -f docker/clone-enclave.Dockerfile .)
-FROM golang:1.26.0-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 
 WORKDIR /src
 COPY go.mod go.sum ./

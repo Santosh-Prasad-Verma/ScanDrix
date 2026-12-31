@@ -2,7 +2,7 @@
 # ScanDrix Ephemeral Analysis Sandbox Image
 # Pre-installs deterministic multi-language scanners invoked by
 # internal/review/analyzers/runner.go with zero host secrets and no egress.
-FROM golang:1.26.0-bookworm AS go-tools
+FROM golang:1.27.5-bookworm AS go-tools
 ENV GOTOOLCHAIN=local
 
 RUN go install github.com/zricethezav/gitleaks/v8@v8.30.1
