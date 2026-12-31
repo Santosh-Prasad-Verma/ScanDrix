@@ -98,12 +98,17 @@ func verifyJiraToken(r *http.Request, expected string) bool {
 	if expected == "" {
 		return false
 	}
-	if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" && subtle.ConstantTimeCompare([]byte(headerSec), []byte(expected)) == 1 {
-		return true
+	expectedHash := sha256.Sum256([]byte(expected))
+	if headerSec := r.Header.Get("X-Atlassian-Webhook-Identifier"); headerSec != "" {
+		gotHash := sha256.Sum256([]byte(headerSec))
+		if subtle.ConstantTimeCompare(gotHash[:], expectedHash[:]) == 1 {
+			return true
+		}
 	}
 	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
+		gotHash := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(gotHash[:], expectedHash[:]) == 1 {
 			return true
 		}
 	}
@@ -139,8 +144,13 @@ func (c *PMWebhooksController) authorizePMWebhook(
 		return uuid.Nil, false
 	}
 
-	// Enforce per-workspace secret and active PM integration when DB/store is bound (SEC-005).
-	if wsID != uuid.Nil && c.store != nil {
+	// Enforce per-workspace secret and active PM integration on /{workspaceId}/* routes (SEC-005).
+	// Never fall back to the shared globalSecret when a workspace is addressed explicitly.
+	if wsID != uuid.Nil {
+		if c.store == nil {
+			http.Error(w, "per-workspace webhook verification store unavailable", http.StatusServiceUnavailable)
+			return uuid.Nil, false
+		}
 		configured, wsSecret, err := c.store.GetWorkspacePMWebhookConfig(r.Context(), wsID, platform)
 		if err != nil {
 			slog.Error("PM webhook config lookup failed", "workspace_id", wsID, "platform", platform, "error", err)
@@ -151,12 +161,11 @@ func (c *PMWebhooksController) authorizePMWebhook(
 			http.Error(w, "PM integration is not active for this workspace", http.StatusForbidden)
 			return uuid.Nil, false
 		}
-		// If workspace has its own secret, NEVER allow globalSecret fallback.
-		secretToCheck := globalSecret
-		if wsSecret != "" {
-			secretToCheck = wsSecret
+		if strings.TrimSpace(wsSecret) == "" {
+			http.Error(w, "per-workspace webhook secret is not configured for this workspace", http.StatusForbidden)
+			return uuid.Nil, false
 		}
-		if !verifyFn(secretToCheck) {
+		if !verifyFn(wsSecret) {
 			http.Error(w, "unauthorized webhook secret", http.StatusUnauthorized)
 			return uuid.Nil, false
 		}

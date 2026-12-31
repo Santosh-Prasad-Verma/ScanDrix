@@ -212,12 +212,12 @@ func (l *TokenBudgetLimiter) ConsumeTokensWithBYOK(workspaceID uuid.UUID, reques
 
 	// Pull latest cross-pod quota configuration from Redis if present.
 	if l.rdb == nil {
-		if l.failClosed && !budget.BYOKEnabled && !isBYOKInvocation {
+		if l.failClosed && !isBYOKInvocation {
 			return fmt.Errorf("token budget store unavailable (fail-closed): redis client not configured")
 		}
 	} else {
 		if !l.circuitOpenUntil.IsZero() && now.Before(l.circuitOpenUntil) {
-			if l.failClosed && !budget.BYOKEnabled && !isBYOKInvocation {
+			if l.failClosed && !isBYOKInvocation {
 				return fmt.Errorf("token budget store circuit open (fail-closed): retry after %s", l.circuitOpenUntil.Sub(now).Round(time.Second))
 			}
 			slog.Warn("TokenBudgetLimiter circuit open; falling back to local bucket", "workspace_id", workspaceID)
@@ -225,58 +225,70 @@ func (l *TokenBudgetLimiter) ConsumeTokensWithBYOK(workspaceID uuid.UUID, reques
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			cfgKey := fmt.Sprintf("quota:token:cfg:%s", workspaceID.String())
 			vals, cfgErr := l.rdb.HGetAll(ctx, cfgKey).Result()
-			if cfgErr == nil && len(vals) > 0 {
-				if ml, err := strconv.ParseInt(vals["monthly_limit"], 10, 64); err == nil {
-					budget.MonthlyTokenLimit = ml
+			if cfgErr != nil {
+				cancel()
+				l.failureCount++
+				if l.failureCount >= budgetFailureThreshold {
+					l.circuitOpenUntil = now.Add(budgetCircuitCooldown)
 				}
-				if bl, err := strconv.ParseInt(vals["burst_limit"], 10, 64); err == nil {
-					budget.BurstLimitPerMin = bl
+				if l.failClosed && !isBYOKInvocation {
+					return fmt.Errorf("token budget config store unavailable (fail-closed): %w", cfgErr)
 				}
-				if bv, ok := vals["byok"]; ok {
-					budget.BYOKEnabled = bv == "1"
+				slog.Warn("TokenBudgetLimiter Redis config lookup failed; falling back to local bucket", "workspace_id", workspaceID, "error", cfgErr)
+			} else {
+				if len(vals) > 0 {
+					if ml, err := strconv.ParseInt(vals["monthly_limit"], 10, 64); err == nil {
+						budget.MonthlyTokenLimit = ml
+					}
+					if bl, err := strconv.ParseInt(vals["burst_limit"], 10, 64); err == nil {
+						budget.BurstLimitPerMin = bl
+					}
+					if bv, ok := vals["byok"]; ok {
+						budget.BYOKEnabled = bv == "1"
+					}
 				}
-			}
 
-			skipMonthly := 0
-			if budget.BYOKEnabled || isBYOKInvocation {
-				skipMonthly = 1
-			}
-			monthKey := fmt.Sprintf("quota:token:month:%s:%s", workspaceID.String(), now.Format("2006-01"))
-			minKey := fmt.Sprintf("quota:token:min:%s:%s", workspaceID.String(), now.Format("200601021504"))
-			res, scriptErr := consumeTokenQuotaScript.Run(ctx, l.rdb, []string{monthKey, minKey},
-				requestedTokens, budget.MonthlyTokenLimit, budget.BurstLimitPerMin,
-				int64((45 * 24 * time.Hour).Seconds()), int64((2 * time.Minute).Seconds()), skipMonthly,
-			).Int64Slice()
-			cancel()
-
-			if scriptErr == nil && len(res) == 4 {
-				l.failureCount = 0
-				l.circuitOpenUntil = time.Time{}
-				budget.UsedThisMonth = res[2]
-				budget.UsedThisMinute = res[3]
-				if res[0] == 1 {
-					return nil
+				skipMonthly := 0
+				if isBYOKInvocation {
+					skipMonthly = 1
 				}
-				if res[1] == 2 {
-					return fmt.Errorf("workspace burst rate limit exceeded (%d/%d tokens/min); wait 60 seconds",
-						res[3]+requestedTokens, budget.BurstLimitPerMin)
-				}
-				return fmt.Errorf("workspace monthly token quota exhausted (%d/%d tokens); upgrade plan or configure BYOK",
-					res[2]+requestedTokens, budget.MonthlyTokenLimit)
-			}
+				monthKey := fmt.Sprintf("quota:token:month:%s:%s", workspaceID.String(), now.Format("2006-01"))
+				minKey := fmt.Sprintf("quota:token:min:%s:%s", workspaceID.String(), now.Format("200601021504"))
+				res, scriptErr := consumeTokenQuotaScript.Run(ctx, l.rdb, []string{monthKey, minKey},
+					requestedTokens, budget.MonthlyTokenLimit, budget.BurstLimitPerMin,
+					int64((45 * 24 * time.Hour).Seconds()), int64((2 * time.Minute).Seconds()), skipMonthly,
+				).Int64Slice()
+				cancel()
 
-			l.failureCount++
-			if l.failureCount >= budgetFailureThreshold {
-				l.circuitOpenUntil = now.Add(budgetCircuitCooldown)
+				if scriptErr == nil && len(res) == 4 {
+					l.failureCount = 0
+					l.circuitOpenUntil = time.Time{}
+					budget.UsedThisMonth = res[2]
+					budget.UsedThisMinute = res[3]
+					if res[0] == 1 {
+						return nil
+					}
+					if res[1] == 2 {
+						return fmt.Errorf("workspace burst rate limit exceeded (%d/%d tokens/min); wait 60 seconds",
+							res[3]+requestedTokens, budget.BurstLimitPerMin)
+					}
+					return fmt.Errorf("workspace monthly token quota exhausted (%d/%d tokens); upgrade plan or configure BYOK",
+						res[2]+requestedTokens, budget.MonthlyTokenLimit)
+				}
+
+				l.failureCount++
+				if l.failureCount >= budgetFailureThreshold {
+					l.circuitOpenUntil = now.Add(budgetCircuitCooldown)
+				}
+				errCause := scriptErr
+				if errCause == nil {
+					errCause = fmt.Errorf("malformed token budget script response length=%d", len(res))
+				}
+				if l.failClosed && !isBYOKInvocation {
+					return fmt.Errorf("token budget store unavailable (fail-closed): %w", errCause)
+				}
+				slog.Warn("TokenBudgetLimiter Redis unavailable; falling back to local bucket", "workspace_id", workspaceID, "error", errCause)
 			}
-			errCause := scriptErr
-			if errCause == nil {
-				errCause = fmt.Errorf("malformed token budget script response length=%d", len(res))
-			}
-			if l.failClosed && !budget.BYOKEnabled && !isBYOKInvocation {
-				return fmt.Errorf("token budget store unavailable (fail-closed): %w", errCause)
-			}
-			slog.Warn("TokenBudgetLimiter Redis unavailable; falling back to local bucket", "workspace_id", workspaceID, "error", errCause)
 		}
 	}
 
@@ -299,8 +311,8 @@ func (l *TokenBudgetLimiter) ConsumeTokensWithBYOK(workspaceID uuid.UUID, reques
 	}
 
 	// 4. Check Monthly Hard Cap
-	// If tenant is using BYOK or this invocation is marked BYOK, bypass platform monthly allowance
-	if !budget.BYOKEnabled && !isBYOKInvocation {
+	// Only bypass platform monthly allowance when this invocation actually uses BYOK.
+	if !isBYOKInvocation {
 		if budget.MonthlyTokenLimit > 0 && (budget.UsedThisMonth+requestedTokens) > budget.MonthlyTokenLimit {
 			return fmt.Errorf("workspace monthly token quota exhausted (%d/%d tokens); upgrade plan or configure BYOK",
 				budget.UsedThisMonth+requestedTokens, budget.MonthlyTokenLimit)

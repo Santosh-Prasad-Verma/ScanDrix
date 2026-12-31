@@ -49,26 +49,51 @@ func ContextWithRole(ctx context.Context, role string) context.Context {
 	return context.WithValue(ctx, RoleContextKey, strings.ToUpper(strings.TrimSpace(role)))
 }
 
-// AuthGuard validates JWT Bearer tokens (EdDSA or HS256) and injects verified organizationId.
+func isMCPProductionEnv() bool {
+	for _, k := range []string{"APP_ENV", "ENVIRONMENT", "SCANDRIX_ENV", "GO_ENV", "API_NODE_ENV"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+		case "production", "prod", "staging", "stage":
+			return true
+		}
+	}
+	return false
+}
+
+// AuthGuard validates JWT Bearer tokens (EdDSA, or legacy HS256 only when explicitly opted in)
+// and injects verified organizationId and role.
 func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 	trimmedSecret := strings.TrimSpace(jwtSecret)
 	issuer := strings.TrimSpace(os.Getenv("MCP_JWT_ISSUER"))
+	audience := strings.TrimSpace(os.Getenv("MCP_JWT_AUDIENCE"))
 	pubKeys := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEYS"))
 	privKey := strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY"))
+	allowLegacyHS256 := strings.EqualFold(strings.TrimSpace(os.Getenv("MCP_ALLOW_LEGACY_HS256")), "true") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("JWT_ALLOW_LEGACY_HS256")), "true")
+	isProd := isMCPProductionEnv()
+
 	var authSvc *auth.Authenticator
-	if trimmedSecret != "" || pubKeys != "" || privKey != "" {
+	if (allowLegacyHS256 && trimmedSecret != "") || pubKeys != "" || privKey != "" {
 		authSvc, _ = auth.NewAuthenticatorWithConfig(auth.AuthenticatorConfig{
 			JWTSecret:          trimmedSecret,
 			PrivateKeyPEMOrRaw: privKey,
 			PublicKeysRaw:      pubKeys,
-			AllowLegacyHS256:   trimmedSecret != "",
+			AllowLegacyHS256:   allowLegacyHS256 && trimmedSecret != "",
 		})
+	}
+
+	validMethods := []string{"EdDSA"}
+	if allowLegacyHS256 && trimmedSecret != "" {
+		validMethods = append(validMethods, "HS256")
 	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if trimmedSecret == "" && authSvc == nil {
+			if authSvc == nil {
 				writeError(w, http.StatusUnauthorized, "Authentication secret not configured")
+				return
+			}
+			if isProd && issuer == "" {
+				writeError(w, http.StatusUnauthorized, "Authentication issuer not configured")
 				return
 			}
 
@@ -86,19 +111,17 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 
 			tokenStr := parts[1]
 			opts := []jwt.ParserOption{
-				jwt.WithValidMethods([]string{"EdDSA", "HS256"}),
+				jwt.WithValidMethods(validMethods),
 				jwt.WithExpirationRequired(),
 			}
 			if issuer != "" {
 				opts = append(opts, jwt.WithIssuer(issuer))
 			}
+			if audience != "" {
+				opts = append(opts, jwt.WithAudience(audience))
+			}
 
-			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-				if authSvc != nil {
-					return authSvc.Keyfunc()(token)
-				}
-				return []byte(trimmedSecret), nil
-			}, opts...)
+			token, err := jwt.Parse(tokenStr, authSvc.Keyfunc(), opts...)
 
 			if err != nil || !token.Valid {
 				writeError(w, http.StatusUnauthorized, "Invalid or expired token")
@@ -141,19 +164,19 @@ func AuthGuard(jwtSecret string) func(http.Handler) http.Handler {
 				}
 			}
 			roleUpper := strings.ToUpper(strings.TrimSpace(roleStr))
-			if roleUpper != "" {
-				switch roleUpper {
-				case "OWNER", "ADMIN", "MEMBER", "VIEWER":
-				default:
-					writeError(w, http.StatusForbidden, "Invalid role claim")
-					return
-				}
+			if roleUpper == "" {
+				writeError(w, http.StatusForbidden, "Token missing role claim")
+				return
+			}
+			switch roleUpper {
+			case "OWNER", "ADMIN", "MEMBER", "VIEWER":
+			default:
+				writeError(w, http.StatusForbidden, "Invalid role claim")
+				return
 			}
 
 			ctx := ContextWithOrgID(r.Context(), orgID)
-			if roleUpper != "" {
-				ctx = ContextWithRole(ctx, roleUpper)
-			}
+			ctx = ContextWithRole(ctx, roleUpper)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

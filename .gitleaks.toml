@@ -1,18 +1,16 @@
 title = "ScanDrix Gitleaks Configuration"
 
 [allowlist]
-description = "Allowlist test files containing mock strings and dummy keys"
+description = "Allowlist specific test files and eval datasets containing dummy keys"
 paths = [
   '''_test\.go$''',
-  '''evals/.*''',
-  '''test/.*''',
-  '''scandrix-vscode/test/.*''',
-  '''jetbrains-plugin/src/test/.*''',
+  '''^evals/dedup/datasets/guard-pairs\.json$''',
+  '''^evals/drixyrules/golden-rules/rails-convention-cases(?:-all|-summarized)?\.json$''',
+  '''^evals/reply-addressing/repo-cases\.json$''',
+  '''^scandrix-vscode/test/.*\.test\.ts$''',
+  '''^jetbrains-plugin/src/test/.*Test\.kt$''',
 ]
 regexes = [
   '''(?i)secret-key-12345''',
   '''(?i)super-secret-jwt-token''',
-]
-commits = [
-  "d3f6a31005101014a6afd41412957f14e83e934a",
 ]

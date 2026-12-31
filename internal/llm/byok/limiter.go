@@ -75,6 +75,18 @@ func (l *BYOKConcurrencyLimiter) Acquire(ctx context.Context, estimatedTokens in
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.tpmCapacity > 0 && estimatedTokens > l.tpmCapacity {
+		return fmt.Errorf("estimated tokens (%d) exceed TPM capacity (%d)", estimatedTokens, l.tpmCapacity)
+	}
+
+	// Wake any goroutine blocked in cond.Wait() immediately when ctx is cancelled.
+	stop := context.AfterFunc(ctx, func() {
+		l.mu.Lock()
+		l.cond.Broadcast()
+		l.mu.Unlock()
+	})
+	defer stop()
+
 	for {
 		select {
 		case <-ctx.Done():

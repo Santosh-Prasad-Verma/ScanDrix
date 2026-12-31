@@ -182,10 +182,11 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 	ctx context.Context,
 	task DocQueryTask,
 ) ([]DocumentationSnippet, error) {
-	cacheKey := fmt.Sprintf("%s:%s", task.PackageName, task.Version)
+	wsID, visibility := DocScopeFromContext(ctx)
+	flightKey := cacheKeyForScope(wsID, visibility, task.PackageName, task.Version)
 
 	// 1. Check local cache (fast path)
-	if cached, ok := s.cache.GetSnippet(task.PackageName, task.Version); ok {
+	if cached, ok := s.cache.GetSnippetForScope(wsID, visibility, task.PackageName, task.Version); ok {
 		return []DocumentationSnippet{*cached}, nil
 	}
 
@@ -193,19 +194,19 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 	// so late goroutines never launch a duplicate search after the leader populates cache
 	// and clears inFlight.
 	s.inFlightMu.Lock()
-	if call, exists := s.inFlight[cacheKey]; exists {
+	if call, exists := s.inFlight[flightKey]; exists {
 		s.inFlightMu.Unlock()
 		call.wg.Wait()
 		return call.snippets, call.err
 	}
-	if cached, ok := s.cache.GetSnippet(task.PackageName, task.Version); ok {
+	if cached, ok := s.cache.GetSnippetForScope(wsID, visibility, task.PackageName, task.Version); ok {
 		s.inFlightMu.Unlock()
 		return []DocumentationSnippet{*cached}, nil
 	}
 
 	call := &inFlightCall{}
 	call.wg.Add(1)
-	s.inFlight[cacheKey] = call
+	s.inFlight[flightKey] = call
 	s.inFlightMu.Unlock()
 
 	// 3. Acquire concurrency semaphore
@@ -214,7 +215,7 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
 		call.err = ctx.Err()
-		s.cleanupInFlight(cacheKey)
+		s.cleanupInFlight(flightKey)
 		call.wg.Done()
 		return nil, ctx.Err()
 	}
@@ -226,11 +227,11 @@ func (s *DocumentationSearchService) fetchWithSingleflightAndCache(
 	// next is guaranteed to see the cached entry, then release waiters.
 	if call.err == nil && len(call.snippets) > 0 {
 		for _, snip := range call.snippets {
-			s.cache.PutSnippet(snip)
+			s.cache.PutSnippetForScope(wsID, visibility, snip)
 		}
 	}
 
-	s.cleanupInFlight(cacheKey)
+	s.cleanupInFlight(flightKey)
 	call.wg.Done()
 	return call.snippets, call.err
 }

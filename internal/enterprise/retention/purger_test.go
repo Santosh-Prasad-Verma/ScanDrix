@@ -26,15 +26,33 @@ func TestPurger_SafeNilClientNoPanic(t *testing.T) {
 }
 
 type fakePurgeRunner struct {
-	artifactBatches   [][][2]string
-	verifyBatches     [][][4]string
-	verifyTableExists bool
-	workspacePolicies []workspaceRetentionPolicy
-	execCounts        map[string]int64
-	execBatches       map[string][]int64
-	queries           []string
-	tenantCalls       []uuid.UUID
-	zeroEnabled       bool
+	artifactBatches    [][][2]string
+	verifyBatches      [][][4]string
+	verifyTableExists  bool
+	workspacePolicies  []workspaceRetentionPolicy
+	suspendedIDBatches [][]uuid.UUID
+	execCounts         map[string]int64
+	execBatches        map[string][]int64
+	queries            []string
+	tenantCalls        []uuid.UUID
+	zeroEnabled        bool
+}
+
+type fakeUUIDRows struct {
+	pgx.Rows
+	items []uuid.UUID
+	idx   int
+}
+
+func (r *fakeUUIDRows) Close()     {}
+func (r *fakeUUIDRows) Err() error { return nil }
+func (r *fakeUUIDRows) Next() bool {
+	r.idx++
+	return r.idx < len(r.items)
+}
+func (r *fakeUUIDRows) Scan(dest ...any) error {
+	*dest[0].(*uuid.UUID) = r.items[r.idx]
+	return nil
 }
 
 type fakePurgeRow struct {
@@ -119,6 +137,14 @@ func (tx *fakePurgeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row
 
 func (tx *fakePurgeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
 	tx.runner.queries = append(tx.runner.queries, sql)
+	if strings.Contains(sql, "FROM public.workspaces w") && strings.Contains(sql, "status = 'SUSPENDED'") {
+		if len(tx.runner.suspendedIDBatches) > 0 {
+			batch := tx.runner.suspendedIDBatches[0]
+			tx.runner.suspendedIDBatches = tx.runner.suspendedIDBatches[1:]
+			return &fakeUUIDRows{items: batch, idx: -1}, nil
+		}
+		return &fakeUUIDRows{idx: -1}, nil
+	}
 	if strings.Contains(sql, "FROM public.workspaces") {
 		items := tx.runner.workspacePolicies
 		tx.runner.workspacePolicies = nil
@@ -178,32 +204,43 @@ func (s *spyRetentionStorage) DeleteArtifact(_ context.Context, bucketID, fileID
 	return nil
 }
 
+type spyCacheFlusher struct {
+	flushed []uuid.UUID
+}
+
+func (f *spyCacheFlusher) FlushWorkspaceCache(_ context.Context, wsID uuid.UUID) {
+	f.flushed = append(f.flushed, wsID)
+}
+
 func TestPurger_ImmediateAndSweepDrainDeleteStorageObjectsAndVectors(t *testing.T) {
 	storageSpy := &spyRetentionStorage{}
 	wsID := uuid.New()
 	runner := &fakePurgeRunner{
 		zeroEnabled: true,
 		artifactBatches: [][][2]string{
-			{{"art-1", "diffs/pr-1.diff"}},
+			{{"art-1", "diffs/pr-1.diff"}, {"art-2", "diffs/pr-2.diff"}},
+			{{"art-3", "diffs/pr-3.diff"}},
 		},
-		execCounts: map[string]int64{
-			"pull_request_reviews":    2,
-			"drixy_embedding_vectors": 3,
-			"code_chunks":             4,
-			"code_symbols":            1,
-			"security_memory":         2,
-			"review_stream_events":    1,
+		execBatches: map[string][]int64{
+			"pull_request_reviews":    {2, 0},
+			"drixy_embedding_vectors": {2, 1},
+			"code_chunks":             {2, 1},
+			"code_symbols":            {1, 0},
+			"security_memory":         {2, 0},
+			"review_stream_events":    {1, 0},
 		},
 	}
 
 	purger := newPurgerWithRunner(runner, nil, 2).WithArtifactStore(storageSpy)
 	sum, err := purger.PurgeWorkspaceImmediate(context.Background(), wsID)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), sum.ReviewArtifactsDeleted)
-	assert.Equal(t, int64(2), sum.StorageObjectsDeleted)
+	assert.Equal(t, int64(3), sum.ReviewArtifactsDeleted)
+	assert.Equal(t, int64(6), sum.StorageObjectsDeleted)
+	assert.Equal(t, int64(3), sum.EmbeddingVectorsDeleted)
+	assert.Equal(t, int64(3), sum.CodeChunksDeleted)
 	assert.Equal(t, int64(2), sum.SecurityMemoryDeleted)
 	assert.Contains(t, storageSpy.deleted, "review-artifacts/diffs/pr-1.diff")
-	assert.Contains(t, storageSpy.deleted, "review-artifacts/art-1")
+	assert.Contains(t, storageSpy.deleted, "review-artifacts/art-3")
 
 	// SweepExpired loops batches until drained (< batchSize = 2) and runs strict-tenant RLS sweep
 	storageSpy.deleted = nil
@@ -236,23 +273,44 @@ func TestPurger_ImmediateAndSweepDrainDeleteStorageObjectsAndVectors(t *testing.
 
 func TestPurger_HardDeletesSuspendedWorkspacesAfter30Days(t *testing.T) {
 	storageSpy := &spyRetentionStorage{}
+	cacheSpy := &spyCacheFlusher{}
+	ws1, ws2, ws3 := uuid.New(), uuid.New(), uuid.New()
 	runner := &fakePurgeRunner{
+		verifyTableExists: true,
 		artifactBatches: [][][2]string{
 			{{"suspended-art-1", "diffs/old-ws.diff"}},
 		},
-		execBatches: map[string][]int64{
-			"DELETE FROM public.workspaces": {2, 1},
+		suspendedIDBatches: [][]uuid.UUID{
+			{ws1, ws2},
+			{ws3},
+		},
+		execCounts: map[string]int64{
+			"DELETE FROM public.workspaces": 1,
 		},
 	}
 
-	purger := newPurgerWithRunner(runner, nil, 2).WithArtifactStore(storageSpy)
+	purger := newPurgerWithRunner(runner, nil, 2).
+		WithArtifactStore(storageSpy).
+		WithCacheFlusher(cacheSpy)
 	sum, err := purger.SweepExpired(context.Background(), time.Now().UTC())
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), sum.SuspendedWorkspacesHardDeleted)
 	assert.Equal(t, int64(1), sum.ReviewArtifactsDeleted)
 	assert.Contains(t, storageSpy.deleted, "review-artifacts/diffs/old-ws.diff")
+	assert.Equal(t, []uuid.UUID{ws1, ws2, ws3}, cacheSpy.flushed)
 
 	joinedSQL := strings.Join(runner.queries, "\n")
+	assert.Contains(t, joinedSQL, "NOT EXISTS (SELECT 1 FROM public.review_artifacts")
+	assert.Contains(t, joinedSQL, "NOT EXISTS (SELECT 1 FROM public.verify_scenario_executions")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.drixy_rules")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.drixy_rule_likes")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.scandrix_agent_sessions")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.cli_auth_sessions")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.consumer_dead_letters")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.review_stage_checkpoints")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.review_stream_events")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.sandbox_leases")
+	assert.Contains(t, joinedSQL, "DELETE FROM public.stripe_webhook_events")
 	assert.Contains(t, joinedSQL, "DELETE FROM public.workspaces")
 	assert.Contains(t, joinedSQL, "interval '30 days'")
 }

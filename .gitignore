@@ -272,3 +272,6 @@ launch.md
 .gradle/
 .kotlin/
 .intellijPlatform/
+
+# Pre-launch security audit report (contains weaknesses; delete once fixed)
+AUDIT.md

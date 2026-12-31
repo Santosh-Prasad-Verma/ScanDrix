@@ -55,7 +55,7 @@ func TestConfigLoadProductionValidation(t *testing.T) {
 func TestProductionBootsWithoutObjectStorage(t *testing.T) {
 	for k, v := range map[string]string{
 		"APP_ENV":                 "production",
-		"DATABASE_URL":            "postgres://localhost:5432/db",
+		"DATABASE_URL":            "postgres://localhost:5432/db?sslmode=require",
 		"JWT_SECRET":              "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":               "smtp.example.test",
 		"RABBITMQ_URL":            "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
@@ -83,7 +83,7 @@ func TestProductionBootsWithoutObjectStorage(t *testing.T) {
 func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 	base := map[string]string{
 		"APP_ENV":                 "production",
-		"DATABASE_URL":            "postgres://localhost:5432/db",
+		"DATABASE_URL":            "postgres://localhost:5432/db?sslmode=require",
 		"JWT_SECRET":              "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":               "smtp.example.test",
 		"RABBITMQ_URL":            "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",
@@ -113,11 +113,60 @@ func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 			t.Fatal("production must reject default guest credentials for RabbitMQ")
 		}
 	})
+
+	t.Run("rejects insecure database sslmode in production and staging", func(t *testing.T) {
+		for _, env := range []string{"production", "staging"} {
+			for _, badDSN := range []string{
+				"postgres://db.internal:5432/scandrix?sslmode=disable",
+				"postgres://db.internal:5432/scandrix?sslmode=allow",
+				"postgres://db.internal:5432/scandrix?sslmode=prefer",
+				"postgres://db.internal:5432/scandrix",
+				"host=db.internal dbname=scandrix sslmode=disable",
+			} {
+				for k, v := range base {
+					t.Setenv(k, v)
+				}
+				t.Setenv("APP_ENV", env)
+				t.Setenv("DATABASE_URL", badDSN)
+				t.Setenv("DIRECT_URL", "")
+				t.Setenv("MIGRATION_DATABASE_URL", "")
+				t.Setenv("DATABASE_URL_UNPOOLED", "")
+				if _, err := config.Load(); err == nil {
+					t.Fatalf("%s must reject DATABASE_URL=%q", env, badDSN)
+				}
+			}
+			for _, badDirect := range []string{
+				"postgres://db.internal:5432/scandrix?sslmode=disable",
+				"postgres://db.internal:5432/scandrix?sslmode=prefer",
+			} {
+				for k, v := range base {
+					t.Setenv(k, v)
+				}
+				t.Setenv("APP_ENV", env)
+				t.Setenv("DIRECT_URL", badDirect)
+				t.Setenv("MIGRATION_DATABASE_URL", "")
+				if _, err := config.Load(); err == nil {
+					t.Fatalf("%s must reject DIRECT_URL=%q", env, badDirect)
+				}
+			}
+			for _, goodMode := range []string{"require", "verify-ca", "verify-full"} {
+				for k, v := range base {
+					t.Setenv(k, v)
+				}
+				t.Setenv("APP_ENV", env)
+				t.Setenv("DATABASE_URL", "postgres://db.internal:5432/scandrix?sslmode="+goodMode)
+				t.Setenv("DIRECT_URL", "postgres://db.internal:5432/scandrix?sslmode="+goodMode)
+				if _, err := config.Load(); err != nil {
+					t.Fatalf("%s must allow sslmode=%s, got: %v", env, goodMode, err)
+				}
+			}
+		}
+	})
 }
 
 func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "")
 	t.Setenv("RESEND_API_KEY", "re_test_key_12345")
@@ -142,7 +191,7 @@ func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
 
 func TestBrevoFallbackForSMTP(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "")
 	t.Setenv("RESEND_API_KEY", "")
@@ -169,7 +218,7 @@ func TestBrevoFallbackForSMTP(t *testing.T) {
 
 func TestNotificationEmailProviderChainSatifiesProdValidationWithoutSMTP(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "")
 	t.Setenv("RESEND_API_KEY", "")
@@ -249,7 +298,7 @@ func TestConfigS3PrimaryAndAvatarBucket(t *testing.T) {
 
 func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "smtp.example.com")
 	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
@@ -289,7 +338,7 @@ func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
 
 func TestConfigNoUnsafeProductionFallbacks(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "smtp.example.test")
 	t.Setenv("RABBITMQ_URL", "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost")
@@ -351,7 +400,7 @@ func TestConfigQueueFailoverHierarchy(t *testing.T) {
 
 func TestProductionBootsWithQueueFallbackOnly(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
 	t.Setenv("SMTP_HOST", "smtp.example.test")
 	t.Setenv("RABBITMQ_URL", "")
@@ -372,7 +421,7 @@ func TestProductionBootsWithQueueFallbackOnly(t *testing.T) {
 func TestConfigProductionFailClosedVLLMAndURLs(t *testing.T) {
 	base := map[string]string{
 		"APP_ENV":                 "production",
-		"DATABASE_URL":            "postgres://localhost:5432/db",
+		"DATABASE_URL":            "postgres://localhost:5432/db?sslmode=require",
 		"JWT_SECRET":              "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":               "smtp.example.test",
 		"RABBITMQ_URL":            "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -789,11 +790,22 @@ func Load() (*Config, error) {
 
 	var validationErrors []string
 
-	if cfg.DatabaseURL == "" && appEnv == EnvProduction {
+	if cfg.DatabaseURL == "" && (appEnv == EnvProduction || appEnv == EnvStaging) {
 		validationErrors = append(validationErrors, "DATABASE_URL is required (Master Rule 1.6)")
 	}
 
 	if appEnv == EnvProduction || appEnv == EnvStaging {
+		// Enforce TLS verification/encryption on database connection strings in deployed environments.
+		if cfg.DatabaseURL != "" {
+			if err := validatePostgresTLSMode("DATABASE_URL", cfg.DatabaseURL); err != nil {
+				validationErrors = append(validationErrors, err.Error())
+			}
+		}
+		if cfg.DatabaseDirectURL != "" {
+			if err := validatePostgresTLSMode("DIRECT_URL", cfg.DatabaseDirectURL); err != nil {
+				validationErrors = append(validationErrors, err.Error())
+			}
+		}
 		// Never silently dial localhost Redis in deployed environments when REDIS_URL is unset.
 		if strings.TrimSpace(os.Getenv("REDIS_URL")) == "" {
 			cfg.RedisURL = ""
@@ -924,6 +936,33 @@ func getEnvOrDefault(key, fallback string) string {
 		return val
 	}
 	return fallback
+}
+
+func validatePostgresTLSMode(name, rawURL string) error {
+	sslMode := ""
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("%s is not a valid PostgreSQL connection URL", name)
+		}
+		sslMode = strings.ToLower(strings.TrimSpace(parsed.Query().Get("sslmode")))
+	} else {
+		for _, field := range strings.Fields(trimmed) {
+			if k, v, ok := strings.Cut(field, "="); ok && strings.EqualFold(strings.TrimSpace(k), "sslmode") {
+				sslMode = strings.ToLower(strings.Trim(strings.TrimSpace(v), `'"`))
+				break
+			}
+		}
+	}
+	switch sslMode {
+	case "require", "verify-ca", "verify-full":
+		return nil
+	case "disable", "allow", "prefer":
+		return fmt.Errorf("%s must not use sslmode=%s in production or staging (require verify-full, verify-ca, or require)", name, sslMode)
+	default:
+		return fmt.Errorf("%s must explicitly specify sslmode=require, verify-ca, or verify-full in production or staging", name)
+	}
 }
 
 func firstNonEmptyEnv(keys ...string) string {

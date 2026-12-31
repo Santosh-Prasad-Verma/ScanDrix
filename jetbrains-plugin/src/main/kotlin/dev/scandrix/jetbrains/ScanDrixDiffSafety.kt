@@ -58,6 +58,11 @@ object ScanDrixDiffSafety {
         "groq_key" to Regex("""\bgsk_[A-Za-z0-9]{20,}\b"""),
         "slack_token" to Regex("""\bxox[baprs]-[0-9A-Za-z-]{10,}\b"""),
         "slack_webhook" to Regex("""https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"""),
+        "razorpay_key" to Regex("""\brzp_(?:live|test)_[A-Za-z0-9]{14,}\b"""),
+        "posthog_key" to Regex("""\bph[cx]_[A-Za-z0-9]{20,}\b"""),
+        "doppler_token" to Regex("""\bdp\.st\.[A-Za-z0-9._-]{20,}\b"""),
+        "cloudflare_token" to Regex("""\bcfut_[A-Za-z0-9_-]{20,}\b"""),
+        "twilio_key" to Regex("""\b(?:AC|SK)[0-9a-f]{32}\b"""),
         "jwt_token" to Regex("""\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"""),
         "db_connection_uri" to Regex("""\b(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb(?:\+srv)?):\/\/[^:\s/'"]+:[^@\s'"]+@[^\s'"]+""", RegexOption.IGNORE_CASE)
     )

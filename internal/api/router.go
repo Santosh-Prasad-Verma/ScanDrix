@@ -384,6 +384,7 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 		v1.Get("/tunnel/connect", deps.tunnelCtrl.HandleWebSocketConnect)
 		v1.Group(func(ideAuthPriv chi.Router) {
 			ideAuthPriv.Use(cfg.AuthService.Middleware)
+			ideAuthPriv.Use(auth.EnforceTokenScopes)
 			if cfg.Repo != nil && cfg.Repo.Client() != nil {
 				ideAuthPriv.Use(scandrixMiddleware.IdempotencyKeyMiddleware(cfg.Repo.Client()))
 			}
@@ -394,7 +395,8 @@ func BuildRouter(cfg RouterConfig) chi.Router {
 			ideAuthPriv.Get("/auth/ide/session", deps.ideAuthHandler.HandleSession)
 			ideAuthPriv.Get("/auth/ide/workspaces", deps.ideAuthHandler.HandleListWorkspaces)
 			ideAuthPriv.Route("/ide", deps.ideReviewHandler.MountRoutes)
-			ideAuthPriv.Mount("/security", deps.secV2Ctrl.Routes(policyEngine))
+			ideAuthPriv.With(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation)).
+				Mount("/security", deps.secV2Ctrl.Routes(policyEngine))
 			ideAuthPriv.Mount("/triage", deps.triageCtrl.Routes(policyEngine))
 			ideAuthPriv.Mount("/verify", deps.verifyCtrl.Routes(policyEngine))
 			ideAuthPriv.Mount("/plans", deps.planCtrl.Routes(policyEngine))

@@ -252,13 +252,24 @@ func (m *SandboxLeaseManager) handleCreatorPath(
 	cleanupCreated := func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		killFailed := false
 		if sandbox != nil {
-			_ = sandbox.Cleanup(cleanCtx)
+			if err := sandbox.Cleanup(cleanCtx); err != nil {
+				killFailed = true
+				slog.Warn("SandboxLeaseManager: failed killing sandbox during cleanup; retaining lease row for reaper retry",
+					"pr_key", prKey, "sandbox_id", sandboxID, "error", err)
+			}
 		}
 		if sandboxID != "" && local.IsLocalSandboxPath(sandboxID) {
-			_ = local.DeleteLocalSandbox(sandboxID)
+			if err := local.DeleteLocalSandbox(sandboxID); err != nil {
+				killFailed = true
+				slog.Warn("SandboxLeaseManager: failed deleting local sandbox during cleanup; retaining lease row for reaper retry",
+					"pr_key", prKey, "sandbox_id", sandboxID, "error", err)
+			}
 		}
-		_ = m.repo.Delete(cleanCtx, prKey)
+		if !killFailed {
+			_ = m.repo.Delete(cleanCtx, prKey)
+		}
 	}
 
 	var err error

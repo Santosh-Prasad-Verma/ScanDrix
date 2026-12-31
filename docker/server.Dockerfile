@@ -1,5 +1,5 @@
-FROM --platform=$BUILDPLATFORM golang:1.25.3-alpine AS builder
-ENV GOTOOLCHAIN=auto
+FROM --platform=$BUILDPLATFORM golang:1.26.0-alpine AS builder
+ENV GOTOOLCHAIN=local
 RUN apk add --no-cache git ca-certificates tzdata
 WORKDIR /build
 COPY go.mod go.sum ./

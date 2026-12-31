@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/llm"
 )
 
 type ExportFormat string
@@ -16,6 +18,11 @@ const (
 	FormatOpenAI     ExportFormat = "openai"
 	FormatDPO        ExportFormat = "dpo"
 	FormatCompletion ExportFormat = "completion"
+
+	// DefaultExportLimit bounds fine-tuning exports when callers omit Limit.
+	DefaultExportLimit = 1000
+	// MaxExportLimit is the hard upper bound on rows returned per dataset export.
+	MaxExportLimit = 10_000
 )
 
 type ExportOptions struct {
@@ -51,7 +58,14 @@ func ExportDataset(
 		return 0, fmt.Errorf("finetuning repository is nil")
 	}
 
-	samples, err := repo.GetFineTuningSamples(ctx, opts.WorkspaceID, opts.Limit)
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = DefaultExportLimit
+	} else if limit > MaxExportLimit {
+		limit = MaxExportLimit
+	}
+
+	samples, err := repo.GetFineTuningSamples(ctx, opts.WorkspaceID, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -66,34 +80,48 @@ func ExportDataset(
 
 	switch format {
 	case FormatDPO:
-		// Group samples into accepted (chosen) and rejected pairs
-		var chosenList []ReviewSuggestionTrainingSample
-		var rejectedList []ReviewSuggestionTrainingSample
+		// Group accepted (chosen) and rejected entries strictly by normalized diff content
+		// so unrelated diffs are never cross-paired by raw slice index.
+		chosenByDiff := make(map[string][]ReviewSuggestionTrainingSample)
+		rejectedByDiff := make(map[string][]ReviewSuggestionTrainingSample)
+		var diffOrder []string
+		seenDiff := make(map[string]bool)
 		for _, s := range samples {
+			diffKey := strings.TrimSpace(s.InputCodeDiff)
+			if diffKey == "" {
+				continue
+			}
+			if !seenDiff[diffKey] {
+				seenDiff[diffKey] = true
+				diffOrder = append(diffOrder, diffKey)
+			}
 			if s.Status == FeedbackAccepted {
-				chosenList = append(chosenList, s)
+				chosenByDiff[diffKey] = append(chosenByDiff[diffKey], s)
 			} else if s.Status == FeedbackRejected {
-				rejectedList = append(rejectedList, s)
+				rejectedByDiff[diffKey] = append(rejectedByDiff[diffKey], s)
 			}
 		}
 
-		maxPairs := len(chosenList)
-		if len(rejectedList) < maxPairs {
-			maxPairs = len(rejectedList)
-		}
-
-		for i := 0; i < maxPairs; i++ {
-			c := chosenList[i]
-			r := rejectedList[i]
-			dpoEntry := DPOFineTuningEntry{
-				Prompt:   fmt.Sprintf("Review the following code diff for potential bugs or security defects:\n\n%s", c.InputCodeDiff),
-				Chosen:   c.ExpectedSuggestion,
-				Rejected: r.ExpectedSuggestion,
+		for _, diffKey := range diffOrder {
+			chosenList := chosenByDiff[diffKey]
+			rejectedList := rejectedByDiff[diffKey]
+			maxPairs := len(chosenList)
+			if len(rejectedList) < maxPairs {
+				maxPairs = len(rejectedList)
 			}
-			if err := encoder.Encode(dpoEntry); err != nil {
-				return count, err
+			for i := 0; i < maxPairs; i++ {
+				c := chosenList[i]
+				r := rejectedList[i]
+				dpoEntry := DPOFineTuningEntry{
+					Prompt:   fmt.Sprintf("Review the following code diff for potential bugs or security defects:\n\n%s", llm.RedactSecrets(c.InputCodeDiff)),
+					Chosen:   llm.RedactSecrets(c.ExpectedSuggestion),
+					Rejected: llm.RedactSecrets(r.ExpectedSuggestion),
+				}
+				if err := encoder.Encode(dpoEntry); err != nil {
+					return count, err
+				}
+				count++
 			}
-			count++
 		}
 
 	case FormatCompletion:
@@ -102,8 +130,8 @@ func ExportDataset(
 				continue
 			}
 			entry := CompletionFineTuningEntry{
-				Prompt:     fmt.Sprintf("%s\n\nCode Diff:\n%s\n\nRecommendation:\n", s.SystemPrompt, s.InputCodeDiff),
-				Completion: s.ExpectedSuggestion,
+				Prompt:     fmt.Sprintf("%s\n\nCode Diff:\n%s\n\nRecommendation:\n", llm.RedactSecrets(s.SystemPrompt), llm.RedactSecrets(s.InputCodeDiff)),
+				Completion: llm.RedactSecrets(s.ExpectedSuggestion),
 			}
 			if err := encoder.Encode(entry); err != nil {
 				return count, err
@@ -120,9 +148,9 @@ func ExportDataset(
 			}
 			entry := ChatFineTuningEntry{
 				Messages: []OpenAIMessage{
-					{Role: "system", Content: s.SystemPrompt},
-					{Role: "user", Content: fmt.Sprintf("Analyze the following code diff and recommend necessary fixes:\n\n%s", s.InputCodeDiff)},
-					{Role: "assistant", Content: s.ExpectedSuggestion},
+					{Role: "system", Content: llm.RedactSecrets(s.SystemPrompt)},
+					{Role: "user", Content: fmt.Sprintf("Analyze the following code diff and recommend necessary fixes:\n\n%s", llm.RedactSecrets(s.InputCodeDiff))},
+					{Role: "assistant", Content: llm.RedactSecrets(s.ExpectedSuggestion)},
 				},
 			}
 			if err := encoder.Encode(entry); err != nil {

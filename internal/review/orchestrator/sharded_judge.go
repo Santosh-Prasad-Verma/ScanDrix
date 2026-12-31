@@ -25,6 +25,9 @@ const (
 
 	// DefaultShardConcurrency is the max parallel shard LLM calls.
 	DefaultShardConcurrency = 4
+
+	// defaultMaxShards caps total file + PR shards executed per review to bound fan-out cost and latency.
+	defaultMaxShards = 50
 )
 
 // RawShardViolation models the unverified LLM output from a single shard evaluation.
@@ -81,6 +84,7 @@ type ShardedJudgeInput struct {
 	PRBody        string
 	LanguageLabel string
 	Concurrency   int
+	MaxShards     int
 }
 
 // ShardedJudgeResult returns the aggregated findings and execution counters.
@@ -585,6 +589,10 @@ func (j *DeterministicShardedJudge) JudgeSharded(ctx context.Context, input Shar
 	if concurrency <= 0 {
 		concurrency = DefaultShardConcurrency
 	}
+	maxShards := input.MaxShards
+	if maxShards <= 0 || maxShards > defaultMaxShards {
+		maxShards = defaultMaxShards
+	}
 
 	// 1. Partition rules into file-level vs PR-level
 	var fileRules []DrixyRule
@@ -623,6 +631,15 @@ func (j *DeterministicShardedJudge) JudgeSharded(ctx context.Context, input Shar
 				rules: matched,
 			})
 		}
+	}
+
+	// Reserve 1 slot for the PR-level shard when PR rules are active.
+	maxFileShards := maxShards
+	if len(prRules) > 0 && maxFileShards > 0 {
+		maxFileShards--
+	}
+	if len(tasks) > maxFileShards {
+		tasks = tasks[:maxFileShards]
 	}
 
 	var shardsRun atomic.Int64

@@ -469,7 +469,28 @@ func (c *OrganizationController) handleDeleteOrganization(w http.ResponseWriter,
 		prefix := "scandrix:v1:ws:" + wsID.String() + ":"
 		_ = c.cache.Delete(r.Context(), prefix+"meta", prefix+"org_name", prefix+"release_track", prefix+"plan_details", prefix+"capabilities", prefix+"checklist")
 		if actorID != uuid.Nil {
-			_ = c.cache.Delete(r.Context(), "scandrix:v1:user:"+actorID.String()+":identity")
+			_ = c.cache.Delete(r.Context(), "auth:identity:"+actorID.String()+":"+wsID.String())
+		}
+		if rdb := c.cache.Raw(); rdb != nil {
+			scanCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			for _, pattern := range []string{prefix + "*", "auth:identity:*:" + wsID.String()} {
+				iter := rdb.Scan(scanCtx, 0, pattern, 100).Iterator()
+				batch := make([]string, 0, 100)
+				for iter.Next(scanCtx) {
+					batch = append(batch, iter.Val())
+					if len(batch) >= 100 {
+						_ = rdb.Del(scanCtx, batch...).Err()
+						batch = batch[:0]
+					}
+				}
+				if len(batch) > 0 {
+					_ = rdb.Del(scanCtx, batch...).Err()
+				}
+				if err := iter.Err(); err != nil {
+					slog.Warn("org.cache.workspace_invalidation_scan_failed", "workspace_id", wsID, "pattern", pattern, "error", err)
+				}
+			}
 		}
 	}
 

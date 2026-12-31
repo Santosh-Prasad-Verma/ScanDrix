@@ -737,13 +737,34 @@ func runDeepScanLLMAudit(
 
 		stats.totalReqs++
 		if execRes != nil {
-			stats.totalInTok += int64(execRes.Usage.InputTokens)
-			stats.totalOutTok += int64(execRes.Usage.OutputTokens)
-			if cUsd, cErr := costCalc.TotalCost(runCtx, []pricing.CostUsageRow{{
-				Input:  int64(execRes.Usage.InputTokens),
-				Output: int64(execRes.Usage.OutputTokens),
+			inTok := int64(execRes.Usage.InputTokens)
+			outTok := int64(execRes.Usage.OutputTokens)
+			stats.totalInTok += inTok
+			stats.totalOutTok += outTok
+			cUsd, cErr := costCalc.TotalCost(runCtx, []pricing.CostUsageRow{{
+				Input:  inTok,
+				Output: outTok,
 				Model:  slot.Model,
-			}}, nil); cErr == nil {
+			}}, nil)
+			if cErr != nil || (cUsd <= 0 && (inTok > 0 || outTok > 0)) {
+				// Conservative fallback rates ($3/1M input, $15/1M output) so unpriced models or
+				// pricing errors can never silently accrue $0 and bypass workspace spend caps.
+				const (
+					fallbackInputUSDPer1M  = 3.0
+					fallbackOutputUSDPer1M = 15.0
+				)
+				fallbackUsd := (float64(inTok)*fallbackInputUSDPer1M + float64(outTok)*fallbackOutputUSDPer1M) / 1_000_000.0
+				stats.totalSpendUSD += fallbackUsd
+				slog.Error("Deep scan cost calculation failed or returned zero for billable tokens; applying conservative fallback rate",
+					"scan_id", scanID,
+					"workspace_id", wsID,
+					"model", slot.Model,
+					"input_tokens", inTok,
+					"output_tokens", outTok,
+					"fallback_usd", fallbackUsd,
+					"error", cErr,
+				)
+			} else {
 				stats.totalSpendUSD += cUsd
 			}
 		}

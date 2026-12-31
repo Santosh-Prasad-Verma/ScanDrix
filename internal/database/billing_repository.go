@@ -379,6 +379,17 @@ func (r *Repository) DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID 
 		if lockErr := pgTx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE;`, wsID).Scan(&lockedWS); lockErr != nil {
 			return fmt.Errorf("failed locking workspace for plan downgrade: %w", lockErr)
 		}
+		// Remove superseded self-serve subscription licenses (e.g. SUB-TEAM-*) so the
+		// downgraded tier remains the sole active SUB-* license row for this workspace.
+		if _, err := pgTx.Exec(ctx, `
+			DELETE FROM organization_licenses
+			WHERE workspace_id = $1
+			  AND license_key <> $2
+			  AND is_air_gapped = false
+			  AND license_key LIKE 'SUB-%';
+		`, wsID, licenseKey); err != nil {
+			return fmt.Errorf("failed removing superseded subscription licenses: %w", err)
+		}
 		if _, err := pgTx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, maxSeats, expiresAt, string(featuresJSON)); err != nil {
 			return fmt.Errorf("failed upserting downgraded license: %w", err)
 		}
@@ -446,34 +457,40 @@ func (r *Repository) UpgradeWorkspacePlanAtomicWithClaim(ctx context.Context, ws
 			return fmt.Errorf("failed locking workspace for plan upgrade: %w", lockErr)
 		}
 
-		if orderID != "" {
-			var currentStatus string
-			rowErr := pgTx.QueryRow(ctx, `
-				SELECT status
-				FROM billing_transactions
-				WHERE workspace_id = $1 AND order_id = $2
-				FOR UPDATE;
-			`, wsID, orderID).Scan(&currentStatus)
-			if rowErr == nil {
-				if currentStatus == "captured" {
-					upgraded = false
-					return nil
-				}
-				if _, err := pgTx.Exec(ctx, `
-					UPDATE billing_transactions
-					SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
-					    signature = COALESCE(NULLIF($2, ''), signature),
-					    status = 'captured',
-					    updated_at = now()
-					WHERE workspace_id = $3 AND order_id = $4;
-				`, paymentID, signature, wsID, orderID); err != nil {
-					return fmt.Errorf("failed updating billing_transactions status to captured: %w", err)
-				}
-			} else if errors.Is(rowErr, pgx.ErrNoRows) {
-				slog.Warn("Atomic plan upgrade could not find existing billing transaction for order", "workspace_id", wsID, "order_id", orderID)
-			} else {
-				return fmt.Errorf("failed locking billing_transactions row: %w", rowErr)
+		if orderID == "" {
+			return fmt.Errorf("order_id is required for atomic plan upgrade")
+		}
+		var currentStatus string
+		rowErr := pgTx.QueryRow(ctx, `
+			SELECT status
+			FROM billing_transactions
+			WHERE workspace_id = $1 AND order_id = $2
+			FOR UPDATE;
+		`, wsID, orderID).Scan(&currentStatus)
+		if rowErr != nil {
+			if errors.Is(rowErr, pgx.ErrNoRows) {
+				slog.Warn("Atomic plan upgrade rejected: billing transaction row missing", "workspace_id", wsID, "order_id", orderID)
+				return fmt.Errorf("billing transaction not found for workspace %s and order %s: %w", wsID, orderID, rowErr)
 			}
+			return fmt.Errorf("failed locking billing_transactions row: %w", rowErr)
+		}
+		switch strings.ToLower(strings.TrimSpace(currentStatus)) {
+		case "captured":
+			upgraded = false
+			return nil
+		case "created", "authorized", "processing_upgrade":
+			if _, err := pgTx.Exec(ctx, `
+				UPDATE billing_transactions
+				SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
+				    signature = COALESCE(NULLIF($2, ''), signature),
+				    status = 'captured',
+				    updated_at = now()
+				WHERE workspace_id = $3 AND order_id = $4;
+			`, paymentID, signature, wsID, orderID); err != nil {
+				return fmt.Errorf("failed updating billing_transactions status to captured: %w", err)
+			}
+		default:
+			return fmt.Errorf("cannot capture billing transaction %s in status %q", orderID, currentStatus)
 		}
 
 		if _, err := pgTx.Exec(ctx, queryLicense, uuid.New(), wsID, licenseKey, planTier+" Plan", planTier, maxSeats, expiresAt, string(featuresJSON)); err != nil {
@@ -679,6 +696,159 @@ func (r *Repository) ListPlanConfigurations(ctx context.Context) ([]models.PlanC
 		cache.SetJSON(ctx, r.cache, "scandrix:v1:global:billing:plans", plans, 10*time.Minute)
 	}
 	return plans, nil
+}
+
+// CreditCheckoutOrder captures a persisted prepaid credit checkout order or card setup link.
+type CreditCheckoutOrder struct {
+	OrderID       string
+	WorkspaceID   uuid.UUID
+	CreditUSD     float64
+	ChargeUSD     float64
+	Currency      string
+	Status        string
+	PaymentID     string
+	PaymentLinkID string
+}
+
+// GetCreditCheckoutOrder loads a workspace-scoped credit checkout order by order_id or payment_link_id.
+func (r *Repository) GetCreditCheckoutOrder(ctx context.Context, wsID uuid.UUID, orderOrRefID, paymentLinkID string) (*CreditCheckoutOrder, error) {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return nil, fmt.Errorf("database client unavailable")
+	}
+	orderKey := strings.TrimSpace(orderOrRefID)
+	linkKey := strings.TrimSpace(paymentLinkID)
+	if orderKey == "" && linkKey == "" {
+		return nil, pgx.ErrNoRows
+	}
+	var out CreditCheckoutOrder
+	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT order_id, workspace_id, credit_usd::float8, charge_usd::float8,
+			       COALESCE(currency, 'USD'), COALESCE(status, ''),
+			       COALESCE(payment_id, ''), COALESCE(payment_link_id, '')
+			FROM billing_credit_checkout_orders
+			WHERE workspace_id = $1
+			  AND (($2 <> '' AND order_id = $2) OR ($3 <> '' AND payment_link_id = $3))
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, wsID, orderKey, linkKey).Scan(
+			&out.OrderID, &out.WorkspaceID, &out.CreditUSD, &out.ChargeUSD,
+			&out.Currency, &out.Status, &out.PaymentID, &out.PaymentLinkID,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// LookupCreditCheckoutOrderByPaymentID resolves a credit checkout order across tenants by provider payment_id.
+func (r *Repository) LookupCreditCheckoutOrderByPaymentID(ctx context.Context, paymentID string) (*CreditCheckoutOrder, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil {
+		return nil, nil
+	}
+	payKey := strings.TrimSpace(paymentID)
+	if payKey == "" {
+		return nil, pgx.ErrNoRows
+	}
+	var out CreditCheckoutOrder
+	err := r.client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT order_id, workspace_id, credit_usd::float8, charge_usd::float8,
+			       COALESCE(currency, 'USD'), COALESCE(status, ''),
+			       COALESCE(payment_id, ''), COALESCE(payment_link_id, '')
+			FROM billing_credit_checkout_orders
+			WHERE payment_id = $1
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, payKey).Scan(
+			&out.OrderID, &out.WorkspaceID, &out.CreditUSD, &out.ChargeUSD,
+			&out.Currency, &out.Status, &out.PaymentID, &out.PaymentLinkID,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateCreditCheckoutOrderStatus transitions a workspace-scoped credit checkout order
+// to a terminal reconciliation status ('refunded', 'disputed', 'failed', or 'expired').
+func (r *Repository) UpdateCreditCheckoutOrderStatus(ctx context.Context, wsID uuid.UUID, orderID, status string) error {
+	if r == nil || r.client == nil || wsID == uuid.Nil {
+		return fmt.Errorf("database client unavailable")
+	}
+	trimmedOrderID := strings.TrimSpace(orderID)
+	if trimmedOrderID == "" {
+		return fmt.Errorf("order_id is required")
+	}
+	normStatus := strings.ToLower(strings.TrimSpace(status))
+	switch normStatus {
+	case "refunded", "disputed", "failed", "expired":
+	default:
+		return fmt.Errorf("unsupported credit checkout order status %q", status)
+	}
+	return r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE billing_credit_checkout_orders
+			SET status = $3
+			WHERE workspace_id = $1 AND order_id = $2
+		`, wsID, trimmedOrderID, normStatus)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		return nil
+	})
+}
+
+// GetLatestCapturedSubscriptionTransaction returns the most recent subscription billing
+// transaction for downgrade proration checks (including refunded/disputed rows so callers reject them)
+// plus whether any negative ledger clawback exists for that order.
+func (r *Repository) GetLatestCapturedSubscriptionTransaction(ctx context.Context, wsID uuid.UUID) (*models.BillingTransaction, bool, error) {
+	if r == nil || r.client == nil || r.client.Pool == nil || wsID == uuid.Nil {
+		return nil, false, nil
+	}
+	var tx models.BillingTransaction
+	var hasClawback bool
+	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
+		scanErr := pgTx.QueryRow(ctx, `
+			SELECT id, workspace_id, provider, order_id, COALESCE(payment_id, ''), COALESCE(signature, ''),
+			       amount, currency, plan_tier, COALESCE(billing_interval, 'monthly'), COALESCE(quantity, 1),
+			       status, COALESCE(receipt, ''), created_at, updated_at
+			FROM billing_transactions
+			WHERE workspace_id = $1
+			  AND LOWER(status) IN ('captured', 'paid', 'refunded', 'disputed')
+			  AND UPPER(COALESCE(plan_tier, '')) NOT IN ('', 'COMMUNITY', 'FREE', 'CREDITS', 'CREDIT_PACK', 'TOPUP')
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, wsID).Scan(
+			&tx.ID, &tx.WorkspaceID, &tx.Provider, &tx.OrderID, &tx.PaymentID, &tx.Signature,
+			&tx.Amount, &tx.Currency, &tx.PlanTier, &tx.BillingInterval, &tx.Quantity,
+			&tx.Status, &tx.Receipt, &tx.CreatedAt, &tx.UpdatedAt,
+		)
+		if scanErr != nil {
+			return scanErr
+		}
+		if tx.OrderID != "" {
+			_ = pgTx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM org_credit_ledger
+					WHERE workspace_id = $1 AND order_id = $2 AND delta_credits < 0
+				)
+			`, wsID, tx.OrderID).Scan(&hasClawback)
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return &tx, hasClawback, nil
 }
 
 // GetWorkspacePlanDetails queries the real license, database-configured quotas, and aggregated token consumption.

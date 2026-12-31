@@ -9,8 +9,12 @@ import (
 const (
 	// DefaultMaxSteps is the fallback hard ceiling on agent loop steps.
 	DefaultMaxSteps = 10
+	// MaxAllowedSteps is the hard upper bound for env-configured agent loop steps.
+	MaxAllowedSteps = 50
 	// DefaultMaxRetries is the fallback per-step retry count for transient provider failures.
 	DefaultMaxRetries = 3
+	// MaxAllowedRetries is the hard upper bound for env-configured per-step retries.
+	MaxAllowedRetries = 6
 	// DefaultRetryBaseDelay is the initial backoff delay between step retries.
 	DefaultRetryBaseDelay = 500 * time.Millisecond
 	// DefaultPromptCacheEnabled determines if inline prompt caching markers are stamped.
@@ -37,12 +41,18 @@ func LoadAgentLoopConfig() AgentLoopConfig {
 
 	if val := os.Getenv("SCANDRIX_AGENT_MAX_STEPS"); val != "" {
 		if parsed, err := strconv.Atoi(val); err == nil && parsed > 0 {
+			if parsed > MaxAllowedSteps {
+				parsed = MaxAllowedSteps
+			}
 			cfg.MaxSteps = parsed
 		}
 	}
 
 	if val := os.Getenv("SCANDRIX_AGENT_STEP_MAX_RETRIES"); val != "" {
 		if parsed, err := strconv.Atoi(val); err == nil && parsed >= 0 {
+			if parsed > MaxAllowedRetries {
+				parsed = MaxAllowedRetries
+			}
 			cfg.MaxRetries = parsed
 		}
 	}

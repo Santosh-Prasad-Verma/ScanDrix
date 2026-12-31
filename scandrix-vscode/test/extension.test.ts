@@ -72,7 +72,7 @@ test('buildSafeTerminalInvocation neutralizes POSIX and Windows PowerShell comma
   assert.ok(!posixCmd.includes('$(rm'));
 
   const winCmd = buildSafeTerminalInvocation('claude', "C:\\Temp\\fix-$(whoami).md", 'win32');
-  assert.ok(winCmd.includes("Get-Content -Raw -LiteralPath 'C:\\Temp\\fix-$(whoami).md'"));
+  assert.ok(winCmd.includes("Get-Content -Raw -Encoding UTF8 -LiteralPath 'C:\\Temp\\fix-$(whoami).md'"));
 });
 
 test('dispatchSseBlock parses finding, progress, and complete events accurately', () => {

@@ -105,6 +105,7 @@ type AuthController struct {
 	requireEmailVerification bool
 	blockedEmailDomains      []string
 	turnstileSecretKey       string
+	turnstileVerifyFn        func(ctx context.Context, secret, token, remoteIP string) error
 	ipInspector              SignupIPInspector
 	allowedOrigins           []string
 	entitlementResolver      *license.Resolver
@@ -417,6 +418,11 @@ func (c *AuthController) SetBlockedEmailDomains(domains []string) {
 // SetTurnstileSecretKey configures Cloudflare Turnstile secret key for bot verification.
 func (c *AuthController) SetTurnstileSecretKey(key string) { c.turnstileSecretKey = key }
 
+// SetTurnstileVerifier overrides the Turnstile verification HTTP call (e.g., for offline unit tests).
+func (c *AuthController) SetTurnstileVerifier(fn func(ctx context.Context, secret, token, remoteIP string) error) {
+	c.turnstileVerifyFn = fn
+}
+
 // SetIPInspector attaches a BigDataCloud (or compatible) signup IP intelligence checker.
 func (c *AuthController) SetIPInspector(inspector SignupIPInspector) {
 	if c != nil && !isNilInterface(inspector) {
@@ -481,6 +487,7 @@ func (c *AuthController) Routes() chi.Router {
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(c.authService.Middleware)
+		pr.Use(auth.EnforceTokenScopes)
 		pr.Get("/me", c.handleMe)
 		pr.Get("/mfa/status", c.handleMFAStatus)
 		pr.Post("/mfa/enroll", c.handleMFAEnroll)
@@ -488,15 +495,16 @@ func (c *AuthController) Routes() chi.Router {
 		pr.Post("/mfa/verify-setup", c.handleMFAVerifySetup)
 		pr.Post("/mfa/disable", c.handleMFADisable)
 		pr.Post("/mfa/backup-codes", c.handleMFARegenerateBackupCodes)
-		pr.Post("/oauth/{provider}/link-intent", c.handleCreateOAuthLinkIntent)
+		pe := c.policyEngine
+		if pe == nil {
+			pe = rbac.NewPolicyEngine()
+		}
+		pr.With(rbac.RequirePolicy(pe, rbac.ActionManage, rbac.ResourceIntegrations)).
+			Post("/oauth/{provider}/link-intent", c.handleCreateOAuthLinkIntent)
 		pr.Get("/helpdesk-token", c.handleGenerateHelpdeskToken)
 		pr.Post("/helpdesk-token", c.handleGenerateHelpdeskToken)
 		pr.Post("/api/v1/auth/helpdesk-token", c.handleGenerateHelpdeskToken)
 		pr.Group(func(ssoAdmin chi.Router) {
-			pe := c.policyEngine
-			if pe == nil {
-				pe = rbac.NewPolicyEngine()
-			}
 			// Security (SEC-001): SSO domain ownership and test workbench require workspace Owner
 			// authority (ActionManage on ResourceWorkspace), fresh step-up auth, and FeatureSSOSAML.
 			ssoAdmin.Use(rbac.RequirePolicy(pe, rbac.ActionManage, rbac.ResourceWorkspace))

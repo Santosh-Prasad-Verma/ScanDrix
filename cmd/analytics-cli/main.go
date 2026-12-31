@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/config"
 	"github.com/scandrix/backend/internal/database"
 )
@@ -66,12 +68,23 @@ func main() {
 		}
 	}
 
+	var scopedWSID uuid.UUID
+	trimmedOrg := strings.TrimSpace(workspaceID)
+	if trimmedOrg != "" {
+		parsed, err := uuid.Parse(trimmedOrg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid -org workspace UUID %q: %v\n", trimmedOrg, err)
+			os.Exit(1)
+		}
+		scopedWSID = parsed
+	}
+
 	fmt.Println("📊 ScanDrix Continuous Analytics Warehouse CLI")
 	fmt.Printf("   Window: %s to %s (%d days) | Batch Size: %d\n",
 		fromTime.Format("2006-01-02"), untilTime.Format("2006-01-02"), int(untilTime.Sub(fromTime).Hours()/24), batchSize)
 
-	if workspaceID != "" {
-		fmt.Printf("   Scoped Workspace: %s\n", workspaceID)
+	if scopedWSID != uuid.Nil {
+		fmt.Printf("   Scoped Workspace: %s\n", scopedWSID.String())
 	} else {
 		fmt.Println("   Scoped: All active workspaces")
 	}
@@ -80,15 +93,28 @@ func main() {
 	var totalReviews int
 	var totalFindings int
 
-	reviewCountQuery := `SELECT COUNT(*) FROM pull_request_reviews WHERE created_at >= $1 AND created_at <= $2`
-	if err := dbClient.Pool.QueryRow(ctx, reviewCountQuery, fromTime, untilTime).Scan(&totalReviews); err != nil {
-		// Fallback to unbounded query if created_at filtering errors
-		_ = dbClient.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM pull_request_reviews`).Scan(&totalReviews)
-	}
-
-	findingCountQuery := `SELECT COUNT(*) FROM code_findings WHERE created_at >= $1 AND created_at <= $2`
-	if err := dbClient.Pool.QueryRow(ctx, findingCountQuery, fromTime, untilTime).Scan(&totalFindings); err != nil {
-		_ = dbClient.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM code_findings`).Scan(&totalFindings)
+	if scopedWSID != uuid.Nil {
+		reviewCountQuery := `SELECT COUNT(*) FROM pull_request_reviews WHERE workspace_id = $1 AND created_at >= $2 AND created_at <= $3`
+		if err := dbClient.Pool.QueryRow(ctx, reviewCountQuery, scopedWSID, fromTime, untilTime).Scan(&totalReviews); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed querying pull_request_reviews for workspace %s: %v\n", scopedWSID, err)
+			os.Exit(1)
+		}
+		findingCountQuery := `SELECT COUNT(*) FROM code_findings WHERE workspace_id = $1 AND created_at >= $2 AND created_at <= $3`
+		if err := dbClient.Pool.QueryRow(ctx, findingCountQuery, scopedWSID, fromTime, untilTime).Scan(&totalFindings); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed querying code_findings for workspace %s: %v\n", scopedWSID, err)
+			os.Exit(1)
+		}
+	} else {
+		reviewCountQuery := `SELECT COUNT(*) FROM pull_request_reviews WHERE created_at >= $1 AND created_at <= $2`
+		if err := dbClient.Pool.QueryRow(ctx, reviewCountQuery, fromTime, untilTime).Scan(&totalReviews); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed querying pull_request_reviews: %v\n", err)
+			os.Exit(1)
+		}
+		findingCountQuery := `SELECT COUNT(*) FROM code_findings WHERE created_at >= $1 AND created_at <= $2`
+		if err := dbClient.Pool.QueryRow(ctx, findingCountQuery, fromTime, untilTime).Scan(&totalFindings); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed querying code_findings: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	if showReport {

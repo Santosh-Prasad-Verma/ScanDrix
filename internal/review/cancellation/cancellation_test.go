@@ -44,6 +44,17 @@ func TestCancellationSignal_Serialization(t *testing.T) {
 	}
 }
 
+func TestFormatWorkspaceChannel(t *testing.T) {
+	chA := FormatWorkspaceChannel("11111111-1111-1111-1111-111111111111", "acme/repo", 42)
+	chB := FormatWorkspaceChannel("22222222-2222-2222-2222-222222222222", "acme/repo", 42)
+	if chA == chB {
+		t.Fatalf("expected distinct channels across workspaces, both were %s", chA)
+	}
+	if chA != "cancel:pr:11111111-1111-1111-1111-111111111111:acme/repo:42" {
+		t.Fatalf("unexpected workspace channel: %s", chA)
+	}
+}
+
 func TestWatchSuperseded_NilRedis(t *testing.T) {
 	called := false
 	cleanup := WatchSuperseded(context.Background(), nil, "owner/repo", "123", 42, "old_sha", func(newerSHA string) {
@@ -52,5 +63,13 @@ func TestWatchSuperseded_NilRedis(t *testing.T) {
 	cleanup()
 	if called {
 		t.Errorf("should not be called for nil redis")
+	}
+
+	cleanupWS := WatchSupersededForWorkspace(context.Background(), nil, "ws-1", "owner/repo", "123", 42, "old_sha", func(newerSHA string) {
+		called = true
+	})
+	cleanupWS()
+	if called {
+		t.Errorf("should not be called for nil redis (workspace-scoped)")
 	}
 }

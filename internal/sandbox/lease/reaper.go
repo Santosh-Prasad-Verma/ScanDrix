@@ -175,7 +175,8 @@ func (r *SandboxLeaseReaper) ReapExpiredLeases(ctx context.Context) error {
 
 				if lease.SandboxID != "" && lease.State != StateInvalidated {
 					if err := r.killRemoteSandbox(ctx, lease); err != nil {
-						slog.Warn("SandboxLeaseReaper: failed killing remote sandbox", "sandbox_id", lease.SandboxID, "provider", lease.ProviderName, "error", err)
+						slog.Warn("SandboxLeaseReaper: failed killing remote sandbox; retaining lease row for retry", "sandbox_id", lease.SandboxID, "provider", lease.ProviderName, "error", err)
+						return err
 					}
 				}
 
@@ -541,7 +542,8 @@ func (r *SandboxLeaseReaper) KillIdleSandboxes(ctx context.Context) error {
 
 		if lease.SandboxID != "" {
 			if err := r.killRemoteSandbox(ctx, lease); err != nil {
-				slog.Warn("SandboxLeaseReaper: failed killing idle remote sandbox", "sandbox_id", lease.SandboxID, "provider", lease.ProviderName, "error", err)
+				slog.Warn("SandboxLeaseReaper: failed killing idle remote sandbox; retaining lease row for retry", "sandbox_id", lease.SandboxID, "provider", lease.ProviderName, "error", err)
+				return err
 			}
 		}
 

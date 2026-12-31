@@ -9,7 +9,9 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -390,6 +392,16 @@ func (c *SSOConfigController) handleStartTest(w http.ResponseWriter, r *http.Req
 	}
 	if c.repo != nil {
 		if existing, eErr := c.repo.GetSSOConfig(r.Context(), wsID); eErr == nil && existing != nil {
+			savedIssuer := strings.TrimRight(strings.TrimSpace(existing.Provider.Issuer), "/")
+			savedTokenURL := strings.TrimRight(strings.TrimSpace(existing.Provider.TokenURL), "/")
+			savedClientID := strings.TrimSpace(existing.Provider.ClientID)
+			reqIssuer := strings.TrimRight(testCfg.OIDCIssuer, "/")
+			reqTokenURL := strings.TrimRight(testCfg.TokenURL, "/")
+
+			callerOverrodeIssuer := reqIssuer != "" && (savedIssuer == "" || reqIssuer != savedIssuer)
+			callerOverrodeTokenURL := reqTokenURL != "" && (savedTokenURL == "" || reqTokenURL != savedTokenURL)
+			callerOverrodeClientID := testCfg.ClientID != "" && (savedClientID == "" || testCfg.ClientID != savedClientID)
+
 			if testCfg.IdPCertPEM == "" {
 				testCfg.IdPCertPEM = strings.TrimSpace(existing.Provider.IdPCert)
 			}
@@ -400,16 +412,26 @@ func (c *SSOConfigController) handleStartTest(w http.ResponseWriter, r *http.Req
 				testCfg.OIDCIssuer = strings.TrimSpace(existing.Provider.Issuer)
 			}
 			if testCfg.ClientID == "" {
-				testCfg.ClientID = strings.TrimSpace(existing.Provider.ClientID)
-			}
-			if testCfg.ClientSecret == "" {
-				testCfg.ClientSecret = strings.TrimSpace(existing.Provider.ClientSecret)
+				testCfg.ClientID = savedClientID
 			}
 			if testCfg.TokenURL == "" {
-				testCfg.TokenURL = strings.TrimSpace(existing.Provider.TokenURL)
+				testCfg.TokenURL = savedTokenURL
+			}
+			// Never attach the saved provider ClientSecret when the caller overrides
+			// token_url, issuer, or client_id away from the saved configuration.
+			if testCfg.ClientSecret == "" && !callerOverrodeTokenURL && !callerOverrodeIssuer && !callerOverrodeClientID && savedTokenURL != "" {
+				testCfg.ClientSecret = strings.TrimSpace(existing.Provider.ClientSecret)
 			}
 		}
 	}
+
+	bindBytes := make([]byte, 32)
+	if _, rErr := rand.Read(bindBytes); rErr != nil {
+		writeSSOError(w, http.StatusInternalServerError, "failed initializing SSO test session binding")
+		return
+	}
+	bindToken := hex.EncodeToString(bindBytes)
+	testCfg.CallbackBindHash = sso.HashCallbackBindToken(bindToken)
 
 	createdBy := actorEmailFromContext(r.Context())
 	if createdBy == "" {
@@ -417,9 +439,10 @@ func (c *SSOConfigController) handleStartTest(w http.ResponseWriter, r *http.Req
 	}
 	session, err := c.authCtrl.testWorkbench.CreateSessionWithConfig(r.Context(), wsID, pType, endpoint, req.Domains, createdBy, testCfg)
 	if err != nil {
-		writeSSOError(w, http.StatusInternalServerError, err.Error())
+		writeSSOError(w, http.StatusInternalServerError, "failed creating SSO test session")
 		return
 	}
+	setAuthCookie(w, r, "scandrix_sso_test_bind", bindToken, int(sso.DefaultTestSessionTTL.Seconds()))
 
 	parsedURL, parseErr := url.Parse(endpoint)
 	if parseErr != nil {

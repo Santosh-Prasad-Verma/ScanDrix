@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/scandrix/backend/internal/billing/razorpay"
@@ -78,27 +79,77 @@ func (c *PaymentReconciliationCron) Run(ctx context.Context) error {
 		if c.client != nil {
 			var isPaid bool
 			var capturedPaymentID string
+			var fraudStatus string
 
 			// 1. Check if client supports FetchOrderPayments (GET /v1/orders/:id/payments)
 			if fetcher, ok := c.client.(PaymentOrderPaymentsFetcher); ok {
 				payments, err := fetcher.FetchOrderPayments(ctx, tx.OrderID)
 				if err == nil {
 					for _, p := range payments {
-						if p.Status == "captured" {
-							isPaid = true
+						if p.Status != "captured" {
+							continue
+						}
+						if p.OrderID == "" || p.OrderID != tx.OrderID {
+							slog.Warn("Reconciliation skipped payment with mismatched order_id",
+								"expected_order_id", tx.OrderID, "provider_order_id", p.OrderID, "payment_id", p.ID)
+							continue
+						}
+						if tx.Amount <= 0 || p.Amount != tx.Amount {
+							slog.Warn("Reconciliation detected payment amount mismatch",
+								"workspace_id", tx.WorkspaceID, "order_id", tx.OrderID, "payment_id", p.ID,
+								"expected_amount", tx.Amount, "paid_amount", p.Amount)
+							fraudStatus = "amount_mismatch_fraud"
 							capturedPaymentID = p.ID
 							break
 						}
+						if tx.Currency == "" || p.Currency == "" || !strings.EqualFold(p.Currency, tx.Currency) {
+							slog.Warn("Reconciliation detected payment currency mismatch",
+								"workspace_id", tx.WorkspaceID, "order_id", tx.OrderID, "payment_id", p.ID,
+								"expected_currency", tx.Currency, "paid_currency", p.Currency)
+							fraudStatus = "currency_mismatch_fraud"
+							capturedPaymentID = p.ID
+							break
+						}
+						isPaid = true
+						capturedPaymentID = p.ID
+						break
 					}
 				}
 			}
 
-			// 2. Check Order Status
+			if fraudStatus != "" {
+				if err := c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, capturedPaymentID, fraudStatus, "Reconciled via Razorpay API: payment mismatch detected"); err != nil {
+					slog.Error("CRITICAL RECONCILIATION ERROR recording mismatch status", "order_id", tx.OrderID, "status", fraudStatus, "error", err)
+				}
+				continue
+			}
+
+			// 2. Check Order Status + verify captured payment identity, amount, and currency before upgrading.
 			if !isPaid {
 				order, err := c.client.FetchOrder(ctx, tx.OrderID)
 				if err == nil && order != nil {
 					if order.Status == "paid" {
-						isPaid = true
+						if order.ID != tx.OrderID || tx.Amount <= 0 || order.Amount != tx.Amount || tx.Currency == "" || !strings.EqualFold(order.Currency, tx.Currency) {
+							slog.Warn("Reconciliation skipped paid order due to identity/amount/currency mismatch",
+								"workspace_id", tx.WorkspaceID, "order_id", tx.OrderID, "provider_order_id", order.ID,
+								"expected_amount", tx.Amount, "order_amount", order.Amount,
+								"expected_currency", tx.Currency, "order_currency", order.Currency)
+							continue
+						}
+						if tx.PaymentID != "" {
+							p, pErr := c.client.FetchPayment(ctx, tx.PaymentID)
+							if pErr == nil && p != nil && p.Status == "captured" &&
+								p.OrderID == tx.OrderID && p.Amount == tx.Amount && strings.EqualFold(p.Currency, tx.Currency) {
+								isPaid = true
+								capturedPaymentID = p.ID
+							} else {
+								slog.Warn("Reconciliation skipped paid order because payment verification failed or mismatched",
+									"workspace_id", tx.WorkspaceID, "order_id", tx.OrderID, "payment_id", tx.PaymentID, "error", pErr)
+							}
+						} else {
+							slog.Warn("Reconciliation skipped paid order lacking a verified captured payment",
+								"workspace_id", tx.WorkspaceID, "order_id", tx.OrderID)
+						}
 					} else if order.Status == "attempted" && time.Since(tx.CreatedAt) > 24*time.Hour {
 						_ = c.repo.ReconcileTransactionLedger(ctx, tx.WorkspaceID, tx.OrderID, tx.PaymentID, "failed", "Reconciled via Razorpay API: order expired after 24h")
 						slog.Info("Transaction ledger reconciled to failed", "order_id", tx.OrderID, "workspace_id", tx.WorkspaceID)

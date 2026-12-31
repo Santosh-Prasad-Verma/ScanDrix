@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/api/controllers"
@@ -33,15 +35,25 @@ func (s *stubResetAuthRepo) GetUserByEmail(_ context.Context, email string) (*da
 
 type recordingDetailsMailer struct {
 	mailer.NoopSender
+	mu           sync.Mutex
 	detailsCalls []templates.PasswordResetDetails
 }
 
 func (m *recordingDetailsMailer) SendPasswordResetWithDetailsEmail(_ context.Context, recipientEmail string, details templates.PasswordResetDetails) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.LastRecipient = recipientEmail
 	m.LastResetURL = details.ResetURL
 	m.LastSubject = "Reset your ScanDrix Password"
 	m.detailsCalls = append(m.detailsCalls, details)
 	return nil
+}
+
+func (m *recordingDetailsMailer) snapshot() (string, []templates.PasswordResetDetails) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copied := append([]templates.PasswordResetDetails(nil), m.detailsCalls...)
+	return m.LastResetURL, copied
 }
 
 func TestForgotPasswordRedactsTokenLogs(t *testing.T) {
@@ -77,21 +89,26 @@ func TestForgotPasswordRedactsTokenLogs(t *testing.T) {
 
 	ctrl.Routes().ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
-	require.NotEmpty(t, mailSpy.LastResetURL, "mailer must have received reset URL")
+	var resetURL string
+	var detailsCalls []templates.PasswordResetDetails
+	require.Eventually(t, func() bool {
+		resetURL, detailsCalls = mailSpy.snapshot()
+		return resetURL != "" && len(detailsCalls) == 1
+	}, 2*time.Second, 10*time.Millisecond, "mailer must have received reset URL asynchronously")
 
 	logs := logBuf.String()
 	assert.NotContains(t, logs, "reset_url", "logs must never contain reset_url field")
 	assert.NotContains(t, logs, "/reset-password?token=", "logs must never contain password reset URL path with token")
-	assert.NotContains(t, logs, mailSpy.LastResetURL, "logs must never contain secret reset URL/token")
-	if idx := strings.Index(mailSpy.LastResetURL, "token="); idx != -1 {
-		secretToken := mailSpy.LastResetURL[idx+len("token="):]
+	assert.NotContains(t, logs, resetURL, "logs must never contain secret reset URL/token")
+	if idx := strings.Index(resetURL, "token="); idx != -1 {
+		secretToken := resetURL[idx+len("token="):]
 		assert.NotEmpty(t, secretToken)
 		assert.NotContains(t, logs, secretToken, "logs must never contain raw password reset token")
 	}
 
-	require.Len(t, mailSpy.detailsCalls, 1, "forgot-password should dispatch detailed reset notice")
-	assert.Equal(t, "203.0.113.77", mailSpy.detailsCalls[0].IPAddress)
-	assert.Contains(t, mailSpy.detailsCalls[0].Device, "Chrome/130.0")
+	require.Len(t, detailsCalls, 1, "forgot-password should dispatch detailed reset notice")
+	assert.Equal(t, "203.0.113.77", detailsCalls[0].IPAddress)
+	assert.Contains(t, detailsCalls[0].Device, "Chrome/130.0")
 }
 
 func TestForgotPasswordRejectsHeaderOriginPoisoning(t *testing.T) {
@@ -121,7 +138,12 @@ func TestForgotPasswordRejectsHeaderOriginPoisoning(t *testing.T) {
 
 	ctrl.Routes().ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
-	require.True(t, strings.HasPrefix(mailSpy.LastResetURL, "https://app.scandrix.dev/"),
-		"reset link must use allowlisted frontend origin, got %s", mailSpy.LastResetURL)
-	assert.NotContains(t, mailSpy.LastResetURL, "attacker-phish.example")
+	var resetURL string
+	require.Eventually(t, func() bool {
+		resetURL, _ = mailSpy.snapshot()
+		return resetURL != ""
+	}, 2*time.Second, 10*time.Millisecond, "mailer must have received reset URL asynchronously")
+	require.True(t, strings.HasPrefix(resetURL, "https://app.scandrix.dev/"),
+		"reset link must use allowlisted frontend origin, got %s", resetURL)
+	assert.NotContains(t, resetURL, "attacker-phish.example")
 }

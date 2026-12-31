@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/scandrix/backend/internal/queue/relay"
 	"github.com/scandrix/backend/internal/webhooks/controllers"
 	"github.com/scandrix/backend/internal/webhooks/ingestion"
@@ -301,9 +302,11 @@ func TestBillingController(t *testing.T) {
 		return req
 	}
 
+	orgID := uuid.NewString()
+
 	// 1. payment-failed
 	pfReq := makeSignedReq("/billing/webhook/payment-failed", map[string]any{
-		"organizationId": "org-123",
+		"organizationId": orgID,
 		"amount":         299.00,
 		"currency":       "USD",
 		"failureReason":  "Insufficient funds",
@@ -314,9 +317,33 @@ func TestBillingController(t *testing.T) {
 		t.Fatalf("expected 200 ok for payment-failed, got %d: %s", w.Code, w.Body.String())
 	}
 
+	// 1b. invalid non-UUID org ID -> 400
+	badUUIDReq := makeSignedReq("/billing/webhook/payment-failed", map[string]any{
+		"organizationId": "org-123",
+		"amount":         299.00,
+		"currency":       "USD",
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, badUUIDReq)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-UUID organizationId, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// 1c. x-razorpay-signature must be rejected on internal billing webhook -> 401
+	rzpBody, _ := json.Marshal(map[string]any{"organizationId": orgID, "planType": "ENTERPRISE"})
+	rzpMac := hmac.New(sha256.New, []byte(secret))
+	rzpMac.Write(rzpBody)
+	rzpReq := httptest.NewRequest(http.MethodPost, "/billing/webhook/plan-changed", bytes.NewReader(rzpBody))
+	rzpReq.Header.Set("x-razorpay-signature", hex.EncodeToString(rzpMac.Sum(nil)))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, rzpReq)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for x-razorpay-signature on internal billing webhook, got %d: %s", w.Code, w.Body.String())
+	}
+
 	// 2. trial-expiring
 	teReq := makeSignedReq("/billing/webhook/trial-expiring", map[string]any{
-		"organizationId": "org-123",
+		"organizationId": orgID,
 		"daysRemaining":  3,
 	})
 	w = httptest.NewRecorder()
@@ -327,7 +354,7 @@ func TestBillingController(t *testing.T) {
 
 	// 3. plan-changed
 	pcReq := makeSignedReq("/billing/webhook/plan-changed", map[string]any{
-		"organizationId": "org-123",
+		"organizationId": orgID,
 		"planType":       "ENTERPRISE",
 	})
 	w = httptest.NewRecorder()

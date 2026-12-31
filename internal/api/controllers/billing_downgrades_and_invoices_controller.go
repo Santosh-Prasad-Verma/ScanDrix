@@ -26,6 +26,10 @@ type billingDowngradeLedger interface {
 	DowngradeWorkspacePlanWithCredit(ctx context.Context, wsID uuid.UUID, planTier string, maxSeats int, expiresAt time.Time, features []string, orderID, paymentID string, deltaCreditsUSD int, reason string) error
 }
 
+type billingPaidTxReader interface {
+	GetLatestCapturedSubscriptionTransaction(ctx context.Context, wsID uuid.UUID) (*models.BillingTransaction, bool, error)
+}
+
 type downgradeCalculation struct {
 	normCurrent     license.LicenseTier
 	normTarget      license.LicenseTier
@@ -34,9 +38,9 @@ type downgradeCalculation struct {
 	deltaCreditsUSD int
 }
 
-func computeDowngradeProration(currentPlan *models.WorkspacePlanDetails, targetPlanRaw, currencyRaw string, plans []models.PlanConfiguration, now time.Time) (*downgradeCalculation, int, string) {
+func validateDowngradeEligibility(currentPlan *models.WorkspacePlanDetails, targetPlanRaw string, now time.Time) (license.LicenseTier, license.LicenseTier, int, string) {
 	if currentPlan == nil {
-		return nil, http.StatusInternalServerError, "failed querying workspace plan details"
+		return "", "", http.StatusInternalServerError, "failed querying workspace plan details"
 	}
 
 	trimmedTarget := strings.TrimSpace(targetPlanRaw)
@@ -44,69 +48,138 @@ func computeDowngradeProration(currentPlan *models.WorkspacePlanDetails, targetP
 		trimmedTarget = string(license.TierCommunity)
 	}
 	if !license.IsRecognizedTier(trimmedTarget) {
-		return nil, http.StatusBadRequest, "invalid target plan tier"
+		return "", "", http.StatusBadRequest, "invalid target plan tier"
 	}
 
 	normCurrent := license.NormalizeTier(license.LicenseTier(currentPlan.PlanTier))
 	normTarget := license.NormalizeTier(license.LicenseTier(trimmedTarget))
 
 	if license.TierRank(normCurrent) == 0 {
-		return nil, http.StatusBadRequest, "workspace is already on the free Community plan"
+		return "", "", http.StatusBadRequest, "workspace is already on the free Community plan"
 	}
 	if currentPlan.IsExpired || strings.EqualFold(currentPlan.SubscriptionStatus, "EXPIRED") || currentPlan.ExpiresAt.IsZero() || !currentPlan.ExpiresAt.After(now) {
-		return nil, http.StatusBadRequest, "active unpaid or expired subscription cannot be downgraded for proration"
+		return "", "", http.StatusBadRequest, "active unpaid or expired subscription cannot be downgraded for proration"
 	}
 	if license.TierRank(normTarget) >= license.TierRank(normCurrent) {
-		return nil, http.StatusBadRequest, "target_plan must be strictly lower than current plan tier"
+		return "", "", http.StatusBadRequest, "target_plan must be strictly lower than current plan tier"
+	}
+	return normCurrent, normTarget, 0, ""
+}
+
+func computeDowngradeProration(currentPlan *models.WorkspacePlanDetails, paidTx *models.BillingTransaction, hasClawback bool, targetPlanRaw string, plans []models.PlanConfiguration, now time.Time) (*downgradeCalculation, int, string) {
+	normCurrent, normTarget, errCode, errMsg := validateDowngradeEligibility(currentPlan, targetPlanRaw, now)
+	if errCode != 0 {
+		return nil, errCode, errMsg
 	}
 
-	currency := strings.ToUpper(strings.TrimSpace(currencyRaw))
-	if currency != "USD" {
-		currency = "INR"
+	// Proration credits must come strictly from an actual captured, unrefunded payment transaction.
+	if paidTx == nil {
+		return nil, http.StatusBadRequest, "verified captured payment transaction required for downgrade proration"
+	}
+	txStatus := strings.ToLower(strings.TrimSpace(paidTx.Status))
+	if txStatus != "captured" && txStatus != "paid" {
+		return nil, http.StatusBadRequest, "refunded or disputed subscription cannot receive proration credits"
+	}
+	if hasClawback {
+		return nil, http.StatusBadRequest, "subscription transaction has a refund or chargeback clawback and cannot receive proration credits"
+	}
+	if paidTx.Amount <= 0 {
+		return nil, http.StatusBadRequest, "trial, free, or zero-amount subscriptions are not eligible for downgrade proration credits"
 	}
 
-	var currentRate, targetRate float64
-	var currentUSD, targetUSD int64
+	currency := strings.ToUpper(strings.TrimSpace(paidTx.Currency))
+	if currency != "USD" && currency != "INR" {
+		return nil, http.StatusBadRequest, "unsupported transaction currency for downgrade proration"
+	}
+
+	var catalogCurrentINR, catalogCurrentUSD int64
 	var targetConfig *models.PlanConfiguration
 	for i := range plans {
 		p := &plans[i]
 		pTier := license.NormalizeTier(license.LicenseTier(p.Tier))
 		if pTier == normCurrent {
-			currentUSD = p.AmountUSD
-			if currency == "USD" {
-				currentRate = float64(p.AmountUSD) / 100.0
-			} else {
-				currentRate = float64(p.AmountINR) / 100.0
-			}
+			catalogCurrentINR = p.AmountINR
+			catalogCurrentUSD = p.AmountUSD
 		}
 		if pTier == normTarget {
-			targetUSD = p.AmountUSD
 			targetConfig = p
-			if currency == "USD" {
-				targetRate = float64(p.AmountUSD) / 100.0
-			} else {
-				targetRate = float64(p.AmountINR) / 100.0
-			}
 		}
 	}
 
 	totalCycleDays := 30
 	duration := currentPlan.ExpiresAt.Sub(now)
 	daysRemaining := int(duration.Hours() / 24)
-	if daysRemaining > 31 {
+	isAnnual := strings.EqualFold(paidTx.BillingInterval, "annual") || strings.EqualFold(paidTx.BillingInterval, "yearly") || daysRemaining > 31
+	if isAnnual {
 		totalCycleDays = 365
+		if catalogCurrentINR > 0 && catalogCurrentUSD > 0 {
+			catalogCurrentINR = (catalogCurrentINR * 12 * 80) / 100
+			catalogCurrentUSD = (catalogCurrentUSD * 12 * 80) / 100
+		}
+	}
+	if daysRemaining > totalCycleDays {
+		daysRemaining = totalCycleDays
 	}
 
+	qty := int64(paidTx.Quantity)
+	if qty <= 0 {
+		qty = 1
+	}
+
+	var targetAmountMinor int64
+	var targetUSDMinor int64
+	if targetConfig != nil && license.TierRank(normTarget) > 0 {
+		if currency == "USD" {
+			unit := targetConfig.AmountUSD
+			if isAnnual && targetConfig.AnnualAmountUSD != nil {
+				unit = *targetConfig.AnnualAmountUSD
+			} else if isAnnual {
+				unit = (unit * 12 * 80) / 100
+			}
+			targetAmountMinor = unit * qty
+		} else {
+			unit := targetConfig.AmountINR
+			if isAnnual && targetConfig.AnnualAmountINR != nil {
+				unit = *targetConfig.AnnualAmountINR
+			} else if isAnnual {
+				unit = (unit * 12 * 80) / 100
+			}
+			targetAmountMinor = unit * qty
+		}
+		unitUSD := targetConfig.AmountUSD
+		if isAnnual && targetConfig.AnnualAmountUSD != nil {
+			unitUSD = *targetConfig.AnnualAmountUSD
+		} else if isAnnual {
+			unitUSD = (unitUSD * 12 * 80) / 100
+		}
+		targetUSDMinor = unitUSD * qty
+	}
+
+	currentRate := float64(paidTx.Amount) / 100.0
+	targetRate := float64(targetAmountMinor) / 100.0
+
 	var proratedCredit float64
-	if daysRemaining > 0 && currentRate > targetRate {
+	if daysRemaining > 0 && paidTx.Amount > targetAmountMinor {
 		dailyDiff := (currentRate - targetRate) / float64(totalCycleDays)
 		proratedCredit = math.Round(dailyDiff*float64(daysRemaining)*100) / 100
 	}
 
 	deltaCreditsUSD := 0
-	if daysRemaining > 0 && currentUSD > targetUSD {
-		usdDiff := float64(currentUSD - targetUSD)
-		deltaCreditsUSD = int(math.Round((usdDiff / float64(totalCycleDays)) * float64(daysRemaining)))
+	if daysRemaining > 0 && paidTx.Amount > targetAmountMinor {
+		if currency == "USD" {
+			usdDiff := float64(paidTx.Amount - targetAmountMinor)
+			deltaCreditsUSD = int(math.Round((usdDiff / float64(totalCycleDays)) * float64(daysRemaining)))
+		} else if catalogCurrentINR > 0 && catalogCurrentUSD > 0 {
+			paidRatio := float64(paidTx.Amount) / float64(catalogCurrentINR*qty)
+			if paidRatio > 1.0 {
+				paidRatio = 1.0
+			}
+			effectivePaidUSD := float64(catalogCurrentUSD*qty) * paidRatio
+			usdDiff := effectivePaidUSD - float64(targetUSDMinor)
+			if usdDiff > 0 {
+				deltaCreditsUSD = int(math.Round((usdDiff / float64(totalCycleDays)) * float64(daysRemaining)))
+			}
+		}
 	}
 
 	return &downgradeCalculation{
@@ -128,6 +201,19 @@ func computeDowngradeProration(currentPlan *models.WorkspacePlanDetails, targetP
 		},
 		deltaCreditsUSD: deltaCreditsUSD,
 	}, 0, ""
+}
+
+func (c *BillingController) loadPaidTxForDowngrade(ctx context.Context, wsID uuid.UUID) (*models.BillingTransaction, bool, int, string) {
+	reader, ok := c.repo.(billingPaidTxReader)
+	if !ok || reader == nil {
+		return nil, false, http.StatusBadRequest, "verified captured payment transaction required for downgrade proration"
+	}
+	paidTx, hasClawback, err := reader.GetLatestCapturedSubscriptionTransaction(ctx, wsID)
+	if err != nil {
+		slog.Error("Failed loading captured subscription transaction for downgrade proration", "workspace_id", wsID, "error", err)
+		return nil, false, http.StatusInternalServerError, "failed verifying subscription payment history"
+	}
+	return paidTx, hasClawback, 0, ""
 }
 
 func (c *BillingController) handleCalculateDowngradeProration(w http.ResponseWriter, r *http.Request) {
@@ -154,8 +240,14 @@ func (c *BillingController) handleCalculateDowngradeProration(w http.ResponseWri
 		return
 	}
 
+	paidTx, hasClawback, txCode, txMsg := c.loadPaidTxForDowngrade(r.Context(), wsID)
+	if txCode != 0 {
+		writeJSONError(w, r, txCode, txMsg, nil)
+		return
+	}
+
 	plans, _ := c.repo.ListPlanConfigurations(r.Context())
-	calc, errCode, errMsg := computeDowngradeProration(currentPlan, req.TargetPlan, req.Currency, plans, time.Now().UTC())
+	calc, errCode, errMsg := computeDowngradeProration(currentPlan, paidTx, hasClawback, req.TargetPlan, plans, time.Now().UTC())
 	if errCode != 0 {
 		writeJSONError(w, r, errCode, errMsg, nil)
 		return
@@ -190,18 +282,16 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 	}
 
 	now := time.Now().UTC()
-	plans, _ := c.repo.ListPlanConfigurations(r.Context())
-	calc, errCode, errMsg := computeDowngradeProration(currentPlan, req.TargetPlan, "", plans, now)
-	if errCode != 0 {
-		writeJSONError(w, r, errCode, errMsg, nil)
-		return
-	}
-
-	targetTier := string(calc.normTarget)
 	expiresAt := currentPlan.ExpiresAt
 	ledgerStore, hasLedgerStore := c.repo.(billingDowngradeLedger)
 
 	if !req.ImmediateEffect {
+		_, normTarget, errCode, errMsg := validateDowngradeEligibility(currentPlan, req.TargetPlan, now)
+		if errCode != 0 {
+			writeJSONError(w, r, errCode, errMsg, nil)
+			return
+		}
+		targetTier := string(normTarget)
 		if !hasLedgerStore {
 			writeJSONError(w, r, http.StatusServiceUnavailable, "scheduled downgrade store unavailable", nil)
 			return
@@ -236,7 +326,7 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 			Success:              true,
 			NewPlanTier:          targetTier,
 			CreditBalanceAdded:   0,
-			Currency:             calc.proration.Currency,
+			Currency:             "INR",
 			Message:              "Scheduled plan downgrade to " + targetTier + " effective at period end.",
 			EffectiveAt:          expiresAt,
 			NextBillingDate:      expiresAt,
@@ -247,6 +337,19 @@ func (c *BillingController) handleConfirmDowngrade(w http.ResponseWriter, r *htt
 		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
+
+	paidTx, hasClawback, txCode, txMsg := c.loadPaidTxForDowngrade(r.Context(), wsID)
+	if txCode != 0 {
+		writeJSONError(w, r, txCode, txMsg, nil)
+		return
+	}
+	plans, _ := c.repo.ListPlanConfigurations(r.Context())
+	calc, errCode, errMsg := computeDowngradeProration(currentPlan, paidTx, hasClawback, req.TargetPlan, plans, now)
+	if errCode != 0 {
+		writeJSONError(w, r, errCode, errMsg, nil)
+		return
+	}
+	targetTier := string(calc.normTarget)
 
 	maxSeats := license.GetPlanQuota(calc.normTarget).MaxSeats
 	monthlyTokens := license.GetPlanQuota(calc.normTarget).MonthlyTokens

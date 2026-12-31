@@ -157,25 +157,36 @@ func (c *PublicTryController) handlePublicReviewPR(w http.ResponseWriter, r *htt
 		return
 	}
 
-	// Enforce Turnstile verification for direct callers when Turnstile is configured.
-	// Calls originating from the Next.js website BFF (/api/try-pr) verify Turnstile at the edge
-	// and authenticate via signed X-ScanDrix-Client-IP* HMAC headers.
-	if c.turnstileSecretKey != "" && !scandrixMiddleware.HasValidBFFSignature(r) {
-		if strings.TrimSpace(body.TurnstileToken) == "" {
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"code":    "bot_verification_required",
-				"message": "Bot verification challenge is required.",
-			})
-			return
-		}
-		if err := verifyTurnstileToken(r.Context(), c.turnstileSecretKey, body.TurnstileToken, clientIP); err != nil {
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"code":    "bot_verification_failed",
-				"message": "Bot verification challenge failed.",
-			})
-			return
+	// Enforce Turnstile verification for direct callers. Fail closed (503) in production
+	// when unconfigured. Calls originating from the Next.js website BFF (/api/try-pr)
+	// verify Turnstile at the edge and authenticate via signed X-ScanDrix-Client-IP* HMAC headers.
+	if !scandrixMiddleware.HasValidBFFSignature(r) {
+		if c.turnstileSecretKey == "" {
+			if isProductionEnv() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"code":    "bot_verification_unavailable",
+					"message": "Bot verification service is unavailable.",
+				})
+				return
+			}
+		} else {
+			if strings.TrimSpace(body.TurnstileToken) == "" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"code":    "bot_verification_required",
+					"message": "Bot verification challenge is required.",
+				})
+				return
+			}
+			if err := verifyTurnstileToken(r.Context(), c.turnstileSecretKey, body.TurnstileToken, clientIP); err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"code":    "bot_verification_failed",
+					"message": "Bot verification challenge failed.",
+				})
+				return
+			}
 		}
 	}
 

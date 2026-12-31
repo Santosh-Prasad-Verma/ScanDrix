@@ -199,7 +199,7 @@ func (v *QStashVerifier) Verify(signatureHeader string, rawBody []byte) error {
 		return fmt.Errorf("invalid Upstash-Signature")
 	}
 
-	if v.expectedCallbackURL != "" && claims.Subject != "" && claims.Subject != v.expectedCallbackURL {
+	if v.expectedCallbackURL != "" && claims.Subject != v.expectedCallbackURL {
 		return fmt.Errorf("qstash signature subject mismatch: got %q", claims.Subject)
 	}
 

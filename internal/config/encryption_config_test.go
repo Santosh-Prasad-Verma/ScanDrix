@@ -12,7 +12,7 @@ func TestConfigDetectsProductionAcrossEnvAliasesAndRequiresEncryptionKeys(t *tes
 		"ENVIRONMENT":                "",
 		"SCANDRIX_ENV":               "",
 		"GO_ENV":                     "",
-		"DATABASE_URL":               "postgres://localhost:5432/db",
+		"DATABASE_URL":               "postgres://localhost:5432/db?sslmode=require",
 		"JWT_SECRET":                 "a-sufficiently-long-test-secret-value",
 		"SMTP_HOST":                  "smtp.example.test",
 		"RABBITMQ_URL":               "amqps://prod_user:secret_prod_pass@mq.prod.internal:5671/vhost",

@@ -342,7 +342,6 @@ func (c *SystemController) handleGetVersion(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"version": c.version,
-		"commit":  resolveBuildSHA(),
 	})
 }
 

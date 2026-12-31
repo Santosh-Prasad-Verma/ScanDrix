@@ -5,14 +5,124 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"testing"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/storage"
 )
+
+const maxPlaywrightOutputBytes = 4 << 20 // 4 MiB
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	max       int
+	data      []byte
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.max - len(b.data)
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.data = append(b.data, p[:remaining]...)
+		b.truncated = true
+		return len(p), nil
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.data)
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make([]byte, len(b.data))
+	copy(cp, b.data)
+	return cp
+}
+
+func (b *limitedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}
+
+func verifyNetguardOptions() netguard.Options {
+	opts := netguard.StrictExternalOptions
+	if testing.Testing() || strings.EqualFold(os.Getenv("SCANDRIX_VERIFY_ALLOW_LOOPBACK"), "true") {
+		opts = netguard.Options{
+			AllowHTTPLoopback: true,
+			DisableRedirects:  true,
+		}
+	}
+	return opts
+}
+
+func validateVerifyTargets(targetBaseURL string, steps []JourneyStep) error {
+	opts := verifyNetguardOptions()
+	baseURL, err := netguard.Validate(strings.TrimSpace(targetBaseURL), opts)
+	if err != nil {
+		return fmt.Errorf("target base URL rejected by SSRF policy: %w", err)
+	}
+	for i, step := range steps {
+		rawStepURL := strings.TrimSpace(step.URL)
+		if rawStepURL == "" {
+			continue
+		}
+		lower := strings.ToLower(rawStepURL)
+		if strings.Contains(rawStepURL, "://") ||
+			strings.HasPrefix(rawStepURL, "//") ||
+			strings.HasPrefix(lower, "file:") ||
+			strings.HasPrefix(lower, "javascript:") ||
+			strings.HasPrefix(lower, "data:") ||
+			strings.HasPrefix(lower, "chrome:") {
+			if _, sErr := netguard.Validate(rawStepURL, opts); sErr != nil {
+				return fmt.Errorf("step %d URL rejected by SSRF policy: %w", i, sErr)
+			}
+			continue
+		}
+		ref, rErr := url.Parse(rawStepURL)
+		if rErr != nil {
+			return fmt.Errorf("step %d URL invalid: %w", i, rErr)
+		}
+		resolved := baseURL.ResolveReference(ref)
+		if _, sErr := netguard.Validate(resolved.String(), opts); sErr != nil {
+			return fmt.Errorf("step %d resolved URL rejected by SSRF policy: %w", i, sErr)
+		}
+		if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) || !strings.EqualFold(resolved.Host, baseURL.Host) {
+			return fmt.Errorf("step %d URL changes origin outside target base URL", i)
+		}
+	}
+	return nil
+}
+
+func safePlaywrightEnv() []string {
+	allow := []string{"PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH"}
+	env := make([]string, 0, len(allow))
+	for _, key := range allow {
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+		}
+	}
+	return env
+}
 
 // PlaywrightExecutionConfig sets bounded browser execution parameters.
 type PlaywrightExecutionConfig struct {
@@ -120,6 +230,12 @@ func ExecuteScenarioLocalPlaywright(
 			Summary: "target base URL unavailable; coding environment failed port readiness probe",
 		}
 	}
+	if vErr := validateVerifyTargets(cfg.TargetBaseURL, sc.Steps); vErr != nil {
+		return PlaywrightRunOutput{
+			Outcome: OutcomeBlocked,
+			Summary: RedactSecrets(vErr.Error(), cfg.KnownSecrets),
+		}
+	}
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		return PlaywrightRunOutput{
@@ -151,7 +267,18 @@ func ExecuteScenarioLocalPlaywright(
 	_ = os.WriteFile(runnerScript, []byte(playwrightNodeDriverJS), 0o600)
 
 	cmd := exec.CommandContext(ctx, nodeBin, runnerScript, specPath)
-	outBytes, runErr := cmd.CombinedOutput()
+	cmd.Env = safePlaywrightEnv()
+	outBuf := &limitedBuffer{max: maxPlaywrightOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	runErr := cmd.Run()
+	if outBuf.Truncated() {
+		return PlaywrightRunOutput{
+			Outcome: OutcomeFailed,
+			Summary: "Verify runner output exceeded 4 MiB memory cap",
+		}
+	}
+	outBytes := outBuf.Bytes()
 	outStr := strings.TrimSpace(string(outBytes))
 	if strings.Contains(outStr, "ERR_PLAYWRIGHT_MISSING") {
 		return PlaywrightRunOutput{
@@ -347,6 +474,10 @@ try {
     markers.push({ time_sec: tSec, label: step.action + (step.url || step.selector ? ' ' + (step.url || step.selector) : ''), kind: 'action', action_index: i });
     if (step.action === 'goto') {
       const target = step.url && step.url.startsWith('http') ? step.url : spec.targetUrl + (step.url || '/');
+      const parsedTarget = new URL(target);
+      if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+        throw new Error('blocked non-http verify target URL');
+      }
       await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 20000 });
     } else if (step.action === 'click') {
       await page.click(step.selector, { timeout: 10000 });

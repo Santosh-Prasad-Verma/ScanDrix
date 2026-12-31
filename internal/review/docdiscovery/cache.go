@@ -6,6 +6,7 @@
 package docdiscovery
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync"
@@ -15,11 +16,50 @@ import (
 const (
 	// DefaultDocTokenBudget defines the default maximum tokens allocated for documentation in reviewer prompts.
 	DefaultDocTokenBudget = 2500
+	// MaxDocCacheEntries bounds in-memory documentation snippets to prevent unbounded growth.
+	MaxDocCacheEntries = 2000
 )
 
-// DocSearchCache provides thread-safe caching and prompt pack assembly for third-party library documentation.
+type docScopeContextKey struct{}
+
+type docScope struct {
+	workspaceID string
+	visibility  string
+}
+
+// WithDocScope binds workspace ID and repository visibility onto ctx so docdiscovery caching
+// and singleflight coalescing remain isolated across tenants and visibility levels.
+func WithDocScope(ctx context.Context, workspaceID, visibility string) context.Context {
+	ws, vis := normalizeScope(workspaceID, visibility)
+	return context.WithValue(ctx, docScopeContextKey{}, docScope{workspaceID: ws, visibility: vis})
+}
+
+// DocScopeFromContext extracts normalized workspace ID and visibility scope from ctx.
+func DocScopeFromContext(ctx context.Context) (workspaceID, visibility string) {
+	if ctx != nil {
+		if sc, ok := ctx.Value(docScopeContextKey{}).(docScope); ok {
+			return sc.workspaceID, sc.visibility
+		}
+	}
+	return normalizeScope("", "")
+}
+
+func normalizeScope(workspaceID, visibility string) (string, string) {
+	ws := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(workspaceID)), "\x00", "")
+	if ws == "" {
+		ws = "global"
+	}
+	vis := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(visibility)), "\x00", "")
+	if vis == "" {
+		vis = "public"
+	}
+	return ws, vis
+}
+
+// DocSearchCache provides thread-safe, tenant-namespaced caching and prompt pack assembly
+// for third-party library documentation.
 type DocSearchCache struct {
-	cache map[string]DocumentationSnippet // key: packageName:version
+	cache map[string]DocumentationSnippet // key: ws\x00vis\x00packageName\x00version
 	ttl   time.Duration
 	mu    sync.RWMutex
 }
@@ -35,12 +75,20 @@ func NewDocSearchCache(ttl time.Duration) *DocSearchCache {
 	}
 }
 
-func cacheKey(pkg, version string) string {
-	return strings.ToLower(strings.TrimSpace(pkg)) + ":" + strings.TrimSpace(version)
+func cacheKeyForScope(workspaceID, visibility, pkg, version string) string {
+	ws, vis := normalizeScope(workspaceID, visibility)
+	cleanPkg := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(pkg)), "\x00", "")
+	cleanVer := strings.ReplaceAll(strings.TrimSpace(version), "\x00", "")
+	return ws + "\x00" + vis + "\x00" + cleanPkg + "\x00" + cleanVer
 }
 
-// PutSnippet stores a documentation snippet in the cache.
+// PutSnippet stores a documentation snippet in the global public cache namespace.
 func (c *DocSearchCache) PutSnippet(snippet DocumentationSnippet) {
+	c.PutSnippetForScope("", "public", snippet)
+}
+
+// PutSnippetForScope stores a documentation snippet isolated under workspaceID + visibility.
+func (c *DocSearchCache) PutSnippetForScope(workspaceID, visibility string, snippet DocumentationSnippet) {
 	if snippet.PackageName == "" {
 		return
 	}
@@ -51,20 +99,38 @@ func (c *DocSearchCache) PutSnippet(snippet DocumentationSnippet) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	k := cacheKey(snippet.PackageName, snippet.Version)
+	k := cacheKeyForScope(workspaceID, visibility, snippet.PackageName, snippet.Version)
+	if _, exists := c.cache[k]; !exists && len(c.cache) >= MaxDocCacheEntries {
+		now := time.Now().UTC()
+		for existingKey, existing := range c.cache {
+			if now.Sub(existing.FetchedAt) > c.ttl {
+				delete(c.cache, existingKey)
+			}
+		}
+		if len(c.cache) >= MaxDocCacheEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for existingKey, existing := range c.cache {
+				if first || existing.FetchedAt.Before(oldestTime) {
+					oldestKey = existingKey
+					oldestTime = existing.FetchedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(c.cache, oldestKey)
+			}
+		}
+	}
 	c.cache[k] = snippet
 }
 
-// GetSnippet retrieves a cached documentation snippet if present and fresh.
-func (c *DocSearchCache) GetSnippet(pkg, version string) (*DocumentationSnippet, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	k := cacheKey(pkg, version)
+func (c *DocSearchCache) getSnippetLocked(workspaceID, visibility, pkg, version string) (*DocumentationSnippet, bool) {
+	k := cacheKeyForScope(workspaceID, visibility, pkg, version)
 	s, found := c.cache[k]
 	if !found {
-		// Fallback without version constraint
-		kFallback := cacheKey(pkg, "")
+		kFallback := cacheKeyForScope(workspaceID, visibility, pkg, "")
 		s, found = c.cache[kFallback]
 		if !found {
 			return nil, false
@@ -79,8 +145,29 @@ func (c *DocSearchCache) GetSnippet(pkg, version string) (*DocumentationSnippet,
 	return &copied, true
 }
 
-// BuildDocumentationPack constructs a bounded documentation pack for the given dependencies.
+// GetSnippet retrieves a cached documentation snippet from the global public namespace if present and fresh.
+func (c *DocSearchCache) GetSnippet(pkg, version string) (*DocumentationSnippet, bool) {
+	return c.GetSnippetForScope("", "public", pkg, version)
+}
+
+// GetSnippetForScope retrieves a cached documentation snippet scoped by workspaceID + visibility.
+func (c *DocSearchCache) GetSnippetForScope(workspaceID, visibility, pkg, version string) (*DocumentationSnippet, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.getSnippetLocked(workspaceID, visibility, pkg, version)
+}
+
+// BuildDocumentationPack constructs a bounded documentation pack from the global public namespace.
 func (c *DocSearchCache) BuildDocumentationPack(
+	modifiedPackages []PackageDependency,
+	maxTokens int,
+) *DocumentationPack {
+	return c.BuildDocumentationPackForScope("", "public", modifiedPackages, maxTokens)
+}
+
+// BuildDocumentationPackForScope constructs a bounded documentation pack scoped by workspaceID + visibility.
+func (c *DocSearchCache) BuildDocumentationPackForScope(
+	workspaceID, visibility string,
 	modifiedPackages []PackageDependency,
 	maxTokens int,
 ) *DocumentationPack {
@@ -97,7 +184,7 @@ func (c *DocSearchCache) BuildDocumentationPack(
 
 	var matchedSnippets []DocumentationSnippet
 	for _, pkg := range modifiedPackages {
-		if s, ok := c.GetSnippet(pkg.Name, pkg.Version); ok {
+		if s, ok := c.getSnippetLocked(workspaceID, visibility, pkg.Name, pkg.Version); ok {
 			matchedSnippets = append(matchedSnippets, *s)
 		}
 	}

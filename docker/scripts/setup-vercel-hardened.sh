@@ -7,6 +7,12 @@ set -euo pipefail
 
 MODE="${MODE:-static}"
 BOOTSTRAP_DIR="${BOOTSTRAP_DIR:-/tmp/scandrix-bootstrap}"
+GITLEAKS_VERSION="v8.30.1"
+SEMGREP_VERSION="1.190.0"
+RUFF_VERSION="0.16.4"
+AST_GREP_VERSION="0.51.4"
+TYPESCRIPT_VERSION="5.9.3"
+ESLINT_VERSION="9.39.5"
 GUEST_USER="scandrix"
 GUEST_UID="10001"
 GUEST_GID="10001"
@@ -37,14 +43,19 @@ if [ "$MODE" = "static" ]; then
   if ! command -v node >/dev/null 2>&1; then
     apt-get install -y --no-install-recommends nodejs npm
   fi
-  pip3 install --break-system-packages --no-cache-dir semgrep ruff ast-grep-cli
-  npm install -g typescript eslint
+  pip3 install --break-system-packages --no-cache-dir \
+    "semgrep==${SEMGREP_VERSION}" \
+    "ruff==${RUFF_VERSION}" \
+    "ast-grep-cli==${AST_GREP_VERSION}"
+  npm install -g --no-audit --no-fund \
+    "typescript@${TYPESCRIPT_VERSION}" \
+    "eslint@${ESLINT_VERSION}"
   if ! command -v gitleaks >/dev/null 2>&1; then
     if ! command -v go >/dev/null 2>&1; then
       echo "error: install Go or place verified gitleaks at /usr/local/bin/gitleaks" >&2
       exit 1
     fi
-    GOBIN=/usr/local/bin go install github.com/zricethezav/gitleaks/v8@latest
+    GOBIN=/usr/local/bin go install "github.com/gitleaks/gitleaks/v8@${GITLEAKS_VERSION}"
   fi
   mkdir -p /opt/scandrix/rules
   cp -a "${BOOTSTRAP_DIR}/rules/." /opt/scandrix/rules/
@@ -54,7 +65,7 @@ else
   mkdir -p /opt/scandrix-verify
   cd /opt/scandrix-verify
   npm init -y >/dev/null 2>&1
-  npm install playwright@1.52.0
+  npm install --no-audit --no-fund playwright@1.52.0
   npx playwright install-deps chromium
   npx playwright install chromium
   chmod -R a+rX /opt/scandrix-verify

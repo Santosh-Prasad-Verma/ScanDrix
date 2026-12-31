@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -443,6 +445,10 @@ func (c *WorkspacePlatformController) HandleCreateStripeCheckout(w http.Response
 		writeJSONError(w, r, http.StatusBadRequest, "quantity exceeds maximum seat limit", nil)
 		return
 	}
+	if spec.CreditsPerUnit > math.MaxInt64/qty {
+		writeJSONError(w, r, http.StatusBadRequest, "calculated credit total overflows supported range", nil)
+		return
+	}
 	customerID, err := c.resolveWorkspaceStripeCustomerID(r, wsID)
 	if err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, "failed resolving workspace Stripe customer", err)
@@ -463,10 +469,12 @@ func (c *WorkspacePlatformController) HandleCreateStripeCheckout(w http.Response
 	})
 	if err != nil {
 		status := http.StatusBadGateway
-		if strings.Contains(err.Error(), "STRIPE_SECRET_KEY") {
+		msg := "failed creating Stripe checkout session"
+		if strings.Contains(err.Error(), "STRIPE_SECRET_KEY") || strings.Contains(err.Error(), "stripe test credentials") || strings.Contains(err.Error(), "stripe live credentials") {
 			status = http.StatusServiceUnavailable
+			msg = "Stripe billing provider is not properly configured"
 		}
-		writeJSONError(w, r, status, err.Error(), err)
+		writeJSONError(w, r, status, msg, err)
 		return
 	}
 	writePlatformJSON(w, http.StatusOK, map[string]any{"session": sess})
@@ -507,6 +515,14 @@ func (c *WorkspacePlatformController) HandleCreateStripePOInvoice(w http.Respons
 		writeJSONError(w, r, http.StatusBadRequest, "quantity exceeds maximum seat limit", nil)
 		return
 	}
+	if body.DaysUntilDue != 0 && (body.DaysUntilDue < 1 || body.DaysUntilDue > 90) {
+		writeJSONError(w, r, http.StatusBadRequest, "daysUntilDue must be between 1 and 90", nil)
+		return
+	}
+	if spec.AmountCentsPerUnit > math.MaxInt64/qty || spec.CreditsPerUnit > math.MaxInt64/qty {
+		writeJSONError(w, r, http.StatusBadRequest, "calculated invoice total overflows supported range", nil)
+		return
+	}
 	customerID, err := c.resolveWorkspaceStripeCustomerID(r, wsID)
 	if err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, "failed resolving workspace Stripe customer", err)
@@ -541,10 +557,12 @@ func (c *WorkspacePlatformController) HandleCreateStripePOInvoice(w http.Respons
 	})
 	if err != nil {
 		status := http.StatusBadGateway
-		if strings.Contains(err.Error(), "STRIPE_SECRET_KEY") {
+		msg := "failed creating Stripe invoice"
+		if strings.Contains(err.Error(), "STRIPE_SECRET_KEY") || strings.Contains(err.Error(), "stripe test credentials") || strings.Contains(err.Error(), "stripe live credentials") {
 			status = http.StatusServiceUnavailable
+			msg = "Stripe billing provider is not properly configured"
 		}
-		writeJSONError(w, r, status, err.Error(), err)
+		writeJSONError(w, r, status, msg, err)
 		return
 	}
 	writePlatformJSON(w, http.StatusOK, map[string]any{"invoice": inv})
@@ -572,7 +590,13 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 		Type string `json:"type"`
 		Data struct {
 			Object struct {
+				ID            string            `json:"id"`
 				PaymentStatus string            `json:"payment_status"`
+				Status        string            `json:"status"`
+				AmountPaid    int64             `json:"amount_paid"`
+				AmountDue     int64             `json:"amount_due"`
+				Customer      string            `json:"customer"`
+				Currency      string            `json:"currency"`
 				Metadata      map[string]string `json:"metadata"`
 			} `json:"object"`
 		} `json:"data"`
@@ -582,16 +606,47 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 		return
 	}
 
-	if evt.Type == "checkout.session.completed" && !strings.EqualFold(strings.TrimSpace(evt.Data.Object.PaymentStatus), "paid") {
+	obj := evt.Data.Object
+	wsID, _ := uuid.Parse(strings.TrimSpace(obj.Metadata["workspace_id"]))
+
+	if evt.Type == "checkout.session.completed" && !strings.EqualFold(strings.TrimSpace(obj.PaymentStatus), "paid") {
 		writePlatformJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": "payment_not_paid"})
 		return
+	}
+
+	if evt.Type == "invoice.paid" {
+		if !strings.EqualFold(strings.TrimSpace(obj.Status), "paid") {
+			writePlatformJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": "invoice_not_paid"})
+			return
+		}
+		if obj.AmountDue <= 0 || obj.AmountPaid <= 0 || obj.AmountPaid < obj.AmountDue {
+			writePlatformJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": "invoice_underpaid"})
+			return
+		}
+		if c.db != nil && wsID != uuid.Nil {
+			boundCust, cErr := c.db.ResolveWorkspaceStripeCustomerID(r.Context(), wsID)
+			if cErr != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, "failed verifying workspace Stripe customer binding", cErr)
+				return
+			}
+			if boundCust != "" && !strings.EqualFold(strings.TrimSpace(obj.Customer), boundCust) {
+				slog.Warn("stripe.invoice_paid.customer_mismatch",
+					"event_id", evt.ID, "workspace_id", wsID, "expected_customer", boundCust, "received_customer", obj.Customer)
+				writeJSONError(w, r, http.StatusBadRequest, "Stripe customer mismatch for workspace", nil)
+				return
+			}
+		}
 	}
 
 	isCreditEvent := evt.Type == "checkout.session.completed" ||
 		evt.Type == "checkout.session.async_payment_succeeded" ||
 		evt.Type == "invoice.paid"
 
-	wsID, _ := uuid.Parse(strings.TrimSpace(evt.Data.Object.Metadata["workspace_id"]))
+	isLifecycleAlertEvent := evt.Type == "invoice.payment_failed" ||
+		evt.Type == "charge.refunded" ||
+		evt.Type == "charge.dispute.created" ||
+		evt.Type == "customer.subscription.deleted"
+
 	var grantUnits int64
 	if isCreditEvent {
 		if wsID == uuid.Nil {
@@ -602,7 +657,7 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 			writeJSONError(w, r, http.StatusServiceUnavailable, "credit ledger unavailable", nil)
 			return
 		}
-		grantUnits, err = c.resolveStripeWebhookCredits(evt.Data.Object.Metadata)
+		grantUnits, err = c.resolveStripeWebhookCredits(obj.Metadata)
 		if err != nil {
 			writeJSONError(w, r, http.StatusInternalServerError, "missing or invalid verified credit entitlement in Stripe webhook", err)
 			return
@@ -617,6 +672,92 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 		Metadata:         map[string]any{"event_type": evt.Type, "stripe_event_id": evt.ID},
 	}
 
+	handleLifecycleInTx := func(tx pgx.Tx) error {
+		if !isLifecycleAlertEvent {
+			return nil
+		}
+		slog.Warn("stripe.webhook.lifecycle_event",
+			"event_id", evt.ID, "event_type", evt.Type, "workspace_id", wsID, "object_id", obj.ID, "customer", obj.Customer)
+		if wsID == uuid.Nil {
+			// TODO: resolve workspace_id from Stripe customer/charge mapping table once added to schema.
+			slog.Error("stripe.webhook.lifecycle_missing_workspace",
+				"event_id", evt.ID, "event_type", evt.Type, "object_id", obj.ID, "customer", obj.Customer)
+			return nil
+		}
+		auditMeta, _ := json.Marshal(map[string]any{
+			"stripe_event_id": evt.ID,
+			"event_type":      evt.Type,
+			"object_id":       obj.ID,
+			"customer":        obj.Customer,
+		})
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO audit_logs (id, workspace_id, actor_email, action, target_type, target_id, metadata, created_at)
+			VALUES ($1, $2, 'system:stripe', $3, 'workspace', $4, $5::jsonb, NOW())
+		`, uuid.New(), wsID, "billing.stripe."+evt.Type, wsID.String(), string(auditMeta)); err != nil {
+			return err
+		}
+		switch evt.Type {
+		case "invoice.payment_failed":
+			_, err := tx.Exec(r.Context(), `
+				UPDATE organization_licenses
+				SET dunning_state = 'past_due', updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID)
+			return err
+		case "customer.subscription.deleted":
+			if obj.ID != "" {
+				if _, err := tx.Exec(r.Context(), `
+					UPDATE billing_subscriptions
+					SET status = 'cancelled', cancelled_at = NOW(), updated_at = NOW()
+					WHERE workspace_id = $1 AND subscription_id = $2
+				`, wsID, obj.ID); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE organization_licenses
+				SET plan_tier = 'COMMUNITY', total_seats = 0, dunning_state = 'cancelled', updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(r.Context(), `
+				UPDATE organization_billing_seats
+				SET tier = 'COMMUNITY', max_seats = 0, updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID)
+			return err
+		case "charge.dispute.created":
+			// Freeze workspace credit balance and downgrade entitlement on chargeback/dispute.
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE organization_licenses
+				SET plan_tier = 'COMMUNITY', total_seats = 0, dunning_state = 'suspended', updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE organization_billing_seats
+				SET tier = 'COMMUNITY', max_seats = 0, updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(r.Context(), `
+				UPDATE workspace_credit_balances
+				SET available_credits = 0, updated_at = NOW()
+				WHERE workspace_id = $1
+			`, wsID)
+			return err
+		case "charge.refunded":
+			// TODO: wire exact Stripe charge->credit_ledger_entries clawback once stripe_charge_id mapping is added.
+			slog.Error("stripe.webhook.charge_refunded_requires_reconciliation",
+				"event_id", evt.ID, "workspace_id", wsID, "charge_id", obj.ID)
+			return nil
+		}
+		return nil
+	}
+
 	if c.db != nil {
 		if _, isPg := c.ledgerSvc.Store().(*ledger.PostgresLedgerStore); isPg {
 			deduped, err := c.db.TryRecordStripeWebhookAndRun(r.Context(), evt.ID, evt.Type, wsID, func(tx pgx.Tx) error {
@@ -624,7 +765,7 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 					_, _, gErr := ledger.GrantInTx(r.Context(), tx, grantReq)
 					return gErr
 				}
-				return nil
+				return handleLifecycleInTx(tx)
 			})
 			if err != nil {
 				writeJSONError(w, r, http.StatusInternalServerError, "failed processing Stripe webhook atomically", err)
@@ -654,6 +795,12 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 				writeJSONError(w, r, http.StatusInternalServerError, "failed granting Stripe credits", gErr)
 				return
 			}
+		} else if isLifecycleAlertEvent {
+			if lcErr := c.db.ExecAsSystem(r.Context(), handleLifecycleInTx); lcErr != nil {
+				_ = c.db.DeleteStripeWebhookEvent(r.Context(), evt.ID)
+				writeJSONError(w, r, http.StatusInternalServerError, "failed applying Stripe lifecycle webhook", lcErr)
+				return
+			}
 		}
 		writePlatformJSON(w, http.StatusOK, map[string]any{"received": true})
 		return
@@ -671,6 +818,12 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 			writeJSONError(w, r, http.StatusInternalServerError, "failed granting Stripe credits", err)
 			return
 		}
+	} else if isLifecycleAlertEvent {
+		// Fail closed instead of silently returning 200 when no DB is attached to record/revoke lifecycle state.
+		slog.Error("stripe.webhook.lifecycle_no_db",
+			"event_id", evt.ID, "event_type", evt.Type, "workspace_id", wsID, "object_id", obj.ID)
+		writeJSONError(w, r, http.StatusServiceUnavailable, "database unavailable to process Stripe lifecycle event", nil)
+		return
 	}
 	c.stripeEvtMu.Lock()
 	c.processedStripeEvents[evt.ID] = true
@@ -679,27 +832,26 @@ func (c *WorkspacePlatformController) HandleStripeWebhook(w http.ResponseWriter,
 }
 
 func (c *WorkspacePlatformController) resolveStripeWebhookCredits(metadata map[string]string) (int64, error) {
-	if priceID := strings.TrimSpace(metadata["price_id"]); priceID != "" {
-		if spec, ok := c.stripeCatalog[priceID]; ok && spec.CreditsPerUnit > 0 {
-			qty := int64(1)
-			if rawQty := strings.TrimSpace(metadata["quantity"]); rawQty != "" {
-				parsedQty, err := strconv.ParseInt(rawQty, 10, 64)
-				if err != nil || parsedQty <= 0 {
-					return 0, errors.New("invalid Stripe quantity metadata")
-				}
-				qty = parsedQty
-			}
-			return spec.CreditsPerUnit * qty, nil
-		}
+	priceID := strings.TrimSpace(metadata["price_id"])
+	if priceID == "" {
+		return 0, errors.New("missing Stripe price_id in webhook metadata")
 	}
-	rawCredits := strings.TrimSpace(metadata["credits"])
-	if rawCredits != "" {
-		parsed, err := strconv.ParseInt(rawCredits, 10, 64)
-		if err == nil && parsed > 0 {
-			return parsed, nil
-		}
+	spec, ok := c.stripeCatalog[priceID]
+	if !ok || spec.CreditsPerUnit <= 0 {
+		return 0, fmt.Errorf("unknown or unconfigured Stripe price_id %q", priceID)
 	}
-	return 0, fmt.Errorf("missing verified credits metadata")
+	qty := int64(1)
+	if rawQty := strings.TrimSpace(metadata["quantity"]); rawQty != "" {
+		parsedQty, err := strconv.ParseInt(rawQty, 10, 64)
+		if err != nil || parsedQty <= 0 || parsedQty > 10000 {
+			return 0, errors.New("invalid Stripe quantity metadata")
+		}
+		qty = parsedQty
+	}
+	if spec.CreditsPerUnit > math.MaxInt64/qty {
+		return 0, errors.New("Stripe credit grant overflow")
+	}
+	return spec.CreditsPerUnit * qty, nil
 }
 
 func (c *WorkspacePlatformController) HandleGetLedgerBalance(w http.ResponseWriter, r *http.Request) {

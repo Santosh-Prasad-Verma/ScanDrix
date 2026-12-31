@@ -675,6 +675,34 @@ func (g *Gateway) GenerateChatResponseWithPolicy(ctx context.Context, workspaceI
 			currentUser = "Continue your answer directly from the exact point you stopped without repeating anything above."
 		}
 
+		// Preflight context window enforcement and token quota accounting before each chat hop.
+		var promptBuf strings.Builder
+		promptBuf.WriteString(systemPrompt)
+		for _, h := range turnHistory {
+			promptBuf.WriteString("\n\n")
+			promptBuf.WriteString(h.Content)
+		}
+		promptBuf.WriteString("\n\n")
+		promptBuf.WriteString(currentUser)
+		fullPrompt := promptBuf.String()
+		if g.maxContextTokens > 0 {
+			if err := AssertPromptFitsContext(fullPrompt, g.maxContextTokens); err != nil {
+				if accumulated.Len() > 0 {
+					return accumulated.String(), nil
+				}
+				return "", fmt.Errorf("context window preflight failed: %w", err)
+			}
+		}
+		if g.tokenLimiter != nil && workspaceID != uuid.Nil {
+			estTokens := int64((len(fullPrompt) + 3) / 4)
+			if err := g.tokenLimiter.ConsumeTokensWithBYOK(workspaceID, estTokens, false); err != nil {
+				if accumulated.Len() > 0 {
+					return accumulated.String(), nil
+				}
+				return "", fmt.Errorf("token quota limit exceeded: %w", err)
+			}
+		}
+
 		res, _, callErr := executeWithCandidateFallback(ctx, candidates, pol, "GenerateChatResponse", func(attemptCtx context.Context, slot *byok.NormalizedModel) (*ReviewCallResult, error) {
 			return RunTextReviewCall(attemptCtx, TextReviewCallParams{
 				BaseReviewCallParams: BaseReviewCallParams{

@@ -243,7 +243,7 @@ func FormatRichInlineComment(f models.CodeFinding, includeAgentPrompt bool) stri
 
 	sb.WriteString("<sub>Reply with `@drixy` to discuss · React 👍/👎 to tune future reviews</sub>")
 
-	return strings.TrimSpace(sb.String())
+	return SanitizeMarkdownComment(strings.TrimSpace(sb.String()))
 }
 
 // FormatPullRequestReviewBody builds the formal Pull Request Review event body
@@ -426,7 +426,7 @@ func FormatPullRequestReviewBodyWithDecision(
 
 	sb.WriteString("---\n")
 	sb.WriteString(fmt.Sprintf("_Review ID: `%s` • Trigger a re-scan anytime by commenting `@scandrix review`._", task.ReviewID.String()))
-	return sb.String()
+	return SanitizeMarkdownComment(sb.String())
 }
 
 // RenderCollapsibleWalkthrough renders Kodus's Changed Files accordion with File, Status,

@@ -79,7 +79,9 @@ func (s *BillingService) CreateCreditCheckout(
 		linkOrderID = orderRef
 	}
 	if s.repo != nil {
-		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, roundedUsd, chargeUsd, 0, "USD", pl.ID, pl.ShortURL)
+		if err := s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, roundedUsd, chargeUsd, 0, "USD", pl.ID, pl.ShortURL); err != nil {
+			return nil, fmt.Errorf("failed persisting credit checkout order: %w", err)
+		}
 	}
 	return &CreditCheckoutResult{
 		URL:           pl.ShortURL,
@@ -131,7 +133,9 @@ func (s *BillingService) CreateCreditPaymentMethodCheckout(ctx context.Context, 
 		if linkOrderID == "" {
 			linkOrderID = refID
 		}
-		_ = s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, 0, 1.0, 0, "USD", pl.ID, pl.ShortURL)
+		if err := s.repo.CreateCreditCheckoutOrder(ctx, wsID, linkOrderID, 0, 1.0, 0, "USD", pl.ID, pl.ShortURL); err != nil {
+			return "", fmt.Errorf("failed persisting card verification checkout order: %w", err)
+		}
 	}
 	return pl.ShortURL, nil
 }
@@ -147,24 +151,46 @@ func (s *BillingService) VerifyCreditPayment(ctx context.Context, wsID uuid.UUID
 	if !VerifyPaymentSignature(orderID, paymentID, signature, s.keySecret) {
 		return 0, errors.New("cryptographic signature mismatch: payment verification failed")
 	}
-	if s.client != nil {
-		p, err := s.client.FetchPayment(ctx, paymentID)
-		if err != nil {
-			return 0, fmt.Errorf("failed fetching payment from razorpay API: %w", err)
-		}
-		if p.Status != "captured" {
-			return 0, fmt.Errorf("payment is not captured (status=%s)", p.Status)
-		}
-	}
 	if s.repo == nil {
 		return 0, errors.New("database unavailable")
 	}
-	credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, orderID, paymentID)
+	order, err := s.repo.GetCreditCheckoutOrder(ctx, wsID, orderID, "")
+	if err != nil || order == nil {
+		return 0, errors.New("credit checkout order not found for workspace")
+	}
+	if order.CreditUSD <= 0 || order.ChargeUSD <= 0 {
+		return 0, errors.New("order is not a prepaid credit purchase")
+	}
+	if s.client == nil {
+		return 0, errors.New("razorpay client unavailable for payment verification")
+	}
+	p, err := s.client.FetchPayment(ctx, paymentID)
+	if err != nil {
+		return 0, fmt.Errorf("failed fetching payment from razorpay API: %w", err)
+	}
+	if p.Status != "captured" {
+		return 0, fmt.Errorf("payment is not captured (status=%s)", p.Status)
+	}
+	if p.ID == "" || p.ID != paymentID {
+		return 0, errors.New("payment ID mismatch")
+	}
+	if p.OrderID == "" || p.OrderID != order.OrderID {
+		return 0, errors.New("payment order ID mismatch")
+	}
+	expectedAmount := int64(math.Round(order.ChargeUSD * 100))
+	if expectedAmount <= 0 || p.Amount != expectedAmount {
+		return 0, fmt.Errorf("payment amount mismatch (expected %d, got %d)", expectedAmount, p.Amount)
+	}
+	expectedCurrency := strings.ToUpper(strings.TrimSpace(order.Currency))
+	if expectedCurrency == "" || !strings.EqualFold(p.Currency, expectedCurrency) {
+		return 0, fmt.Errorf("payment currency mismatch (expected %s, got %s)", expectedCurrency, p.Currency)
+	}
+	credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, order.OrderID, paymentID)
 	if err != nil {
 		return 0, err
 	}
 	if claimed {
-		s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderID, paymentID, false)
+		s.sendCreditsPurchasedToOwner(ctx, wsID, credited, order.OrderID, paymentID, false)
 	}
 	return credited, nil
 }

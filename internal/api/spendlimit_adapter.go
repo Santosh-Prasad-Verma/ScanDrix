@@ -22,15 +22,18 @@ func NewOrgParamsSpendLimitAdapter(svc orgparamdomain.IOrganizationParametersSer
 
 func (a *OrgParamsSpendLimitAdapter) Get(ctx context.Context, orgID, teamID, key string) (any, error) {
 	if a == nil || a.service == nil {
-		return nil, nil
+		return nil, errors.New("organization parameters persistence service is unavailable")
 	}
 	wsUUID, err := uuid.Parse(orgID)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("invalid organization UUID: %w", err)
 	}
 	entity, err := a.service.FindByKey(ctx, wsUUID, orgparamdomain.ParameterKey(key))
-	if err != nil || entity == nil {
+	if err != nil {
 		return nil, err
+	}
+	if entity == nil {
+		return nil, nil
 	}
 	return entity.ConfigValue, nil
 }

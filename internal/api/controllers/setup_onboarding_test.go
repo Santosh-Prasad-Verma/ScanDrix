@@ -388,7 +388,7 @@ func TestParametersController_CreateOrUpdate_FailsLoudlyOnPersistenceError(t *te
 		)
 		r := ctrl.Routes()
 
-		req := httptest.NewRequest(http.MethodPost, "/create-or-update", strings.NewReader(`{"key":"onboarding_review_mode","configValue":{"mode":"balanced"}}`))
+		req := httptest.NewRequest(http.MethodPost, "/create-or-update", strings.NewReader(`{"key":"platform_configs","configValue":{"mode":"balanced"}}`))
 		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
@@ -414,7 +414,7 @@ func TestParametersController_CreateOrUpdate_FailsLoudlyOnPersistenceError(t *te
 		ctrl := NewParametersController(&failingParametersRepo{})
 		r := ctrl.Routes()
 
-		req := httptest.NewRequest(http.MethodPost, "/create-or-update", strings.NewReader(`{"key":"onboarding_review_mode","configValue":{"mode":"strict"}}`))
+		req := httptest.NewRequest(http.MethodPost, "/create-or-update", strings.NewReader(`{"key":"platform_configs","configValue":{"mode":"strict"}}`))
 		req = req.WithContext(auth.WithWorkspaceContext(req.Context(), wsID))
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)

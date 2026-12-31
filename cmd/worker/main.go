@@ -789,23 +789,28 @@ func main() {
 		if task.RepositoryID != uuid.Nil {
 			repoIDStr = task.RepositoryID.String()
 		}
-		stopWatcher := cancellation.WatchSuperseded(
-			reviewCtx,
-			redisRawClient,
-			task.RepoNamespace,
-			repoIDStr,
-			task.PullRequestNumber,
-			task.HeadSHA,
-			func(newerSHA string) {
-				slog.Warn("Cancelling review for superseded commit (rapid force-push)",
-					"task_id", task.TaskID.String(),
-					"pr", task.PullRequestNumber,
-					"old_sha", task.HeadSHA,
-					"new_sha", newerSHA,
-				)
-				reviewCancel()
-			},
-		)
+		stopWatcher := func() {}
+		if task.WorkspaceID != uuid.Nil {
+			stopWatcher = cancellation.WatchSupersededForWorkspace(
+				reviewCtx,
+				redisRawClient,
+				task.WorkspaceID.String(),
+				task.RepoNamespace,
+				repoIDStr,
+				task.PullRequestNumber,
+				task.HeadSHA,
+				func(newerSHA string) {
+					slog.Warn("Cancelling review for superseded commit (rapid force-push)",
+						"task_id", task.TaskID.String(),
+						"workspace_id", task.WorkspaceID.String(),
+						"pr", task.PullRequestNumber,
+						"old_sha", task.HeadSHA,
+						"new_sha", newerSHA,
+					)
+					reviewCancel()
+				},
+			)
+		}
 		defer stopWatcher()
 
 		if err := orchestrator.ProcessReview(reviewCtx, reviewTask); err != nil {
@@ -946,7 +951,7 @@ func main() {
 		if artifactStorage != nil {
 			retentionArtifactDeleter = artifactStorage
 		}
-		cronScheduler.Register(retention.NewPurgeCronJob(retention.NewPurger(dbClient, nil).WithArtifactStore(retentionArtifactDeleter), 1*time.Hour))
+		cronScheduler.Register(retention.NewPurgeCronJob(retention.NewPurger(dbClient, nil).WithArtifactStore(retentionArtifactDeleter).WithCacheFlusher(repo), 1*time.Hour))
 		var rzpClient *razorpay.RazorpayClient
 		if cfg.RazorpayKeyID != "" && cfg.RazorpayKeySecret != "" {
 			rzpClient = razorpay.NewRazorpayClient(cfg.RazorpayKeyID, cfg.RazorpayKeySecret)

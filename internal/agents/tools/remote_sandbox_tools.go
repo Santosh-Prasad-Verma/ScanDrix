@@ -36,6 +36,9 @@ func BuildRemoteSandboxTools(rc sandboxContracts.RemoteCommands) []contracts.Age
 				if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Pattern) == "" {
 					return contracts.ToolResult{Output: "pattern is required", IsError: true}, nil
 				}
+				if args.Path != "" && args.Path != "." && isSensitiveAgentFilePath(args.Path) {
+					return contracts.ToolResult{Output: "access to sensitive path prohibited", IsError: true}, nil
+				}
 				out, err := rc.Grep(ctx.Context, args.Pattern, args.Path, args.Glob)
 				if err != nil {
 					return contracts.ToolResult{Output: err.Error(), IsError: true}, nil
@@ -130,10 +133,15 @@ func BuildRemoteSandboxTools(rc sandboxContracts.RemoteCommands) []contracts.Age
 				if cmdStr == "" {
 					return contracts.ToolResult{Output: "command is required", IsError: true}, nil
 				}
-				if _, err := validateReadOnlyCommand(cmdStr); err != nil {
+				argv, err := validateReadOnlyCommand(cmdStr)
+				if err != nil {
 					return contracts.ToolResult{Output: fmt.Sprintf("command rejected in read-only sandbox: %v", err), IsError: true}, nil
 				}
-				res, err := rc.Exec(ctx.Context, cmdStr)
+				quoted := make([]string, len(argv))
+				for i, part := range argv {
+					quoted[i] = sandboxContracts.ShSingleQuote(part)
+				}
+				res, err := rc.Exec(ctx.Context, strings.Join(quoted, " "))
 				if err != nil {
 					return contracts.ToolResult{Output: err.Error(), IsError: true}, nil
 				}

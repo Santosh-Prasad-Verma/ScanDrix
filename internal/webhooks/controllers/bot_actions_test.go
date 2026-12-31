@@ -409,4 +409,15 @@ func TestBotActions_EnforceTenantBindingAndMemberRBAC(t *testing.T) {
 	if repo.outboxCount != 2 {
 		t.Fatalf("expected exactly 2 outbox events recorded after authorized actions, got %d", repo.outboxCount)
 	}
+
+	// 6. Replaying identical Slack and Teams interactions must be deduplicated without new outbox writes
+	if rr := doSlack("T_OK", "U_MEMBER", fmt.Sprintf(`{"workspace_id":%q,"repo":"acme/api","pr_number":1}`, wsBound)); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "duplicate_ignored") {
+		t.Fatalf("expected Slack replay duplicate_ignored 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doTeams("TENANT_OK", "CH_APPROVED", "aad-1", wsBound.String()); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "duplicate_ignored") {
+		t.Fatalf("expected Teams replay duplicate_ignored 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if repo.outboxCount != 2 {
+		t.Fatalf("expected outbox count to remain 2 after replayed actions, got %d", repo.outboxCount)
+	}
 }

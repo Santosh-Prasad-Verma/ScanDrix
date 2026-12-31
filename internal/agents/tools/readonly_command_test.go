@@ -143,7 +143,7 @@ func TestValidateReadOnlyCommandStillAllowsReadOnlyInvocations(t *testing.T) {
 		"git show abc123",
 		"git rev-parse HEAD",
 		"git ls-files",
-		"find . -name '*.go' -type f",
+		"find . -type f",
 		"grep -rn TODO internal/",
 		"cat go.mod",
 		"wc -l main.go",
@@ -171,6 +171,9 @@ func TestValidateReadOnlyCommandRejectsArbitraryExecAndSensitiveReads(t *testing
 		"cat /etc/passwd",
 		"cat .env",
 		"cat ../../etc/passwd",
+		"find . -name '*.go' -type f",
+		"cat a > evil.sh",
+		"cat <(id)",
 	}
 	for _, cmd := range rejected {
 		t.Run(cmd, func(t *testing.T) {

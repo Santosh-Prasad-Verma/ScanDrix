@@ -273,6 +273,14 @@ func (s *SMTPSender) SendRawHTML(ctx context.Context, recipientEmail, subject, h
 	return s.sendHTMLInternal(ctx, recipientEmail, subject, htmlBody, plainBody, category, nil, false)
 }
 
+func maskLogEmail(email string) string {
+	trimmed := strings.TrimSpace(email)
+	if at := strings.LastIndex(trimmed, "@"); at >= 0 && at+1 < len(trimmed) {
+		return "***@" + trimmed[at+1:]
+	}
+	return "[redacted]"
+}
+
 func (s *SMTPSender) persistDeadLetter(ctx context.Context, recipient, subject, htmlBody, plainBody, category string, sendErr error) {
 	if s == nil || s.deadLetterStore == nil || sendErr == nil || errors.Is(sendErr, ErrSMTPNotConfigured) {
 		return
@@ -287,7 +295,7 @@ func (s *SMTPSender) persistDeadLetter(ctx context.Context, recipient, subject, 
 		Category:  category,
 		LastError: sendErr.Error(),
 	}); qErr != nil {
-		slog.Warn("Failed queueing failed email into dead-letter store", "recipient", recipient, "error", qErr)
+		slog.Warn("Failed queueing failed email into dead-letter store", "recipient", maskLogEmail(recipient), "error", qErr)
 	}
 }
 
@@ -312,9 +320,9 @@ func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subje
 	if category != "" && s.unsubscribeStore != nil {
 		optedOut, err := s.unsubscribeStore.IsEmailCategoryUnsubscribed(ctx, toAddr, category)
 		if err != nil {
-			slog.Warn("Failed checking email unsubscribe preference; proceeding safely", "recipient", toAddr, "category", category, "error", err)
+			slog.Warn("Failed checking email unsubscribe preference; proceeding safely", "recipient", maskLogEmail(toAddr), "category", category, "error", err)
 		} else if optedOut {
-			slog.Info("Skipping email dispatch: recipient opted out of category", "recipient", toAddr, "category", category)
+			slog.Info("Skipping email dispatch: recipient opted out of category", "recipient", maskLogEmail(toAddr), "category", category)
 			return nil
 		}
 	}
@@ -334,7 +342,7 @@ func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subje
 
 	if s.emailProvider != nil {
 		if providerErr := s.dispatchViaEmailProvider(ctx, s.emailProvider, fromName, fromAddr, toName, toAddr, cleanSubj, htmlBody, plainBody, category, listUnsubscribeURL, idempotencyKey, messageIDHeader, attachments); providerErr == nil {
-			slog.Info("Email dispatched via notification provider chain", "recipient", toAddr, "subject", cleanSubj)
+			slog.Info("Email dispatched via notification provider chain", "recipient", maskLogEmail(toAddr), "subject", cleanSubj)
 			return nil
 		} else if strings.TrimSpace(s.cfg.Host) == "" && !s.shouldUseResendHTTP() && s.cfg.Fallback == nil {
 			if allowDeadLetter {
@@ -342,7 +350,7 @@ func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subje
 			}
 			return providerErr
 		} else {
-			slog.Warn("Primary HTTP email provider chain failed; checking transactional rails", "recipient", toAddr, "error", providerErr)
+			slog.Warn("Primary HTTP email provider chain failed; checking transactional rails", "recipient", maskLogEmail(toAddr), "error", providerErr)
 		}
 	}
 
@@ -354,14 +362,14 @@ func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subje
 		if resendErr == nil {
 			return nil
 		}
-		slog.Warn("Resend HTTP dispatch failed; checking SMTP fallback", "recipient", toAddr, "error", resendErr)
+		slog.Warn("Resend HTTP dispatch failed; checking SMTP fallback", "recipient", maskLogEmail(toAddr), "error", resendErr)
 	}
 
 	targets := s.resolveSMTPTargets(resendAttempted)
 	if len(targets) == 0 {
 		if s.fallbackEmailProvider != nil {
 			if fbErr := s.dispatchViaEmailProvider(ctx, s.fallbackEmailProvider, fromName, fromAddr, toName, toAddr, cleanSubj, htmlBody, plainBody, category, listUnsubscribeURL, idempotencyKey, messageIDHeader, attachments); fbErr == nil {
-				slog.Info("Email dispatched via fallback notification provider chain", "recipient", toAddr, "subject", cleanSubj)
+				slog.Info("Email dispatched via fallback notification provider chain", "recipient", maskLogEmail(toAddr), "subject", cleanSubj)
 				return nil
 			}
 		}
@@ -389,13 +397,13 @@ func (s *SMTPSender) sendHTMLInternal(ctx context.Context, recipientEmail, subje
 		}
 		lastErr = err
 		if idx+1 < len(targets) {
-			slog.Warn("SMTP target delivery failed; trying fallback SMTP target", "host", target.Host, "recipient", toAddr, "error", err)
+			slog.Warn("SMTP target delivery failed; trying fallback SMTP target", "host", target.Host, "recipient", maskLogEmail(toAddr), "error", err)
 		}
 	}
 
 	if s.fallbackEmailProvider != nil {
 		if fbErr := s.dispatchViaEmailProvider(ctx, s.fallbackEmailProvider, fromName, fromAddr, toName, toAddr, cleanSubj, htmlBody, plainBody, category, listUnsubscribeURL, idempotencyKey, messageIDHeader, attachments); fbErr == nil {
-			slog.Info("Email dispatched via fallback notification provider chain", "recipient", toAddr, "subject", cleanSubj)
+			slog.Info("Email dispatched via fallback notification provider chain", "recipient", maskLogEmail(toAddr), "subject", cleanSubj)
 			return nil
 		}
 	}
@@ -530,7 +538,7 @@ func (s *SMTPSender) sendViaSMTPTarget(
 		if isPermanentSMTPError(err) || attempt == maxAttempts {
 			break
 		}
-		slog.Warn("Transient SMTP delivery failure; retrying", "host", target.Host, "recipient", toAddr, "attempt", attempt, "error", err)
+		slog.Warn("Transient SMTP delivery failure; retrying", "host", target.Host, "recipient", maskLogEmail(toAddr), "attempt", attempt, "error", err)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -623,7 +631,7 @@ func dispatchSMTPTargetSession(ctx context.Context, target SMTPConfig, addr, fro
 	}
 	_ = c.Quit()
 
-	slog.Info("Email dispatched successfully", "recipient", toAddr, "subject", cleanSubj)
+	slog.Info("Email dispatched successfully", "recipient", maskLogEmail(toAddr), "subject", cleanSubj)
 	return nil
 }
 
@@ -1032,7 +1040,7 @@ func (s *SMTPSender) sendViaResendHTTP(ctx context.Context, fromName, fromAddr, 
 			_ = resp.Body.Close()
 			cancel()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				slog.Info("Email dispatched via Resend HTTPS API", "recipient", toAddr, "subject", subject)
+				slog.Info("Email dispatched via Resend HTTPS API", "recipient", maskLogEmail(toAddr), "subject", subject)
 				return nil
 			}
 			lastErr = fmt.Errorf("resend API returned %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))

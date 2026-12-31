@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/internal/queue/relay"
@@ -422,19 +422,25 @@ func (h *IngestionHandler) serveHTTP(w http.ResponseWriter, r *http.Request, for
 		}
 	}
 
-	// Publish pre-review cancellation signal asynchronously after auth + durable dedup so
-	// Redis latency never delays the HTTP 202 response past GitHub's 10s webhook timeout.
+	// Publish tenant-scoped cancellation signal asynchronously only AFTER workspace resolution
+	// and durable dedup so Redis latency never delays HTTP 202 past GitHub's 10s webhook timeout.
 	if event.Action == ActionSynchronize && h.cancelRedis != nil && event.PullRequestNumber > 0 && event.HeadSHA != "" {
-		cancelRepoNS := event.RepoNamespace
-		if cancelRepoNS == "" {
-			cancelRepoNS = repo
+		if event.WorkspaceID != uuid.Nil {
+			cancelWSID := event.WorkspaceID.String()
+			cancelRepoNS := event.RepoNamespace
+			if cancelRepoNS == "" {
+				cancelRepoNS = repo
+			}
+			numericRepoID := extractNumericRepoID(body)
+			prNum := event.PullRequestNumber
+			headSHA := event.HeadSHA
+			h.runAsync("cancel_superseded", 3*time.Second, func(ctx context.Context) {
+				_ = cancellation.PublishSupersededForWorkspace(ctx, h.cancelRedis, cancelWSID, cancelRepoNS, numericRepoID, prNum, headSHA)
+			})
+		} else {
+			slog.Warn("Skipping PR cancellation publish: workspace_id unresolved",
+				"provider", provider, "repo", targetRepo, "pr", event.PullRequestNumber)
 		}
-		numericRepoID := extractNumericRepoID(body)
-		prNum := event.PullRequestNumber
-		headSHA := event.HeadSHA
-		h.runAsync("cancel_superseded", 3*time.Second, func(ctx context.Context) {
-			_ = cancellation.PublishSuperseded(ctx, h.cancelRedis, cancelRepoNS, numericRepoID, prNum, headSHA)
-		})
 	}
 
 	closedRecorded := false
@@ -811,21 +817,8 @@ func firstNonEmptyStr(a, b string) string {
 }
 
 func webhookClientIP(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		return cf
-	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx >= 0 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return xff
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
-		return ra
+	if ip := middleware.ExtractClientIP(r); ip != "" {
+		return ip
 	}
 	return "unknown"
 }

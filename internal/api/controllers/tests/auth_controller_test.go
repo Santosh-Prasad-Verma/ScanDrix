@@ -1010,10 +1010,21 @@ func TestSSODomainVerificationAndTestConnectionEndpoints(t *testing.T) {
 		t.Fatalf("Expected status PENDING, got %v", resResp["status"])
 	}
 
-	// 5. Test Callback with missing SAML response
+	// 5. Test Callback rejects unbound requests (403) and rejects empty SAML response (400) when bound
 	cbBody := bytes.NewBufferString(`{"session_id":"` + sessionID + `","saml_response":""}`)
-	reqCb := httptest.NewRequest(http.MethodPost, "/sso/test-connection/callback", cbBody)
+	reqCbUnbound := httptest.NewRequest(http.MethodPost, "/sso/test-connection/callback", cbBody)
+	reqCbUnbound.Header.Set("Content-Type", "application/json")
+	wCbUnbound := httptest.NewRecorder()
+	router.ServeHTTP(wCbUnbound, reqCbUnbound)
+	if wCbUnbound.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 on unbound SSO callback, got %d", wCbUnbound.Code)
+	}
+
+	reqCb := httptest.NewRequest(http.MethodPost, "/sso/test-connection/callback", bytes.NewBufferString(`{"session_id":"`+sessionID+`","saml_response":""}`))
 	reqCb.Header.Set("Content-Type", "application/json")
+	for _, c := range wStart.Result().Cookies() {
+		reqCb.AddCookie(c)
+	}
 	wCb := httptest.NewRecorder()
 	router.ServeHTTP(wCb, reqCb)
 

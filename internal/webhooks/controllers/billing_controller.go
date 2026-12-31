@@ -78,7 +78,7 @@ func (c *BillingController) verifyRequest(r *http.Request, rawBody []byte) (bool
 
 	sig := r.Header.Get("x-scandrix-signature")
 	if sig == "" {
-		sig = r.Header.Get("x-razorpay-signature")
+		sig = r.Header.Get("x-billing-signature")
 	}
 	if sig == "" {
 		sig = r.Header.Get("x-signature")
@@ -147,7 +147,11 @@ func (c *BillingController) HandlePaymentFailed(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	wsID, _ := uuid.Parse(targetID)
+	wsID, err := uuid.Parse(targetID)
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, "Invalid organizationId", http.StatusBadRequest)
+		return
+	}
 	if err := c.recordBillingOutbox(r.Context(), "billing.payment_failed", rawBody, wsID); err != nil {
 		http.Error(w, "failed to record billing event", http.StatusInternalServerError)
 		return
@@ -186,7 +190,11 @@ func (c *BillingController) HandleTrialExpiring(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	wsID, _ := uuid.Parse(targetID)
+	wsID, err := uuid.Parse(targetID)
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, "Invalid organizationId", http.StatusBadRequest)
+		return
+	}
 	if err := c.recordBillingOutbox(r.Context(), "billing.trial_expiring", rawBody, wsID); err != nil {
 		http.Error(w, "failed to record billing event", http.StatusInternalServerError)
 		return
@@ -225,7 +233,11 @@ func (c *BillingController) HandlePlanChanged(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	wsID, _ := uuid.Parse(targetID)
+	wsID, err := uuid.Parse(targetID)
+	if err != nil || wsID == uuid.Nil {
+		http.Error(w, "Invalid organizationId", http.StatusBadRequest)
+		return
+	}
 	if err := c.recordBillingOutbox(r.Context(), "billing.plan_changed", rawBody, wsID); err != nil {
 		http.Error(w, "failed to record billing event", http.StatusInternalServerError)
 		return

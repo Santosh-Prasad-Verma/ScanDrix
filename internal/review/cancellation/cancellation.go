@@ -17,6 +17,7 @@ import (
 
 // CancellationSignal models the abort notification broadcast across Redis pub/sub.
 type CancellationSignal struct {
+	WorkspaceID   string `json:"workspace_id,omitempty"`
 	RepoNamespace string `json:"repo_namespace"`
 	RepoID        string `json:"repo_id,omitempty"`
 	PullNumber    int    `json:"pull_number"`
@@ -25,8 +26,17 @@ type CancellationSignal struct {
 }
 
 func FormatChannel(repoKey string, pullNumber int) string {
+	return FormatWorkspaceChannel("", repoKey, pullNumber)
+}
+
+// FormatWorkspaceChannel builds a tenant-namespaced Redis pub/sub channel for PR cancellation.
+func FormatWorkspaceChannel(workspaceID, repoKey string, pullNumber int) string {
+	cleanWS := strings.ToLower(strings.TrimSpace(workspaceID))
 	cleanKey := strings.ToLower(strings.TrimSpace(repoKey))
-	return fmt.Sprintf("cancel:pr:%s:%d", cleanKey, pullNumber)
+	if cleanWS == "" {
+		return fmt.Sprintf("cancel:pr:%s:%d", cleanKey, pullNumber)
+	}
+	return fmt.Sprintf("cancel:pr:%s:%s:%d", cleanWS, cleanKey, pullNumber)
 }
 
 // PublishSuperseded broadcasts an abort signal over Redis when a newer commit arrives on a PR.
@@ -38,11 +48,25 @@ func PublishSuperseded(
 	pullNumber int,
 	newHeadSHA string,
 ) error {
+	return PublishSupersededForWorkspace(ctx, rdb, "", repoNamespace, repoID, pullNumber, newHeadSHA)
+}
+
+// PublishSupersededForWorkspace broadcasts a workspace-scoped abort signal over Redis.
+func PublishSupersededForWorkspace(
+	ctx context.Context,
+	rdb *redis.Client,
+	workspaceID string,
+	repoNamespace string,
+	repoID string,
+	pullNumber int,
+	newHeadSHA string,
+) error {
 	if rdb == nil || pullNumber <= 0 || newHeadSHA == "" {
 		return nil
 	}
 
 	payload, err := json.Marshal(CancellationSignal{
+		WorkspaceID:   strings.TrimSpace(workspaceID),
 		RepoNamespace: repoNamespace,
 		RepoID:        repoID,
 		PullNumber:    pullNumber,
@@ -55,10 +79,10 @@ func PublishSuperseded(
 
 	var channels []string
 	if repoNamespace != "" {
-		channels = append(channels, FormatChannel(repoNamespace, pullNumber))
+		channels = append(channels, FormatWorkspaceChannel(workspaceID, repoNamespace, pullNumber))
 	}
 	if repoID != "" && repoID != repoNamespace {
-		channels = append(channels, FormatChannel(repoID, pullNumber))
+		channels = append(channels, FormatWorkspaceChannel(workspaceID, repoID, pullNumber))
 	}
 
 	for _, ch := range channels {
@@ -84,16 +108,30 @@ func WatchSuperseded(
 	currentHeadSHA string,
 	onCancel func(newerSHA string),
 ) (cleanup func()) {
+	return WatchSupersededForWorkspace(ctx, rdb, "", repoNamespace, repoID, pullNumber, currentHeadSHA, onCancel)
+}
+
+// WatchSupersededForWorkspace listens for workspace-scoped cancellation signals on the given PR.
+func WatchSupersededForWorkspace(
+	ctx context.Context,
+	rdb *redis.Client,
+	workspaceID string,
+	repoNamespace string,
+	repoID string,
+	pullNumber int,
+	currentHeadSHA string,
+	onCancel func(newerSHA string),
+) (cleanup func()) {
 	if rdb == nil || pullNumber <= 0 || currentHeadSHA == "" {
 		return func() {}
 	}
 
 	var channels []string
 	if repoNamespace != "" {
-		channels = append(channels, FormatChannel(repoNamespace, pullNumber))
+		channels = append(channels, FormatWorkspaceChannel(workspaceID, repoNamespace, pullNumber))
 	}
 	if repoID != "" && repoID != repoNamespace {
-		channels = append(channels, FormatChannel(repoID, pullNumber))
+		channels = append(channels, FormatWorkspaceChannel(workspaceID, repoID, pullNumber))
 	}
 
 	if len(channels) == 0 {

@@ -16,26 +16,41 @@ import (
 	"time"
 )
 
-// rejectTestCredentialsInProduction fails closed when Razorpay test-mode keys
-// (`rzp_test_*`) are configured in a production runtime without an explicit test opt-in.
+// isProductionBillingEnv reports whether any runtime env var marks production.
 func isProductionBillingEnv() bool {
 	for _, key := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "production") {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+		if v == "production" || v == "prod" {
 			return true
 		}
 	}
 	return false
 }
 
+// isNonProdBillingEnv reports whether any runtime env var explicitly marks a non-production runtime.
+func isNonProdBillingEnv() bool {
+	for _, key := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "development", "dev", "staging", "stage", "preview", "local":
+			return true
+		}
+	}
+	return false
+}
+
+// rejectTestCredentialsInProduction enforces strict test-vs-live Razorpay key prefix separation:
+// rzp_test_* is unconditionally forbidden in production (no env override bypass), and
+// rzp_live_* is forbidden in development/staging/preview/local environments.
 func (s *BillingService) rejectTestCredentialsInProduction() error {
-	if s == nil || !isProductionBillingEnv() {
+	if s == nil {
 		return nil
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("SCANDRIX_ALLOW_TEST_BILLING")), "true") {
-		return nil
-	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.keyID)), "rzp_test_") {
+	lowerKey := strings.ToLower(strings.TrimSpace(s.keyID))
+	if isProductionBillingEnv() && strings.HasPrefix(lowerKey, "rzp_test_") {
 		return errors.New("razorpay test credentials (rzp_test_*) cannot be used in production")
+	}
+	if isNonProdBillingEnv() && strings.HasPrefix(lowerKey, "rzp_live_") {
+		return errors.New("razorpay live credentials (rzp_live_*) cannot be used in non-production environments")
 	}
 	return nil
 }

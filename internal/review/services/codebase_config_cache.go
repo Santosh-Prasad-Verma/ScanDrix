@@ -14,8 +14,12 @@ import (
 	"github.com/scandrix/backend/internal/review/domain"
 )
 
+const defaultMaxConfigCacheEntries = 1000
+
 // CachedConfigEntry represents an in-memory cached configuration snapshot.
 type CachedConfigEntry struct {
+	OrgID     string
+	RepoID    string
 	Config    domain.CodeReviewConfig
 	Rules     []RuleCandidate
 	CachedAt  time.Time
@@ -38,6 +42,7 @@ type CodebaseConfigCacheService struct {
 	mu         sync.RWMutex
 	cache      map[string]CachedConfigEntry
 	defaultTTL time.Duration
+	maxEntries int
 	stats      ConfigCacheStats
 	statsMu    sync.Mutex
 }
@@ -50,6 +55,7 @@ func NewCodebaseConfigCacheService(ttl time.Duration) *CodebaseConfigCacheServic
 	return &CodebaseConfigCacheService{
 		cache:      make(map[string]CachedConfigEntry),
 		defaultTTL: ttl,
+		maxEntries: defaultMaxConfigCacheEntries,
 	}
 }
 
@@ -104,9 +110,35 @@ func (c *CodebaseConfigCacheService) GetOrResolveConfig(
 		return domain.CodeReviewConfig{}, nil, fmt.Errorf("failed to resolve codebase configuration: %w", err)
 	}
 
-	// Store in cache
+	// Store in cache with bounded capacity eviction
 	c.mu.Lock()
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxConfigCacheEntries
+	}
+	if _, exists := c.cache[key]; !exists && len(c.cache) >= maxEntries {
+		for k, v := range c.cache {
+			if !v.ExpiresAt.After(now) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range c.cache {
+				if oldestKey == "" || v.CachedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.CachedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.cache, oldestKey)
+			}
+		}
+	}
 	c.cache[key] = CachedConfigEntry{
+		OrgID:     orgID,
+		RepoID:    repoID,
 		Config:    cfg,
 		Rules:     rules,
 		CachedAt:  now,
@@ -122,8 +154,13 @@ func (c *CodebaseConfigCacheService) InvalidateOrganization(orgID string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	evicted := len(c.cache)
-	c.cache = make(map[string]CachedConfigEntry)
+	evicted := 0
+	for k, v := range c.cache {
+		if v.OrgID == orgID {
+			delete(c.cache, k)
+			evicted++
+		}
+	}
 
 	c.statsMu.Lock()
 	c.stats.Invalidations++
@@ -137,8 +174,11 @@ func (c *CodebaseConfigCacheService) InvalidateRepository(repoID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Clear entries
-	c.cache = make(map[string]CachedConfigEntry)
+	for k, v := range c.cache {
+		if v.RepoID == repoID {
+			delete(c.cache, k)
+		}
+	}
 
 	c.statsMu.Lock()
 	c.stats.Invalidations++

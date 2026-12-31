@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -197,15 +198,31 @@ func (c *BillingController) verifyBillingSignature(r *http.Request, body []byte)
 		return false
 	}
 
+	// Internal billing webhooks must never accept Razorpay webhook headers.
+	tsRaw := strings.TrimSpace(r.Header.Get("X-ScanDrix-Timestamp"))
+	if tsRaw == "" {
+		tsRaw = strings.TrimSpace(r.Header.Get("X-Billing-Timestamp"))
+	}
+	if tsRaw != "" {
+		ts, err := strconv.ParseInt(tsRaw, 10, 64)
+		if err != nil {
+			return false
+		}
+		diff := time.Since(time.Unix(ts, 0))
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 5*time.Minute {
+			return false
+		}
+	}
+
 	sigHeader := r.Header.Get("X-ScanDrix-Signature")
 	if sigHeader == "" {
 		sigHeader = r.Header.Get("X-Billing-Signature")
 	}
 	if sigHeader == "" {
 		sigHeader = r.Header.Get("X-Signature")
-	}
-	if sigHeader == "" {
-		sigHeader = r.Header.Get("X-Razorpay-Signature")
 	}
 	if sigHeader == "" {
 		return false
@@ -273,9 +290,10 @@ func (c *BillingController) handleSimpleBillingWebhookEvent(
 		return
 	}
 
-	var wsID uuid.UUID
-	if parsed, err := uuid.Parse(targetID); err == nil {
-		wsID = parsed
+	wsID, parseErr := uuid.Parse(strings.TrimSpace(targetID))
+	if parseErr != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid organizationId or workspaceId", nil)
+		return
 	}
 
 	if c.repo != nil && wsID != uuid.Nil {
@@ -310,6 +328,10 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if r.Header.Get("X-Razorpay-Signature") != "" {
+		writeJSONError(w, r, http.StatusUnauthorized, "razorpay webhook signatures are not accepted on plan-changed", nil)
+		return
+	}
 	if !c.verifyBillingSignature(r, body) {
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid billing signature", nil)
 		return
@@ -330,9 +352,15 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var wsID uuid.UUID
-	if parsed, err := uuid.Parse(targetID); err == nil {
-		wsID = parsed
+	wsID, parseErr := uuid.Parse(strings.TrimSpace(targetID))
+	if parseErr != nil || wsID == uuid.Nil {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid organizationId or workspaceId", nil)
+		return
+	}
+
+	if !license.IsRecognizedTier(payload.PlanType) {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid planType", nil)
+		return
 	}
 
 	// Normalize plan tier and determine rule limits
@@ -365,7 +393,11 @@ func (c *BillingController) handlePlanChanged(w http.ResponseWriter, r *http.Req
 		if planName == "" {
 			planName = string(tier)
 		}
-		_ = c.repo.UpgradeWorkspacePlan(r.Context(), wsID, planName, maxSeats, expiresAt, features)
+		if err := c.repo.UpgradeWorkspacePlan(r.Context(), wsID, planName, maxSeats, expiresAt, features); err != nil {
+			slog.Error("Failed upgrading workspace plan in plan-changed webhook", "workspace_id", wsID, "plan", planName, "error", err)
+			writeJSONError(w, r, http.StatusInternalServerError, "failed applying plan change", nil)
+			return
+		}
 		c.invalidateWorkspaceBillingCache(r.Context(), wsID)
 		if tier != license.TierCommunity {
 			if c.db != nil {

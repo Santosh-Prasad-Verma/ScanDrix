@@ -62,12 +62,22 @@ func (c *AuthController) handleRegister(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if c.turnstileSecretKey != "" {
+	if c.turnstileSecretKey == "" {
+		if isProductionEnv() {
+			slog.Error("auth.register.turnstile_not_configured_in_production")
+			writeJSONError(w, r, http.StatusServiceUnavailable, "bot verification service unavailable", nil)
+			return
+		}
+	} else {
 		if strings.TrimSpace(req.TurnstileToken) == "" {
 			writeJSONError(w, r, http.StatusBadRequest, "bot verification challenge is required", nil)
 			return
 		}
-		if err := verifyTurnstileToken(r.Context(), c.turnstileSecretKey, req.TurnstileToken, scandrixMiddleware.ExtractClientIP(r)); err != nil {
+		verifyFn := verifyTurnstileToken
+		if c.turnstileVerifyFn != nil {
+			verifyFn = c.turnstileVerifyFn
+		}
+		if err := verifyFn(r.Context(), c.turnstileSecretKey, req.TurnstileToken, scandrixMiddleware.ExtractClientIP(r)); err != nil {
 			writeJSONError(w, r, http.StatusBadRequest, "bot verification challenge failed", nil)
 			return
 		}

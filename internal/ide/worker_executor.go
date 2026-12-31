@@ -30,9 +30,10 @@ import (
 )
 
 const (
-	maxFilesPerLLMBatch   = 3
-	maxDiffBytesPerBatch  = 60 * 1024
-	llmBatchConcurrency   = 3
+	maxFilesPerLLMBatch    = 3
+	maxDiffBytesPerBatch   = 60 * 1024
+	maxSingleFileDiffBytes = 64 * 1024
+	llmBatchConcurrency    = 3
 )
 
 // WorkerExecutor runs IDE diff review jobs from outbox_events / RabbitMQ and streams findings to Redis.
@@ -253,7 +254,15 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 			PullTitle:             contextTitle,
 			UntrustedRepoGuidance: customRulesPrompt,
 		}
-		e.populateBYOKAndSovereignty(ctx, wsUUID, &baseReq)
+		if sovErr := e.populateBYOKAndSovereignty(ctx, wsUUID, &baseReq); sovErr != nil {
+			slog.Error("IDE review blocked: failed loading/enforcing data sovereignty policy",
+				"review_id", job.ReviewID,
+				"workspace_id", wsUUID,
+				"error", sovErr,
+			)
+			e.failJob(ctx, rdb, wsUUID, reviewUUID, "Data sovereignty policy could not be verified.", 0, 0)
+			return sovErr
+		}
 
 		e.publishProgress(ctx, rdb, job.ReviewID, "ai_synthesis", fmt.Sprintf("Reviewing %d file(s) across %d batch(es)...", len(reviewableFiles), len(batches)), 0, totalFiles)
 
@@ -398,6 +407,22 @@ func (e *WorkerExecutor) ExecuteJob(ctx context.Context, job OutboxJobPayload) e
 	return nil
 }
 
+func truncateSingleFileDiff(raw string, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	const notice = "\n... [truncated: exceeded 64KB single-file diff limit]\n"
+	limit := maxBytes - len(notice)
+	if limit <= 0 {
+		return raw[:maxBytes]
+	}
+	cut := strings.LastIndexByte(raw[:limit], '\n')
+	if cut <= 0 {
+		cut = limit
+	}
+	return raw[:cut] + notice
+}
+
 func buildReviewBatches(files []ReviewFile, maxFiles int, maxBytes int) [][]ReviewFile {
 	if len(files) == 0 {
 		return nil
@@ -410,6 +435,9 @@ func buildReviewBatches(files []ReviewFile, maxFiles int, maxBytes int) [][]Revi
 	currentBytes := 0
 
 	for _, f := range files {
+		if len(f.Diff) > maxSingleFileDiffBytes {
+			f.Diff = truncateSingleFileDiff(f.Diff, maxSingleFileDiffBytes)
+		}
 		diffBytes := len(f.Diff)
 		if len(current) > 0 && (len(current) >= maxFiles || currentBytes+diffBytes > maxBytes) {
 			batches = append(batches, current)
@@ -425,9 +453,23 @@ func buildReviewBatches(files []ReviewFile, maxFiles int, maxBytes int) [][]Revi
 	return batches
 }
 
-func (e *WorkerExecutor) populateBYOKAndSovereignty(ctx context.Context, wsUUID uuid.UUID, req *llm.ReviewRequest) {
+func (e *WorkerExecutor) populateBYOKAndSovereignty(ctx context.Context, wsUUID uuid.UUID, req *llm.ReviewRequest) error {
 	if e.repo == nil {
-		return
+		return nil
+	}
+	if wsUUID == uuid.Nil {
+		return fmt.Errorf("invalid workspace id for data sovereignty check")
+	}
+	sovParam, err := e.repo.GetOrganizationParameter(ctx, wsUUID, "data_sovereignty_config")
+	if err != nil {
+		return fmt.Errorf("failed loading workspace data_sovereignty_config: %w", err)
+	}
+	if sovParam != nil && len(sovParam.ConfigValue) > 0 {
+		sovPol, polErr := llm.ParseSovereigntyPolicy(sovParam.ConfigValue)
+		if polErr != nil {
+			return fmt.Errorf("invalid workspace data_sovereignty_config: %w", polErr)
+		}
+		req.Sovereignty = sovPol
 	}
 	if param, err := e.repo.GetOrganizationParameter(ctx, wsUUID, "byok_config"); err == nil && param != nil {
 		if migrated, err := byok.MigrateLegacyToV2(param.ConfigValue); err == nil && migrated != nil && len(migrated.Models) > 0 {
@@ -450,6 +492,7 @@ func (e *WorkerExecutor) populateBYOKAndSovereignty(ctx context.Context, wsUUID 
 			req.BYOKOpenRouterKey = tok
 		}
 	}
+	return nil
 }
 
 func (e *WorkerExecutor) failJob(ctx context.Context, rdb *redis.Client, wsUUID, reviewUUID uuid.UUID, msg string, findingsCount, nitpicksCount int) {

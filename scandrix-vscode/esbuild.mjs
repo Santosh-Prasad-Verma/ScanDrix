@@ -10,7 +10,7 @@ const extensionOptions = {
   format: 'cjs',
   platform: 'node',
   target: 'node20',
-  sourcemap: true,
+  sourcemap: watch,
   minify: !watch,
 };
 
@@ -21,7 +21,7 @@ const webviewOptions = {
   format: 'iife',
   platform: 'browser',
   target: 'es2022',
-  sourcemap: true,
+  sourcemap: watch,
   minify: !watch,
 };
 

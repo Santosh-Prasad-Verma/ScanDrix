@@ -26,7 +26,8 @@ resource "aws_secretsmanager_secret_version" "app_secrets_initial" {
   # they fail loudly at connect time, unlike a signing key which fails silently
   # and only at exploit time.
   secret_string = jsonencode({
-    DATABASE_URL                          = "postgresql://postgres:REPLACE_IN_AWS_SECRETS@db.scandrix.internal:5432/scandrix"
+    DATABASE_URL                          = "postgresql://scandrix_runtime:REPLACE_IN_AWS_SECRETS@db.scandrix.internal:5432/scandrix?sslmode=require"
+    DIRECT_URL                            = "postgresql://scandrix_migrator:REPLACE_IN_AWS_SECRETS@db.scandrix.internal:5432/scandrix?sslmode=require"
     RABBITMQ_URL                          = "amqps://REPLACE_IN_AWS_SECRETS@puffin.rmq2.cloudamqp.com/vhost"
     REDIS_URL                             = "redis://:REPLACE_IN_AWS_SECRETS@cache.scandrix.internal:6379/0"
     TUNNEL_TOKEN                          = local.cloudflare_enabled ? cloudflare_zero_trust_tunnel_cloudflared.main[0].tunnel_token : "REPLACE_IN_AWS_SECRETS"

@@ -1016,22 +1016,41 @@ func (s *MicroVMSandbox) Cleanup(ctx context.Context) error {
 	s.destroyed = true
 	s.files = nil
 
+	var cleanupErr error
 	if s.apiKey != "" && s.endpoint != "" && s.e2bID != "" {
-		delReq, err := http.NewRequestWithContext(ctx, "DELETE", fmt.Sprintf("%s/sandboxes/%s", strings.TrimRight(s.endpoint, "/"), s.e2bID), nil)
-		if err == nil {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 15*time.Second)
+		defer cancel()
+
+		delURL := fmt.Sprintf("%s/sandboxes/%s", strings.TrimRight(s.endpoint, "/"), url.PathEscape(s.e2bID))
+		delReq, err := http.NewRequestWithContext(delCtx, http.MethodDelete, delURL, nil)
+		if err != nil {
+			cleanupErr = fmt.Errorf("failed building E2B cleanup DELETE request: %w", err)
+		} else {
 			delReq.Header.Set("X-API-Key", s.apiKey)
 			delReq.Header.Set("Authorization", "Bearer "+s.apiKey)
 			resp, err := s.httpClient.Do(delReq)
-			if err == nil {
+			if err != nil {
+				cleanupErr = fmt.Errorf("E2B cleanup DELETE failed: %w", err)
+			} else {
 				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
+					cleanupErr = fmt.Errorf("E2B cleanup DELETE returned unexpected status %d", resp.StatusCode)
+				}
 			}
+		}
+		if cleanupErr != nil {
+			slog.Warn("E2B sandbox cleanup DELETE failed", "e2b_id", s.e2bID, "error", cleanupErr)
 		}
 	}
 	if s.guard != nil && s.e2bID != "" {
 		s.guard.UnregisterSandbox(s.e2bID)
 	}
 
-	return nil
+	return cleanupErr
 }
 
 func parseTCPPort(raw string) (int, error) {

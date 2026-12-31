@@ -10,8 +10,14 @@ import { Template } from 'e2b';
 // VM-B: scandrix-test-vm   (4.0 GiB / 4 vCPU) — isolated PR compilation, test, & exploit verification
 
 const DOCKER_CONTEXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../docker');
-const GO_VERSION = '1.25.3';
-const GO_LINUX_AMD64_SHA256 = '0335f314b6e7bfe08c3d0cfaa7c19db961b7b99fb20be62b0a826c992ad14e0f';
+const GO_VERSION = '1.26.0';
+const GO_LINUX_AMD64_SHA256 = 'aac1b08a0fb0c4e0a7c1555beb7b59180b05dfc5a3d62e40e9de90cd42f88235';
+const GITLEAKS_VERSION = 'v8.30.1';
+const SEMGREP_VERSION = '1.190.0';
+const RUFF_VERSION = '0.16.4';
+const AST_GREP_VERSION = '0.51.4';
+const TYPESCRIPT_VERSION = '5.9.3';
+const ESLINT_VERSION = '9.39.5';
 
 const installVerifiedGoCmd = [
     `curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz -o /tmp/go.tgz`,
@@ -19,6 +25,16 @@ const installVerifiedGoCmd = [
     'rm -rf /usr/local/go',
     'tar -C /usr/local -xzf /tmp/go.tgz',
     'rm -f /tmp/go.tgz',
+].join(' && ');
+
+const installVerifiedNodeCmd = [
+    'install -d -m 0755 /etc/apt/keyrings',
+    'curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg',
+    'chmod a+r /etc/apt/keyrings/nodesource.gpg',
+    'echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list',
+    'apt-get update',
+    'apt-get install -y --no-install-recommends nodejs',
+    'rm -rf /var/lib/apt/lists/*',
 ].join(' && ');
 
 const commonHardeningCmds = [
@@ -48,9 +64,9 @@ export const scandrixStaticVmTemplate = createHardenedTemplateBuilder()
     .aptInstall(['ca-certificates', 'curl', 'git', 'ripgrep', 'gnupg'])
     .runCmd([
         installVerifiedGoCmd,
-        '/usr/local/go/bin/go install github.com/zricethezav/gitleaks/v8@latest && cp /root/go/bin/gitleaks /usr/local/bin/gitleaks && rm -rf /root/go',
-        'curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*',
-        'pip install --no-cache-dir semgrep ruff ast-grep-cli && npm install -g --no-audit --no-fund typescript eslint',
+        `GOTOOLCHAIN=local /usr/local/go/bin/go install github.com/gitleaks/gitleaks/v8@${GITLEAKS_VERSION} && cp /root/go/bin/gitleaks /usr/local/bin/gitleaks && rm -rf /root/go`,
+        installVerifiedNodeCmd,
+        `pip install --no-cache-dir semgrep==${SEMGREP_VERSION} ruff==${RUFF_VERSION} ast-grep-cli==${AST_GREP_VERSION} && npm install -g --no-audit --no-fund typescript@${TYPESCRIPT_VERSION} eslint@${ESLINT_VERSION}`,
         ...commonHardeningCmds,
     ])
     .copy('scripts/scandrix-unpack', '/usr/local/bin/scandrix-unpack', { mode: 0o755 })
@@ -59,6 +75,7 @@ export const scandrixStaticVmTemplate = createHardenedTemplateBuilder()
         PATH: '/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         HOME: '/tmp',
         TMPDIR: '/tmp',
+        GOTOOLCHAIN: 'local',
         SEMGREP_SEND_METRICS: 'off',
         SEMGREP_ENABLE_VERSION_CHECK: '0',
         NPM_CONFIG_UPDATE_NOTIFIER: 'false',
@@ -79,8 +96,8 @@ export const scandrixTestVmTemplate = createHardenedTemplateBuilder()
     .aptInstall(['ca-certificates', 'curl', 'git', 'ripgrep', 'gnupg', 'build-essential', 'ffmpeg', 'xvfb'])
     .runCmd([
         installVerifiedGoCmd,
-        'curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*',
-        'mkdir -p /opt/scandrix-verify && cd /opt/scandrix-verify && npm init -y && npm install playwright@1.52.0 && npx playwright install-deps chromium && npx playwright install chromium && chmod -R a+rX /opt/scandrix-verify',
+        installVerifiedNodeCmd,
+        'mkdir -p /opt/scandrix-verify && cd /opt/scandrix-verify && npm init -y && npm install --no-audit --no-fund playwright@1.52.0 && npx playwright install-deps chromium && npx playwright install chromium && chmod -R a+rX /opt/scandrix-verify',
         ...commonHardeningCmds,
     ])
     .copy('scripts/scandrix-unpack', '/usr/local/bin/scandrix-unpack', { mode: 0o755 })
@@ -88,6 +105,7 @@ export const scandrixTestVmTemplate = createHardenedTemplateBuilder()
         PATH: '/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
         HOME: '/tmp',
         TMPDIR: '/tmp',
+        GOTOOLCHAIN: 'local',
         NPM_CONFIG_UPDATE_NOTIFIER: 'false',
     })
     .setWorkdir('/workspace')

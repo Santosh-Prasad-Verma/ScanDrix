@@ -15,7 +15,8 @@
 # this stack can do, and a breach under load tells you where those limits bite.
 services:
   mailpit:
-    image: axllent/mailpit:latest
+    # Pinned to exact release tag; pin @sha256: digest in networked CI before shared use.
+    image: axllent/mailpit:v1.35.1
     container_name: scandrix-mailpit
     mem_limit: 512m
     ports:

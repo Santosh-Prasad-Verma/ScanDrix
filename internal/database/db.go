@@ -170,6 +170,10 @@ func NewClientWithOptions(ctx context.Context, databaseURL string, opts PoolOpti
 		pool.Close()
 		return nil, fmt.Errorf("database unreachable: %w", err)
 	}
+	if err := validateRuntimeRolePrivileges(pingCtx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
 
 	return &Client{Pool: pool, opts: opts}, nil
 }

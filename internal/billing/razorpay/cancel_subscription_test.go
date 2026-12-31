@@ -23,13 +23,22 @@ func TestCheckoutReadinessDiagnostics(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("SCANDRIX_ALLOW_TEST_BILLING", "")
 	svcTestInProd := NewBillingService(nil, nil, nil, "https://app.scandrix.dev", "rzp_test_123", "sec_123", "wh")
-	if ready, reason := svcTestInProd.CheckoutReadiness(); ready || !strings.Contains(reason, "SCANDRIX_ALLOW_TEST_BILLING") {
+	if ready, reason := svcTestInProd.CheckoutReadiness(); ready || !strings.Contains(reason, "rzp_test_*") {
 		t.Fatalf("expected production test-key diagnostic, got ready=%v reason=%q", ready, reason)
 	}
 
 	t.Setenv("SCANDRIX_ALLOW_TEST_BILLING", "true")
-	if ready, _ := svcTestInProd.CheckoutReadiness(); !ready {
-		t.Fatalf("expected CheckoutReadiness true when SCANDRIX_ALLOW_TEST_BILLING=true")
+	if ready, reason := svcTestInProd.CheckoutReadiness(); ready || !strings.Contains(reason, "rzp_test_*") {
+		t.Fatalf("expected production test-key rejection even with SCANDRIX_ALLOW_TEST_BILLING=true, got ready=%v reason=%q", ready, reason)
+	}
+
+	t.Setenv("SCANDRIX_ALLOW_TEST_BILLING", "")
+	for _, nonProd := range []string{"development", "staging", "preview"} {
+		t.Setenv("APP_ENV", nonProd)
+		svcLiveInNonProd := NewBillingService(nil, nil, nil, "https://app.scandrix.dev", "rzp_live_123", "sec_123", "wh")
+		if ready, reason := svcLiveInNonProd.CheckoutReadiness(); ready || !strings.Contains(reason, "rzp_live_*") {
+			t.Fatalf("expected non-prod (%s) live-key rejection, got ready=%v reason=%q", nonProd, ready, reason)
+		}
 	}
 }
 

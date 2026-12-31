@@ -2,7 +2,9 @@ package controllers
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -625,6 +627,16 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 	}
 	if ssoStore, ok := c.repo.(SAMLConfigAndUserResolver); ok && !isNilInterface(ssoStore) {
 		if savedCfg, sErr := ssoStore.GetSSOConfig(r.Context(), wsID); sErr == nil && savedCfg != nil {
+			savedIssuer := strings.TrimRight(strings.TrimSpace(savedCfg.Provider.Issuer), "/")
+			savedTokenURL := strings.TrimRight(strings.TrimSpace(savedCfg.Provider.TokenURL), "/")
+			savedClientID := strings.TrimSpace(savedCfg.Provider.ClientID)
+			reqIssuer := strings.TrimRight(testCfg.OIDCIssuer, "/")
+			reqTokenURL := strings.TrimRight(testCfg.TokenURL, "/")
+
+			callerOverrodeIssuer := reqIssuer != "" && (savedIssuer == "" || reqIssuer != savedIssuer)
+			callerOverrodeTokenURL := reqTokenURL != "" && (savedTokenURL == "" || reqTokenURL != savedTokenURL)
+			callerOverrodeClientID := testCfg.ClientID != "" && (savedClientID == "" || testCfg.ClientID != savedClientID)
+
 			if testCfg.IdPCertPEM == "" {
 				testCfg.IdPCertPEM = strings.TrimSpace(savedCfg.Provider.IdPCert)
 			}
@@ -635,16 +647,26 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 				testCfg.OIDCIssuer = strings.TrimSpace(savedCfg.Provider.Issuer)
 			}
 			if testCfg.ClientID == "" {
-				testCfg.ClientID = strings.TrimSpace(savedCfg.Provider.ClientID)
-			}
-			if testCfg.ClientSecret == "" {
-				testCfg.ClientSecret = strings.TrimSpace(savedCfg.Provider.ClientSecret)
+				testCfg.ClientID = savedClientID
 			}
 			if testCfg.TokenURL == "" {
 				testCfg.TokenURL = strings.TrimSpace(savedCfg.Provider.TokenURL)
 			}
+			// Never attach the saved provider ClientSecret when the caller overrides
+			// token_url, issuer, or client_id away from the saved configuration.
+			if testCfg.ClientSecret == "" && !callerOverrodeTokenURL && !callerOverrodeIssuer && !callerOverrodeClientID && savedTokenURL != "" {
+				testCfg.ClientSecret = strings.TrimSpace(savedCfg.Provider.ClientSecret)
+			}
 		}
 	}
+
+	bindBytes := make([]byte, 32)
+	if _, rErr := rand.Read(bindBytes); rErr != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "failed initializing SSO test session binding", nil)
+		return
+	}
+	bindToken := hex.EncodeToString(bindBytes)
+	testCfg.CallbackBindHash = sso.HashCallbackBindToken(bindToken)
 
 	createdBy := "admin"
 	if profile, ok := auth.AccountProfileFromContext(r.Context()); ok && profile != nil {
@@ -657,6 +679,7 @@ func (c *AuthController) HandleStartSSOConnectionTest(w http.ResponseWriter, r *
 		writeJSONError(w, r, http.StatusInternalServerError, "failed creating SSO test session", nil)
 		return
 	}
+	setAuthCookie(w, r, "scandrix_sso_test_bind", bindToken, int(sso.DefaultTestSessionTTL.Seconds()))
 
 	// Generate diagnostic SAML AuthnRequest with RelayState pinned to the sessionID
 	spEntityID := fmt.Sprintf("%s/api/v1/auth/saml/metadata", c.appBaseURL)
@@ -695,6 +718,11 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 			writeJSONError(w, r, http.StatusBadRequest, "missing test session state", nil)
 			return
 		}
+		if !c.testWorkbench.VerifyCallbackBinding(r.Context(), sessionID, getAuthCookie(r, "scandrix_sso_test_bind")) {
+			writeJSONError(w, r, http.StatusForbidden, "SSO test session browser verification failed", nil)
+			return
+		}
+		setAuthCookie(w, r, "scandrix_sso_test_bind", "", -1)
 		code := strings.TrimSpace(q.Get("code"))
 		errCode := strings.TrimSpace(q.Get("error"))
 		errDesc := strings.TrimSpace(q.Get("error_description"))
@@ -743,6 +771,11 @@ func (c *AuthController) HandleSSOConnectionTestCallback(w http.ResponseWriter, 
 		writeJSONError(w, r, http.StatusBadRequest, "missing test session_id (RelayState)", nil)
 		return
 	}
+	if !c.testWorkbench.VerifyCallbackBinding(r.Context(), sessionID, getAuthCookie(r, "scandrix_sso_test_bind")) {
+		writeJSONError(w, r, http.StatusForbidden, "SSO test session browser verification failed", nil)
+		return
+	}
+	setAuthCookie(w, r, "scandrix_sso_test_bind", "", -1)
 
 	if samlResponseRaw == "" {
 		_, _ = c.testWorkbench.MarkFailed(sessionID, sso.ErrCodeInvalidAssertion, "missing SAMLResponse payload from IdP")
