@@ -56,8 +56,25 @@ func (m *recordingDetailsMailer) snapshot() (string, []templates.PasswordResetDe
 	return m.LastResetURL, copied
 }
 
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestForgotPasswordRedactsTokenLogs(t *testing.T) {
-	var logBuf bytes.Buffer
+	var logBuf lockedLogBuffer
 	origLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() {
