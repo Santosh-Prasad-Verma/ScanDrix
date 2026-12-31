@@ -108,6 +108,7 @@ func (r *Repository) SearchSimilarSecurityFindings(ctx context.Context, wsID uui
 	`
 	var results []SecurityMemoryRecord
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		EnableHNSWIterativeScanTx(ctx, r.client.Pool, tx)
 		rows, err := tx.Query(ctx, query, wsID, vecStr, category, maxDistance, limit)
 		if err != nil {
 			return err
