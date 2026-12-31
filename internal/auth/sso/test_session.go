@@ -5,6 +5,8 @@ package sso
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +53,8 @@ const (
 )
 
 var (
-	ErrTestSessionNotFound = errors.New("SSO test session not found or expired")
+	ErrTestSessionNotFound        = errors.New("SSO test session not found or expired")
+	ErrTestSessionAlreadyConsumed = errors.New("SSO test session callback already consumed")
 )
 
 // ExtractedIdentityAttributes represents the identity claims received from the test assertion.
@@ -65,16 +70,17 @@ type ExtractedIdentityAttributes struct {
 // SSOTestConfig holds server-only verification parameters for an SSO test session.
 // Never serialized to API responses so client secrets stay strictly server-side.
 type SSOTestConfig struct {
-	IdPCertPEM     string
-	ExpectedIssuer string
-	OIDCIssuer     string
-	ClientID       string
-	ClientSecret   string
-	TokenURL       string
-	JWKSURI        string
-	RedirectURI    string
-	PKCEVerifier   string
-	Nonce          string
+	IdPCertPEM       string
+	ExpectedIssuer   string
+	OIDCIssuer       string
+	ClientID         string
+	ClientSecret     string
+	TokenURL         string
+	JWKSURI          string
+	RedirectURI      string
+	PKCEVerifier     string
+	Nonce            string
+	CallbackBindHash string
 }
 
 // SSOTestSession stores the state and diagnostics of an isolated connection test.
@@ -95,11 +101,86 @@ type SSOTestSession struct {
 	PKCEChallenge     string                       `json:"pkce_challenge,omitempty"`
 	Nonce             string                       `json:"nonce,omitempty"`
 	verifyCfg         SSOTestConfig                `json:"-"`
+	consumed          bool                         `json:"-"`
 }
 
 type persistedTestSession struct {
-	Session   *SSOTestSession `json:"session"`
-	VerifyCfg SSOTestConfig   `json:"verify_cfg"`
+	Session         *SSOTestSession `json:"session"`
+	VerifyCfg       SSOTestConfig   `json:"verify_cfg"`
+	ClientSecretEnc string          `json:"client_secret_enc,omitempty"`
+	PKCEVerifierEnc string          `json:"pkce_verifier_enc,omitempty"`
+}
+
+func ssoTestSessionEncKey() []byte {
+	for _, k := range []string{"SCANDRIX_ENCRYPTION_KEY", "KMS_MASTER_KEY", "JWT_SECRET", "API_JWT_SECRET"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			sum := sha256.Sum256([]byte("scandrix:sso-test-session:v1:" + v))
+			return sum[:]
+		}
+	}
+	return nil
+}
+
+func encryptTestSessionSecret(plain string) string {
+	if plain == "" {
+		return ""
+	}
+	key := ssoTestSessionEncKey()
+	if len(key) != 32 {
+		return ""
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return ""
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return ""
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return ""
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plain), nil)
+	return base64.StdEncoding.EncodeToString(sealed)
+}
+
+func decryptTestSessionSecret(encoded string) string {
+	if encoded == "" {
+		return ""
+	}
+	key := ssoTestSessionEncKey()
+	if len(key) != 32 {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ""
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return ""
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil || len(raw) < gcm.NonceSize() {
+		return ""
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ct, nil)
+	if err != nil {
+		return ""
+	}
+	return string(plain)
+}
+
+// HashCallbackBindToken returns the SHA-256 hex digest of an SSO test-connection cookie token.
+func HashCallbackBindToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
 }
 
 // SSOTestSessionWorkbench provides an isolated testing sandbox for validating IdP connections.
@@ -114,6 +195,10 @@ type SSOTestSessionWorkbench struct {
 
 func ssoTestSessionRedisKey(sessionID string) string {
 	return "sso:test_session:" + sessionID
+}
+
+func ssoTestSessionClaimRedisKey(sessionID string) string {
+	return "sso:test_session:claimed:" + sessionID
 }
 
 // AttachRedis attaches Redis persistence so SSO test sessions survive API pod hops and restarts.
@@ -140,9 +225,18 @@ func (w *SSOTestSessionWorkbench) persistSession(ctx context.Context, sess *SSOT
 	if ttl <= 0 {
 		return
 	}
+	safeCfg := sess.verifyCfg
+	clientSecretEnc := encryptTestSessionSecret(safeCfg.ClientSecret)
+	pkceVerifierEnc := encryptTestSessionSecret(safeCfg.PKCEVerifier)
+	// Never persist plaintext ClientSecret or PKCEVerifier in Redis.
+	safeCfg.ClientSecret = ""
+	safeCfg.PKCEVerifier = ""
+
 	payload, err := json.Marshal(persistedTestSession{
-		Session:   sess,
-		VerifyCfg: sess.verifyCfg,
+		Session:         sess,
+		VerifyCfg:       safeCfg,
+		ClientSecretEnc: clientSecretEnc,
+		PKCEVerifierEnc: pkceVerifierEnc,
 	})
 	if err != nil {
 		return
@@ -169,9 +263,59 @@ func (w *SSOTestSessionWorkbench) loadSessionLocked(ctx context.Context, session
 	if err := json.Unmarshal(raw, &env); err != nil || env.Session == nil {
 		return nil, false
 	}
+	env.VerifyCfg.ClientSecret = decryptTestSessionSecret(env.ClientSecretEnc)
+	env.VerifyCfg.PKCEVerifier = decryptTestSessionSecret(env.PKCEVerifierEnc)
 	env.Session.verifyCfg = env.VerifyCfg
+	if env.Session.Status != TestSessionStatusPending {
+		env.Session.consumed = true
+	}
 	w.sessions[sessionID] = env.Session
 	return env.Session, true
+}
+
+// VerifyCallbackBinding checks that the browser callback presents the HttpOnly cookie
+// bound when the test session was started.
+func (w *SSOTestSessionWorkbench) VerifyCallbackBinding(ctx context.Context, sessionID, cookieToken string) bool {
+	if w == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(cookieToken) == "" {
+		return false
+	}
+	w.mu.Lock()
+	sess, exists := w.loadSessionLocked(ctx, sessionID)
+	w.mu.Unlock()
+	if !exists || sess == nil || time.Now().UTC().After(sess.ExpiresAt) {
+		return false
+	}
+	expectedHash := strings.TrimSpace(sess.verifyCfg.CallbackBindHash)
+	if expectedHash == "" {
+		return false
+	}
+	gotHash := HashCallbackBindToken(cookieToken)
+	return subtle.ConstantTimeCompare([]byte(gotHash), []byte(expectedHash)) == 1
+}
+
+// claimSessionLocked atomically claims a pending SSO test session for single-use callback consumption.
+// Caller must hold w.mu.
+func (w *SSOTestSessionWorkbench) claimSessionLocked(ctx context.Context, session *SSOTestSession) error {
+	if session == nil || time.Now().UTC().After(session.ExpiresAt) {
+		return ErrTestSessionNotFound
+	}
+	if session.consumed || session.Status != TestSessionStatusPending {
+		return ErrTestSessionAlreadyConsumed
+	}
+	if w.rdb != nil {
+		ttl := time.Until(session.ExpiresAt)
+		if ttl <= 0 {
+			return ErrTestSessionNotFound
+		}
+		cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		claimed, err := w.rdb.SetNX(cCtx, ssoTestSessionClaimRedisKey(session.SessionID), "1", ttl).Result()
+		cancel()
+		if err != nil || !claimed {
+			return ErrTestSessionAlreadyConsumed
+		}
+	}
+	session.consumed = true
+	return nil
 }
 
 // NewSSOTestSessionWorkbench initializes the SSO test session manager.
@@ -323,7 +467,14 @@ func (w *SSOTestSessionWorkbench) ValidateSAMLAssertion(
 		w.mu.Unlock()
 		return nil, ErrTestSessionNotFound
 	}
+	if err := w.claimSessionLocked(ctx, session); err != nil {
+		w.mu.Unlock()
+		return nil, err
+	}
 	defer func() {
+		session.verifyCfg.ClientSecret = ""
+		session.verifyCfg.PKCEVerifier = ""
+		session.verifyCfg.CallbackBindHash = ""
 		w.mu.Unlock()
 		w.persistSession(ctx, session)
 	}()
@@ -438,11 +589,18 @@ func (w *SSOTestSessionWorkbench) MarkFailed(sessionID string, code, message str
 		return nil, ErrTestSessionNotFound
 	}
 
+	if err := w.claimSessionLocked(context.Background(), session); err != nil {
+		w.mu.Unlock()
+		return nil, err
+	}
 	now := time.Now().UTC()
 	session.TestedAt = &now
 	session.Status = TestSessionStatusFailed
 	session.FailureCode = code
 	session.FailureMessage = message
+	session.verifyCfg.ClientSecret = ""
+	session.verifyCfg.PKCEVerifier = ""
+	session.verifyCfg.CallbackBindHash = ""
 	w.mu.Unlock()
 
 	w.persistSession(context.Background(), session)
@@ -463,8 +621,15 @@ func (w *SSOTestSessionWorkbench) VerifyOIDCCallback(ctx context.Context, sessio
 		w.mu.Unlock()
 		return nil, fmt.Errorf("test session %s is not an OIDC session", sessionID)
 	}
+	if err := w.claimSessionLocked(ctx, session); err != nil {
+		w.mu.Unlock()
+		return nil, err
+	}
 	cfg := session.verifyCfg
 	domains := append([]string(nil), session.Domains...)
+	session.verifyCfg.ClientSecret = ""
+	session.verifyCfg.PKCEVerifier = ""
+	session.verifyCfg.CallbackBindHash = ""
 	w.mu.Unlock()
 
 	failSession := func(failCode, failMessage string) *SSOTestSession {

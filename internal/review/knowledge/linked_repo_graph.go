@@ -37,11 +37,19 @@ type ContractSignature struct {
 
 // PackageNode models a module or package in a monorepo or linked repo.
 type PackageNode struct {
+	WorkspaceID string              `json:"workspace_id,omitempty"`
 	ID          string              `json:"id"`
 	RepoName    string              `json:"repo_name"`
 	PackagePath string              `json:"package_path"`
 	Contracts   []ContractSignature `json:"contracts"`
 	DependsOn   []string            `json:"depends_on"` // List of package IDs
+}
+
+func scopedPkgKey(workspaceID, pkgID string) string {
+	if workspaceID == "" {
+		return pkgID
+	}
+	return workspaceID + "\x00" + pkgID
 }
 
 // BreakingChangeKind categorizes the severity of a cross-package contract violation.
@@ -102,7 +110,7 @@ func (g *LinkedRepoGraphEngine) RegisterPackage(pkg PackageNode) {
 	defer g.mu.Unlock()
 
 	cp := pkg
-	g.packages[pkg.ID] = &cp
+	g.packages[scopedPkgKey(pkg.WorkspaceID, pkg.ID)] = &cp
 
 	// Rebuild reverse dependency index
 	g.rebuildDependents()
@@ -110,9 +118,10 @@ func (g *LinkedRepoGraphEngine) RegisterPackage(pkg PackageNode) {
 
 func (g *LinkedRepoGraphEngine) rebuildDependents() {
 	g.dependents = make(map[string][]string)
-	for pkgID, node := range g.packages {
+	for pkgKey, node := range g.packages {
 		for _, depID := range node.DependsOn {
-			g.dependents[depID] = append(g.dependents[depID], pkgID)
+			depKey := scopedPkgKey(node.WorkspaceID, depID)
+			g.dependents[depKey] = append(g.dependents[depKey], pkgKey)
 		}
 	}
 }
@@ -120,6 +129,18 @@ func (g *LinkedRepoGraphEngine) rebuildDependents() {
 // AnalyzeCrossRepoBlastRadius evaluates modified packages against dependent services.
 func (g *LinkedRepoGraphEngine) AnalyzeCrossRepoBlastRadius(
 	ctx context.Context,
+	changedRepo string,
+	changedPkgIDs []string,
+	modifiedContracts []ContractSignature,
+) CrossRepoBlastRadiusReport {
+	return g.AnalyzeWorkspaceCrossRepoBlastRadius(ctx, "", changedRepo, changedPkgIDs, modifiedContracts)
+}
+
+// AnalyzeWorkspaceCrossRepoBlastRadius evaluates modified packages strictly within workspaceID
+// so identical package IDs from distinct tenants never collide or leak dependents.
+func (g *LinkedRepoGraphEngine) AnalyzeWorkspaceCrossRepoBlastRadius(
+	ctx context.Context,
+	workspaceID string,
 	changedRepo string,
 	changedPkgIDs []string,
 	modifiedContracts []ContractSignature,
@@ -141,47 +162,55 @@ func (g *LinkedRepoGraphEngine) AnalyzeCrossRepoBlastRadius(
 
 	// 1. Direct dependents traversal
 	for _, pkgID := range changedPkgIDs {
-		deps := g.dependents[pkgID]
-		for _, dep := range deps {
-			directSet[dep] = struct{}{}
+		deps := g.dependents[scopedPkgKey(workspaceID, pkgID)]
+		for _, depKey := range deps {
+			directSet[depKey] = struct{}{}
 		}
 	}
 
 	// 2. Transitive dependents traversal (BFS)
 	queue := make([]string, 0, len(directSet))
-	for dep := range directSet {
-		report.DirectDependents = append(report.DirectDependents, dep)
-		queue = append(queue, dep)
+	for depKey := range directSet {
+		if node, ok := g.packages[depKey]; ok {
+			report.DirectDependents = append(report.DirectDependents, node.ID)
+		} else {
+			report.DirectDependents = append(report.DirectDependents, depKey)
+		}
+		queue = append(queue, depKey)
 	}
 
 	for len(queue) > 0 {
-		curr := queue[0]
+		currKey := queue[0]
 		queue = queue[1:]
 
-		downstreams := g.dependents[curr]
-		for _, down := range downstreams {
-			if _, seenDirect := directSet[down]; seenDirect {
+		downstreams := g.dependents[currKey]
+		for _, downKey := range downstreams {
+			if _, seenDirect := directSet[downKey]; seenDirect {
 				continue
 			}
-			if _, seenTrans := transitiveSet[down]; !seenTrans {
-				transitiveSet[down] = struct{}{}
-				queue = append(queue, down)
+			if _, seenTrans := transitiveSet[downKey]; !seenTrans {
+				transitiveSet[downKey] = struct{}{}
+				queue = append(queue, downKey)
 			}
 		}
 	}
 
-	for trans := range transitiveSet {
-		report.TransitiveDependents = append(report.TransitiveDependents, trans)
+	for transKey := range transitiveSet {
+		if node, ok := g.packages[transKey]; ok {
+			report.TransitiveDependents = append(report.TransitiveDependents, node.ID)
+		} else {
+			report.TransitiveDependents = append(report.TransitiveDependents, transKey)
+		}
 	}
 
 	sort.Strings(report.DirectDependents)
 	sort.Strings(report.TransitiveDependents)
 
 	// 3. Breaking changes evaluation against dependent contracts
-	report.BreakingChanges = g.detectContractBreakingChanges(changedRepo, changedPkgIDs, modifiedContracts)
+	report.BreakingChanges = g.detectContractBreakingChanges(workspaceID, changedRepo, changedPkgIDs, modifiedContracts)
 
 	// 4. Topological sort & cycle detection
-	topo, hasCycle, cycle := g.computeTopologicalSort()
+	topo, hasCycle, cycle := g.computeTopologicalSort(workspaceID)
 	report.TopologicalOrder = topo
 	report.HasCyclicDependency = hasCycle
 	report.CycleTrace = cycle
@@ -201,6 +230,7 @@ func (g *LinkedRepoGraphEngine) AnalyzeCrossRepoBlastRadius(
 }
 
 func (g *LinkedRepoGraphEngine) detectContractBreakingChanges(
+	workspaceID string,
 	changedRepo string,
 	changedPkgIDs []string,
 	modifiedContracts []ContractSignature,
@@ -216,17 +246,20 @@ func (g *LinkedRepoGraphEngine) detectContractBreakingChanges(
 	}
 
 	for _, pkgID := range changedPkgIDs {
-		originalPkg, exists := g.packages[pkgID]
+		pkgKey := scopedPkgKey(workspaceID, pkgID)
+		originalPkg, exists := g.packages[pkgKey]
 		if !exists {
 			continue
 		}
 
-		dependents := g.dependents[pkgID]
-		for _, depID := range dependents {
-			depPkg := g.packages[depID]
+		dependents := g.dependents[pkgKey]
+		for _, depKey := range dependents {
+			depPkg := g.packages[depKey]
 			depRepo := ""
+			depID := depKey
 			if depPkg != nil {
 				depRepo = depPkg.RepoName
+				depID = depPkg.ID
 			}
 
 			// Cross-examine original contracts
@@ -283,24 +316,33 @@ func (g *LinkedRepoGraphEngine) detectContractBreakingChanges(
 }
 
 // computeTopologicalSort runs Kahn's algorithm to determine build/validation order and cycles.
-func (g *LinkedRepoGraphEngine) computeTopologicalSort() ([]string, bool, []string) {
+func (g *LinkedRepoGraphEngine) computeTopologicalSort(workspaceID string) ([]string, bool, []string) {
 	inDegree := make(map[string]int)
-	for pkgID := range g.packages {
-		inDegree[pkgID] = 0
+	scopedCount := 0
+	for pkgKey, node := range g.packages {
+		if node.WorkspaceID != workspaceID {
+			continue
+		}
+		inDegree[pkgKey] = 0
+		scopedCount++
 	}
 
-	for _, node := range g.packages {
+	for pkgKey, node := range g.packages {
+		if node.WorkspaceID != workspaceID {
+			continue
+		}
 		for _, dep := range node.DependsOn {
-			if _, exists := g.packages[dep]; exists {
-				inDegree[node.ID]++
+			depKey := scopedPkgKey(workspaceID, dep)
+			if _, exists := inDegree[depKey]; exists {
+				inDegree[pkgKey]++
 			}
 		}
 	}
 
 	var zeroQueue []string
-	for pkgID, deg := range inDegree {
+	for pkgKey, deg := range inDegree {
 		if deg == 0 {
-			zeroQueue = append(zeroQueue, pkgID)
+			zeroQueue = append(zeroQueue, pkgKey)
 		}
 	}
 	sort.Strings(zeroQueue)
@@ -309,9 +351,16 @@ func (g *LinkedRepoGraphEngine) computeTopologicalSort() ([]string, bool, []stri
 	for len(zeroQueue) > 0 {
 		curr := zeroQueue[0]
 		zeroQueue = zeroQueue[1:]
-		topo = append(topo, curr)
+		if node, ok := g.packages[curr]; ok {
+			topo = append(topo, node.ID)
+		} else {
+			topo = append(topo, curr)
+		}
 
 		for _, dependent := range g.dependents[curr] {
+			if _, ok := inDegree[dependent]; !ok {
+				continue
+			}
 			inDegree[dependent]--
 			if inDegree[dependent] == 0 {
 				zeroQueue = append(zeroQueue, dependent)
@@ -319,12 +368,16 @@ func (g *LinkedRepoGraphEngine) computeTopologicalSort() ([]string, bool, []stri
 		}
 	}
 
-	if len(topo) < len(g.packages) {
+	if len(topo) < scopedCount {
 		// Cycle detected
 		var cyclicNodes []string
-		for pkgID, deg := range inDegree {
+		for pkgKey, deg := range inDegree {
 			if deg > 0 {
-				cyclicNodes = append(cyclicNodes, pkgID)
+				if node, ok := g.packages[pkgKey]; ok {
+					cyclicNodes = append(cyclicNodes, node.ID)
+				} else {
+					cyclicNodes = append(cyclicNodes, pkgKey)
+				}
 			}
 		}
 		sort.Strings(cyclicNodes)

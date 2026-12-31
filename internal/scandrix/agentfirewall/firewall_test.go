@@ -60,7 +60,7 @@ func TestAgentFirewallTiersAndPromptInjection(t *testing.T) {
 	}
 
 	ticketID := res4.ApprovalTicket.ID
-	msg := fmt.Appendf(nil, "%s:%s:%s", ticketID, mutateReq.ToolName, "alice@acme.com")
+	msg := fmt.Appendf(nil, "%s:%s:%s:%s", mutateReq.WorkspaceID, ticketID, mutateReq.ToolName, "alice@acme.com")
 	sig := ed25519.Sign(privKey, msg)
 	sigHex := hex.EncodeToString(sig)
 

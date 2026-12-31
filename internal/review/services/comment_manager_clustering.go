@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -225,7 +226,7 @@ func (e *SuggestionClusterEngine) FormatMasterComment(master ClusteredMasterSugg
 	}
 
 	sb.WriteString(fmt.Sprintf("*⚡ ScanDrix Suggestion Cluster `%s` · Consolidated to avoid notification fatigue*", master.MasterID[:8]))
-	return sb.String()
+	return review.SanitizeMarkdownComment(sb.String())
 }
 
 // ConvertToRepeatedClusteringPayload converts clustered findings into the wire schema for telemetry or LLM round-trips.

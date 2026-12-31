@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.URI
 import java.net.URLEncoder
@@ -13,6 +14,10 @@ import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 interface ScanDrixSessionClient {
     fun effectiveApiBaseUrl(): String
@@ -57,6 +62,7 @@ sealed interface ScanDrixStreamEvent {
 
 class ScanDrixClient(private val auth: ScanDrixSessionClient) {
     private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build()
+    private val sseIdleTimeoutNanos = TimeUnit.SECONDS.toNanos(90)
 
     fun submitAndStreamReview(
         repoRemote: String,
@@ -130,6 +136,7 @@ class ScanDrixClient(private val auth: ScanDrixSessionClient) {
             val reqBuilder = HttpRequest.newBuilder(URI.create("$baseUrl/v1/ide/reviews/$encodedReviewId/stream"))
                 .header("Authorization", "Bearer $tok")
                 .header("Accept", "text/event-stream")
+                .timeout(Duration.ofMinutes(10))
                 .GET()
             if (!lastEventId.isNullOrBlank()) {
                 reqBuilder.header("Last-Event-ID", lastEventId)
@@ -145,48 +152,78 @@ class ScanDrixClient(private val auth: ScanDrixSessionClient) {
                 onEvent(ScanDrixStreamEvent.Error("SSE stream failed (HTTP ${streamResp.statusCode()})"))
                 break
             }
-            BufferedReader(InputStreamReader(streamResp.body(), StandardCharsets.UTF_8)).use { reader ->
-                var currentEventType = "message"
-                val dataLines = mutableListOf<String>()
+            val bodyStream = streamResp.body()
+            val lastActivityNanos = AtomicLong(System.nanoTime())
+            val timedOut = AtomicBoolean(false)
+            val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "scandrix-sse-idle-watchdog").apply { isDaemon = true }
+            }
+            watchdog.scheduleAtFixedRate({
+                if (System.nanoTime() - lastActivityNanos.get() > sseIdleTimeoutNanos) {
+                    if (timedOut.compareAndSet(false, true)) {
+                        runCatching { bodyStream.close() }
+                    }
+                }
+            }, 5, 5, TimeUnit.SECONDS)
+            try {
+                BufferedReader(InputStreamReader(bodyStream, StandardCharsets.UTF_8)).use { reader ->
+                    var currentEventType = "message"
+                    val dataLines = mutableListOf<String>()
 
-                fun flushBlock() {
-                    if (dataLines.isEmpty()) {
+                    fun flushBlock() {
+                        if (dataLines.isEmpty()) {
+                            currentEventType = "message"
+                            return
+                        }
+                        val rawData = dataLines.joinToString("\n")
+                        dataLines.clear()
+                        val evType = currentEventType
                         currentEventType = "message"
-                        return
-                    }
-                    val rawData = dataLines.joinToString("\n")
-                    dataLines.clear()
-                    val evType = currentEventType
-                    currentEventType = "message"
 
-                    val parsedEvent = parseSsePayload(reviewId, evType, rawData)
-                    if (parsedEvent != null) {
-                        onEvent(parsedEvent)
-                        if (parsedEvent is ScanDrixStreamEvent.Done || parsedEvent is ScanDrixStreamEvent.Error) {
-                            finished = true
+                        val parsedEvent = parseSsePayload(reviewId, evType, rawData)
+                        if (parsedEvent != null) {
+                            onEvent(parsedEvent)
+                            if (parsedEvent is ScanDrixStreamEvent.Done || parsedEvent is ScanDrixStreamEvent.Error) {
+                                finished = true
+                            }
                         }
                     }
-                }
 
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val rawLine = line.orEmpty()
-                    when {
-                        rawLine.isEmpty() -> {
-                            flushBlock()
-                            if (finished) break
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        lastActivityNanos.set(System.nanoTime())
+                        val rawLine = line.orEmpty()
+                        when {
+                            rawLine.isEmpty() -> {
+                                flushBlock()
+                                if (finished) break
+                            }
+                            rawLine.startsWith(":") -> {
+                                // SSE comment heartbeat; activity timestamp already refreshed.
+                            }
+                            rawLine.startsWith("id:") -> lastEventId = rawLine.removePrefix("id:").trim()
+                            rawLine.startsWith("event:") -> currentEventType = rawLine.removePrefix("event:").trim()
+                            rawLine.startsWith("data:") -> dataLines.add(rawLine.removePrefix("data:").trimStart())
                         }
-                        rawLine.startsWith(":") -> {
-                            // SSE comment heartbeat; ignore.
-                        }
-                        rawLine.startsWith("id:") -> lastEventId = rawLine.removePrefix("id:").trim()
-                        rawLine.startsWith("event:") -> currentEventType = rawLine.removePrefix("event:").trim()
-                        rawLine.startsWith("data:") -> dataLines.add(rawLine.removePrefix("data:").trimStart())
+                    }
+                    if (!finished && !timedOut.get() && dataLines.isNotEmpty()) {
+                        flushBlock()
                     }
                 }
-                if (!finished && dataLines.isNotEmpty()) {
-                    flushBlock()
+            } catch (ex: IOException) {
+                if (timedOut.get()) {
+                    finished = true
+                    onEvent(ScanDrixStreamEvent.Error("SSE stream timed out waiting for server events"))
+                } else {
+                    throw ex
                 }
+            } finally {
+                watchdog.shutdownNow()
+                runCatching { bodyStream.close() }
+            }
+            if (timedOut.get() && !finished) {
+                finished = true
+                onEvent(ScanDrixStreamEvent.Error("SSE stream timed out waiting for server events"))
             }
             if (!finished) {
                 Thread.sleep(500)

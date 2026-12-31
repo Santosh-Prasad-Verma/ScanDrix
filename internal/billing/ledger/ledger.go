@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/scandrix/backend/internal/analytics/spendlimit"
 	"github.com/scandrix/backend/internal/database"
 	"github.com/scandrix/backend/pkg/models"
@@ -62,9 +64,15 @@ func CalculateWeightedCredits(op OperationType, rawUnits int64) (int64, float64,
 	if rawUnits <= 0 {
 		rawUnits = 1
 	}
-	weighted := int64(math.Ceil(float64(rawUnits) * weight))
+	// Guard float64 -> int64 conversion against overflow (math.MaxInt64 rounds up to 2^63 in float64).
+	const maxSafeCredits = 9000000000000000000.0
+	product := float64(rawUnits) * weight
+	if math.IsNaN(product) || math.IsInf(product, 0) || product > maxSafeCredits {
+		return 0, 0, errors.New("weighted credit calculation overflow")
+	}
+	weighted := int64(math.Ceil(product))
 	if weighted < 1 {
-		weighted = 1
+		return 0, 0, errors.New("weighted credit calculation overflow")
 	}
 	return weighted, weight, nil
 }
@@ -402,6 +410,23 @@ func (p *PostgresLedgerStore) Settle(ctx context.Context, req SettleRequest, act
 	metaJSON, _ := json.Marshal(req.Metadata)
 
 	err := p.db.ExecWithTenant(ctx, req.WorkspaceID, func(tx pgx.Tx) error {
+		// Lock the workspace balance row BEFORE checking idempotency/settledCount so concurrent
+		// settlements for the same reservation serialize strictly and cannot double-settle.
+		if err := tx.QueryRow(ctx, `
+			SELECT workspace_id, available_credits, reserved_credits, monthly_allowance, alert_75_sent_period, alert_90_sent_period
+			FROM public.workspace_credit_balances
+			WHERE workspace_id = $1
+			FOR UPDATE
+		`, req.WorkspaceID).Scan(
+			&snap.WorkspaceID, &snap.AvailableCredits, &snap.ReservedCredits,
+			&snap.MonthlyAllowance, &snap.Alert75SentPeriod, &snap.Alert90SentPeriod,
+		); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
 		var prevDelta int64
 		if err := tx.QueryRow(ctx, `
 			SELECT credits_delta FROM public.credit_ledger_entries WHERE workspace_id = $1 AND idempotency_key = $2
@@ -452,18 +477,6 @@ func (p *PostgresLedgerStore) Settle(ctx context.Context, req SettleRequest, act
 			return ErrReservationNotFound
 		}
 
-		if err := tx.QueryRow(ctx, `
-			SELECT workspace_id, available_credits, reserved_credits, monthly_allowance, alert_75_sent_period, alert_90_sent_period
-			FROM public.workspace_credit_balances
-			WHERE workspace_id = $1
-			FOR UPDATE
-		`, req.WorkspaceID).Scan(
-			&snap.WorkspaceID, &snap.AvailableCredits, &snap.ReservedCredits,
-			&snap.MonthlyAllowance, &snap.Alert75SentPeriod, &snap.Alert90SentPeriod,
-		); err != nil {
-			return err
-		}
-
 		refund := reservedForRun - actualCredits
 		if refund < 0 && snap.AvailableCredits < -refund {
 			return ErrInsufficientCredits
@@ -485,6 +498,10 @@ func (p *PostgresLedgerStore) Settle(ctx context.Context, req SettleRequest, act
 			) VALUES ($1, $2, $3, $4, 'settle', $5, $6, $7, $8, $9::jsonb)
 		`, req.WorkspaceID, req.IdempotencyKey, req.ReservationID, string(req.Operation),
 			refund, -reservedForRun, float64(req.ActualUnits)*weight, weight, string(metaJSON)); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "uq_credit_ledger_single_settle") {
+				return ErrReservationAlreadySettled
+			}
 			return err
 		}
 		return scanBalance(ctx, tx, req.WorkspaceID, &snap)

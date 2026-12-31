@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,6 +210,11 @@ func (c *AuthController) handleForgotPassword(w http.ResponseWriter, r *http.Req
 		_, _ = w.Write([]byte(successMsg))
 		return
 	}
+	if strings.EqualFold(user.Status, "inactive") || strings.EqualFold(user.Status, "suspended") || strings.EqualFold(user.Status, "deleted") {
+		slog.Warn("auth.password_reset_user_inactive", "user_id", user.UUID, "status", user.Status)
+		_, _ = w.Write([]byte(successMsg))
+		return
+	}
 
 	token, err := auth.CreatePasswordResetToken(user.UUID, user.Email, user.Password, c.jwtSecret, 15*time.Minute)
 	if err != nil {
@@ -244,11 +250,20 @@ func (c *AuthController) handleForgotPassword(w http.ResponseWriter, r *http.Req
 			IPAddress:   scandrixMiddleware.ExtractClientIP(r),
 			RequestedAt: time.Now().UTC(),
 		}
-		if mailErr := c.mailer.SendPasswordResetWithDetailsEmail(r.Context(), user.Email, details); mailErr != nil {
-			slog.Error("auth.email.password_reset_send_failed", "event", "auth.email.password_reset_send_failed", "user_id", user.UUID, "error", mailErr)
-		} else {
-			slog.Info("auth.email.password_reset_sent", "user_id", user.UUID)
-		}
+		// Dispatch asynchronously so SMTP/API latency never leaks whether an email is registered.
+		baseCtx := context.WithoutCancel(r.Context())
+		uid := user.UUID
+		toEmail := user.Email
+		mailerSvc := c.mailer
+		go func() {
+			sendCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			if mailErr := mailerSvc.SendPasswordResetWithDetailsEmail(sendCtx, toEmail, details); mailErr != nil {
+				slog.Error("auth.email.password_reset_send_failed", "event", "auth.email.password_reset_send_failed", "user_id", uid, "error", mailErr)
+			} else {
+				slog.Info("auth.email.password_reset_sent", "user_id", uid)
+			}
+		}()
 	} else {
 		slog.Warn("auth.email.mailer_not_configured", "user_id", user.UUID)
 	}

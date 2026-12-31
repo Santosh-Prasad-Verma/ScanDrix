@@ -222,9 +222,13 @@ type openAIChatResponse struct {
 }
 
 func (m *Module) Execute(ctx context.Context, cfg byok.NormalizedModel, req kernel.ExecutionRequest) (*kernel.ExecutionResult, error) {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 8192
+	}
 	wireReq := openAIChatRequest{
 		Model:     cfg.Model,
-		MaxTokens: req.MaxTokens,
+		MaxTokens: maxTokens,
 	}
 
 	for _, msg := range req.Messages {

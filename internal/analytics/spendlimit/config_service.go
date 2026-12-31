@@ -47,7 +47,10 @@ func (s *SpendLimitConfigService) GetConfig(ctx context.Context, orgID, teamID s
 	}
 
 	raw, err := s.orgParamsService.Get(ctx, orgID, teamID, ParamKeySpendLimitConfig)
-	if err != nil || raw == nil {
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
 		return nil, nil
 	}
 
@@ -78,7 +81,10 @@ func (s *SpendLimitConfigService) LoadAndEvaluate(
 	now time.Time,
 ) (*SpendLimitConfig, *pricing.SpendLimitEvaluation, error) {
 	cfg, err := s.GetConfig(ctx, orgID, teamID)
-	if err != nil || cfg == nil || !cfg.Enabled || cfg.MonthlyLimitUSD <= 0 {
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg == nil || !cfg.Enabled || cfg.MonthlyLimitUSD <= 0 {
 		return nil, nil, nil
 	}
 

@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 
@@ -266,5 +267,14 @@ func TestCreditLedger_RejectsMismatchedOperationAndDoubleSettle(t *testing.T) {
 		PeriodKey:      "2026-12",
 	}); err != ErrReservationAlreadySettled {
 		t.Fatalf("expected ErrReservationAlreadySettled, got %v", err)
+	}
+}
+
+func TestCalculateWeightedCredits_OverflowRejected(t *testing.T) {
+	if _, _, err := CalculateWeightedCredits(OpDeepScan, math.MaxInt64); err == nil {
+		t.Fatal("expected overflow error for MaxInt64 * 4.0")
+	}
+	if _, _, err := CalculateWeightedCredits(OpPRReview, math.MaxInt64); err == nil {
+		t.Fatal("expected overflow error for MaxInt64 * 1.0 float64 rounding to 2^63")
 	}
 }

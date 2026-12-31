@@ -19,9 +19,16 @@ var (
 	// Bearer / Basic authorization headers echoed back in an error body.
 	bearerPattern = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[\w\-._~+/]+=*`)
 
-	// Provider key prefixes: OpenAI, OpenRouter, Anthropic (sk-ant-), Stripe, Google (AIza), AWS, GitHub, GitLab, Slack, HF, npm, PyPI.
+	// Provider key prefixes: OpenAI, OpenRouter, Anthropic (sk-ant-), Stripe, Razorpay, webhook secrets, Groq, Cloudflare, Requesty, Mistral, Google (AIza / AQ.), AWS, GitHub, GitLab, Slack, HF, npm, PyPI.
 	skPattern     = regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{8,}`)
 	stripePattern = regexp.MustCompile(`\b(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}`)
+	razorPattern  = regexp.MustCompile(`\brzp_(?:test|live)_[A-Za-z0-9]{10,}`)
+	whsecPattern  = regexp.MustCompile(`\bwhsec_[A-Za-z0-9_\-]{10,}`)
+	groqPattern   = regexp.MustCompile(`\bgsk_[A-Za-z0-9]{16,}`)
+	cfutPattern   = regexp.MustCompile(`\bcfut_[A-Za-z0-9_\-]{16,}`)
+	rqstyPattern  = regexp.MustCompile(`\brqsty-sk-[A-Za-z0-9_\-]{12,}`)
+	mstrlPattern  = regexp.MustCompile(`\bmstrl_[A-Za-z0-9_\-]{12,}`)
+	aqKeyPattern  = regexp.MustCompile(`\bAQ\.[A-Za-z0-9_\-\.]{16,}`)
 	aizaPattern   = regexp.MustCompile(`\bAIza[A-Za-z0-9\-_]{10,}`)
 	awsPattern    = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{12,}`)
 	ghPattern     = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}`)
@@ -30,11 +37,11 @@ var (
 	hfNpmPattern  = regexp.MustCompile(`\b(?:hf|npm)_[A-Za-z0-9]{16,}\b|\bpypi-[A-Za-z0-9\-_]{16,}\b`)
 	pemKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	jwtPattern    = regexp.MustCompile(`\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{8,}\b`)
-	urlCredsRegex = regexp.MustCompile(`(?i)(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	urlCredsRegex = regexp.MustCompile(`(?i)((?:https?|postgres(?:ql)?|rediss?|amqps?)://)([^/\s:@]*):([^/\s@]+)@`)
 
 	// A key named in a JSON body or query parameter: {"api_key":"..."} / "authorization": "..."
 	// Stop before closing delimiters ()[]{} so Markdown URLs/code calls stay balanced.
-	namedKeyPattern = regexp.MustCompile(`(?i)("?(?:api[_-]?key|authorization|access[_-]?token|secret)"?\s*[:=]\s*"?)[^"\s,}{\[\]()]+`)
+	namedKeyPattern = regexp.MustCompile(`(?i)("?(?:api[_-]?key|authorization|access[_-]?token|secret)"?\s*(?::=|:|=)\s*"?)([^"\s,}{\[\]()]+)`)
 
 	whitespaceRegex = regexp.MustCompile(`\s+`)
 	jsonPairRegex   = regexp.MustCompile(`"\s*:`)
@@ -49,9 +56,16 @@ func RedactSecrets(text string) string {
 	out = urlCredsRegex.ReplaceAllString(out, "${1}[redacted]@")
 	// 2. Bearer / Basic headers
 	out = bearerPattern.ReplaceAllString(out, "[redacted]")
-	// 3. OpenAI / OpenRouter / Anthropic / Stripe keys
+	// 3. OpenAI / OpenRouter / Anthropic / Stripe / Razorpay / Webhook / Groq / Cloudflare / Requesty / Mistral / AQ keys
 	out = skPattern.ReplaceAllString(out, "[redacted]")
 	out = stripePattern.ReplaceAllString(out, "[redacted]")
+	out = razorPattern.ReplaceAllString(out, "[redacted]")
+	out = whsecPattern.ReplaceAllString(out, "[redacted]")
+	out = groqPattern.ReplaceAllString(out, "[redacted]")
+	out = cfutPattern.ReplaceAllString(out, "[redacted]")
+	out = rqstyPattern.ReplaceAllString(out, "[redacted]")
+	out = mstrlPattern.ReplaceAllString(out, "[redacted]")
+	out = aqKeyPattern.ReplaceAllString(out, "[redacted]")
 	// 4. Google AIza / AWS / GitHub / GitLab / Slack / HF / npm / PyPI / JWT tokens
 	out = aizaPattern.ReplaceAllString(out, "[redacted]")
 	out = awsPattern.ReplaceAllString(out, "[redacted]")
@@ -63,8 +77,20 @@ func RedactSecrets(text string) string {
 	// 5. Named key / secret fields in JSON payloads or query strings
 	out = namedKeyPattern.ReplaceAllStringFunc(out, func(match string) string {
 		submatches := namedKeyPattern.FindStringSubmatch(match)
-		if len(submatches) > 1 {
-			return submatches[1] + "[redacted]"
+		if len(submatches) > 2 {
+			prefix, val := submatches[1], submatches[2]
+			// Preserve runtime env-var lookup code in PR suggestions (not quoted secret literals).
+			if !strings.HasSuffix(prefix, `"`) {
+				lowerVal := strings.ToLower(val)
+				if strings.HasPrefix(lowerVal, "os.getenv") ||
+					strings.HasPrefix(lowerVal, "os.environ") ||
+					strings.HasPrefix(lowerVal, "process.env") ||
+					strings.HasPrefix(lowerVal, "env.") ||
+					strings.HasPrefix(lowerVal, "getenv") {
+					return match
+				}
+			}
+			return prefix + "[redacted]"
 		}
 		return "[redacted]"
 	})

@@ -105,3 +105,40 @@ func TestStripeVerifyWebhookSignature(t *testing.T) {
 		t.Fatal("expected tampered body to fail verification")
 	}
 }
+
+func TestStripeClient_ValidateKeyEnvironment(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "")
+	t.Setenv("SCANDRIX_ENV", "")
+	t.Setenv("GO_ENV", "")
+
+	// Empty key allowed (unconfigured/disabled) in any environment.
+	t.Setenv("APP_ENV", "production")
+	empty := NewClient("")
+	if err := empty.ValidateKeyEnvironment(); err != nil {
+		t.Fatalf("empty stripe key must not fail env check: %v", err)
+	}
+	if empty.Configured() {
+		t.Fatal("empty stripe key must report Configured() == false")
+	}
+
+	// Test key rejected in production.
+	testInProd := NewClient("sk_test_blocked")
+	if err := testInProd.ValidateKeyEnvironment(); err == nil {
+		t.Fatal("expected sk_test_ rejected in production")
+	}
+	if testInProd.Configured() {
+		t.Fatal("expected Configured() == false for sk_test_ in production")
+	}
+
+	// Live key rejected in dev/staging/preview.
+	for _, env := range []string{"development", "staging", "preview"} {
+		t.Setenv("APP_ENV", env)
+		liveInNonProd := NewClient("sk_live_blocked")
+		if err := liveInNonProd.ValidateKeyEnvironment(); err == nil {
+			t.Fatalf("expected sk_live_ rejected in %s", env)
+		}
+		if liveInNonProd.Configured() {
+			t.Fatalf("expected Configured() == false for sk_live_ in %s", env)
+		}
+	}
+}

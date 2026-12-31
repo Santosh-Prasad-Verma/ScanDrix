@@ -475,16 +475,24 @@ func (c *UserController) handleUpdateTargetUser(w http.ResponseWriter, r *http.R
 			writeJSONError(w, r, http.StatusBadRequest, "invalid email address", nil)
 			return
 		}
-		if c.repo != nil {
-			curUserRecord, _ = c.repo.GetUserByID(r.Context(), targetID)
+		if c.repo == nil {
+			writeJSONError(w, r, http.StatusServiceUnavailable, "account lookup unavailable", nil)
+			return
+		}
+		var lookupErr error
+		curUserRecord, lookupErr = c.repo.GetUserByID(r.Context(), targetID)
+		if lookupErr != nil || curUserRecord == nil {
+			slog.Error("user.email_change.lookup_failed", "target_user_id", targetID, "workspace_id", profile.WorkspaceID, "error", lookupErr)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "failed verifying account credentials", nil)
+			return
 		}
 		currentAddr := profile.Email
-		if curUserRecord != nil && strings.TrimSpace(curUserRecord.Email) != "" {
+		if strings.TrimSpace(curUserRecord.Email) != "" {
 			currentAddr = curUserRecord.Email
 		}
 		if currentAddr == "" || auth.CanonicalizeEmail(currentAddr) != canonNewEmail {
 			emailChangeRequested = true
-			if curUserRecord != nil && strings.TrimSpace(curUserRecord.Password) != "" {
+			if strings.TrimSpace(curUserRecord.Password) != "" {
 				if req.CurrentPassword == "" {
 					writeJSONError(w, r, http.StatusUnauthorized, "current password is required to change your email address", nil)
 					return
@@ -1245,26 +1253,45 @@ func (c *UserController) handleDeleteAccount(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	revocationFailed := false
 	if c.authCtrl != nil && c.authCtrl.repo != nil {
-		_ = c.authCtrl.repo.RevokeAccessTokensUpTo(r.Context(), profile.ID, time.Now().Unix())
-		_ = c.authCtrl.repo.InvalidateAllUserRefreshTokens(r.Context(), profile.ID)
+		if err := c.authCtrl.repo.RevokeAccessTokensUpTo(r.Context(), profile.ID, time.Now().Unix()); err != nil {
+			slog.Error("user.delete.revoke_access_tokens_failed", "user_id", profile.ID, "workspace_id", profile.WorkspaceID, "error", err)
+			revocationFailed = true
+		}
+		if err := c.authCtrl.repo.InvalidateAllUserRefreshTokens(r.Context(), profile.ID); err != nil {
+			slog.Error("user.delete.invalidate_refresh_tokens_failed", "user_id", profile.ID, "workspace_id", profile.WorkspaceID, "error", err)
+			revocationFailed = true
+		}
 	}
+	avatarCleanupFailed := false
 	if c.avatarStore != nil {
 		bucket := c.avatarBucket
 		if bucket == "" {
 			bucket = defaultAvatarBucket
 		}
-		_ = c.avatarStore.DeleteArtifact(r.Context(), bucket, profile.ID.String()+".png")
+		if err := c.avatarStore.DeleteArtifact(r.Context(), bucket, profile.ID.String()+".png"); err != nil {
+			slog.Error("user.delete.avatar_cleanup_failed", "user_id", profile.ID, "workspace_id", profile.WorkspaceID, "bucket", bucket, "error", err)
+			avatarCleanupFailed = true
+		}
+	}
+	if revocationFailed {
+		writeJSONError(w, r, http.StatusInternalServerError, "personal data erased, but session revocation failed; please contact support", nil)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"deleted":        true,
 		"reauthRequired": true,
 		"message":        "Your personal data has been erased and your account sessions have been revoked.",
-	})
+	}
+	if avatarCleanupFailed {
+		resp["avatarCleanupPending"] = true
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 type userPrivacyComplianceStore interface {

@@ -102,6 +102,7 @@ func (r *RuleLearningCron) learnRulesForWorkspace(ctx context.Context, wsID uuid
 	synthesizedCount := 0
 	for _, f := range findings {
 		if f.TotalFindings > 5 && f.PassRate < 80.0 {
+			now := time.Now().UTC()
 			// Significant vulnerability or defect cluster discovered; emit candidate rule learning event
 			rulePayload, _ := json.Marshal(map[string]any{
 				"workspace_id":   wsID.String(),
@@ -111,16 +112,19 @@ func (r *RuleLearningCron) learnRulesForWorkspace(ctx context.Context, wsID uuid
 				"defect_count":   f.TotalFindings,
 				"critical_count": f.CriticalFindings,
 				"pass_rate":      f.PassRate,
-				"synthesized_at": time.Now().UTC().Format(time.RFC3339),
+				"synthesized_at": now.Format(time.RFC3339),
 			})
 
+			// Deterministic daily outbox ID scoped by workspace + repo + UTC day prevents
+			// duplicate rule-learning candidates across retries or repeated 30-min sweeps.
+			dedupeKey := fmt.Sprintf("rule_learning:%s:%s:%s", wsID.String(), f.RepositoryID.String(), now.Format("2006-01-02"))
 			outbox := &models.OutboxRecord{
-				ID:          uuid.New(),
+				ID:          uuid.NewSHA1(uuid.NameSpaceOID, []byte(dedupeKey)),
 				WorkspaceID: wsID,
 				EventType:   "rule.learning.candidate_synthesized",
 				Payload:     rulePayload,
 				Status:      models.OutboxPending,
-				CreatedAt:   time.Now().UTC(),
+				CreatedAt:   now,
 			}
 
 			if err := r.repo.InsertOutboxEvent(ctx, outbox); err == nil {

@@ -3,6 +3,7 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -82,8 +83,11 @@ func (r *RepoReportCron) Run(ctx context.Context) error {
 			"generated_at":        time.Now().UTC().Format(time.RFC3339),
 		})
 
+		// Deterministic outbox ID per workspace + repository + UTC day + window ensures retries
+		// or multi-pod runs never enqueue duplicate digests for the same reporting window.
+		dedupeKey := fmt.Sprintf("repo_report:%s:%s:%s:%d", rd.WorkspaceID.String(), rd.RepositoryID.String(), start.Format("2006-01-02"), r.windowDays)
 		outbox := &models.OutboxRecord{
-			ID:          uuid.New(),
+			ID:          uuid.NewSHA1(uuid.NameSpaceOID, []byte(dedupeKey)),
 			WorkspaceID: rd.WorkspaceID,
 			EventType:   "repo.digest.generated",
 			Payload:     payload,

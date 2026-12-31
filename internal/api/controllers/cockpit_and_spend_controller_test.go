@@ -350,12 +350,13 @@ func TestSystemController(t *testing.T) {
 	assert.Equal(t, http.StatusOK, wAdmin.Code)
 	assert.Contains(t, wAdmin.Body.String(), "scandrix-api")
 
-	// Version comes from RELEASE_VERSION, not a hardcoded literal.
+	// Unauthenticated /system/version returns version only and omits build commit SHA.
 	req := httptest.NewRequest("GET", "/system/version", nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Contains(t, w.Body.String(), "commit")
+	assert.Contains(t, w.Body.String(), "version")
+	assert.NotContains(t, w.Body.String(), "commit")
 }
 
 // A database probe failure must surface as 503, never as a green status.

@@ -232,7 +232,7 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		assert.Empty(t, rec.PublishedChannels())
 	})
 
-	t.Run("valid signature on synchronize still publishes cancellation and returns 202", func(t *testing.T) {
+	t.Run("valid signature on synchronize without resolved workspace skips un-namespaced cancellation and returns 202", func(t *testing.T) {
 		rec, rdb := startFakeRedisRecorder(t)
 		outbox := relay.NewOutboxStore()
 		secret := "gh-secret-123"
@@ -247,14 +247,7 @@ func TestWebhookFailClosed_GitHubPreAuthCancellation(t *testing.T) {
 		handler.ServeProvider(models.ProviderGitHub)(w, req)
 
 		assert.Equal(t, http.StatusAccepted, w.Code)
-		require.Eventually(t, func() bool {
-			for _, ch := range rec.PublishedChannels() {
-				if ch == "cancel:pr:acme/repo:7" {
-					return true
-				}
-			}
-			return false
-		}, 2*time.Second, 10*time.Millisecond, "expected async cancellation signal on cancel:pr:acme/repo:7")
+		assert.Empty(t, rec.PublishedChannels())
 	})
 }
 

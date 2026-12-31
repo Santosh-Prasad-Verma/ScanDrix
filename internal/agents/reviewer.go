@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -188,10 +189,12 @@ func (a *AutonomousReviewer) ExecuteAgenticReview(ctx context.Context, reviewID,
 					}
 					diffBuilder.WriteString(insp.WrappedDiffXML + "\n")
 				} else {
-					diffBuilder.WriteString(rawDiff + "\n")
+					slog.Warn("Skipping diff from LLM review because prompt guard returned error or empty result", "file", filePath, "error", err)
+					continue
 				}
 			} else {
-				diffBuilder.WriteString(rawDiff + "\n")
+				slog.Warn("Skipping diff from LLM review because prompt guard is unavailable", "file", filePath)
+				continue
 			}
 		}
 		diffStr := diffBuilder.String()

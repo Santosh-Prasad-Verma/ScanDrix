@@ -219,6 +219,10 @@ func (c *AuthController) handleCreateOAuthLinkIntent(w http.ResponseWriter, r *h
 		return
 	}
 
+	if auth.IsAPIKeyRequest(r.Context()) {
+		writeJSONError(w, r, http.StatusForbidden, "API keys cannot initiate workspace OAuth integration links", nil)
+		return
+	}
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil || wsID == uuid.Nil {
 		writeJSONError(w, r, http.StatusUnauthorized, "missing workspace context", nil)
@@ -227,6 +231,10 @@ func (c *AuthController) handleCreateOAuthLinkIntent(w http.ResponseWriter, r *h
 	profile, ok := auth.AccountProfileFromContext(r.Context())
 	if !ok || profile == nil || profile.ID == uuid.Nil {
 		writeJSONError(w, r, http.StatusUnauthorized, "authenticated user context required", nil)
+		return
+	}
+	if profile.Role != models.RoleOwner && profile.Role != models.RoleAdmin {
+		writeJSONError(w, r, http.StatusForbidden, "only workspace owners or admins can link SCM integrations", nil)
 		return
 	}
 
@@ -329,7 +337,11 @@ func (c *AuthController) handleOAuthAuthorize(w http.ResponseWriter, r *http.Req
 	// State + PKCE verifier + ID-token nonce are minted together and held
 	// server-side. The verifier never reaches the browser: only its S256
 	// challenge does. AUDIT_REMEDIATION.md.
-	state, codeVerifier, nonce, err := c.oauthStateStore.GeneratePKCEWithLink(provider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID)
+	handoffBindHash := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("handoff_bind_hash")))
+	if len(handoffBindHash) != 64 || strings.Trim(handoffBindHash, "0123456789abcdef") != "" {
+		handoffBindHash = ""
+	}
+	state, codeVerifier, nonce, err := c.oauthStateStore.GeneratePKCEWithLinkAndBind(provider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID, handoffBindHash)
 	if err != nil {
 		c.respondOAuthError(w, r, frontendOrigin, linkWorkspaceID, http.StatusInternalServerError, "Failed initializing OAuth sign-in state.")
 		return
@@ -470,6 +482,11 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 			linkedUser, err := c.repo.GetUserByID(r.Context(), linkUserID)
 			if err != nil || linkedUser == nil || linkedUser.OrganizationID == nil || *linkedUser.OrganizationID != linkWsID {
 				c.respondOAuthError(w, r, frontendOrigin, stateData.LinkWorkspaceID, http.StatusForbidden, "Authenticated user does not belong to target workspace.")
+				return
+			}
+			linkedRole := models.UserRole(strings.ToUpper(strings.TrimSpace(linkedUser.Role)))
+			if linkedRole != models.RoleOwner && linkedRole != models.RoleAdmin {
+				c.respondOAuthError(w, r, frontendOrigin, stateData.LinkWorkspaceID, http.StatusForbidden, "Only workspace owners or admins can link SCM integrations.")
 				return
 			}
 			ws, wsLookupErr := c.repo.GetWorkspaceByID(r.Context(), linkWsID)
@@ -676,6 +693,7 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 						DisplayName:       displayName,
 						Role:              string(userRole),
 						RedirectPath:      redirectPath,
+						HandoffBindHash:   stateData.HandoffBindHash,
 					}); hErr == nil && handoffCode != "" {
 						http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
 						return
@@ -745,21 +763,25 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				providerModel = models.ProviderBitbucket
 			}
 			if providerModel != "" {
-				type scmAccountConnectionRepo interface {
-					UpsertIntegrationConnectionWithAccount(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, accountName, externalAccountID, tokenPlain, secretPlain string, isConnected bool, repoCount int) error
-				}
-				var linkErr error
-				if acctRepo, ok := c.repo.(scmAccountConnectionRepo); ok && strings.TrimSpace(oauthProfile.ProviderID) != "" {
-					linkErr = acctRepo.UpsertIntegrationConnectionWithAccount(r.Context(), wsID, providerModel, accountName, oauthProfile.ProviderID, oauthProfile.AccessToken, "", true, 0)
-				} else {
-					linkErr = c.repo.UpsertIntegrationConnection(r.Context(), wsID, providerModel, accountName, oauthProfile.AccessToken, true, 0)
-				}
-				if linkErr != nil && errors.Is(linkErr, database.ErrSCMAlreadyConnectedOtherWorkspace) {
-					if stateData.LinkWorkspaceID != "" {
-						writeJSONErrorWithCode(w, r, http.StatusConflict, "SCM_ALREADY_CONNECTED", linkErr.Error(), nil)
-						return
+				normRole := models.UserRole(strings.ToUpper(strings.TrimSpace(string(userRole))))
+				canManageWorkspaceIntegration := stateData.LinkWorkspaceID != "" || normRole == models.RoleOwner || normRole == models.RoleAdmin
+				if canManageWorkspaceIntegration {
+					type scmAccountConnectionRepo interface {
+						UpsertIntegrationConnectionWithAccount(ctx context.Context, wsID uuid.UUID, provider models.SCMProvider, accountName, externalAccountID, tokenPlain, secretPlain string, isConnected bool, repoCount int) error
 					}
-					slog.Warn("OAuth workspace login skipped duplicate SCM connection", "provider", providerModel, "workspace_id", wsID, "error", linkErr)
+					var linkErr error
+					if acctRepo, ok := c.repo.(scmAccountConnectionRepo); ok && strings.TrimSpace(oauthProfile.ProviderID) != "" {
+						linkErr = acctRepo.UpsertIntegrationConnectionWithAccount(r.Context(), wsID, providerModel, accountName, oauthProfile.ProviderID, oauthProfile.AccessToken, "", true, 0)
+					} else {
+						linkErr = c.repo.UpsertIntegrationConnection(r.Context(), wsID, providerModel, accountName, oauthProfile.AccessToken, true, 0)
+					}
+					if linkErr != nil && errors.Is(linkErr, database.ErrSCMAlreadyConnectedOtherWorkspace) {
+						if stateData.LinkWorkspaceID != "" {
+							writeJSONErrorWithCode(w, r, http.StatusConflict, "SCM_ALREADY_CONNECTED", linkErr.Error(), nil)
+							return
+						}
+						slog.Warn("OAuth workspace login skipped duplicate SCM connection", "provider", providerModel, "workspace_id", wsID, "error", linkErr)
+					}
 				}
 				// Persist acting user's personal OAuth token separately for Explain live writes.
 				if userTokenRepo, ok := c.repo.(interface {
@@ -794,8 +816,9 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				WorkspaceID:  wsID.String(),
 				Email:        sessionEmail,
 				DisplayName:  displayName,
-				Role:         string(userRole),
-				RedirectPath: redirectPath,
+				Role:            string(userRole),
+				RedirectPath:    redirectPath,
+				HandoffBindHash: stateData.HandoffBindHash,
 			}); hErr == nil && handoffCode != "" {
 				http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
 				return
@@ -835,6 +858,7 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 
 	var req struct {
 		Code string `json:"code"`
+		Bind string `json:"bind"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
 		writeJSONError(w, r, http.StatusBadRequest, "handoff code is required", nil)
@@ -844,6 +868,10 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 	session, ok := c.oauthStateStore.ConsumeHandoffSession(strings.TrimSpace(req.Code))
 	if !ok || session == nil {
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired OAuth handoff code", nil)
+		return
+	}
+	if !oauth.VerifyHandoffBind(session.HandoffBindHash, strings.TrimSpace(req.Bind)) {
+		writeJSONError(w, r, http.StatusForbidden, "OAuth browser binding verification failed", nil)
 		return
 	}
 

@@ -48,9 +48,48 @@ func (c *Client) SetBaseURL(rawURL string) {
 	c.baseURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 }
 
-// Configured reports whether STRIPE_SECRET_KEY is configured on this client.
+func isStripeProdEnv() bool {
+	for _, key := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+		if v == "production" || v == "prod" {
+			return true
+		}
+	}
+	return false
+}
+
+func isStripeNonProdEnv() bool {
+	for _, key := range []string{"ENVIRONMENT", "APP_ENV", "SCANDRIX_ENV", "GO_ENV"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "development", "dev", "staging", "stage", "preview", "local":
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateKeyEnvironment verifies that Stripe live/test key prefixes match the runtime environment.
+// An empty key is treated as disabled/unconfigured and returns nil.
+func (c *Client) ValidateKeyEnvironment() error {
+	if c == nil {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSpace(c.secretKey))
+	if key == "" {
+		return nil
+	}
+	if isStripeProdEnv() && (strings.HasPrefix(key, "sk_test_") || strings.HasPrefix(key, "rk_test_")) {
+		return errors.New("stripe test credentials (sk_test_*/rk_test_*) cannot be used in production")
+	}
+	if isStripeNonProdEnv() && (strings.HasPrefix(key, "sk_live_") || strings.HasPrefix(key, "rk_live_")) {
+		return errors.New("stripe live credentials (sk_live_*/rk_live_*) cannot be used in non-production environments")
+	}
+	return nil
+}
+
+// Configured reports whether STRIPE_SECRET_KEY is configured and matches the current environment.
 func (c *Client) Configured() bool {
-	return c != nil && strings.TrimSpace(c.secretKey) != ""
+	return c != nil && strings.TrimSpace(c.secretKey) != "" && c.ValidateKeyEnvironment() == nil
 }
 
 // PriceSpec defines server-verified Stripe price metadata so checkout amounts and credit grants cannot be forged client-side.
@@ -156,6 +195,9 @@ func (c *Client) CreateCheckoutSession(ctx context.Context, req CheckoutSessionR
 	if c.secretKey == "" {
 		return nil, errors.New("STRIPE_SECRET_KEY is not configured")
 	}
+	if err := c.ValidateKeyEnvironment(); err != nil {
+		return nil, err
+	}
 	mode := strings.TrimSpace(req.Mode)
 	if mode == "" {
 		mode = "subscription"
@@ -202,6 +244,9 @@ func (c *Client) CreateCheckoutSession(ctx context.Context, req CheckoutSessionR
 func (c *Client) CreateAnnualPOInvoice(ctx context.Context, req AnnualInvoiceRequest) (*InvoiceResponse, error) {
 	if c.secretKey == "" {
 		return nil, errors.New("STRIPE_SECRET_KEY is not configured")
+	}
+	if err := c.ValidateKeyEnvironment(); err != nil {
+		return nil, err
 	}
 	if req.CustomerID == "" {
 		return nil, errors.New("customer_id is required")

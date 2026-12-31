@@ -13,6 +13,7 @@ import (
 	"github.com/scandrix/backend/internal/notifications/templates"
 	"github.com/scandrix/backend/pkg/models"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 )
@@ -210,10 +211,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 	switch event.Event {
 	case "payment_link.paid":
 		pl := event.Payload.PaymentLink.Entity
-		paymentID := event.Payload.Payment.Entity.ID
-		if paymentID == "" {
-			paymentID = "plink_" + pl.ID
-		}
+		paymentID := strings.TrimSpace(event.Payload.Payment.Entity.ID)
 		orderRef := pl.ReferenceID
 		if orderRef == "" {
 			orderRef = pl.OrderID
@@ -228,17 +226,52 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 		if lookupErr != nil || wsID == uuid.Nil {
 			return fmt.Errorf("unrecognized payment link order '%s': not found in database", orderRef)
 		}
+		storedOrder, ordErr := s.repo.GetCreditCheckoutOrder(ctx, wsID, orderRef, pl.ID)
+		if ordErr != nil || storedOrder == nil {
+			return fmt.Errorf("credit checkout order '%s' could not be loaded: %w", orderRef, ordErr)
+		}
 		if creditUsd > 0 {
-			credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, orderRef, paymentID)
+			if paymentID == "" || strings.HasPrefix(paymentID, "plink_") {
+				return fmt.Errorf("payment_link.paid missing verifiable razorpay payment_id for order '%s'", storedOrder.OrderID)
+			}
+			if s.client == nil {
+				return errors.New("razorpay client unavailable for payment_link.paid verification")
+			}
+			p, err := s.client.FetchPayment(ctx, paymentID)
+			if err != nil {
+				return fmt.Errorf("failed fetching payment from razorpay API: %w", err)
+			}
+			if p.Status != "captured" {
+				return fmt.Errorf("payment link payment is not captured (status=%s)", p.Status)
+			}
+			if p.ID == "" || p.ID != paymentID {
+				return errors.New("payment link payment ID mismatch")
+			}
+			plOrderID := strings.TrimSpace(pl.OrderID)
+			if p.OrderID == "" || (p.OrderID != storedOrder.OrderID && (plOrderID == "" || p.OrderID != plOrderID)) {
+				return errors.New("payment link order ID mismatch")
+			}
+			expectedAmount := int64(math.Round(storedOrder.ChargeUSD * 100))
+			if expectedAmount <= 0 || p.Amount != expectedAmount {
+				return fmt.Errorf("payment link amount mismatch (expected %d, got %d)", expectedAmount, p.Amount)
+			}
+			expectedCurrency := strings.ToUpper(strings.TrimSpace(storedOrder.Currency))
+			if expectedCurrency == "" || !strings.EqualFold(p.Currency, expectedCurrency) {
+				return fmt.Errorf("payment link currency mismatch (expected %s, got %s)", expectedCurrency, p.Currency)
+			}
+			credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, wsID, storedOrder.OrderID, paymentID)
 			if err != nil {
 				return fmt.Errorf("failed completing credit top-up payment link: %w", err)
 			}
 			if claimed {
-				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, orderRef, paymentID, false)
+				s.sendCreditsPurchasedToOwner(ctx, wsID, credited, storedOrder.OrderID, paymentID, false)
 			}
 			return nil
 		}
 		if chargeUsd == 1.0 {
+			if paymentID == "" {
+				paymentID = "plink_" + pl.ID
+			}
 			if err := s.claimCardSetupInstrument(ctx, wsID, paymentID, pl.ID); err != nil {
 				return err
 			}
@@ -259,7 +292,17 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 
 		if s.repo != nil && orderID != "" {
 			if creditWS, creditUsd, chargeUsd, cErr := s.repo.LookupCreditCheckoutWorkspaceByOrderOrLink(ctx, orderID, ""); cErr == nil && creditWS != uuid.Nil {
-				if paymentID != "" && s.client != nil {
+				storedOrder, ordErr := s.repo.GetCreditCheckoutOrder(ctx, creditWS, orderID, "")
+				if ordErr != nil || storedOrder == nil {
+					return fmt.Errorf("credit checkout order '%s' could not be loaded: %w", orderID, ordErr)
+				}
+				if creditUsd > 0 {
+					if paymentID == "" {
+						return fmt.Errorf("credit order '%s' webhook missing payment_id", orderID)
+					}
+					if s.client == nil {
+						return errors.New("razorpay client unavailable for credit order verification")
+					}
 					p, err := s.client.FetchPayment(ctx, paymentID)
 					if err != nil {
 						return fmt.Errorf("failed fetching payment from razorpay API: %w", err)
@@ -267,18 +310,39 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 					if p.Status != "captured" {
 						return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", p.Status)
 					}
-				}
-				if creditUsd > 0 {
-					credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, creditWS, orderID, paymentID)
+					if p.ID == "" || p.ID != paymentID {
+						return errors.New("credit order payment ID mismatch")
+					}
+					if p.OrderID == "" || p.OrderID != storedOrder.OrderID {
+						return errors.New("credit order ID mismatch")
+					}
+					expectedAmount := int64(math.Round(storedOrder.ChargeUSD * 100))
+					if expectedAmount <= 0 || p.Amount != expectedAmount {
+						return fmt.Errorf("credit order amount mismatch (expected %d, got %d)", expectedAmount, p.Amount)
+					}
+					expectedCurrency := strings.ToUpper(strings.TrimSpace(storedOrder.Currency))
+					if expectedCurrency == "" || !strings.EqualFold(p.Currency, expectedCurrency) {
+						return fmt.Errorf("credit order currency mismatch (expected %s, got %s)", expectedCurrency, p.Currency)
+					}
+					credited, claimed, err := s.repo.CompleteCreditCheckoutOrderWithClaim(ctx, creditWS, storedOrder.OrderID, paymentID)
 					if err != nil {
 						return fmt.Errorf("failed completing credit checkout order: %w", err)
 					}
 					if claimed {
-						s.sendCreditsPurchasedToOwner(ctx, creditWS, credited, orderID, paymentID, false)
+						s.sendCreditsPurchasedToOwner(ctx, creditWS, credited, storedOrder.OrderID, paymentID, false)
 					}
 					return nil
 				}
 				if chargeUsd == 1.0 {
+					if paymentID != "" && s.client != nil {
+						p, err := s.client.FetchPayment(ctx, paymentID)
+						if err != nil {
+							return fmt.Errorf("failed fetching payment from razorpay API: %w", err)
+						}
+						if p.Status != "captured" {
+							return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", p.Status)
+						}
+					}
 					if err := s.claimCardSetupInstrument(ctx, creditWS, paymentID, orderID); err != nil {
 						return err
 					}
@@ -301,6 +365,12 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 			}
 			if providerPayment.Status != "captured" {
 				return fmt.Errorf("signed event claims cannot replace provider capture: razorpay status is %s", providerPayment.Status)
+			}
+			if providerPayment.ID == "" || providerPayment.ID != paymentID {
+				return errors.New("webhook payment ID mismatch")
+			}
+			if providerPayment.OrderID == "" || providerPayment.OrderID != orderID {
+				return errors.New("webhook payment order ID mismatch")
 			}
 		}
 
@@ -336,7 +406,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 			webhookCurrency = providerPayment.Currency
 		}
 
-		if tx.Amount > 0 && webhookAmount > 0 && webhookAmount != tx.Amount {
+		if tx.Amount > 0 && (providerPayment != nil || webhookAmount > 0) && webhookAmount != tx.Amount {
 			slog.Warn("Payment amount tampering attempt detected in webhook",
 				"workspace_id", wsID, "order_id", orderID, "payment_id", paymentID,
 				"expected_amount", tx.Amount, "paid_amount", webhookAmount)
@@ -346,7 +416,7 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 			return fmt.Errorf("webhook payment verification rejected: amount mismatch (expected %d, got %d)", tx.Amount, webhookAmount)
 		}
 
-		if tx.Currency != "" && webhookCurrency != "" && !strings.EqualFold(tx.Currency, webhookCurrency) {
+		if tx.Currency != "" && (providerPayment != nil || webhookCurrency != "") && !strings.EqualFold(webhookCurrency, tx.Currency) {
 			slog.Warn("Payment currency tampering attempt detected in webhook",
 				"workspace_id", wsID, "order_id", orderID, "payment_id", paymentID,
 				"expected_currency", tx.Currency, "paid_currency", webhookCurrency)
@@ -452,13 +522,32 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				matchedTx = tx
 			}
 		}
+		if wsID == uuid.Nil && s.repo != nil && paymentID != "" {
+			if creditOrder, err := s.repo.LookupCreditCheckoutOrderByPaymentID(ctx, paymentID); err == nil && creditOrder != nil && creditOrder.CreditUSD > 0 {
+				refundCredits := int(math.Round(creditOrder.CreditUSD * 100))
+				if event.Payload.Refund.Entity.Amount > 0 && int(event.Payload.Refund.Entity.Amount) < refundCredits {
+					refundCredits = int(event.Payload.Refund.Entity.Amount)
+				}
+				if err := s.repo.RevokePaymentCredits(ctx, creditOrder.WorkspaceID, creditOrder.OrderID, paymentID, "CREDIT_REFUND", refundCredits); err != nil {
+					slog.Error("Failed revoking refunded prepaid credits", "workspace_id", creditOrder.WorkspaceID, "order_id", creditOrder.OrderID, "payment_id", paymentID, "error", err)
+					return fmt.Errorf("failed revoking refunded credit order '%s': %w", creditOrder.OrderID, err)
+				}
+				// NOTE: billing_credit_checkout_orders.status CHECK constraint currently permits only
+				// ('created', 'paid', 'failed', 'expired'); ledger clawback is recorded in org_credit_ledger.
+				slog.Warn("Razorpay prepaid credit refund clawed back in org_credit_ledger", "workspace_id", creditOrder.WorkspaceID, "order_id", creditOrder.OrderID, "payment_id", paymentID, "credits_cents", refundCredits)
+				return nil
+			}
+		}
 		if wsID != uuid.Nil && s.repo != nil {
 			refundAmount := event.Payload.Refund.Entity.Amount
 			reason := "PARTIAL_REFUND"
 			if refundAmount <= 0 || (matchedTx != nil && matchedTx.Amount > 0 && refundAmount >= matchedTx.Amount) || (matchedTx == nil && refundAmount >= 85000) {
 				reason = "FULL_REFUND"
 			}
-			_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, reason, 1000)
+			if err := s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, reason, 1000); err != nil {
+				slog.Error("Failed revoking credits for refunded payment", "workspace_id", wsID, "order_id", orderID, "payment_id", paymentID, "error", err)
+				return fmt.Errorf("failed revoking payment credits for refund: %w", err)
+			}
 			if s.mailer != nil {
 				notice := resolvePaymentFailedNotice(ctx, s.repo, wsID, matchedTx, event, s.appBaseURL)
 				if notice.RecipientEmail != "" {
@@ -497,9 +586,22 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				orderID = tx.OrderID
 			}
 		}
+		clawbackCredits := 1000
+		if wsID == uuid.Nil && s.repo != nil && paymentID != "" {
+			if creditOrder, err := s.repo.LookupCreditCheckoutOrderByPaymentID(ctx, paymentID); err == nil && creditOrder != nil {
+				wsID = creditOrder.WorkspaceID
+				orderID = creditOrder.OrderID
+				if creditOrder.CreditUSD > 0 {
+					clawbackCredits = int(math.Round(creditOrder.CreditUSD * 100))
+				}
+			}
+		}
 		if wsID != uuid.Nil {
 			if s.repo != nil {
-				_ = s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, "DISPUTE_CHARGEBACK", 1000)
+				if err := s.repo.RevokePaymentCredits(ctx, wsID, orderID, paymentID, "DISPUTE_CHARGEBACK", clawbackCredits); err != nil {
+					slog.Error("Failed revoking credits on dispute chargeback", "workspace_id", wsID, "order_id", orderID, "payment_id", paymentID, "error", err)
+					return fmt.Errorf("failed revoking credits for disputed payment '%s': %w", paymentID, err)
+				}
 			}
 			// FinOps Kill-Switch: immediately freeze active token budget for runaway LLM reviews
 			if s.budgetLimiter != nil {
@@ -536,7 +638,30 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 			if err := s.upsertSubscriptionWebhookState(ctx, wsID, event, subRec, "active", nil); err != nil {
 				return err
 			}
-			upgraded, err := s.repo.UpgradeWorkspacePlanAtomicWithClaim(ctx, wsID, "sub_order_"+subID, "sub_pay_"+subID, "", string(planTier), maxSeats, expiresAt, features)
+			subOrderID := "sub_order_" + subID
+			subPayID := "sub_pay_" + subID
+			if _, lookupErr := s.repo.LookupBillingTransactionByOrderID(ctx, subOrderID); lookupErr != nil {
+				if !errors.Is(lookupErr, pgx.ErrNoRows) {
+					return fmt.Errorf("failed checking subscription activation transaction '%s': %w", subOrderID, lookupErr)
+				}
+				initTx := &models.BillingTransaction{
+					ID:              uuid.New(),
+					WorkspaceID:     wsID,
+					Provider:        "razorpay",
+					OrderID:         subOrderID,
+					PaymentID:       subPayID,
+					Amount:          event.Payload.Payment.Entity.Amount,
+					Currency:        "INR",
+					PlanTier:        string(planTier),
+					BillingInterval: billingInterval,
+					Quantity:        seats,
+					Status:          "created",
+				}
+				if recErr := s.repo.RecordBillingTransaction(ctx, initTx); recErr != nil && !errors.Is(recErr, database.ErrDuplicateOrderIdempotency) {
+					return fmt.Errorf("failed recording subscription activation transaction '%s': %w", subOrderID, recErr)
+				}
+			}
+			upgraded, err := s.repo.UpgradeWorkspacePlanAtomicWithClaim(ctx, wsID, subOrderID, subPayID, "", string(planTier), maxSeats, expiresAt, features)
 			if err != nil {
 				return fmt.Errorf("failed activating subscription '%s' for workspace %s: %w", subID, wsID, err)
 			}
@@ -606,7 +731,12 @@ func (s *BillingService) ProcessVerifiedWebhook(ctx context.Context, payload []b
 				}
 			}
 			if _, lookupErr := s.repo.LookupBillingTransactionByOrderID(ctx, orderID); lookupErr != nil {
-				_ = s.repo.RecordBillingTransaction(ctx, chargedTx)
+				if !errors.Is(lookupErr, pgx.ErrNoRows) {
+					return fmt.Errorf("failed checking subscription billing transaction '%s': %w", orderID, lookupErr)
+				}
+				if recErr := s.repo.RecordBillingTransaction(ctx, chargedTx); recErr != nil && !errors.Is(recErr, database.ErrDuplicateOrderIdempotency) {
+					return fmt.Errorf("failed recording subscription billing transaction '%s': %w", orderID, recErr)
+				}
 			}
 
 			upgraded, upgErr := s.repo.UpgradeWorkspacePlanAtomicWithClaim(ctx, wsID, orderID, paymentID, "", string(planTier), maxSeats, expiresAt, features)

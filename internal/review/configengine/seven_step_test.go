@@ -153,14 +153,13 @@ func TestSubdirRuleScoping_AndTSRemoteConfig(t *testing.T) {
 	require.NotNil(t, tsCfg.ReviewMode)
 	assert.Equal(t, configengine.ModeDeep, *tsCfg.ReviewMode)
 
-	// Remote config fetch works over local test server and rejects remote HTTP
+	// Remote config fetch rejects loopback HTTP and remote HTTP (SSRF protection).
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("review_mode: fast\nmax_comments_per_review: 7\n"))
 	}))
 	defer srv.Close()
-	remoteCfg, _, err := parser.FetchRemoteConfig(context.Background(), srv.URL+"/org-base.yaml", srv.Client())
-	require.NoError(t, err)
-	assert.Equal(t, configengine.ModeFast, *remoteCfg.ReviewMode)
+	_, _, err := parser.FetchRemoteConfig(context.Background(), srv.URL+"/org-base.yaml", srv.Client())
+	require.Error(t, err)
 
 	_, _, err = parser.FetchRemoteConfig(context.Background(), "http://example.com/scandrix.yaml", nil)
 	require.Error(t, err)

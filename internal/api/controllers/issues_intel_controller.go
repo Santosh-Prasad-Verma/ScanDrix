@@ -542,60 +542,59 @@ func (c *IssuesIntelController) handleValidateLinkedIssues(w http.ResponseWriter
 	}
 
 	provider := "github"
+	// Always fail closed as public; only server-side SCM metadata may mark a repo private.
+	// Client-supplied isPublicRepo is intentionally ignored to prevent disclosing private tracker issues.
 	isPublic := true
-	if body.IsPublicRepo != nil {
-		isPublic = *body.IsPublicRepo
-	}
 	if c.repo != nil {
 		if tr, tErr := c.repo.GetTrackedRepositoryByID(r.Context(), wsID, repoID); tErr == nil && tr != nil {
 			provider = strings.ToLower(string(tr.Provider))
 		}
 	}
-	if c.scmResolver != nil && (len(body.ChangedFiles) == 0 || body.CommitSHA == "" || body.IsPublicRepo == nil) {
+	if c.scmResolver != nil {
 		if scmCtx, sErr := c.scmResolver.Resolve(r.Context(), wsID, repoID); sErr == nil && scmCtx != nil && scmCtx.Adapter != nil {
-			if body.IsPublicRepo == nil {
-				if repoInfo, rErr := scmCtx.Adapter.FindRepositoryByName(r.Context(), scmCtx.OrgData, scmCtx.Descriptor.Name); rErr == nil && repoInfo != nil {
-					isPublic = !(repoInfo.IsPrivate || repoInfo.Private)
-				}
+			if repoInfo, rErr := scmCtx.Adapter.FindRepositoryByName(r.Context(), scmCtx.OrgData, scmCtx.Descriptor.Name); rErr == nil && repoInfo != nil {
+				isPublic = !(repoInfo.IsPrivate || repoInfo.Private)
 			}
-			if prDet, dErr := scmCtx.Adapter.GetPullRequestByNumber(r.Context(), scmCtx.OrgData, &scmCtx.Descriptor, body.PullNumber); dErr == nil && prDet != nil {
-				if body.CommitSHA == "" {
-					if prDet.HeadSHA != "" {
-						body.CommitSHA = prDet.HeadSHA
-					} else {
-						body.CommitSHA = prDet.Head.SHA
+			if len(body.ChangedFiles) == 0 || body.CommitSHA == "" {
+				if prDet, dErr := scmCtx.Adapter.GetPullRequestByNumber(r.Context(), scmCtx.OrgData, &scmCtx.Descriptor, body.PullNumber); dErr == nil && prDet != nil {
+					if body.CommitSHA == "" {
+						if prDet.HeadSHA != "" {
+							body.CommitSHA = prDet.HeadSHA
+						} else {
+							body.CommitSHA = prDet.Head.SHA
+						}
 					}
-				}
-				if body.PRTitle == "" {
-					body.PRTitle = prDet.Title
-				}
-				if body.PRBody == "" {
-					body.PRBody = prDet.Body
+					if body.PRTitle == "" {
+						body.PRTitle = prDet.Title
+					}
 					if body.PRBody == "" {
-						body.PRBody = prDet.Description
+						body.PRBody = prDet.Body
+						if body.PRBody == "" {
+							body.PRBody = prDet.Description
+						}
 					}
-				}
-				if body.SourceBranch == "" {
-					body.SourceBranch = prDet.SourceBranch
 					if body.SourceBranch == "" {
-						body.SourceBranch = prDet.Head.Ref
+						body.SourceBranch = prDet.SourceBranch
+						if body.SourceBranch == "" {
+							body.SourceBranch = prDet.Head.Ref
+						}
 					}
 				}
-			}
-			if len(body.ChangedFiles) == 0 {
-				if files, fErr := scmCtx.Adapter.GetFilesByPullRequestId(r.Context(), scmCtx.OrgData, &scmCtx.Descriptor, body.PullNumber); fErr == nil {
-					var diffBuf strings.Builder
-					for _, f := range files {
-						if f == nil {
-							continue
+				if len(body.ChangedFiles) == 0 {
+					if files, fErr := scmCtx.Adapter.GetFilesByPullRequestId(r.Context(), scmCtx.OrgData, &scmCtx.Descriptor, body.PullNumber); fErr == nil {
+						var diffBuf strings.Builder
+						for _, f := range files {
+							if f == nil {
+								continue
+							}
+							body.ChangedFiles = append(body.ChangedFiles, f.Filename)
+							if diffBuf.Len() < 128<<10 && f.Patch != "" {
+								diffBuf.WriteString(f.Patch + "\n")
+							}
 						}
-						body.ChangedFiles = append(body.ChangedFiles, f.Filename)
-						if diffBuf.Len() < 128<<10 && f.Patch != "" {
-							diffBuf.WriteString(f.Patch + "\n")
+						if body.CombinedDiff == "" {
+							body.CombinedDiff = diffBuf.String()
 						}
-					}
-					if body.CombinedDiff == "" {
-						body.CombinedDiff = diffBuf.String()
 					}
 				}
 			}

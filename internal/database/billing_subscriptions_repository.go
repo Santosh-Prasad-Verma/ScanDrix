@@ -434,7 +434,12 @@ func (r *Repository) UpsertBillingSubscription(ctx context.Context, sub *Billing
 				plan_tier        = CASE WHEN EXCLUDED.plan_tier <> '' THEN EXCLUDED.plan_tier ELSE billing_subscriptions.plan_tier END,
 				billing_interval = CASE WHEN EXCLUDED.billing_interval <> '' THEN EXCLUDED.billing_interval ELSE billing_subscriptions.billing_interval END,
 				seat_count       = GREATEST(EXCLUDED.seat_count, 1),
-				status           = EXCLUDED.status,
+				status           = CASE
+					WHEN billing_subscriptions.status IN ('cancelled', 'completed', 'expired') THEN billing_subscriptions.status
+					WHEN billing_subscriptions.status IN ('halted', 'paused') AND EXCLUDED.status IN ('created', 'authenticated') THEN billing_subscriptions.status
+					WHEN billing_subscriptions.status = 'active' AND EXCLUDED.status = 'created' THEN billing_subscriptions.status
+					ELSE EXCLUDED.status
+				END,
 				current_start    = COALESCE(EXCLUDED.current_start, billing_subscriptions.current_start),
 				current_end      = COALESCE(EXCLUDED.current_end, billing_subscriptions.current_end),
 				cancelled_at     = COALESCE(EXCLUDED.cancelled_at, billing_subscriptions.cancelled_at),
@@ -677,7 +682,8 @@ func (r *Repository) ReconcileTransactionLedger(ctx context.Context, wsID uuid.U
 	query := `
 		UPDATE billing_transactions
 		SET status = $1, payment_id = CASE WHEN $2 != '' THEN $2 ELSE payment_id END, updated_at = NOW()
-		WHERE workspace_id = $3 AND order_id = $4;
+		WHERE workspace_id = $3 AND order_id = $4
+		  AND status NOT IN ('refunded', 'disputed', 'chargeback', 'amount_mismatch_fraud', 'currency_mismatch_fraud', 'cancelled');
 	`
 	// audit_logs columns are: id, workspace_id, actor_id, actor_email,
 	// ip_address, action, target_type, target_id, metadata, created_at.
@@ -692,8 +698,15 @@ func (r *Repository) ReconcileTransactionLedger(ctx context.Context, wsID uuid.U
 		VALUES ($1, $2, 'system:reconciliation', 'billing.reconcile', 'billing_transaction', $3, $4::jsonb, NOW());
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, query, reconciledStatus, paymentID, wsID, orderID); err != nil {
+		tag, err := tx.Exec(ctx, query, reconciledStatus, paymentID, wsID, orderID)
+		if err != nil {
 			return err
+		}
+		if reconciledStatus == "captured" && tag.RowsAffected() == 0 {
+			var existingStatus string
+			if sErr := tx.QueryRow(ctx, `SELECT status FROM billing_transactions WHERE workspace_id = $1 AND order_id = $2 LIMIT 1`, wsID, orderID).Scan(&existingStatus); sErr == nil && existingStatus != "captured" {
+				return fmt.Errorf("refusing to reconcile terminal/flagged transaction %s (status=%s) to captured", orderID, existingStatus)
+			}
 		}
 		if reconciledStatus == "captured" {
 			var creditUSD float64
@@ -853,7 +866,7 @@ func (r *Repository) ReconcileTransactionLedger(ctx context.Context, wsID uuid.U
 			"status":     reconciledStatus,
 			"notes":      notes,
 		})
-		_, err := tx.Exec(ctx, auditQuery, uuid.New(), wsID, orderID, string(payload))
+		_, err = tx.Exec(ctx, auditQuery, uuid.New(), wsID, orderID, string(payload))
 		return err
 	})
 	if err == nil {

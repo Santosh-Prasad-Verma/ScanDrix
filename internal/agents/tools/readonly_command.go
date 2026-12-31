@@ -53,16 +53,21 @@ var gitReadOnlySubcommands = map[string]bool{
 //	git  --ext-diff runs the user's configured external diff driver, which is
 //	       arbitrary command execution.
 var dangerousFlags = map[string][]string{
-	"find":  {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-L", "-H", "-follow"},
-	"diff":  {"--output", "-o"},
-	"git":   {"--output", "-o", "--ext-diff", "--exec", "--upload-pack", "--receive-pack", "-c", "--config-env", "--exec-path", "--namespace", "--html-path", "--man-path", "--info-path"},
-	"rg":    {"--pre", "--pre-glob", "--search-zip", "-z", "-L", "--follow"},
-	"grep":  {"--pre", "-f", "--file", "-R", "--dereference-recursive"},
-	"egrep": {"--pre", "-f", "--file", "-R", "--dereference-recursive"},
-	"fgrep": {"--pre", "-f", "--file", "-R", "--dereference-recursive"},
+	"find":  {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-files0-from", "--files0-from", "-L", "-H", "-follow"},
+	"diff":  {"--output", "-o", "-f", "--file", "-O", "-m", "--files0-from"},
+	"git":   {"--output", "-o", "-O", "-f", "--file", "-m", "--files0-from", "--ext-diff", "--exec", "--upload-pack", "--receive-pack", "-c", "--config-env", "--exec-path", "--namespace", "--html-path", "--man-path", "--info-path"},
+	"rg":    {"--pre", "--pre-glob", "--search-zip", "-z", "-f", "--file", "-O", "-m", "--files0-from", "-L", "--follow"},
+	"grep":  {"--pre", "-f", "--file", "-O", "-m", "--files0-from", "-R", "--dereference-recursive"},
+	"egrep": {"--pre", "-f", "--file", "-O", "-m", "--files0-from", "-R", "--dereference-recursive"},
+	"fgrep": {"--pre", "-f", "--file", "-O", "-m", "--files0-from", "-R", "--dereference-recursive"},
+	"cat":   {"--files0-from"},
+	"head":  {"--files0-from"},
+	"tail":  {"--files0-from"},
+	"wc":    {"--files0-from"},
+	"cmp":   {"--files0-from"},
 	"ls":    {"-L", "--dereference", "-H", "--dereference-command-line"},
 	"stat":  {"-L", "--dereference"},
-	"du":    {"-L", "--dereference", "-H", "-D", "--dereference-args"},
+	"du":    {"-L", "--dereference", "-H", "-D", "--dereference-args", "--files0-from"},
 }
 
 func extractGitDirFlagTarget(args []string, idx *int) (string, bool, error) {
@@ -163,7 +168,7 @@ func validateReadOnlyCommand(s string) ([]string, error) {
 }
 
 func validateReadOnlyCommandInRoot(s, rootDir string) ([]string, error) {
-	if strings.ContainsAny(s, ";|&$`\n") {
+	if strings.ContainsAny(s, ";|&$`\n<>(){}*?\r\\") {
 		return nil, fmt.Errorf("command contains shell metacharacters, which are never needed in a read-only sandbox")
 	}
 	args, err := splitCommand(s)
@@ -183,10 +188,10 @@ func validateReadOnlyCommandInRoot(s, rootDir string) ([]string, error) {
 			if a == flag || strings.HasPrefix(a, flag+"=") {
 				return nil, fmt.Errorf("%s flag %q is not permitted in a read-only sandbox", bin, flag)
 			}
-			// Reject bundled short symlink-dereference flags (e.g. ls -laL, grep -Rn, rg -nL).
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 && len(flag) == 2 && strings.HasPrefix(flag, "-") {
-				ch := flag[1]
-				if (ch == 'L' || ch == 'R' || ch == 'H') && strings.IndexByte(a[1:], ch) >= 0 {
+			// Reject bundled short dangerous flags (e.g. ls -laL, grep -Rn, grep -nf).
+			// Skip find because find predicates are single-dash words (-name, -maxdepth).
+			if bin != "find" && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 && len(flag) == 2 && strings.HasPrefix(flag, "-") {
+				if strings.IndexByte(a[1:], flag[1]) >= 0 {
 					return nil, fmt.Errorf("%s flag bundle %q containing %q is not permitted in a read-only sandbox", bin, a, flag)
 				}
 			}

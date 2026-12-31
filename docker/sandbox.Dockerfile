@@ -2,9 +2,10 @@
 # ScanDrix Ephemeral Analysis Sandbox Image
 # Pre-installs deterministic multi-language scanners invoked by
 # internal/review/analyzers/runner.go with zero host secrets and no egress.
-FROM golang:1.25.3-bookworm AS go-tools
+FROM golang:1.26.0-bookworm AS go-tools
+ENV GOTOOLCHAIN=local
 
-RUN go install github.com/zricethezav/gitleaks/v8@latest
+RUN go install github.com/zricethezav/gitleaks/v8@v8.30.1
 
 FROM python:3.12-slim-bookworm
 
@@ -17,19 +18,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       git \
-      nodejs \
-      npm \
+      gnupg \
       ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && chmod a+r /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Go toolchain & gitleaks
 COPY --from=go-tools /usr/local/go /usr/local/go
 COPY --from=go-tools /go/bin/gitleaks /usr/local/bin/gitleaks
-ENV PATH="/usr/local/go/bin:${PATH}"
+ENV PATH="/usr/local/go/bin:${PATH}" \
+    GOTOOLCHAIN=local
 
 # Python & multi-language static analyzers (no telemetry)
-RUN pip install semgrep ruff ast-grep-cli && \
-    npm install -g typescript eslint
+RUN pip install --no-cache-dir semgrep==1.190.0 ruff==0.16.4 ast-grep-cli==0.51.4 && \
+    npm install -g --no-audit --no-fund typescript@5.9.3 eslint@9.39.5
 
 # Least-privilege non-root runtime user (purge sudo and all SUID/SGID bits cleanly)
 RUN apt-get purge -y sudo 2>/dev/null || true && \

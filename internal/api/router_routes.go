@@ -176,7 +176,20 @@ func mountAPIRoutes(target chi.Router, cfg RouterConfig, policyEngine *rbac.Poli
 
 		prRouter := d.prCtrl.Routes()
 		prRouter.Mount("/{repositoryId}/{prNumber}/explain", d.explainCtrl.SubRoutes(policyEngine))
-		authGroup.Mount("/pull-requests", prRouter)
+		authGroup.Group(func(prGroup chi.Router) {
+			backfillGuard := rbac.RequirePolicy(policyEngine, rbac.ActionUpdate, rbac.ResourceWorkspace)
+			prGroup.Use(func(next http.Handler) http.Handler {
+				guarded := backfillGuard(next)
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/pull-requests/backfill") {
+						guarded.ServeHTTP(w, r)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+			prGroup.Mount("/pull-requests", prRouter)
+		})
 		authGroup.Mount("/plans", d.planCtrl.Routes(policyEngine))
 		authGroup.Mount("/triage", d.triageCtrl.Routes(policyEngine))
 		authGroup.Mount("/verify", d.verifyCtrl.Routes(policyEngine))
@@ -228,7 +241,8 @@ func mountAPIRoutes(target chi.Router, cfg RouterConfig, policyEngine *rbac.Poli
 			scimGroup.Mount("/scim-config", controllers.NewSCIMTokenController(cfg.SCIMService).Routes())
 		})
 
-		authGroup.Mount("/rule-like", d.drixyModule.RuleLikeController.Routes())
+		authGroup.With(rbac.RequirePolicy(policyEngine, rbac.ActionUpdate, rbac.ResourceReviews)).
+			Mount("/rule-like", d.drixyModule.RuleLikeController.Routes())
 		authGroup.Group(func(centralizedGroup chi.Router) {
 			centralizedGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceWorkspace, rbac.ActionUpdate, rbac.ResourceWorkspace))
 			centralizedGroup.Mount("/config/centralized", d.paramCtrl.CentralizedConfigRoutes())
@@ -305,7 +319,8 @@ func mountAPIRoutes(target chi.Router, cfg RouterConfig, policyEngine *rbac.Poli
 			secScanGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation))
 			secScanGroup.Mount("/security-scans", d.secScanCtrl.Routes())
 		})
-		authGroup.Mount("/security", d.secV2Ctrl.Routes(policyEngine))
+		authGroup.With(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation)).
+			Mount("/security", d.secV2Ctrl.Routes(policyEngine))
 		authGroup.Group(func(codeReviewFeatureGroup chi.Router) {
 			codeReviewFeatureGroup.Use(requireReadWritePolicy(rbac.ActionRead, rbac.ResourceWorkspace, rbac.ActionUpdate, rbac.ResourceWorkspace))
 			codeReviewFeatureGroup.Use(scandrixMiddleware.RequireFeature(cfg.EntitlementResolver(), license.FeatureMultiAgentDeliberation))
@@ -529,8 +544,7 @@ func mountAPIRoutes(target chi.Router, cfg RouterConfig, policyEngine *rbac.Poli
 				manageGuard := manageBilling(next)
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					isReadOnly := r.Method == http.MethodGet ||
-						r.Method == http.MethodHead ||
-						strings.HasSuffix(r.URL.Path, "/trial/start")
+						r.Method == http.MethodHead
 					if isReadOnly {
 						readGuard.ServeHTTP(w, r)
 						return

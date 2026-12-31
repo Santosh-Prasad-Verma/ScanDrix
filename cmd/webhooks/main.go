@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	scandrixMiddleware "github.com/scandrix/backend/internal/api/middleware"
 	"github.com/scandrix/backend/internal/cache"
+	"github.com/scandrix/backend/internal/cache/limiter"
 	"github.com/scandrix/backend/internal/config"
 	coreconfig "github.com/scandrix/backend/internal/core/infrastructure/config"
 	"github.com/scandrix/backend/internal/core/observability"
@@ -120,6 +121,8 @@ func main() {
 	})
 	defer webhooksQueueRouter.Close()
 
+	webhookLimiterCfg := limiter.RateLimitConfig{Capacity: 120, RefillRatePerSec: 20}
+	var webhookLimiter limiter.RateLimiter
 	enqueueSvc := controllers.NewWebhookEnqueueService(repo, outboxStore, resolver)
 	if cfg.RedisURL != "" {
 		if rc, err := cache.NewClient(ctx, cfg.RedisURL); err == nil {
@@ -132,10 +135,14 @@ func main() {
 			}
 			multiIngestion.WithReplayGuard(ingestion.NewReplayGuard(rc.Raw(), pgReplay))
 			multiIngestion.WithRateLimiters(ingestion.NewDefaultRedisRateLimiters(rc.Raw()))
+			webhookLimiter = limiter.NewRedisTokenBucketLimiter(rc.Raw(), webhookLimiterCfg)
 			slog.Info("Redis connection pool initialized for webhook PR cancellation, replay deduplication, and rate limiting")
 		} else {
 			slog.Warn("Redis connection deferred in webhooks", "error", err)
 		}
+	}
+	if webhookLimiter == nil {
+		webhookLimiter = limiter.NewTokenBucketLimiter(webhookLimiterCfg)
 	}
 
 	// ═══════════════════════════════════════════════════════════════
@@ -173,6 +180,7 @@ func main() {
 	r.Use(telemetry.MeasureHTTP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(scandrixMiddleware.SecurityHeaders)
 
 	// Prometheus metrics & Health Endpoints (ScanDrix & Cloud Probes)
 	mountWebhooksMetrics(r)
@@ -186,69 +194,72 @@ func main() {
 	// ═══════════════════════════════════════════════════════════════
 	// 5. WEBHOOK CONTROLLER ENDPOINTS (GitHub, GitLab, Bitbucket, Azure, Forgejo, Billing, Jira, Linear)
 	// ═══════════════════════════════════════════════════════════════
+	r.Group(func(wr chi.Router) {
+		wr.Use(scandrixMiddleware.RateLimit(webhookLimiter))
 
-	// Canonical Root Webhook Paths
-	r.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
-	r.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
-	r.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
-	r.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
-	r.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
-	r.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
-	r.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
-	r.Post("/linear/webhook", pmCtrl.HandleLinearWebhook)
+		// Canonical Root Webhook Paths
+		wr.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
+		wr.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
+		wr.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
+		wr.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+		wr.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+		wr.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
+		wr.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
+		wr.Post("/linear/webhook", pmCtrl.HandleLinearWebhook)
 
-	r.Route("/billing/webhook", func(br chi.Router) {
-		billingCtrl.RegisterRoutes(br)
-	})
-
-	// API v1 Webhook Namespaces
-	r.Route("/api/v1/webhooks", func(api chi.Router) {
-		api.Post("/github", multiIngestion.ServeProvider(models.ProviderGitHub))
-		api.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
-		api.Post("/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
-		api.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
-		api.Post("/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
-		api.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
-		api.Post("/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
-		api.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
-		api.Post("/azure", multiIngestion.ServeProvider(models.ProviderAzure))
-		api.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
-		api.Post("/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
-		api.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
-		api.Post("/jira", pmCtrl.HandleJiraWebhook)
-		api.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
-		api.Post("/linear", pmCtrl.HandleLinearWebhook)
-		api.Post("/linear/webhook", pmCtrl.HandleLinearWebhook)
-		api.Post("/slack/actions", botActionsCtrl.HandleSlackActions)
-		api.Post("/teams/actions", botActionsCtrl.HandleTeamsActions)
-		api.Post("/qstash", qstashHandler)
-		api.Post("/cloudflare-workflow", cfWorkflowHandler)
-		api.Route("/billing", func(br chi.Router) {
+		wr.Route("/billing/webhook", func(br chi.Router) {
 			billingCtrl.RegisterRoutes(br)
 		})
-		api.Post("/ingest", multiIngestion.ServeHTTP)
-		api.Post("/{provider}", multiIngestion.ServeHTTP)
-	})
 
-	// Legacy / Alternative Fallbacks
-	r.Post("/webhooks/github", multiIngestion.ServeProvider(models.ProviderGitHub))
-	r.Post("/webhooks/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
-	r.Post("/webhooks/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
-	r.Post("/webhooks/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
-	r.Post("/webhooks/azure", multiIngestion.ServeProvider(models.ProviderAzure))
-	r.Post("/webhooks/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
-	r.Post("/webhooks/jira", pmCtrl.HandleJiraWebhook)
-	r.Post("/webhooks/linear", pmCtrl.HandleLinearWebhook)
-	r.Post("/webhooks/slack/actions", botActionsCtrl.HandleSlackActions)
-	r.Post("/notifications/slack/actions", botActionsCtrl.HandleSlackActions)
-	r.Post("/slack/actions", botActionsCtrl.HandleSlackActions)
-	r.Post("/webhooks/teams/actions", botActionsCtrl.HandleTeamsActions)
-	r.Post("/notifications/teams/actions", botActionsCtrl.HandleTeamsActions)
-	r.Post("/teams/actions", botActionsCtrl.HandleTeamsActions)
-	r.Post("/webhooks/qstash", qstashHandler)
-	r.Post("/webhooks/cloudflare-workflow", cfWorkflowHandler)
-	r.Post("/webhooks/ingest", multiIngestion.ServeHTTP)
-	r.Post("/webhooks/{provider}", multiIngestion.ServeHTTP)
+		// API v1 Webhook Namespaces
+		wr.Route("/api/v1/webhooks", func(api chi.Router) {
+			api.Post("/github", multiIngestion.ServeProvider(models.ProviderGitHub))
+			api.Post("/github/webhook", multiIngestion.ServeProvider(models.ProviderGitHub))
+			api.Post("/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
+			api.Post("/gitlab/webhook", multiIngestion.ServeProvider(models.ProviderGitLab))
+			api.Post("/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
+			api.Post("/bitbucket/webhook", multiIngestion.ServeProvider(models.ProviderBitbucket))
+			api.Post("/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
+			api.Post("/azure-repos/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+			api.Post("/azure", multiIngestion.ServeProvider(models.ProviderAzure))
+			api.Post("/azure/webhook", multiIngestion.ServeProvider(models.ProviderAzure))
+			api.Post("/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
+			api.Post("/forgejo/webhook", multiIngestion.ServeProvider(models.ProviderForgejo))
+			api.Post("/jira", pmCtrl.HandleJiraWebhook)
+			api.Post("/jira/webhook", pmCtrl.HandleJiraWebhook)
+			api.Post("/linear", pmCtrl.HandleLinearWebhook)
+			api.Post("/linear/webhook", pmCtrl.HandleLinearWebhook)
+			api.Post("/slack/actions", botActionsCtrl.HandleSlackActions)
+			api.Post("/teams/actions", botActionsCtrl.HandleTeamsActions)
+			api.Post("/qstash", qstashHandler)
+			api.Post("/cloudflare-workflow", cfWorkflowHandler)
+			api.Route("/billing", func(br chi.Router) {
+				billingCtrl.RegisterRoutes(br)
+			})
+			api.Post("/ingest", multiIngestion.ServeHTTP)
+			api.Post("/{provider}", multiIngestion.ServeHTTP)
+		})
+
+		// Legacy / Alternative Fallbacks
+		wr.Post("/webhooks/github", multiIngestion.ServeProvider(models.ProviderGitHub))
+		wr.Post("/webhooks/gitlab", multiIngestion.ServeProvider(models.ProviderGitLab))
+		wr.Post("/webhooks/bitbucket", multiIngestion.ServeProvider(models.ProviderBitbucket))
+		wr.Post("/webhooks/azure-repos", multiIngestion.ServeProvider(models.ProviderAzure))
+		wr.Post("/webhooks/azure", multiIngestion.ServeProvider(models.ProviderAzure))
+		wr.Post("/webhooks/forgejo", multiIngestion.ServeProvider(models.ProviderForgejo))
+		wr.Post("/webhooks/jira", pmCtrl.HandleJiraWebhook)
+		wr.Post("/webhooks/linear", pmCtrl.HandleLinearWebhook)
+		wr.Post("/webhooks/slack/actions", botActionsCtrl.HandleSlackActions)
+		wr.Post("/notifications/slack/actions", botActionsCtrl.HandleSlackActions)
+		wr.Post("/slack/actions", botActionsCtrl.HandleSlackActions)
+		wr.Post("/webhooks/teams/actions", botActionsCtrl.HandleTeamsActions)
+		wr.Post("/notifications/teams/actions", botActionsCtrl.HandleTeamsActions)
+		wr.Post("/teams/actions", botActionsCtrl.HandleTeamsActions)
+		wr.Post("/webhooks/qstash", qstashHandler)
+		wr.Post("/webhooks/cloudflare-workflow", cfWorkflowHandler)
+		wr.Post("/webhooks/ingest", multiIngestion.ServeHTTP)
+		wr.Post("/webhooks/{provider}", multiIngestion.ServeHTTP)
+	})
 
 	// ═══════════════════════════════════════════════════════════════
 	// 6. HTTP SERVER LISTENER & PORT BINDING (Port configuration & async serve)

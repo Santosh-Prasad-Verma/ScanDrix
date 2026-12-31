@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 data class MdmPolicyConfig(
     val enforcedApiUrl: String? = null,
     val enforcedWebUrl: String? = null,
-    val requireTls: Boolean = false
+    val requireTls: Boolean = true
 )
 
 @Service(Service.Level.APP)
@@ -43,6 +43,9 @@ class ScanDrixAuthService : ScanDrixSessionClient {
     @Volatile
     private var cachedRefreshToken: String? = null
 
+    @Volatile
+    private var cachedOrigin: String? = null
+
     init {
         loadFromPasswordSafe()
     }
@@ -55,9 +58,45 @@ class ScanDrixAuthService : ScanDrixSessionClient {
             MdmPolicyConfig(
                 enforcedApiUrl = obj.get("enforced_api_url")?.takeIf { !it.isJsonNull }?.asString?.trim()?.ifEmpty { null },
                 enforcedWebUrl = obj.get("enforced_web_url")?.takeIf { !it.isJsonNull }?.asString?.trim()?.ifEmpty { null },
-                requireTls = obj.get("require_tls")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                requireTls = obj.get("require_tls")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
             )
         }.getOrDefault(MdmPolicyConfig())
+    }
+
+    private fun isLoopbackHost(host: String): Boolean =
+        host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+
+    private fun validateBaseUrl(raw: String, label: String, requireTls: Boolean): String {
+        val clean = raw.trim().trimEnd('/')
+        val uri = runCatching { URI.create(clean) }.getOrElse {
+            error("Invalid $label URL: malformed URI")
+        }
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val host = uri.host?.lowercase().orEmpty()
+        if (scheme != "https" && scheme != "http") {
+            error("Invalid $label URL scheme: only https (or http for loopback) is allowed")
+        }
+        if (host.isBlank()) {
+            error("Invalid $label URL: missing host")
+        }
+        if (uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
+            error("Invalid $label URL: user info, query strings, and fragments are not permitted")
+        }
+        if (scheme != "https" && !isLoopbackHost(host)) {
+            error(
+                if (requireTls) "TLS required: rejecting non-HTTPS $label URL for non-loopback host"
+                else "Rejecting non-HTTPS $label URL for non-loopback host"
+            )
+        }
+        return clean
+    }
+
+    private fun originOf(url: String): String {
+        val uri = URI.create(url)
+        val scheme = uri.scheme.lowercase()
+        val host = uri.host.lowercase()
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        return "$scheme://$host$port"
     }
 
     override fun effectiveApiBaseUrl(): String {
@@ -65,11 +104,7 @@ class ScanDrixAuthService : ScanDrixSessionClient {
         val raw = mdm.enforcedApiUrl
             ?: System.getenv("SCANDRIX_API_URL")?.trim()?.ifEmpty { null }
             ?: "https://api.scandrix.dev"
-        val clean = raw.trimEnd('/')
-        if (mdm.requireTls && !clean.startsWith("https://")) {
-            error("MDM policy require_tls rejects non-HTTPS API URL: $clean")
-        }
-        return clean
+        return validateBaseUrl(raw, "API", mdm.requireTls)
     }
 
     fun effectiveWebBaseUrl(): String {
@@ -77,23 +112,59 @@ class ScanDrixAuthService : ScanDrixSessionClient {
         val raw = mdm.enforcedWebUrl
             ?: System.getenv("SCANDRIX_WEB_URL")?.trim()?.ifEmpty { null }
             ?: "https://app.scandrix.dev"
-        val clean = raw.trimEnd('/')
-        if (mdm.requireTls && !clean.startsWith("https://")) {
-            error("MDM policy require_tls rejects non-HTTPS web URL: $clean")
-        }
-        return clean
+        return validateBaseUrl(raw, "web", mdm.requireTls)
     }
 
     override fun currentAccessToken(): String? {
-        if (cachedAccessToken == null) loadFromPasswordSafe()
-        return cachedAccessToken
+        val currentOrigin = runCatching { originOf(effectiveApiBaseUrl()) }.getOrNull() ?: return null
+        if (cachedAccessToken == null || cachedOrigin != currentOrigin) {
+            loadFromPasswordSafe()
+        }
+        return if (cachedOrigin == currentOrigin) cachedAccessToken else null
     }
 
-    fun signOut() {
+    private fun clearLocalTokens() {
         synchronized(refreshLock) {
             cachedAccessToken = null
             cachedRefreshToken = null
+            cachedOrigin = null
             runCatching { PasswordSafe.instance.set(credAttributes, null) }
+        }
+    }
+
+    fun signOut() {
+        val accessToRevoke: String?
+        val refreshToRevoke: String?
+        val tokenOrigin: String?
+        synchronized(refreshLock) {
+            accessToRevoke = cachedAccessToken
+            refreshToRevoke = cachedRefreshToken
+            tokenOrigin = cachedOrigin
+            cachedAccessToken = null
+            cachedRefreshToken = null
+            cachedOrigin = null
+            runCatching { PasswordSafe.instance.set(credAttributes, null) }
+        }
+        if (accessToRevoke.isNullOrBlank() && refreshToRevoke.isNullOrBlank()) {
+            return
+        }
+        runCatching {
+            val baseUrl = effectiveApiBaseUrl()
+            if (tokenOrigin != null && tokenOrigin == originOf(baseUrl)) {
+                val bodyObj = JsonObject().apply {
+                    if (!refreshToRevoke.isNullOrBlank()) {
+                        addProperty("refresh_token", refreshToRevoke)
+                    }
+                }
+                val builder = HttpRequest.newBuilder(URI.create("$baseUrl/v1/auth/ide/logout"))
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(5))
+                    .POST(HttpRequest.BodyPublishers.ofString(bodyObj.toString()))
+                if (!accessToRevoke.isNullOrBlank()) {
+                    builder.header("Authorization", "Bearer $accessToRevoke")
+                }
+                http.send(builder.build(), HttpResponse.BodyHandlers.discarding())
+            }
         }
     }
 
@@ -117,7 +188,12 @@ class ScanDrixAuthService : ScanDrixSessionClient {
                 val p = kv.split("=", limit = 2)
                 if (p.size == 2) p[0] to java.net.URLDecoder.decode(p[1], StandardCharsets.UTF_8) else null
             }.toMap()
-            if (query["state"] == expectedState && !query["code"].isNullOrBlank()) {
+            val providedState = query["state"]
+            val stateMatches = providedState != null && MessageDigest.isEqual(
+                providedState.toByteArray(StandardCharsets.UTF_8),
+                expectedState.toByteArray(StandardCharsets.UTF_8)
+            )
+            if (stateMatches && !query["code"].isNullOrBlank()) {
                 val ok = "ScanDrix JetBrains authentication complete. Return to your IDE."
                 ex.sendResponseHeaders(200, ok.length.toLong())
                 ex.responseBody.use { it.write(ok.toByteArray()) }
@@ -142,12 +218,14 @@ class ScanDrixAuthService : ScanDrixSessionClient {
     }
 
     private fun exchangeCode(code: String, verifier: String, redirectUri: String): String {
+        val baseUrl = effectiveApiBaseUrl()
+        val origin = originOf(baseUrl)
         val bodyObj = JsonObject().apply {
             addProperty("code", code)
             addProperty("code_verifier", verifier)
             addProperty("redirect_uri", redirectUri)
         }
-        val req = HttpRequest.newBuilder(URI.create("${effectiveApiBaseUrl()}/v1/auth/ide/exchange"))
+        val req = HttpRequest.newBuilder(URI.create("$baseUrl/v1/auth/ide/exchange"))
             .header("Content-Type", "application/json")
             .timeout(Duration.ofSeconds(20))
             .POST(HttpRequest.BodyPublishers.ofString(bodyObj.toString()))
@@ -160,21 +238,26 @@ class ScanDrixAuthService : ScanDrixSessionClient {
         val tok = parsed.get("access_token")?.takeIf { !it.isJsonNull }?.asString
             ?: error("Missing access_token in exchange response")
         val ref = parsed.get("refresh_token")?.takeIf { !it.isJsonNull }?.asString
-        persistTokens(tok, ref)
+        persistTokens(tok, ref, origin)
         return tok
     }
 
     override fun refreshAccessToken(): String? = synchronized(refreshLock) {
+        val baseUrl = runCatching { effectiveApiBaseUrl() }.getOrNull() ?: return null
+        val currentOrigin = originOf(baseUrl)
+        if (cachedOrigin != currentOrigin) {
+            return null
+        }
         val ref = cachedRefreshToken ?: return null
         val bodyObj = JsonObject().apply { addProperty("refresh_token", ref) }
-        val req = HttpRequest.newBuilder(URI.create("${effectiveApiBaseUrl()}/v1/auth/ide/refresh"))
+        val req = HttpRequest.newBuilder(URI.create("$baseUrl/v1/auth/ide/refresh"))
             .header("Content-Type", "application/json")
             .timeout(Duration.ofSeconds(20))
             .POST(HttpRequest.BodyPublishers.ofString(bodyObj.toString()))
             .build()
         val resp = runCatching { http.send(req, HttpResponse.BodyHandlers.ofString()) }.getOrNull() ?: return null
         if (resp.statusCode() == 401 || resp.statusCode() == 403) {
-            signOut()
+            clearLocalTokens()
             return null
         }
         if (resp.statusCode() !in 200..299) {
@@ -183,17 +266,19 @@ class ScanDrixAuthService : ScanDrixSessionClient {
         val parsed = runCatching { JsonParser.parseString(resp.body()).asJsonObject }.getOrNull() ?: return null
         val tok = parsed.get("access_token")?.takeIf { !it.isJsonNull }?.asString ?: return null
         val nextRef = parsed.get("refresh_token")?.takeIf { !it.isJsonNull }?.asString ?: ref
-        persistTokens(tok, nextRef)
+        persistTokens(tok, nextRef, currentOrigin)
         return tok
     }
 
-    private fun persistTokens(access: String, refresh: String?) {
+    private fun persistTokens(access: String, refresh: String?, origin: String) {
         synchronized(refreshLock) {
             cachedAccessToken = access
             cachedRefreshToken = refresh
+            cachedOrigin = origin
             val payload = JsonObject().apply {
                 addProperty("access_token", access)
                 if (refresh != null) addProperty("refresh_token", refresh)
+                addProperty("origin", origin)
             }.toString()
             runCatching {
                 PasswordSafe.instance.set(credAttributes, Credentials("scandrix-jetbrains", payload))
@@ -203,10 +288,19 @@ class ScanDrixAuthService : ScanDrixSessionClient {
 
     private fun loadFromPasswordSafe() {
         runCatching {
+            val expectedOrigin = originOf(effectiveApiBaseUrl())
             val secret = PasswordSafe.instance.getPassword(credAttributes) ?: return
             val obj = JsonParser.parseString(secret).asJsonObject
+            val storedOrigin = obj.get("origin")?.takeIf { !it.isJsonNull }?.asString?.trim()
+            if (storedOrigin.isNullOrEmpty() || storedOrigin != expectedOrigin) {
+                cachedAccessToken = null
+                cachedRefreshToken = null
+                cachedOrigin = null
+                return
+            }
             cachedAccessToken = obj.get("access_token")?.takeIf { !it.isJsonNull }?.asString
             cachedRefreshToken = obj.get("refresh_token")?.takeIf { !it.isJsonNull }?.asString
+            cachedOrigin = storedOrigin
         }
     }
 }

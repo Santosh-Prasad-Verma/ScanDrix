@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/domain"
 )
 
@@ -237,7 +238,7 @@ func (m *DeepCommentManager) FormatDeepSuggestionComment(s domain.CodeSuggestion
 	b.WriteString(fmt.Sprintf("<!-- scandrix-fingerprint: %s -->\n", fp))
 	b.WriteString("<!-- scandrix-origin: automated-review -->\n")
 
-	return b.String()
+	return review.SanitizeMarkdownCommentWithAllowedMentions(b.String(), author)
 }
 
 // BuildReviewSummaryMarkdown creates the high-level PR overview comment.
@@ -316,12 +317,12 @@ func (m *DeepCommentManager) BuildReviewSummaryMarkdown(
 	b.WriteString(fmt.Sprintf("> *Review Mode: `%s` · Review ID: `%s` · Powered by [ScanDrix](https://scandrix.dev)*\n", reviewMode, reviewID.String()))
 	b.WriteString(fmt.Sprintf("<!-- scandrix-review-summary-id: %s -->\n", reviewID.String()))
 
-	return b.String()
+	return review.SanitizeMarkdownCommentWithAllowedMentions(b.String(), author)
 }
 
 // GenerateInitialComment creates the in-progress status placeholder comment.
 func (m *DeepCommentManager) GenerateInitialComment(prNumber int, author string, headSHA string) string {
-	return fmt.Sprintf(`### ⚙️ ScanDrix AI Code Review In Progress
+	return review.SanitizeMarkdownCommentWithAllowedMentions(fmt.Sprintf(`### ⚙️ ScanDrix AI Code Review In Progress
 
 ScanDrix is currently analyzing PR #%d (`+"`%s`"+`) authored by @%s.
 
@@ -331,7 +332,7 @@ ScanDrix is currently analyzing PR #%d (`+"`%s`"+`) authored by @%s.
 - [ ] Publishing verified committable suggestions
 
 *This comment will be updated automatically when the review completes.*
-<!-- scandrix-initial-comment: %d -->`, prNumber, headSHA[:min(8, len(headSHA))], author, prNumber)
+<!-- scandrix-initial-comment: %d -->`, prNumber, headSHA[:min(8, len(headSHA))], author, prNumber), author)
 }
 
 // PrepareReviewBatch compiles domain suggestions into an atomic multi-platform SCM review batch.
@@ -736,7 +737,7 @@ func (m *DeepCommentManager) GeneratePullRequestSummaryMarkdown(
 	}
 	sb.WriteString("\n")
 
-	return sb.String(), nil
+	return review.SanitizeMarkdownCommentWithAllowedMentions(sb.String(), params.Author), nil
 }
 
 // GenerateConfigReviewMarkdown documents the active configuration options applied to the review.
@@ -781,7 +782,7 @@ func (m *DeepCommentManager) GenerateLastReviewCommentBody(params LastReviewPara
 	}
 	sb.WriteString("\n*ScanDrix ensures deterministic code quality with zero stubs and real verification.* <!-- scandrix:review-completed -->\n")
 
-	return sb.String()
+	return review.SanitizeMarkdownComment(sb.String())
 }
 
 // ChunkChangedFilesForSummary splits large PR file sets into bounded batches.
@@ -885,7 +886,7 @@ func (m *DeepCommentManager) CreateInitialComment(
 		params.EstimatedDuration.Round(time.Second),
 	)
 
-	return adapter.CreateComment(ctx, repo, pull, body)
+	return adapter.CreateComment(ctx, repo, pull, review.SanitizeMarkdownComment(body))
 }
 
 // UpdateInitialCommentProgress updates the sticky comment with real-time pipeline telemetry.
@@ -1017,7 +1018,7 @@ func (m *DeepCommentManager) UpdateOverallComment(
 		return "", fmt.Errorf("adapter not registered for platform %s", platformName)
 	}
 
-	return adapter.CreateComment(ctx, repo, pull, body)
+	return adapter.CreateComment(ctx, repo, pull, review.SanitizeMarkdownComment(body))
 }
 
 // FindLastReviewComment locates the most recent ScanDrix review comment on a pull request.

@@ -240,6 +240,8 @@ type creditLedgerCall struct {
 
 type mockBillingRepo struct {
 	planDetails         *models.WorkspacePlanDetails
+	paidTx              *models.BillingTransaction
+	hasClawback         bool
 	outboxEvents        []*models.OutboxRecord
 	outboxErr           error
 	syncRulesCalls      []syncRulesCall
@@ -266,6 +268,10 @@ func (m *mockBillingRepo) GetWorkspacePlanDetails(ctx context.Context, wsID uuid
 		return m.planDetails, nil
 	}
 	return nil, nil
+}
+
+func (m *mockBillingRepo) GetLatestCapturedSubscriptionTransaction(ctx context.Context, wsID uuid.UUID) (*models.BillingTransaction, bool, error) {
+	return m.paidTx, m.hasClawback, nil
 }
 
 func (m *mockBillingRepo) InsertOutboxEvent(ctx context.Context, event *models.OutboxRecord) error {
@@ -399,13 +405,13 @@ func TestBillingLifecycleWebhooksPaymentFailed(t *testing.T) {
 		t.Fatalf("expected 200 for valid signature, got %d: %s", recValid.Code, recValid.Body.String())
 	}
 
-	// 3. Valid signature using X-Razorpay-Signature -> 200
+	// 3. X-Razorpay-Signature must be rejected on internal billing webhooks -> 401
 	reqRazorpay := httptest.NewRequest(http.MethodPost, "/payment-failed", bytes.NewReader(body))
 	reqRazorpay.Header.Set("X-Razorpay-Signature", sig)
 	recRazorpay := httptest.NewRecorder()
 	router.ServeHTTP(recRazorpay, reqRazorpay)
-	if recRazorpay.Code != http.StatusOK {
-		t.Fatalf("expected 200 for Razorpay signature, got %d: %s", recRazorpay.Code, recRazorpay.Body.String())
+	if recRazorpay.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for Razorpay signature on internal webhook, got %d: %s", recRazorpay.Code, recRazorpay.Body.String())
 	}
 }
 
@@ -552,6 +558,18 @@ func TestBillingControllerDowngradeFlow(t *testing.T) {
 			PlanTier:    "TEAM",
 			TotalSeats:  25,
 			ExpiresAt:   time.Now().UTC().AddDate(0, 0, 15),
+		},
+		paidTx: &models.BillingTransaction{
+			ID:              uuid.New(),
+			WorkspaceID:     wsID,
+			OrderID:         "order_paid_team_1",
+			PaymentID:       "pay_paid_team_1",
+			Amount:          85000,
+			Currency:        "INR",
+			PlanTier:        "TEAM",
+			BillingInterval: "monthly",
+			Quantity:        1,
+			Status:          "captured",
 		},
 	}
 	ctrl := controllers.NewBillingController(nil, repo, limiter)
@@ -744,6 +762,18 @@ func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
 			TotalSeats:  10,
 			ExpiresAt:   futureExpiry,
 		},
+		paidTx: &models.BillingTransaction{
+			ID:              uuid.New(),
+			WorkspaceID:     wsID,
+			OrderID:         "order_paid_imm_1",
+			PaymentID:       "pay_paid_imm_1",
+			Amount:          10000,
+			Currency:        "USD",
+			PlanTier:        "TEAM",
+			BillingInterval: "monthly",
+			Quantity:        10,
+			Status:          "captured",
+		},
 	}
 	recImm := callDowngrade(repoImmediate, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{
 		TargetPlan:      "COMMUNITY",
@@ -765,6 +795,36 @@ func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
 	}
 	if len(repoImmediate.creditLedgerEntries) != 1 || repoImmediate.creditLedgerEntries[0].DeltaUSD <= 0 {
 		t.Fatalf("expected positive USD cents ledger entry, got %+v", repoImmediate.creditLedgerEntries)
+	}
+
+	// 4b. Missing, zero-amount, refunded, or clawback transactions must reject proration credits with 400
+	badPaidCases := []struct {
+		name        string
+		tx          *models.BillingTransaction
+		hasClawback bool
+	}{
+		{"missing_tx", nil, false},
+		{"zero_amount_trial_or_comp", &models.BillingTransaction{Amount: 0, Currency: "USD", Status: "captured"}, false},
+		{"refunded_tx", &models.BillingTransaction{Amount: 10000, Currency: "USD", Status: "refunded"}, false},
+		{"clawback_tx", &models.BillingTransaction{Amount: 10000, Currency: "USD", Status: "captured"}, true},
+	}
+	for _, tc := range badPaidCases {
+		badRepo := &mockBillingRepo{
+			planDetails: &models.WorkspacePlanDetails{
+				WorkspaceID: wsID,
+				PlanTier:    "TEAM",
+				TotalSeats:  10,
+				ExpiresAt:   futureExpiry,
+			},
+			paidTx:      tc.tx,
+			hasClawback: tc.hasClawback,
+		}
+		if rec := callDowngrade(badRepo, "/downgrade/calculate", dtos.CalculateDowngradeDTO{TargetPlan: "COMMUNITY"}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("case %s calculate: expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		if rec := callDowngrade(badRepo, "/downgrade/confirm", dtos.ConfirmDowngradeDTO{TargetPlan: "COMMUNITY", ImmediateEffect: true}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("case %s confirm: expected 400, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
 	}
 
 	// 5. Scheduled downgrade (ImmediateEffect=false) schedules at period end without altering active seats or issuing proration credit
@@ -803,6 +863,18 @@ func TestBillingControllerDowngradeGuardAndLedger(t *testing.T) {
 			PlanTier:    "TEAM",
 			TotalSeats:  10,
 			ExpiresAt:   futureExpiry,
+		},
+		paidTx: &models.BillingTransaction{
+			ID:              uuid.New(),
+			WorkspaceID:     wsID,
+			OrderID:         "order_paid_outbox_1",
+			PaymentID:       "pay_paid_outbox_1",
+			Amount:          10000,
+			Currency:        "USD",
+			PlanTier:        "TEAM",
+			BillingInterval: "monthly",
+			Quantity:        10,
+			Status:          "captured",
 		},
 		outboxErr: errors.New("outbox table write failure"),
 	}

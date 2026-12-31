@@ -67,7 +67,9 @@ const (
 
 var (
 	secretLiteralRe          = regexp.MustCompile(`(?i)(?:sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA|EC|OPENSSH|PRIVATE) KEY-----)`)
+	safeRunnerPathRe         = regexp.MustCompile(`^[A-Za-z0-9._/\-]+$`)
 	ErrSandboxNotVerified    = errors.New("automated fix commit refused: sandbox test verification must succeed (exit code 0)")
+	ErrUnsafeVerifyCommand   = errors.New("automated fix commit refused: verify/repro command is not an allowlisted test runner")
 	ErrPreFixReproDidNotFail = errors.New("proof-of-bug failed: reproducer passed unexpectedly on pre-fix code")
 	ErrProtectedBranch       = errors.New("automated fix commit refused directly against protected branch; use new_branch mode")
 	ErrSecretDetected        = errors.New("automated fix commit refused: secret literal detected in replacement patch")
@@ -244,7 +246,7 @@ func (m *Manager) ApplyFix(ctx context.Context, in FixApplyInput) (*FixCommitRec
 
 	sandboxOutcome, vErr := m.runSandboxVerification(ctx, in, targetBranch)
 	if vErr != nil {
-		if errors.Is(vErr, ErrSandboxNotVerified) {
+		if errors.Is(vErr, ErrSandboxNotVerified) || errors.Is(vErr, ErrUnsafeVerifyCommand) {
 			return nil, vErr
 		}
 		return nil, fmt.Errorf("%w: %w", ErrSandboxNotVerified, vErr)
@@ -396,15 +398,36 @@ func (m *Manager) runSandboxVerification(ctx context.Context, in FixApplyInput, 
 
 	reproPath := strings.TrimSpace(in.ReproTestPath)
 	hasReproTest := reproPath != "" && strings.TrimSpace(in.ReproTestCode) != ""
-	reproCmd := strings.TrimSpace(in.ReproCommand)
-	runProofOfBug := in.RequireProofOfBug || reproCmd != "" || hasReproTest
-	if runProofOfBug && reproCmd == "" {
-		if hasReproTest {
-			reproCmd = inferFixReproCommand(reproPath)
+	reproCmdRaw := strings.TrimSpace(in.ReproCommand)
+	runProofOfBug := in.RequireProofOfBug || reproCmdRaw != "" || hasReproTest
+	var reproArgv []string
+	if runProofOfBug {
+		if reproCmdRaw == "" {
+			if hasReproTest {
+				reproCmdRaw = inferFixReproCommand(reproPath)
+			}
+			if reproCmdRaw == "" {
+				var cErr error
+				reproCmdRaw, cErr = defaultFixVerifyCommand(in.VerifyCommand, in.FilePath)
+				if cErr != nil {
+					return sandboxVerifyOutcome{}, cErr
+				}
+			}
 		}
-		if reproCmd == "" {
-			reproCmd = defaultFixVerifyCommand(in.VerifyCommand, in.FilePath)
+		var vErr error
+		reproArgv, vErr = validateFixRunnerCommand(reproCmdRaw)
+		if vErr != nil {
+			return sandboxVerifyOutcome{}, vErr
 		}
+	}
+
+	verifyCmdRaw, vErr := defaultFixVerifyCommand(in.VerifyCommand, in.FilePath)
+	if vErr != nil {
+		return sandboxVerifyOutcome{}, vErr
+	}
+	verifyArgv, vErr := validateFixRunnerCommand(verifyCmdRaw)
+	if vErr != nil {
+		return sandboxVerifyOutcome{}, vErr
 	}
 
 	if hasReproTest {
@@ -422,7 +445,7 @@ func (m *Manager) runSandboxVerification(ctx context.Context, in FixApplyInput, 
 	outcome := sandboxVerifyOutcome{proofMethod: "verify_only"}
 	if runProofOfBug {
 		outcome.proofMethod = "dynamic_repro"
-		preRes, preErr := inst.Run(ctx, reproCmd, nil, 90*time.Second)
+		preRes, preErr := inst.Run(ctx, quoteArgv(reproArgv), nil, 90*time.Second)
 		if preErr != nil || preRes == nil || preRes.TimedOut {
 			return outcome, fmt.Errorf("%w: pre-fix reproducer failed to run: %v", ErrSandboxNotVerified, preErr)
 		}
@@ -436,16 +459,15 @@ func (m *Manager) runSandboxVerification(ctx context.Context, in FixApplyInput, 
 	}
 
 	if runProofOfBug {
-		postRes, postErr := inst.Run(ctx, reproCmd, nil, 90*time.Second)
+		postRes, postErr := inst.Run(ctx, quoteArgv(reproArgv), nil, 90*time.Second)
 		if postErr != nil || postRes == nil || postRes.TimedOut || postRes.ExitCode != 0 {
 			return outcome, postErr
 		}
 		outcome.proofOfBugVerified = true
 	}
 
-	cmd := defaultFixVerifyCommand(in.VerifyCommand, in.FilePath)
-	if !runProofOfBug || (strings.TrimSpace(in.VerifyCommand) != "" && strings.TrimSpace(in.VerifyCommand) != reproCmd) {
-		res, err := inst.Run(ctx, cmd, nil, 90*time.Second)
+	if !runProofOfBug || (strings.TrimSpace(in.VerifyCommand) != "" && strings.Join(verifyArgv, " ") != strings.Join(reproArgv, " ")) {
+		res, err := inst.Run(ctx, quoteArgv(verifyArgv), nil, 90*time.Second)
 		if err != nil || res == nil || res.TimedOut || res.ExitCode != 0 {
 			return outcome, err
 		}
@@ -454,14 +476,26 @@ func (m *Manager) runSandboxVerification(ctx context.Context, in FixApplyInput, 
 	return outcome, nil
 }
 
+func quoteArgv(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = sandboxContracts.ShSingleQuote(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
 func isSafeFixRelPath(p string) bool {
 	cleaned := path.Clean(strings.ReplaceAll(p, "\\", "/"))
 	return cleaned != "" && cleaned != "." && !strings.HasPrefix(cleaned, "/") && !strings.HasPrefix(cleaned, "../") && cleaned != ".." && !strings.ContainsRune(p, 0)
 }
 
 func inferFixReproCommand(reproPath string) string {
-	lower := strings.ToLower(strings.TrimSpace(reproPath))
-	dir := path.Dir(reproPath)
+	trimmed := strings.TrimSpace(reproPath)
+	if !safeRunnerPathRe.MatchString(trimmed) || !isSafeFixRelPath(trimmed) {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	dir := path.Dir(trimmed)
 	if dir == "" || dir == "." {
 		dir = "."
 	} else {
@@ -471,22 +505,113 @@ func inferFixReproCommand(reproPath string) string {
 	case strings.HasSuffix(lower, "_test.go"):
 		return "go test -v " + dir
 	case strings.HasSuffix(lower, ".py"):
-		return "pytest -q " + "'" + strings.ReplaceAll(reproPath, "'", "'\"'\"'") + "'"
+		return "pytest -q " + trimmed
 	case strings.HasSuffix(lower, ".test.ts") || strings.HasSuffix(lower, ".test.js"):
-		return "npx --no-install vitest run " + "'" + strings.ReplaceAll(reproPath, "'", "'\"'\"'") + "'"
+		return "npx --no-install vitest run " + trimmed
 	default:
 		return ""
 	}
 }
 
-func defaultFixVerifyCommand(explicit, filePath string) string {
+func defaultFixVerifyCommand(explicit, filePath string) (string, error) {
 	if cmd := strings.TrimSpace(explicit); cmd != "" {
-		return cmd
+		return cmd, nil
 	}
-	if strings.HasSuffix(strings.ToLower(filePath), ".go") {
-		return "go test ./..."
+	lower := strings.ToLower(strings.TrimSpace(filePath))
+	switch {
+	case strings.HasSuffix(lower, ".go"):
+		return "go test ./...", nil
+	case strings.HasSuffix(lower, ".py"):
+		return "pytest -q", nil
+	case strings.HasSuffix(lower, ".ts"), strings.HasSuffix(lower, ".tsx"), strings.HasSuffix(lower, ".js"), strings.HasSuffix(lower, ".jsx"):
+		return "npm test", nil
+	case strings.HasSuffix(lower, ".rs"):
+		return "cargo test", nil
+	default:
+		return "", fmt.Errorf("%w: no default sandbox test runner for %q", ErrUnsafeVerifyCommand, filePath)
 	}
-	return "true"
+}
+
+func validateFixRunnerCommand(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty command", ErrUnsafeVerifyCommand)
+	}
+	if strings.ContainsAny(trimmed, ";|&$`\n\r<>(){}*?\\'\"") {
+		return nil, fmt.Errorf("%w: shell metacharacters or quotes are prohibited", ErrUnsafeVerifyCommand)
+	}
+	argv := strings.Fields(trimmed)
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("%w: empty command", ErrUnsafeVerifyCommand)
+	}
+	// Reject traversal or absolute path arguments across all runners; allow "./..." for go test.
+	for _, a := range argv[1:] {
+		if strings.HasPrefix(a, "/") || strings.HasPrefix(a, "~") || strings.Contains(a, "\\") {
+			return nil, fmt.Errorf("%w: disallowed path argument %q", ErrUnsafeVerifyCommand, a)
+		}
+		if a != "./..." && (a == ".." || strings.HasPrefix(a, "../") || strings.Contains(a, "/../") || strings.HasSuffix(a, "/..")) {
+			return nil, fmt.Errorf("%w: path traversal argument %q prohibited", ErrUnsafeVerifyCommand, a)
+		}
+	}
+	blockedFlags := map[string]bool{
+		"-exec": true, "-toolexec": true, "-overlay": true, "-modfile": true,
+		"--override-ini": true, "-c": true, "-o": true, "-p": true, "--config": true,
+		"--require": true, "-r": true,
+	}
+	for _, a := range argv[1:] {
+		flagName := a
+		if idx := strings.IndexByte(a, '='); idx >= 0 {
+			flagName = a[:idx]
+		}
+		if blockedFlags[flagName] {
+			return nil, fmt.Errorf("%w: flag %q prohibited", ErrUnsafeVerifyCommand, flagName)
+		}
+	}
+
+	switch argv[0] {
+	case "go":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "vet" && argv[1] != "build") {
+			return nil, fmt.Errorf("%w: only go test/vet/build allowed", ErrUnsafeVerifyCommand)
+		}
+		return argv, nil
+	case "pytest", "jest":
+		return argv, nil
+	case "python", "python3":
+		if len(argv) < 3 || argv[1] != "-m" || argv[2] != "pytest" {
+			return nil, fmt.Errorf("%w: only %s -m pytest allowed", ErrUnsafeVerifyCommand, argv[0])
+		}
+		return argv, nil
+	case "npm", "pnpm", "yarn":
+		if len(argv) < 2 || argv[1] != "test" {
+			return nil, fmt.Errorf("%w: only %s test allowed", ErrUnsafeVerifyCommand, argv[0])
+		}
+		return argv, nil
+	case "vitest":
+		if len(argv) < 2 || argv[1] != "run" {
+			return nil, fmt.Errorf("%w: only vitest run allowed", ErrUnsafeVerifyCommand)
+		}
+		return argv, nil
+	case "npx":
+		if len(argv) < 4 || argv[1] != "--no-install" || (argv[2] != "vitest" && argv[2] != "jest") {
+			return nil, fmt.Errorf("%w: only npx --no-install vitest/jest allowed", ErrUnsafeVerifyCommand)
+		}
+		if argv[2] == "vitest" && argv[3] != "run" {
+			return nil, fmt.Errorf("%w: only npx --no-install vitest run allowed", ErrUnsafeVerifyCommand)
+		}
+		return argv, nil
+	case "cargo":
+		if len(argv) < 2 || (argv[1] != "test" && argv[1] != "check") {
+			return nil, fmt.Errorf("%w: only cargo test/check allowed", ErrUnsafeVerifyCommand)
+		}
+		return argv, nil
+	case "mvn", "gradle":
+		if len(argv) < 2 || argv[1] != "test" {
+			return nil, fmt.Errorf("%w: only %s test allowed", ErrUnsafeVerifyCommand, argv[0])
+		}
+		return argv, nil
+	default:
+		return nil, fmt.Errorf("%w: binary %q is not allowlisted", ErrUnsafeVerifyCommand, argv[0])
+	}
 }
 
 // NormalizeFixMode normalizes user/caller fix mode values onto supported FixMode constants.

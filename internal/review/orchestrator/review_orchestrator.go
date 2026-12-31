@@ -80,7 +80,25 @@ func NewReviewOrchestratorService(
 ) *ReviewOrchestratorService {
 	c := DefaultReviewOrchestratorConfig()
 	if len(cfg) > 0 {
-		c = cfg[0]
+		in := cfg[0]
+		if in.MaxConcurrentAgents > 0 {
+			c.MaxConcurrentAgents = in.MaxConcurrentAgents
+		}
+		if c.MaxConcurrentAgents > 6 {
+			c.MaxConcurrentAgents = 6
+		}
+		if in.AgentTimeout > 0 {
+			c.AgentTimeout = in.AgentTimeout
+		}
+		if c.AgentTimeout > 5*time.Minute {
+			c.AgentTimeout = 5 * time.Minute
+		}
+		if in.TotalReviewTimeout > 0 {
+			c.TotalReviewTimeout = in.TotalReviewTimeout
+		}
+		if c.TotalReviewTimeout > 10*time.Minute {
+			c.TotalReviewTimeout = 10 * time.Minute
+		}
 	}
 
 	if callGraph == nil {

@@ -159,9 +159,11 @@ func (m *Module) Execute(ctx context.Context, cfg byok.NormalizedModel, req kern
 	if req.Temperature != nil {
 		wireReq.GenerationConfig["temperature"] = *req.Temperature
 	}
-	if req.MaxTokens > 0 {
-		wireReq.GenerationConfig["maxOutputTokens"] = req.MaxTokens
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 8192
 	}
+	wireReq.GenerationConfig["maxOutputTokens"] = maxTokens
 	if req.ResponseSchema != nil {
 		wireReq.GenerationConfig["responseMimeType"] = "application/json"
 		wireReq.GenerationConfig["responseSchema"] = req.ResponseSchema

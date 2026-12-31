@@ -133,16 +133,6 @@ func (c *AuthController) handleMFAStatus(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
 		return
 	}
-	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"statusCode": http.StatusForbidden,
-			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
-			"code":       "MFA_ENFORCED_BY_WORKSPACE",
-		})
-		return
-	}
 	state, err := mr.GetUserMFAState(r.Context(), profile.ID)
 	if err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, "failed loading MFA status", nil)
@@ -168,16 +158,6 @@ func (c *AuthController) handleMFAEnroll(w http.ResponseWriter, r *http.Request)
 	mr := c.mfaRepo()
 	if mr == nil {
 		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
-		return
-	}
-	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"statusCode": http.StatusForbidden,
-			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
-			"code":       "MFA_ENFORCED_BY_WORKSPACE",
-		})
 		return
 	}
 
@@ -234,16 +214,6 @@ func (c *AuthController) handleMFAVerifySetup(w http.ResponseWriter, r *http.Req
 	mr := c.mfaRepo()
 	if mr == nil {
 		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
-		return
-	}
-	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"statusCode": http.StatusForbidden,
-			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
-			"code":       "MFA_ENFORCED_BY_WORKSPACE",
-		})
 		return
 	}
 
@@ -318,17 +288,45 @@ func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	acctEmail := strings.TrimSpace(profile.Email)
 	if c.repo != nil {
 		u, err := c.repo.GetUserByID(r.Context(), profile.ID)
 		if err != nil || u == nil {
 			writeJSONError(w, r, http.StatusUnauthorized, "account lookup failed", nil)
 			return
 		}
+		if strings.TrimSpace(u.Email) != "" {
+			acctEmail = strings.TrimSpace(u.Email)
+		}
+		if acctEmail != "" {
+			if locked, retryAfter := c.IsAccountLocked(r.Context(), acctEmail); locked {
+				writeCredentialAuthFailure(w, CredentialAuthResult{
+					Status:     CredentialAuthLocked,
+					RetryAfter: retryAfter,
+				})
+				return
+			}
+		}
 		if strings.TrimSpace(u.Password) != "" {
 			if req.Password == "" || !auth.VerifyPassword(req.Password, u.Password) {
+				if locked, retryAfter := c.RecordFailedLogin(r.Context(), acctEmail); locked {
+					writeCredentialAuthFailure(w, CredentialAuthResult{
+						Status:     CredentialAuthLocked,
+						RetryAfter: retryAfter,
+					})
+					return
+				}
 				writeJSONError(w, r, http.StatusUnauthorized, "current password is incorrect", nil)
 				return
 			}
+		}
+	} else if acctEmail != "" {
+		if locked, retryAfter := c.IsAccountLocked(r.Context(), acctEmail); locked {
+			writeCredentialAuthFailure(w, CredentialAuthResult{
+				Status:     CredentialAuthLocked,
+				RetryAfter: retryAfter,
+			})
+			return
 		}
 	}
 
@@ -349,10 +347,18 @@ func (c *AuthController) handleMFADisable(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		if _, backupOK := auth.VerifyAndConsumeBackupCode(req.Code, state.BackupCodeHashes); !backupOK {
+			if locked, retryAfter := c.RecordFailedLogin(r.Context(), acctEmail); locked {
+				writeCredentialAuthFailure(w, CredentialAuthResult{
+					Status:     CredentialAuthLocked,
+					RetryAfter: retryAfter,
+				})
+				return
+			}
 			writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator or backup recovery code", nil)
 			return
 		}
 	}
+	c.ClearFailedLogins(r.Context(), acctEmail)
 
 	if err := mr.DisableUserMFA(r.Context(), profile.ID); err != nil {
 		writeJSONError(w, r, http.StatusInternalServerError, "failed disabling two-factor authentication", nil)
@@ -566,16 +572,6 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 		writeJSONError(w, r, http.StatusServiceUnavailable, "MFA store is unavailable", nil)
 		return
 	}
-	if c.workspaceEnforcesMFA(r.Context(), profile.WorkspaceID) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"statusCode": http.StatusForbidden,
-			"error":      "Workspace security policy enforces mandatory multi-factor authentication; disabling MFA is prohibited.",
-			"code":       "MFA_ENFORCED_BY_WORKSPACE",
-		})
-		return
-	}
 
 	var req struct {
 		Password string `json:"password"`
@@ -586,17 +582,45 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 		return
 	}
 
+	acctEmail := strings.TrimSpace(profile.Email)
 	if c.repo != nil {
 		u, err := c.repo.GetUserByID(r.Context(), profile.ID)
 		if err != nil || u == nil {
 			writeJSONError(w, r, http.StatusUnauthorized, "account lookup failed", nil)
 			return
 		}
+		if strings.TrimSpace(u.Email) != "" {
+			acctEmail = strings.TrimSpace(u.Email)
+		}
+		if acctEmail != "" {
+			if locked, retryAfter := c.IsAccountLocked(r.Context(), acctEmail); locked {
+				writeCredentialAuthFailure(w, CredentialAuthResult{
+					Status:     CredentialAuthLocked,
+					RetryAfter: retryAfter,
+				})
+				return
+			}
+		}
 		if strings.TrimSpace(u.Password) != "" {
 			if req.Password == "" || !auth.VerifyPassword(req.Password, u.Password) {
+				if locked, retryAfter := c.RecordFailedLogin(r.Context(), acctEmail); locked {
+					writeCredentialAuthFailure(w, CredentialAuthResult{
+						Status:     CredentialAuthLocked,
+						RetryAfter: retryAfter,
+					})
+					return
+				}
 				writeJSONError(w, r, http.StatusUnauthorized, "current password is incorrect", nil)
 				return
 			}
+		}
+	} else if acctEmail != "" {
+		if locked, retryAfter := c.IsAccountLocked(r.Context(), acctEmail); locked {
+			writeCredentialAuthFailure(w, CredentialAuthResult{
+				Status:     CredentialAuthLocked,
+				RetryAfter: retryAfter,
+			})
+			return
 		}
 	}
 
@@ -607,6 +631,13 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 	}
 	valid, totpStep, _ := auth.VerifyTOTPCodeWithStep(state.Secret, req.Code, time.Now().UTC())
 	if !valid {
+		if locked, retryAfter := c.RecordFailedLogin(r.Context(), acctEmail); locked {
+			writeCredentialAuthFailure(w, CredentialAuthResult{
+				Status:     CredentialAuthLocked,
+				RetryAfter: retryAfter,
+			})
+			return
+		}
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid authenticator code", nil)
 		return
 	}
@@ -617,6 +648,7 @@ func (c *AuthController) handleMFARegenerateBackupCodes(w http.ResponseWriter, r
 		writeJSONError(w, r, http.StatusUnauthorized, "authenticator code has already been used; wait for the next code", nil)
 		return
 	}
+	c.ClearFailedLogins(r.Context(), acctEmail)
 
 	plainCodes, hashes, err := auth.GenerateBackupCodes(8)
 	if err != nil {

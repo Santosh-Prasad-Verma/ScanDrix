@@ -871,6 +871,63 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 			return err
 		}
 
+		// Scrub historical review/slop author columns BEFORE deleting team_members/account_profiles
+		// so users with NULL users.organization_id still have displayName scrubbed across prior workspaces.
+		trimmedDisplayName := strings.TrimSpace(displayName)
+		if existingEmail != "" || trimmedDisplayName != "" {
+			if _, err := tx.Exec(ctx, `
+				UPDATE pull_request_reviews
+				SET author_username = $2
+				WHERE ($1 <> '' AND LOWER(author_username) = LOWER($1))
+				   OR (
+				       $3 <> ''
+				       AND LOWER(author_username) = LOWER($3)
+				       AND (
+				           ($4 <> '00000000-0000-0000-0000-000000000000'::uuid AND workspace_id = $4)
+				           OR workspace_id IN (
+				               SELECT t.workspace_id
+				               FROM team_members tm
+				               JOIN teams t ON t.id = tm.team_id
+				               WHERE tm.user_id = $5
+				           )
+				           OR workspace_id IN (
+				               SELECT workspace_id
+				               FROM account_profiles
+				               WHERE $1 <> '' AND LOWER(email) = LOWER($1)
+				           )
+				       )
+				   );
+			`, existingEmail, pseudoHandle, trimmedDisplayName, effectiveOrg, userID); err != nil {
+				return err
+			}
+
+			if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_pr_slop_assessments", `
+				UPDATE public.pr_slop_assessments
+				SET author_username = $2
+				WHERE ($1 <> '' AND LOWER(author_username) = LOWER($1))
+				   OR (
+				       $3 <> ''
+				       AND LOWER(author_username) = LOWER($3)
+				       AND (
+				           ($4 <> '00000000-0000-0000-0000-000000000000'::uuid AND workspace_id = $4)
+				           OR workspace_id IN (
+				               SELECT t.workspace_id
+				               FROM team_members tm
+				               JOIN teams t ON t.id = tm.team_id
+				               WHERE tm.user_id = $5
+				           )
+				           OR workspace_id IN (
+				               SELECT workspace_id
+				               FROM account_profiles
+				               WHERE $1 <> '' AND LOWER(email) = LOWER($1)
+				           )
+				       )
+				   );
+			`, existingEmail, pseudoHandle, trimmedDisplayName, effectiveOrg, userID); err != nil {
+				return err
+			}
+		}
+
 		if _, err := tx.Exec(ctx, `DELETE FROM "auth" WHERE "userUuid" = $1;`, userID); err != nil {
 			return err
 		}
@@ -935,18 +992,6 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 				SET invitee_email = $2
 				WHERE LOWER(invitee_email) = LOWER($1);
 			`, existingEmail, pseudoEmail); err != nil {
-				return err
-			}
-		}
-
-		trimmedDisplayName := strings.TrimSpace(displayName)
-		if existingEmail != "" || trimmedDisplayName != "" {
-			if _, err := tx.Exec(ctx, `
-				UPDATE pull_request_reviews
-				SET author_username = $2
-				WHERE ($1 <> '' AND LOWER(author_username) = LOWER($1))
-				   OR ($3 <> '' AND $4 <> '00000000-0000-0000-0000-000000000000'::uuid AND workspace_id = $4 AND LOWER(author_username) = LOWER($3));
-			`, existingEmail, pseudoHandle, trimmedDisplayName, effectiveOrg); err != nil {
 				return err
 			}
 		}
@@ -1069,6 +1114,152 @@ func deleteUserAccountGDPRWithRunner(ctx context.Context, runner gdprSystemTxRun
 			`, existingEmail, pseudoEmail); err != nil {
 				return err
 			}
+		}
+
+		// Additional user-scoped tables (sessions, OAuth codes, ChatOps, preferences, triage, Explain, Verify, reports).
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_cli_auth_sessions", `
+			DELETE FROM public.cli_auth_sessions
+			WHERE user_id = $1 OR ($2 <> '' AND LOWER(user_email) = LOWER($2));
+		`, userID, existingEmail); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_mcp_oauth_codes",
+			`DELETE FROM public.mcp_oauth_codes WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_tunnel_agents", `
+			UPDATE public.tunnel_agents
+			SET created_by = '00000000-0000-0000-0000-000000000000'::uuid
+			WHERE created_by = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_revoked_access_tokens",
+			`DELETE FROM public.revoked_access_tokens WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if existingEmail != "" {
+			if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_cli_review_runs", `
+				UPDATE public.cli_review_runs
+				SET user_email = $2,
+				    branch = ''
+				WHERE LOWER(user_email) = LOWER($1);
+			`, existingEmail, pseudoEmail); err != nil {
+				return err
+			}
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_chat_conversation_refs", `
+			UPDATE public.chat_conversation_refs
+			SET linked_user_id = NULL,
+			    external_user_id = ''
+			WHERE linked_user_id = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_chat_command_audit", `
+			UPDATE public.chat_command_audit
+			SET linked_user_id = NULL,
+			    external_user_id = $2
+			WHERE linked_user_id = $1;
+		`, userID, pseudoHandle); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_chat_workspace_bindings", `
+			UPDATE public.chat_workspace_bindings
+			SET linked_by_user_id = '00000000-0000-0000-0000-000000000000'::uuid
+			WHERE linked_by_user_id = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_user_notifications",
+			`DELETE FROM public.user_notifications WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_user_repo_assignments",
+			`DELETE FROM public.user_repository_assignments WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_drixy_rule_likes",
+			`DELETE FROM public.drixy_rule_likes WHERE user_id = $1;`, userID.String()); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_explain_draft_reviews",
+			`DELETE FROM public.explain_draft_reviews WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_explain_user_preferences",
+			`DELETE FROM public.explain_user_preferences WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_explain_viewed_files",
+			`DELETE FROM public.explain_viewed_files WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_close_ignores",
+			`DELETE FROM public.triage_user_close_ignores WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_saved_views",
+			`DELETE FROM public.triage_saved_views WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_user_capacity",
+			`DELETE FROM public.triage_user_capacity WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_slack_subs",
+			`DELETE FROM public.triage_slack_subscriptions WHERE user_id = $1;`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_automation_rules", `
+			UPDATE public.triage_automation_rules
+			SET created_by = CASE WHEN created_by = $1 THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE created_by END,
+			    approved_by_admin = CASE WHEN approved_by_admin = $1 THEN NULL ELSE approved_by_admin END
+			WHERE created_by = $1 OR approved_by_admin = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_triage_priority_guidance", `
+			UPDATE public.triage_priority_guidance
+			SET updated_by = '00000000-0000-0000-0000-000000000000'::uuid
+			WHERE updated_by = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_pr_review_preferences", `
+			UPDATE public.pr_review_preferences
+			SET updated_by = $2
+			WHERE updated_by = $1 OR ($3 <> '' AND LOWER(updated_by) = LOWER($3));
+		`, userID.String(), pseudoHandle, existingEmail); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_auto_planning_rulesets", `
+			UPDATE public.auto_planning_rulesets
+			SET updated_by = '00000000-0000-0000-0000-000000000000'::uuid
+			WHERE updated_by = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_workspace_config_policies", `
+			UPDATE public.workspace_config_policies
+			SET updated_by = NULL
+			WHERE updated_by = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_verify_user_journeys", `
+			UPDATE public.verify_user_journeys
+			SET created_by = NULL
+			WHERE created_by = $1;
+		`, userID); err != nil {
+			return err
+		}
+		if err := execOptionalGDPRErasure(ctx, tx, "sp_gdpr_scheduled_reports", `
+			UPDATE public.scheduled_reports
+			SET created_by = '00000000-0000-0000-0000-000000000000'::uuid
+			WHERE created_by = $1;
+		`, userID); err != nil {
+			return err
 		}
 
 		return nil

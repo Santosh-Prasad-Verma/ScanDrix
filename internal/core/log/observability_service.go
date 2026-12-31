@@ -3,7 +3,6 @@ package log
 import (
 	"context"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 )
@@ -86,15 +85,29 @@ func (s *ObservabilityService) SanitizeMetadata(data map[string]interface{}) map
 	return clean
 }
 
-// SanitizeString redacts JWT tokens and sensitive substrings.
+var secretLogPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`),
+	regexp.MustCompile(`\b(?:sk-ant-|sk-proj-|sk-)[A-Za-z0-9_-]{20,}\b`),
+	regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\b(?:github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,})\b`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\b(?:rzp_(?:live|test)_[A-Za-z0-9]{14,}|whsec_[A-Za-z0-9]{16,})\b`),
+	regexp.MustCompile(`\b(?:gsk_|cfut_|ph[cx]_)[A-Za-z0-9_-]{20,}\b`),
+	regexp.MustCompile(`\bdp\.st\.[A-Za-z0-9._-]{20,}\b`),
+	regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|redis|rediss|amqps?|mongodb(?:\+srv)?)://[^:\s/'"]+:[^@\s'"]+@[^\s'"]+`),
+	regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`),
+}
+
+// SanitizeString redacts JWT tokens, bearer tokens, API keys, credentialed URIs, and email addresses.
 func (s *ObservabilityService) SanitizeString(val string) string {
-	if jwtRegex.MatchString(val) {
-		return jwtRegex.ReplaceAllString(val, "[REDACTED_JWT]")
+	out := val
+	if jwtRegex.MatchString(out) {
+		out = jwtRegex.ReplaceAllString(out, "[REDACTED_JWT]")
 	}
-	if strings.HasPrefix(strings.ToLower(val), "bearer ") {
-		return "Bearer [REDACTED]"
+	for _, pat := range secretLogPatterns {
+		out = pat.ReplaceAllString(out, "[REDACTED]")
 	}
-	return val
+	return out
 }
 
 // StartTimingProbe returns a function that calculates elapsed duration and logs it.

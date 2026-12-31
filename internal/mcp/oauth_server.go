@@ -171,8 +171,14 @@ func (o *OAuthServer) HandleAuthorizeConsent(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && r.Host != "" {
-		if uo, uErr := url.Parse(origin); uErr != nil || !strings.EqualFold(uo.Host, r.Host) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if r.Host != "" {
+		if origin == "" {
+			if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
+				http.Error(w, `{"error":"CSRF origin header required"}`, http.StatusForbidden)
+				return
+			}
+		} else if uo, uErr := url.Parse(origin); uErr != nil || !strings.EqualFold(uo.Host, r.Host) {
 			http.Error(w, `{"error":"CSRF origin mismatch"}`, http.StatusForbidden)
 			return
 		}

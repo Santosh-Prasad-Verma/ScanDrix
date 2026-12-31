@@ -202,14 +202,20 @@ func stripAndFlagUnicodeSmuggling(s string) (cleaned string, detected bool, reas
 			reason = "Invisible Unicode Tag block characters (U+E0000..U+E007F) smuggling hidden LLM instructions"
 			continue
 		}
-		// Trojan Source Bidirectional Overrides & Isolates
+		// Trojan Source Bidirectional Overrides, Marks & Isolates
 		switch r {
-		case 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069:
+		case 0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069:
 			detected = true
 			reason = "Trojan Source bidirectional Unicode control character (CVE-2021-42574)"
 			continue
-		case 0x200B, 0x200C, 0x200D, 0xFEFF:
-			// Strip zero-width spaces used to split keywords (e.g., "i\u200bgnore")
+		case 0x00AD, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+			// Strip invisible formatting characters used to split keywords (e.g., "i\u200bgnore")
+			continue
+		}
+		if r >= 0xFE00 && r <= 0xFE0F {
+			// Strip Unicode Variation Selectors used for invisible smuggling
+			detected = true
+			reason = "Invisible Unicode variation selector character (U+FE00..U+FE0F)"
 			continue
 		}
 

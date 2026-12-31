@@ -65,7 +65,7 @@ func (t *BYOKConnectionTester) TestConnection(ctx context.Context, input ByokTes
 	latencyMs := latency.Milliseconds()
 
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(err.Error(), "timeout") {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
 			return ByokTestResult{
 				Success:   false,
 				Code:      ByokResultTimeout,
@@ -79,13 +79,13 @@ func (t *BYOKConnectionTester) TestConnection(ctx context.Context, input ByokTes
 			Code:      ByokResultNetwork,
 			Latency:   latency,
 			LatencyMs: latencyMs,
-			Message:   fmt.Sprintf("Network connection failed: %v", err),
+			Message:   "Network connection failed while probing provider",
 		}
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	providerMsg := string(bodyBytes)
+	providerMsg := sanitizeBYOKProviderMessage(string(bodyBytes), input.APIKey)
 
 	// 4. Map Status Code
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -147,8 +147,13 @@ func (t *BYOKConnectionTester) buildProbeRequest(ctx context.Context, provider s
 		return req, nil
 
 	case "gemini":
-		url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models?key=%s", input.APIKey)
-		return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		url := "https://generativelanguage.googleapis.com/v1beta/models"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-goog-api-key", input.APIKey)
+		return req, nil
 
 	case "novita":
 		url := "https://api.novita.ai/v3/openai/models"
@@ -178,4 +183,22 @@ func (t *BYOKConnectionTester) buildProbeRequest(ctx context.Context, provider s
 	default:
 		return nil, fmt.Errorf("unsupported AI provider: %s", provider)
 	}
+}
+
+func sanitizeBYOKProviderMessage(raw, apiKey string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if key := strings.TrimSpace(apiKey); key != "" && strings.Contains(trimmed, key) {
+		return "Upstream error response redacted (echoed API key)"
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "bearer ") || strings.Contains(lower, "x-goog-api-key") || strings.Contains(lower, "x-api-key") || strings.Contains(lower, "authorization") || strings.Contains(lower, "?key=") {
+		return "Upstream error response redacted"
+	}
+	if len(trimmed) > 256 {
+		trimmed = trimmed[:256]
+	}
+	return trimmed
 }

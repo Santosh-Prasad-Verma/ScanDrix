@@ -123,7 +123,7 @@ func Load() (*MCPManagerConfig, error) {
 		serverURL = "http://localhost:3001"
 	}
 
-	docsEnabled := strings.EqualFold(os.Getenv("API_DOCS_ENABLED"), "true") || os.Getenv("MCP_DOCS_USER") != ""
+	docsEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("API_DOCS_ENABLED")), "true")
 	docsUser := os.Getenv("API_DOCS_BASIC_USER")
 	if docsUser == "" {
 		docsUser = os.Getenv("MCP_DOCS_USER")

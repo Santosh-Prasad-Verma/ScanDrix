@@ -658,6 +658,13 @@ func (o *Orchestrator) retrieveGroundedDocsForReview(ctx context.Context, task E
 
 	docCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	visibility := "private"
+	if task.IsPrivateRepo != nil && !*task.IsPrivateRepo {
+		visibility = "public"
+	}
+	if task.WorkspaceID != uuid.Nil {
+		docCtx = docdiscovery.WithDocScope(docCtx, task.WorkspaceID.String(), visibility)
+	}
 	pack, err := o.docSearchSvc.ExecuteDocumentationPlan(docCtx, tasks, modifiedPackages)
 	if err != nil || pack == nil || len(pack.Snippets) == 0 {
 		return ""

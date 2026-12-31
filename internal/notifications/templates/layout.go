@@ -3,10 +3,32 @@ package templates
 import (
 	"fmt"
 	"html"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 )
+
+func sanitizeTemplateURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return u.String()
+}
 
 // EmailLayoutOptions customizes optional shell elements such as preference/unsubscribe links.
 type EmailLayoutOptions struct {
@@ -56,9 +78,10 @@ func RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaU
 	safeTitle := html.EscapeString(title)
 	safePreview := html.EscapeString(previewText)
 	if ctaText != "" && ctaURL != "" {
-		safeCtaText := html.EscapeString(ctaText)
-		safeCtaURL := html.EscapeString(ctaURL)
-		ctaBlock = fmt.Sprintf(`
+		if safeRaw := sanitizeTemplateURL(ctaURL); safeRaw != "" {
+			safeCtaText := html.EscapeString(ctaText)
+			safeCtaURL := html.EscapeString(safeRaw)
+			ctaBlock = fmt.Sprintf(`
 			<table role="presentation" border="0" cellpadding="0" cellspacing="0" style="margin: 28px 0 20px 0;">
 				<tr>
 					<td align="left" style="border-radius: 6px; background-color: #ef8557;">
@@ -69,6 +92,7 @@ func RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaU
 				</tr>
 			</table>
 		`, safeCtaURL, safeCtaText)
+		}
 	}
 
 	var mascotHeroHTML string
@@ -90,14 +114,16 @@ func RenderBrandLayoutWithOptions(previewText, title, contentHTML, ctaText, ctaU
 
 	unsubscribeBlock := ""
 	if opts.ShowUnsubscribe {
-		prefsURL := strings.TrimSpace(opts.PreferencesURL)
+		prefsURL := sanitizeTemplateURL(opts.PreferencesURL)
 		if prefsURL == "" {
-			prefsURL = resolveAppBaseURL() + "/organization/notifications"
+			prefsURL = sanitizeTemplateURL(resolveAppBaseURL() + "/organization/notifications")
 		}
-		unsubscribeBlock = fmt.Sprintf(
-			`<p style="margin: 10px 0 0 0; color: #64748b; font-size: 11px; line-height: 1.5;"><a href="%s" style="color: #94a3b8; text-decoration: underline;">Manage notification preferences or unsubscribe</a></p>`,
-			html.EscapeString(prefsURL),
-		)
+		if prefsURL != "" {
+			unsubscribeBlock = fmt.Sprintf(
+				`<p style="margin: 10px 0 0 0; color: #64748b; font-size: 11px; line-height: 1.5;"><a href="%s" style="color: #94a3b8; text-decoration: underline;">Manage notification preferences or unsubscribe</a></p>`,
+				html.EscapeString(prefsURL),
+			)
+		}
 	}
 
 	return fmt.Sprintf(`<!DOCTYPE html>

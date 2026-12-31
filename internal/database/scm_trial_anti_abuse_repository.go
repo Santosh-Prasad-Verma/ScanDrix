@@ -61,6 +61,26 @@ type SCMIdentityClaim struct {
 	ExternalID   string
 }
 
+// NormalizeTrialEmail canonicalizes an email address for anti-abuse trial checks
+// (lowercasing, removing Gmail dots, and stripping +subaddress tags).
+func NormalizeTrialEmail(email string) string {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	at := strings.IndexByte(norm, '@')
+	if at <= 0 || at >= len(norm)-1 {
+		return norm
+	}
+	local := norm[:at]
+	domain := norm[at+1:]
+	if plus := strings.IndexByte(local, '+'); plus >= 0 {
+		local = local[:plus]
+	}
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		domain = "gmail.com"
+		local = strings.ReplaceAll(local, ".", "")
+	}
+	return local + "@" + domain
+}
+
 // HashSCMIdentity derives a deterministic lowercase SHA-256 digest for an SCM claim.
 func HashSCMIdentity(provider, identityType, externalID string) string {
 	p := strings.ToLower(strings.TrimSpace(provider))
@@ -249,15 +269,22 @@ func hasWorkspaceConflictInClaimLedgerTx(ctx context.Context, tx pgx.Tx, wsID uu
 	var types []string
 	var providers []string
 
-	// Check existing workspace owner user UUIDs
-	userRows, err := tx.Query(ctx, `SELECT uuid::text FROM public.users WHERE organization_id = $1`, wsID)
+	// Check existing workspace owner user UUIDs and canonicalized emails
+	userRows, err := tx.Query(ctx, `SELECT uuid::text, COALESCE(email, '') FROM public.users WHERE organization_id = $1`, wsID)
 	if err == nil {
 		for userRows.Next() {
-			var uid string
-			if scanErr := userRows.Scan(&uid); scanErr == nil && strings.TrimSpace(uid) != "" {
-				providers = append(providers, "scandrix")
-				types = append(types, "user_uuid")
-				hashes = append(hashes, HashSCMIdentity("scandrix", "user_uuid", uid))
+			var uid, email string
+			if scanErr := userRows.Scan(&uid, &email); scanErr == nil {
+				if strings.TrimSpace(uid) != "" {
+					providers = append(providers, "scandrix")
+					types = append(types, "user_uuid")
+					hashes = append(hashes, HashSCMIdentity("scandrix", "user_uuid", uid))
+				}
+				if normEmail := NormalizeTrialEmail(email); normEmail != "" {
+					providers = append(providers, "scandrix")
+					types = append(types, "normalized_email")
+					hashes = append(hashes, HashSCMIdentity("scandrix", "normalized_email", normEmail))
+				}
 			}
 		}
 		userRows.Close()

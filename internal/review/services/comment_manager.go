@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/scandrix/backend/internal/platform"
+	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/domain"
 	"github.com/scandrix/backend/pkg/models"
 )
@@ -93,7 +94,7 @@ func FormatSuggestionComment(req domain.LineCommentRequest) string {
 	}
 	sb.WriteString("<sub>Powered by [ScanDrix AI](https://scandrix.dev) • Verified with static & agent analysis</sub>")
 
-	return sb.String()
+	return review.SanitizeMarkdownComment(sb.String())
 }
 
 // CreateInitialComment posts an initial review progress marker to the PR.
@@ -107,7 +108,7 @@ func (s *CommentManagerService) CreateInitialComment(ctx context.Context, orgID 
 	if body == "" {
 		body = domain.DefaultStartReviewTemplate().Content
 	}
-	body += "\n\n<!-- scandrix-codereview -->"
+	body = review.SanitizeMarkdownComment(body) + "\n\n<!-- scandrix-codereview -->"
 
 	// Post via PostReviewSummary or issue comment
 	err = adapter.PostReviewSummary(ctx, repo.NamespacePath, prNumber, body, platform.ConclusionNeutral)
@@ -165,7 +166,7 @@ func (s *CommentManagerService) UpdateOverallSummaryComment(ctx context.Context,
 		return fmt.Errorf("failed to obtain SCM adapter: %w", err)
 	}
 
-	return adapter.PostReviewSummary(ctx, repo.NamespacePath, prNumber, summaryBody, platform.ConclusionSuccess)
+	return adapter.PostReviewSummary(ctx, repo.NamespacePath, prNumber, review.SanitizeMarkdownComment(summaryBody), platform.ConclusionSuccess)
 }
 
 // MinimizeOutdatedComments resolves or minimizes old ScanDrix comments.
@@ -188,5 +189,5 @@ func (s *CommentManagerService) PostPRReviewSubmission(ctx context.Context, orgI
 		conclusion = platform.ConclusionNeutral
 	}
 
-	return adapter.PostReviewSummary(ctx, repo.NamespacePath, prNumber, body, conclusion)
+	return adapter.PostReviewSummary(ctx, repo.NamespacePath, prNumber, review.SanitizeMarkdownComment(body), conclusion)
 }

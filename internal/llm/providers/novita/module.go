@@ -161,9 +161,11 @@ func (m *Module) Execute(ctx context.Context, cfg byok.NormalizedModel, req kern
 		"messages": messages,
 	}
 
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 8192
 	}
+	payload["max_tokens"] = maxTokens
 	if req.Temperature != nil {
 		payload["temperature"] = req.Temperature
 	}

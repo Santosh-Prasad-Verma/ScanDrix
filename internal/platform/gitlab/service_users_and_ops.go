@@ -71,9 +71,13 @@ func (s *GitLabService) GetCurrentUser(ctx context.Context, orgData types.Organi
 }
 
 func (s *GitLabService) GetUserByUsername(ctx context.Context, orgData types.OrganizationAndTeamData, username string) (*types.PullRequestUser, error) {
-	cacheKey := "gitlab-user-" + strings.ToLower(username)
-	if cached, ok := s.getCached(cacheKey); ok {
-		return cached.(*types.PullRequestUser), nil
+	instanceHost := strings.ToLower(strings.TrimRight(s.resolveBaseURL(orgData), "/"))
+	var cacheKey string
+	if orgData.OrganizationID != "" {
+		cacheKey = fmt.Sprintf("gitlab-user-%s-%s-%s", orgData.OrganizationID, instanceHost, strings.ToLower(username))
+		if cached, ok := s.getCached(cacheKey); ok {
+			return cached.(*types.PullRequestUser), nil
+		}
 	}
 
 	apiPath := fmt.Sprintf("/users?username=%s", url.QueryEscape(username))
@@ -110,7 +114,9 @@ func (s *GitLabService) GetUserByUsername(ctx context.Context, orgData types.Org
 		IsBot:     u.Bot,
 	}
 
-	s.setCached(cacheKey, user, 30*time.Minute)
+	if cacheKey != "" {
+		s.setCached(cacheKey, user, 30*time.Minute)
+	}
 	return user, nil
 }
 

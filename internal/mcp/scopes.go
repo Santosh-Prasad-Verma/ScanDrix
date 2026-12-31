@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/scandrix/backend/internal/auth"
+	"github.com/scandrix/backend/internal/mcp/tools"
 	"github.com/scandrix/backend/pkg/models"
 )
 
@@ -73,13 +74,17 @@ func RequiredScopeForTool(toolName string) string {
 func CheckToolScopeAuthorization(ctx context.Context, toolName string) (required string, granted bool) {
 	required = RequiredScopeForTool(toolName)
 
-	roleScopes := map[string]bool{
-		ScopeMCPRead:  true,
-		ScopeMCPWrite: true,
-		ScopeMCPAdmin: true,
-	}
+	// Fail closed in HTTP mode: deny all scopes when authenticated account profile is missing.
+	// Local developer stdio transport explicitly opts in via tools.WithLocalStdioContext.
+	roleScopes := map[string]bool{}
 	if profile, ok := auth.AccountProfileFromContext(ctx); ok && profile != nil {
 		roleScopes = scopesForRole(profile.Role)
+	} else if tools.IsLocalStdioContext(ctx) {
+		roleScopes = map[string]bool{
+			ScopeMCPRead:  true,
+			ScopeMCPWrite: true,
+			ScopeMCPAdmin: true,
+		}
 	}
 
 	if explicit, hasExplicit := ctx.Value(mcpScopesContextKey{}).([]string); hasExplicit {

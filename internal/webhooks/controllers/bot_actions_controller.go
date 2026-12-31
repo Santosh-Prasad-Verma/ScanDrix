@@ -2,12 +2,16 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,10 +21,15 @@ import (
 	"github.com/scandrix/backend/internal/integrations/slack"
 	"github.com/scandrix/backend/internal/integrations/teams"
 	"github.com/scandrix/backend/internal/triage"
+	"github.com/scandrix/backend/internal/webhooks/ingestion"
 	"github.com/scandrix/backend/pkg/models"
 )
 
-const maxBotActionBodyBytes int64 = 2 << 20 // 2 MiB max payload for interactive bot callbacks
+const (
+	maxBotActionBodyBytes int64 = 2 << 20 // 2 MiB max payload for interactive bot callbacks
+	botReplayTTL                = 10 * time.Minute
+	maxBotMemReplayKeys         = 10_000
+)
 
 // BotActionRepo abstracts the database mutations performed by interactive bot callbacks.
 type BotActionRepo interface {
@@ -80,9 +89,12 @@ type BotActionsController struct {
 	repo               *database.Repository
 	actionRepo         BotActionRepo
 	authz              BotActionAuthzStore
+	replayGuard        *ingestion.ReplayGuard
 	policyEngine       *rbac.PolicyEngine
 	slackSigningSecret string
 	teamsWebhookSecret string
+	memReplayMu        sync.Mutex
+	memReplay          map[string]time.Time
 }
 
 // NewBotActionsController instantiates the interactive bot controller.
@@ -93,6 +105,7 @@ func NewBotActionsController(
 ) *BotActionsController {
 	var actionRepo BotActionRepo
 	var authz BotActionAuthzStore
+	var replayGuard *ingestion.ReplayGuard
 	if repo != nil {
 		actionRepo = repo
 		if repo.Client() != nil {
@@ -100,16 +113,72 @@ func NewBotActionsController(
 				chatStore:   chatops.NewPostgresStore(repo.Client()),
 				triageStore: triage.NewPostgresStore(repo.Client()),
 			}
+			replayGuard = ingestion.NewReplayGuard(nil, ingestion.NewPgReplayStore(repo.Client()))
 		}
 	}
 	return &BotActionsController{
 		repo:               repo,
 		actionRepo:         actionRepo,
 		authz:              authz,
+		replayGuard:        replayGuard,
 		policyEngine:       rbac.NewPolicyEngine(),
 		slackSigningSecret: slackSigningSecret,
 		teamsWebhookSecret: teamsWebhookSecret,
+		memReplay:          make(map[string]time.Time),
 	}
+}
+
+// WithReplayGuard overrides the replay deduplication guard (e.g. Redis + Postgres in production or tests).
+func (c *BotActionsController) WithReplayGuard(guard *ingestion.ReplayGuard) *BotActionsController {
+	c.replayGuard = guard
+	return c
+}
+
+func (c *BotActionsController) claimBotInteraction(ctx context.Context, provider models.SCMProvider, interactionID, eventType string, wsID uuid.UUID, rawBody []byte) (bool, error) {
+	id := strings.TrimSpace(interactionID)
+	if id == "" {
+		sum := sha256.Sum256(rawBody)
+		id = hex.EncodeToString(sum[:])
+	}
+	if c.replayGuard != nil {
+		return c.replayGuard.Claim(ctx, provider, id, eventType, wsID, rawBody)
+	}
+	// Bounded in-memory fallback when no durable replay store is attached.
+	now := time.Now().UTC()
+	key := strings.ToLower(string(provider)) + ":" + id
+	c.memReplayMu.Lock()
+	defer c.memReplayMu.Unlock()
+	if c.memReplay == nil {
+		c.memReplay = make(map[string]time.Time)
+	}
+	if exp, exists := c.memReplay[key]; exists && exp.After(now) {
+		return false, nil
+	}
+	if len(c.memReplay) >= maxBotMemReplayKeys {
+		for k, exp := range c.memReplay {
+			if !exp.After(now) {
+				delete(c.memReplay, k)
+			}
+		}
+	}
+	c.memReplay[key] = now.Add(botReplayTTL)
+	return true, nil
+}
+
+func (c *BotActionsController) releaseBotInteraction(ctx context.Context, provider models.SCMProvider, interactionID string, rawBody []byte) {
+	id := strings.TrimSpace(interactionID)
+	if id == "" {
+		sum := sha256.Sum256(rawBody)
+		id = hex.EncodeToString(sum[:])
+	}
+	if c.replayGuard != nil {
+		c.replayGuard.ReleaseRedisFastPath(ctx, provider, id)
+		return
+	}
+	key := strings.ToLower(string(provider)) + ":" + id
+	c.memReplayMu.Lock()
+	delete(c.memReplay, key)
+	c.memReplayMu.Unlock()
 }
 
 // WithAuthzStore overrides authorization and mutation stores for unit tests.
@@ -177,16 +246,36 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 		claimedWS, _ = uuid.Parse(actionVal.WorkspaceID)
 	}
 
+	slackInteractionID := strings.TrimSpace(payload.TriggerID)
+	if slackInteractionID == "" {
+		h := sha256.New()
+		h.Write([]byte(payload.Team.ID + ":" + payload.User.ID + ":" + action.ActionID + ":"))
+		h.Write(rawBody)
+		slackInteractionID = hex.EncodeToString(h.Sum(nil))
+	}
+
 	switch action.ActionID {
 	case "approve_pr", "request_changes", "resolve_finding":
 		wsUUID, ok := c.authorizeSlackAction(w, ctx, payload.Team.ID, payload.User.ID, claimedWS, true)
 		if !ok {
 			return
 		}
+		claimed, claimErr := c.claimBotInteraction(ctx, models.SCMProvider("slack"), slackInteractionID, action.ActionID, wsUUID, rawBody)
+		if claimErr != nil {
+			slog.Error("Slack interaction replay check failed", "workspace_id", wsUUID, "error", claimErr)
+			http.Error(w, "Failed processing action", http.StatusInternalServerError)
+			return
+		}
+		if !claimed {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "duplicate_ignored"})
+			return
+		}
 		if action.ActionID == "resolve_finding" {
 			findingKey := actionVal.FindingID
 			if findingKey != "" && c.actionRepo != nil {
 				if _, err := c.actionRepo.ResolveFindingByTicketKey(ctx, wsUUID, "slack", findingKey, "RESOLVED", "Resolved via Slack Bot action"); err != nil {
+					c.releaseBotInteraction(ctx, models.SCMProvider("slack"), slackInteractionID, rawBody)
 					slog.Error("Failed resolving finding via Slack action", "workspace_id", wsUUID, "finding_key", findingKey, "error", err)
 					http.Error(w, "Failed processing action", http.StatusInternalServerError)
 					return
@@ -223,6 +312,7 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 				EventType:   eventType,
 				Payload:     eventPayload,
 			}); err != nil {
+				c.releaseBotInteraction(ctx, models.SCMProvider("slack"), slackInteractionID, rawBody)
 				slog.Error("Failed recording Slack outbox event", "workspace_id", wsUUID, "action", action.ActionID, "pr_number", actionVal.PRNumber, "error", err)
 				http.Error(w, "Failed processing action", http.StatusInternalServerError)
 				return
@@ -249,6 +339,17 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 		requiresWrite := action.ActionID == "triage_bump_p0" || action.ActionID == "triage_ignore_close"
 		boundWS, ok := c.authorizeSlackAction(w, ctx, payload.Team.ID, payload.User.ID, tWsID, requiresWrite)
 		if !ok {
+			return
+		}
+		claimed, claimErr := c.claimBotInteraction(ctx, models.SCMProvider("slack"), slackInteractionID, action.ActionID, boundWS, rawBody)
+		if claimErr != nil {
+			slog.Error("Slack triage interaction replay check failed", "workspace_id", boundWS, "error", claimErr)
+			http.Error(w, "Failed processing action", http.StatusInternalServerError)
+			return
+		}
+		if !claimed {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "duplicate_ignored"})
 			return
 		}
 		tStore := triage.NewPostgresStore(c.repo.Client())
@@ -289,6 +390,7 @@ func (c *BotActionsController) HandleSlackActions(w http.ResponseWriter, r *http
 			msgText = fmt.Sprintf("Suppressed close-candidate suggestion for PR #%d.", triageVal.PRNumber)
 		}
 		if err != nil {
+			c.releaseBotInteraction(ctx, models.SCMProvider("slack"), slackInteractionID, rawBody)
 			http.Error(w, "Failed updating triage state", http.StatusInternalServerError)
 			return
 		}
@@ -350,10 +452,26 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 	}
 
 	actionName := invoke.Value.Action
+	teamsSum := sha256.New()
+	teamsSum.Write([]byte(extractTeamsTenantID(invoke) + ":" + invoke.Conversation.ID + ":" + actorID + ":" + actionName + ":"))
+	teamsSum.Write(rawBody)
+	teamsInteractionID := hex.EncodeToString(teamsSum.Sum(nil))
+
 	switch actionName {
 	case "approve_pr", "request_changes":
 		wsUUID, ok := c.authorizeTeamsAction(w, ctx, extractTeamsTenantID(invoke), invoke.Conversation.ID, claimedWS)
 		if !ok {
+			return
+		}
+		claimed, claimErr := c.claimBotInteraction(ctx, models.SCMProvider("teams"), teamsInteractionID, actionName, wsUUID, rawBody)
+		if claimErr != nil {
+			slog.Error("Teams interaction replay check failed", "workspace_id", wsUUID, "error", claimErr)
+			http.Error(w, "Failed processing action", http.StatusInternalServerError)
+			return
+		}
+		if !claimed {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "duplicate_ignored"})
 			return
 		}
 		eventType := "pr.review.approved"
@@ -378,6 +496,7 @@ func (c *BotActionsController) HandleTeamsActions(w http.ResponseWriter, r *http
 				EventType:   eventType,
 				Payload:     eventPayload,
 			}); err != nil {
+				c.releaseBotInteraction(ctx, models.SCMProvider("teams"), teamsInteractionID, rawBody)
 				slog.Error("Failed recording Teams outbox event", "workspace_id", wsUUID, "action", actionName, "pr_number", invoke.Value.PRNumber, "error", err)
 				http.Error(w, "Failed processing action", http.StatusInternalServerError)
 				return

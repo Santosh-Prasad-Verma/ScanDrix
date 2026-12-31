@@ -476,7 +476,7 @@ func TestExplainController_VoiceTranscribeEnforcesDailyWorkspaceQuota(t *testing
 	router := ctrl.SubRoutes(rbac.NewPolicyEngine())
 	wsID := uuid.New()
 	userID := uuid.New()
-	payload := `{"audioBase64":"` + base64.StdEncoding.EncodeToString([]byte("fake-wav-audio")) + `","mimeType":"audio/wav"}`
+	payload := `{"audioBase64":"` + base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")) + `","mimeType":"audio/wav"}`
 
 	rec1 := invokeControllerAs(router, wsID, userID, models.RoleMember, http.MethodPost, "/voice/transcribe", payload)
 	if rec1.Code != http.StatusOK {

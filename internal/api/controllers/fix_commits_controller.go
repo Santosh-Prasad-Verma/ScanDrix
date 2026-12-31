@@ -59,22 +59,20 @@ type applyFixHTTPRequest struct {
 }
 
 func (c *FixCommitsController) requireRepositoryWrite(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if c.policyEngine == nil {
+		writeJSONError(w, r, http.StatusServiceUnavailable, "Authorization policy engine unavailable", nil)
+		return "", false
+	}
 	profile, ok := auth.AccountProfileFromContext(r.Context())
-	var actor string
-	if ok && profile != nil {
-		actor = profile.Email
+	if !ok || profile == nil {
+		writeJSONError(w, r, http.StatusUnauthorized, "Authenticated user context required", nil)
+		return "", false
 	}
-	if c.policyEngine != nil {
-		if !ok || profile == nil {
-			writeJSONError(w, r, http.StatusUnauthorized, "Authenticated user context required", nil)
-			return "", false
-		}
-		if !c.policyEngine.Can(profile.Role, rbac.ActionUpdate, rbac.ResourceRepository) {
-			writeJSONError(w, r, http.StatusForbidden, "Repository write permission required for fix commit mutations", nil)
-			return "", false
-		}
+	if !c.policyEngine.Can(profile.Role, rbac.ActionUpdate, rbac.ResourceRepository) {
+		writeJSONError(w, r, http.StatusForbidden, "Repository write permission required for fix commit mutations", nil)
+		return "", false
 	}
-	return actor, true
+	return profile.Email, true
 }
 
 func (c *FixCommitsController) handleApplyFix(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +126,9 @@ func (c *FixCommitsController) handleApplyFix(w http.ResponseWriter, r *http.Req
 	})
 	if appErr != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(appErr, fixcommits.ErrSandboxNotVerified) ||
+		if errors.Is(appErr, fixcommits.ErrUnsafeVerifyCommand) {
+			status = http.StatusBadRequest
+		} else if errors.Is(appErr, fixcommits.ErrSandboxNotVerified) ||
 			errors.Is(appErr, fixcommits.ErrProtectedBranch) ||
 			errors.Is(appErr, fixcommits.ErrSecretDetected) {
 			status = http.StatusUnprocessableEntity

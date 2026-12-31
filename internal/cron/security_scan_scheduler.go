@@ -29,7 +29,7 @@ func NewSecurityScanScheduler(repo *database.Repository, interval time.Duration,
 		repo:     repo,
 		interval: interval,
 		executor: executor,
-		batch:    20,
+		batch:    10,
 	}
 }
 
@@ -73,7 +73,9 @@ func (s *SecurityScanScheduler) Run(ctx context.Context) error {
 		_ = s.repo.MarkSecurityScanScheduleTriggered(ctx, sched.ScheduleID, sched.WorkspaceID, sched.Cadence, &scanID, nil)
 
 		if s.executor != nil {
-			s.executor(ctx, sched.WorkspaceID, sched.RepositoryID, scanID, sched.Mode, sched.ModelID, sched.MaxUsd, sched.MaxTokens)
+			scanCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			s.executor(scanCtx, sched.WorkspaceID, sched.RepositoryID, scanID, sched.Mode, sched.ModelID, sched.MaxUsd, sched.MaxTokens)
+			cancel()
 		} else {
 			msg := "security scan executor not attached on this node"
 			_ = s.repo.UpdateSecurityScanResult(ctx, sched.WorkspaceID, scanID, "failed", nil, nil, nil, 0, 0, 0, 0, &msg)

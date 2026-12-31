@@ -9,17 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/scandrix/backend/internal/netguard"
 	"github.com/scandrix/backend/internal/review/diff"
 	"github.com/scandrix/backend/internal/review/domain"
 )
@@ -128,43 +125,19 @@ func (p *InRepoConfigParser) EvaluateTSConfig(
 }
 
 // FetchRemoteConfig safely retrieves and parses an organization or central `remote_config` URL (HTTPS required, SSRF-checked).
-func (p *InRepoConfigParser) FetchRemoteConfig(ctx context.Context, rawURL string, httpClient *http.Client) (*InRepoConfiguration, []string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
+// Any caller-supplied httpClient is intentionally ignored so requests always enforce netguard DNS IP pinning,
+// disabled redirects, private/CGNAT/loopback/metadata blocking, and bounded response reads.
+func (p *InRepoConfigParser) FetchRemoteConfig(ctx context.Context, rawURL string, _ *http.Client) (*InRepoConfiguration, []string, error) {
+	const maxRemoteConfigBytes = 64 * 1024
+	opts := netguard.StrictExternalOptions
+	opts.MaxResponseBytes = maxRemoteConfigBytes
+
+	u, err := netguard.Validate(strings.TrimSpace(rawURL), opts)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid remote_config URL: %w", err)
-	}
-	if u.User != nil || u.Host == "" {
-		return nil, nil, errors.New("remote_config URL must specify a host without embedded credentials")
-	}
-	host := strings.ToLower(u.Hostname())
-	ip := net.ParseIP(host)
-	isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
-	if strings.EqualFold(u.Scheme, "http") {
-		if !isLoopback {
-			return nil, nil, fmt.Errorf("remote_config URL must use HTTPS (got %q)", rawURL)
-		}
-	} else if !strings.EqualFold(u.Scheme, "https") {
-		return nil, nil, fmt.Errorf("unsupported remote_config scheme %q", u.Scheme)
-	}
-	if ip != nil && !isLoopback && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-		return nil, nil, fmt.Errorf("remote_config blocked private/link-local IP %s", ip.String())
+		return nil, nil, fmt.Errorf("remote_config URL blocked by SSRF policy: %w", err)
 	}
 
-	client := httpClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 5 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
-					return errors.New("remote_config blocked cross-host or scheme-downgrade redirect")
-				}
-				if len(via) >= 3 {
-					return errors.New("remote_config exceeded max redirects")
-				}
-				return nil
-			},
-		}
-	}
+	client := netguard.NewClient(5, opts)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, nil, err
@@ -177,13 +150,12 @@ func (p *InRepoConfigParser) FetchRemoteConfig(ctx context.Context, rawURL strin
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, nil, fmt.Errorf("remote_config endpoint returned status %d", resp.StatusCode)
 	}
-	const maxRemoteConfigBytes = 64 * 1024
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteConfigBytes+1))
+	raw, err := netguard.ReadBodyBounded(resp.Body, maxRemoteConfigBytes)
 	if err != nil {
+		if errors.Is(err, netguard.ErrPayloadTooLarge) {
+			return nil, nil, errors.New("remote_config payload exceeds 64 KiB cap")
+		}
 		return nil, nil, err
-	}
-	if len(raw) > maxRemoteConfigBytes {
-		return nil, nil, errors.New("remote_config payload exceeds 64 KiB cap")
 	}
 	return p.ParseContent(u.Path, raw)
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"strings"
 )
 
 // OpenAPISpecHandler returns OpenAPI 3.0 JSON specification for the MCP Manager.
@@ -88,36 +89,39 @@ func OpenAPISpecHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(spec)
 }
 
-// SwaggerUIHandler serves a responsive Swagger UI documentation interface.
+// SwaggerUIHandler serves a self-contained API documentation viewer with no external CDN dependencies.
 func SwaggerUIHandler(docsSpecPath string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		specURL := strings.TrimSpace(docsSpecPath)
+		if specURL == "" || !strings.HasPrefix(specURL, "/") {
+			specURL = "/openapi.json"
+		}
 		html := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <title>ScanDrix MCP Manager - API Documentation</title>
-    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+    <style>
+        body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 2rem; background: #fafafa; color: #111; }
+        pre { background: #111; color: #f5f5f5; padding: 1rem; border-radius: 6px; overflow: auto; }
+        a { color: #0f4c81; }
+    </style>
 </head>
-<body style="margin: 0; background: #fafafa;">
-    <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<body>
+    <h1>ScanDrix MCP Manager — OpenAPI Spec</h1>
+    <p>Raw JSON: <a href="%s">%s</a></p>
+    <pre id="spec">Loading OpenAPI specification…</pre>
     <script>
-        window.onload = () => {
-            window.ui = SwaggerUIBundle({
-                url: '%s',
-                dom_id: '#swagger-ui',
-                deepLinking: true,
-                presets: [
-                    SwaggerUIBundle.presets.apis,
-                    SwaggerUIBundle.SwaggerUIStandalonePreset
-                ],
-                supportedSubmitMethods: []
-            });
-        };
+        fetch('%s', { credentials: 'same-origin' })
+            .then((res) => res.ok ? res.json() : Promise.reject(new Error('HTTP ' + res.status)))
+            .then((data) => { document.getElementById('spec').textContent = JSON.stringify(data, null, 2); })
+            .catch((err) => { document.getElementById('spec').textContent = 'Failed to load spec: ' + err.message; });
     </script>
 </body>
-</html>`, template.JSEscapeString(docsSpecPath))
+</html>`, template.HTMLEscapeString(specURL), template.HTMLEscapeString(specURL), template.JSEscapeString(specURL))
 
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(html))

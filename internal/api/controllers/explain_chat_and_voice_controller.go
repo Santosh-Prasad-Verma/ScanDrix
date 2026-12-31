@@ -17,6 +17,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -541,6 +542,77 @@ func (c *ExplainController) consumeVoiceQuota(ctx context.Context, wsID uuid.UUI
 	return nil
 }
 
+var allowedAudioExts = map[string]bool{
+	".webm": true,
+	".wav":  true,
+	".mp3":  true,
+	".m4a":  true,
+	".ogg":  true,
+	".flac": true,
+}
+
+func detectAudioExtension(data []byte) (string, bool) {
+	if len(data) < 4 {
+		return "", false
+	}
+	switch {
+	case bytes.HasPrefix(data, []byte{0x1A, 0x45, 0xDF, 0xA3}):
+		return ".webm", true
+	case len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE":
+		return ".wav", true
+	case bytes.HasPrefix(data, []byte("OggS")):
+		return ".ogg", true
+	case bytes.HasPrefix(data, []byte("fLaC")):
+		return ".flac", true
+	case bytes.HasPrefix(data, []byte("ID3")) || (data[0] == 0xFF && (data[1]&0xE0) == 0xE0):
+		return ".mp3", true
+	case len(data) >= 12 && string(data[4:8]) == "ftyp":
+		return ".m4a", true
+	default:
+		return "", false
+	}
+}
+
+func isAllowedAudioMime(mime string) bool {
+	m := strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))
+	if m == "" || m == "application/octet-stream" {
+		return true
+	}
+	switch m {
+	case "audio/webm", "video/webm", "audio/wav", "audio/x-wav", "audio/wave",
+		"audio/mpeg", "audio/mp3", "audio/mp4", "audio/x-m4a", "audio/m4a",
+		"audio/ogg", "application/ogg", "audio/flac", "audio/x-flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeAudioFilename(raw, fallbackExt string) string {
+	base := filepath.Base(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"))
+	if base == "" || base == "." || base == "/" {
+		return "dictation" + fallbackExt
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	if !allowedAudioExts[ext] {
+		return "dictation" + fallbackExt
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	var clean strings.Builder
+	for _, r := range stem {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			clean.WriteRune(r)
+		}
+	}
+	if clean.Len() == 0 {
+		return "dictation" + ext
+	}
+	if clean.Len() > 64 {
+		return clean.String()[:64] + ext
+	}
+	return clean.String() + ext
+}
+
 func (c *ExplainController) handleVoiceTranscribe(w http.ResponseWriter, r *http.Request) {
 	wsID, _, ok := requireWorkspaceAndActor(w, r)
 	if !ok {
@@ -553,7 +625,8 @@ func (c *ExplainController) handleVoiceTranscribe(w http.ResponseWriter, r *http
 	}
 
 	var audioBytes []byte
-	filename := "dictation.webm"
+	rawFilename := ""
+	declaredMime := ""
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
 		var body struct {
@@ -573,11 +646,7 @@ func (c *ExplainController) handleVoiceTranscribe(w http.ResponseWriter, r *http
 			return
 		}
 		audioBytes = raw
-		if strings.Contains(strings.ToLower(body.MimeType), "wav") {
-			filename = "dictation.wav"
-		} else if strings.Contains(strings.ToLower(body.MimeType), "mp4") || strings.Contains(strings.ToLower(body.MimeType), "m4a") {
-			filename = "dictation.m4a"
-		}
+		declaredMime = body.MimeType
 	} else {
 		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 		if err := r.ParseMultipartForm(10 << 20); err != nil {
@@ -597,9 +666,25 @@ func (c *ExplainController) handleVoiceTranscribe(w http.ResponseWriter, r *http
 		}
 		audioBytes = raw
 		if header != nil {
-			filename = nonEmptyExplainStr(header.Filename, "dictation.webm")
+			rawFilename = header.Filename
+			declaredMime = header.Header.Get("Content-Type")
+			if ext := strings.ToLower(filepath.Ext(filepath.Base(strings.ReplaceAll(rawFilename, `\`, "/")))); ext != "" && !allowedAudioExts[ext] {
+				writeJSONError(w, r, http.StatusBadRequest, "unsupported audio file extension", nil)
+				return
+			}
 		}
 	}
+
+	if !isAllowedAudioMime(declaredMime) {
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported audio MIME type", nil)
+		return
+	}
+	detectedExt, validMagic := detectAudioExtension(audioBytes)
+	if !validMagic {
+		writeJSONError(w, r, http.StatusBadRequest, "invalid or unsupported audio content", nil)
+		return
+	}
+	filename := sanitizeAudioFilename(rawFilename, detectedExt)
 
 	if qErr := c.consumeVoiceQuota(r.Context(), wsID, int64(len(audioBytes))); qErr != nil {
 		writeJSONError(w, r, http.StatusTooManyRequests, qErr.Error(), qErr)

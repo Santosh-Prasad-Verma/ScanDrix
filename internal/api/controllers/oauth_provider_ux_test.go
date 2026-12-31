@@ -266,18 +266,28 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 
 	wsID := uuid.New()
 	// 1. Unconfigured OIDC session receiving bare ?code= MUST FAIL CLOSED (SEC-009)
-	unconfSess, err := ctrl.testWorkbench.CreateSession(
+	bindTok1 := "bind-token-unconf-1"
+	unconfSess, err := ctrl.testWorkbench.CreateSessionWithConfig(
 		context.Background(),
 		wsID,
 		sso.ProviderTypeOIDC,
 		"https://idp.example.com/oauth2/authorize",
 		[]string{"acme.dev"},
 		"admin@acme.dev",
+		sso.SSOTestConfig{CallbackBindHash: sso.HashCallbackBindToken(bindTok1)},
 	)
 	require.NoError(t, err)
 
+	// Missing browser binding cookie must be rejected with 403.
+	reqUnbound := httptest.NewRequest(http.MethodGet, "/auth/sso/test-connection/callback?state="+url.QueryEscape(unconfSess.SessionID)+"&code=oidc_ok_123", nil)
+	reqUnbound.Header.Set("Accept", "text/html")
+	recUnbound := httptest.NewRecorder()
+	r.ServeHTTP(recUnbound, reqUnbound)
+	require.Equal(t, http.StatusForbidden, recUnbound.Code)
+
 	reqFail := httptest.NewRequest(http.MethodGet, "/auth/sso/test-connection/callback?state="+url.QueryEscape(unconfSess.SessionID)+"&code=oidc_ok_123", nil)
 	reqFail.Header.Set("Accept", "text/html")
+	reqFail.AddCookie(&http.Cookie{Name: "scandrix_sso_test_bind", Value: bindTok1})
 	recFail := httptest.NewRecorder()
 	r.ServeHTTP(recFail, reqFail)
 	require.Equal(t, http.StatusFound, recFail.Code)
@@ -321,6 +331,7 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 	oidcHandler.SetHTTPClient(srv.Client())
 	ctrl.testWorkbench.SetOIDCHandler(oidcHandler)
 
+	bindTok2 := "bind-token-good-2"
 	session, err := ctrl.testWorkbench.CreateSessionWithConfig(
 		context.Background(),
 		wsID,
@@ -329,11 +340,12 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 		[]string{"acme.dev"},
 		"admin@acme.dev",
 		sso.SSOTestConfig{
-			OIDCIssuer:  idpURL,
-			ClientID:    "cid-test",
-			TokenURL:    idpURL + "/token",
-			JWKSURI:     idpURL + "/jwks",
-			RedirectURI: "https://app.scandrix.dev/api/v1/auth/sso/test-connection/callback",
+			OIDCIssuer:       idpURL,
+			ClientID:         "cid-test",
+			TokenURL:         idpURL + "/token",
+			JWKSURI:          idpURL + "/jwks",
+			RedirectURI:      "https://app.scandrix.dev/api/v1/auth/sso/test-connection/callback",
+			CallbackBindHash: sso.HashCallbackBindToken(bindTok2),
 		},
 	)
 	require.NoError(t, err)
@@ -341,6 +353,7 @@ func TestSSOConnectionTestCallbackOIDC_GET(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/auth/sso/test-connection/callback?state="+url.QueryEscape(session.SessionID)+"&code=oidc_ok_123", nil)
 	req.Header.Set("Accept", "text/html")
+	req.AddCookie(&http.Cookie{Name: "scandrix_sso_test_bind", Value: bindTok2})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 

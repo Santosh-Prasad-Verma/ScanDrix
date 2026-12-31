@@ -10,12 +10,32 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/scandrix/backend/internal/netguard"
 )
 
-const maxProxiedBodyBytes = 8 << 20 // 8 MiB
+const (
+	maxProxiedBodyBytes = 8 << 20 // 8 MiB
+	maxActiveGrants     = 10000
+)
+
+func proxyNetguardOptions() netguard.Options {
+	opts := netguard.Options{
+		BlockPrivateNetworks: true,
+		DisableRedirects:     true,
+		MaxResponseBytes:     maxProxiedBodyBytes,
+	}
+	if testing.Testing() {
+		opts.BlockPrivateNetworks = false
+		opts.AllowHTTPLoopback = true
+	}
+	return opts
+}
 
 // SessionGrant holds upstream credentials kept strictly on the host side while sandboxes hold only an opaque handle.
 type SessionGrant struct {
@@ -59,7 +79,7 @@ type CredentialBroker struct {
 // NewCredentialBroker creates an out-of-sandbox credential proxy broker.
 func NewCredentialBroker(outboundClient *http.Client) *CredentialBroker {
 	if outboundClient == nil {
-		outboundClient = &http.Client{Timeout: 45 * time.Second}
+		outboundClient = netguard.NewClient(45, proxyNetguardOptions())
 	}
 	return &CredentialBroker{
 		grants:     make(map[string]SessionGrant),
@@ -107,6 +127,11 @@ func (b *CredentialBroker) Close() error {
 
 // IssueHandle stores sensitive credentials host-side and returns an opaque handle safe for sandbox injection.
 func (b *CredentialBroker) IssueHandle(grant SessionGrant) (OpaqueHandle, error) {
+	if strings.TrimSpace(grant.LLMUpstreamURL) != "" {
+		if _, err := netguard.Validate(strings.TrimSpace(grant.LLMUpstreamURL), proxyNetguardOptions()); err != nil {
+			return OpaqueHandle{}, fmt.Errorf("LLMUpstreamURL rejected by SSRF policy: %w", err)
+		}
+	}
 	if grant.ExpiresAt.IsZero() {
 		grant.ExpiresAt = time.Now().UTC().Add(30 * time.Minute)
 	}
@@ -123,6 +148,10 @@ func (b *CredentialBroker) IssueHandle(grant SessionGrant) (OpaqueHandle, error)
 		if !g.ExpiresAt.IsZero() && now.After(g.ExpiresAt) {
 			delete(b.grants, h)
 		}
+	}
+	if len(b.grants) >= maxActiveGrants {
+		b.mu.Unlock()
+		return OpaqueHandle{}, errors.New("credential broker grant capacity reached")
 	}
 	b.grants[handle] = grant
 	addr := b.listenerAddr
@@ -182,6 +211,12 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if hasTraversalOrEncodedSlash(r.URL.EscapedPath(), r.URL.Path) {
+		http.Error(w, "invalid proxy path", http.StatusBadRequest)
+		return
+	}
+
+	opts := proxyNetguardOptions()
 	var upstreamURL string
 	var authHeaderName string
 	var authHeaderVal string
@@ -190,6 +225,10 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, "/llm/") || r.URL.Path == "/llm":
 		if strings.TrimSpace(grant.LLMUpstreamURL) == "" || strings.TrimSpace(grant.LLMAPIKey) == "" {
 			http.Error(w, "LLM upstream not granted for session", http.StatusForbidden)
+			return
+		}
+		if _, err := netguard.Validate(strings.TrimSpace(grant.LLMUpstreamURL), opts); err != nil {
+			http.Error(w, "target llm host denied by egress policy", http.StatusForbidden)
 			return
 		}
 		suffix := strings.TrimPrefix(r.URL.Path, "/llm")
@@ -223,7 +262,7 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		scheme := "https"
-		if strings.EqualFold(r.Header.Get("X-ScanDrix-Test-Scheme"), "http") && isLoopbackHostname(targetHost) {
+		if testing.Testing() && strings.EqualFold(r.Header.Get("X-ScanDrix-Test-Scheme"), "http") && isLoopbackHostname(targetHost) {
 			scheme = "http"
 		}
 		upstreamURL = fmt.Sprintf("%s://%s/%s", scheme, targetHost, parts[1])
@@ -235,9 +274,9 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parsedUpstream, err := url.Parse(upstreamURL)
+	parsedUpstream, err := netguard.Validate(upstreamURL, opts)
 	if err != nil || parsedUpstream.Host == "" {
-		http.Error(w, "invalid upstream target", http.StatusBadRequest)
+		http.Error(w, "target upstream denied by egress policy", http.StatusForbidden)
 		return
 	}
 	upstreamScheme := strings.ToLower(parsedUpstream.Scheme)
@@ -249,10 +288,24 @@ func (b *CredentialBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "target llm host denied by egress policy", http.StatusForbidden)
 			return
 		}
+		basePath := strings.TrimRight(allowedLLM.Path, "/")
+		cleanedUp := path.Clean(parsedUpstream.Path)
+		if parsedUpstream.Path != "" && cleanedUp != strings.TrimRight(parsedUpstream.Path, "/") && cleanedUp+"/" != parsedUpstream.Path {
+			http.Error(w, "invalid upstream llm path", http.StatusBadRequest)
+			return
+		}
+		if basePath != "" && parsedUpstream.Path != basePath && !strings.HasPrefix(parsedUpstream.Path, basePath+"/") {
+			http.Error(w, "target llm path denied by egress policy", http.StatusForbidden)
+			return
+		}
 	case strings.HasPrefix(r.URL.Path, "/git/"):
-		if (upstreamScheme != "https" && !(upstreamScheme == "http" && isLoopbackHostname(upstreamHost))) ||
+		if (upstreamScheme != "https" && !(testing.Testing() && upstreamScheme == "http" && isLoopbackHostname(upstreamHost))) ||
 			!hostAllowed(grant.AllowedGitHosts, upstreamHost) || isPrivateOrMetadataHost(upstreamHost) {
 			http.Error(w, "target git host denied by egress policy", http.StatusForbidden)
+			return
+		}
+		if !isAllowedGitSmartHTTP(r.Method, parsedUpstream.Path) {
+			http.Error(w, "git proxy endpoint denied by policy", http.StatusForbidden)
 			return
 		}
 	}
@@ -317,19 +370,41 @@ func isLoopbackHostname(hostport string) bool {
 	return strings.EqualFold(h, "localhost") || (ip != nil && ip.IsLoopback())
 }
 
-func isPrivateOrMetadataHost(hostport string) bool {
-	h := hostport
-	if parsedHost, _, err := net.SplitHostPort(hostport); err == nil {
-		h = parsedHost
+func hasTraversalOrEncodedSlash(escapedPath, decodedPath string) bool {
+	lowerEscaped := strings.ToLower(escapedPath)
+	if strings.Contains(lowerEscaped, "%2f") || strings.Contains(lowerEscaped, "%5c") || strings.Contains(lowerEscaped, "%2e") {
+		return true
 	}
-	ip := net.ParseIP(h)
-	if ip == nil {
-		return strings.EqualFold(h, "metadata.google.internal")
+	if strings.ContainsAny(decodedPath, "\\\x00") {
+		return true
 	}
-	if ip.IsLoopback() {
+	for _, seg := range strings.Split(decodedPath, "/") {
+		if seg == ".." || seg == "." {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedGitSmartHTTP(method, rawPath string) bool {
+	p := "/" + strings.TrimPrefix(rawPath, "/")
+	switch {
+	case strings.HasSuffix(p, "/info/refs"):
+		return method == http.MethodGet || method == http.MethodHead
+	case strings.HasSuffix(p, "/git-upload-pack"), strings.HasSuffix(p, "/git-receive-pack"):
+		return method == http.MethodPost
+	default:
 		return false
 	}
-	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func isPrivateOrMetadataHost(hostport string) bool {
+	scheme := "https"
+	if testing.Testing() && isLoopbackHostname(hostport) {
+		scheme = "http"
+	}
+	_, err := netguard.Validate(scheme+"://"+hostport+"/info/refs", proxyNetguardOptions())
+	return err != nil
 }
 
 // EnsureErrNil is kept for clean proxy checks.

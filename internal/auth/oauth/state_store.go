@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -46,6 +47,7 @@ type stateEntry struct {
 	RedirectPath    string `json:"redirect_path,omitempty"`
 	LinkWorkspaceID string `json:"link_workspace_id,omitempty"`
 	LinkUserID      string `json:"link_user_id,omitempty"`
+	HandoffBindHash string `json:"handoff_bind_hash,omitempty"`
 }
 
 // OAuthStatePayload carries the full state payload verified during an OAuth callback.
@@ -56,6 +58,7 @@ type OAuthStatePayload struct {
 	RedirectPath    string
 	LinkWorkspaceID string
 	LinkUserID      string
+	HandoffBindHash string
 }
 
 // OAuthLinkIntent authorizes binding an SCM OAuth connection onto an already signed-in
@@ -87,6 +90,7 @@ type OAuthHandoffSession struct {
 	DisplayName       string `json:"display_name"`
 	Role              string `json:"role"`
 	RedirectPath      string `json:"redirect_path,omitempty"`
+	HandoffBindHash   string `json:"handoff_bind_hash,omitempty"`
 }
 
 type handoffEntry struct {
@@ -175,6 +179,12 @@ func (s *StateStore) GeneratePKCEWithRedirect(provider OAuthProvider, frontendOr
 // GeneratePKCEWithLink mints a PKCE state token paired with redirect metadata and optional
 // authenticated workspace/user IDs when linking an SCM provider onto an active workspace.
 func (s *StateStore) GeneratePKCEWithLink(provider OAuthProvider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID string) (state, verifier, nonce string, err error) {
+	return s.GeneratePKCEWithLinkAndBind(provider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID, "")
+}
+
+// GeneratePKCEWithLinkAndBind also records an optional SHA-256 hex digest of a BFF
+// browser-binding nonce cookie so /api/v1/auth/oauth/session only exchanges codes in the initiating browser.
+func (s *StateStore) GeneratePKCEWithLinkAndBind(provider OAuthProvider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID, handoffBindHash string) (state, verifier, nonce string, err error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", "", err
@@ -204,6 +214,7 @@ func (s *StateStore) GeneratePKCEWithLink(provider OAuthProvider, frontendOrigin
 		RedirectPath:    redirectPath,
 		LinkWorkspaceID: linkWorkspaceID,
 		LinkUserID:      linkUserID,
+		HandoffBindHash: handoffBindHash,
 	}
 
 	if s.redisClient != nil {
@@ -283,6 +294,7 @@ func (s *StateStore) ConsumeStatePayload(state string, expectedProvider OAuthPro
 				RedirectPath:    entry.RedirectPath,
 				LinkWorkspaceID: entry.LinkWorkspaceID,
 				LinkUserID:      entry.LinkUserID,
+				HandoffBindHash: entry.HandoffBindHash,
 			}, true
 		}
 		return nil, false
@@ -305,6 +317,7 @@ func (s *StateStore) ConsumeStatePayload(state string, expectedProvider OAuthPro
 		RedirectPath:    entry.RedirectPath,
 		LinkWorkspaceID: entry.LinkWorkspaceID,
 		LinkUserID:      entry.LinkUserID,
+		HandoffBindHash: entry.HandoffBindHash,
 	}, true
 }
 
@@ -414,6 +427,23 @@ func (s *StateStore) StoreHandoffSession(session OAuthHandoffSession) (string, e
 	}
 	s.handoffs[code] = entry
 	return code, nil
+}
+
+// VerifyHandoffBind checks a raw browser-binding nonce against the expected SHA-256 hex digest
+// stored when the OAuth flow began (constant-time). Empty expectedHash preserves legacy callers.
+func VerifyHandoffBind(expectedHash, rawBind string) bool {
+	if expectedHash == "" {
+		return true
+	}
+	if rawBind == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(rawBind))
+	gotHex := hex.EncodeToString(sum[:])
+	if len(gotHex) != len(expectedHash) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(gotHex), []byte(expectedHash)) == 1
 }
 
 // ConsumeHandoffSession atomically exchanges a one-time handoff code for its payload.

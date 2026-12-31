@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/internal/llm/providers/kernel"
 	"github.com/scandrix/backend/internal/netguard"
 )
@@ -96,7 +97,7 @@ func (e *OpenAIEmbedder) EmbedText(ctx context.Context, text string) ([]float32,
 	}
 
 	reqBody, err := json.Marshal(openAIEmbedRequest{
-		Input: []string{text},
+		Input: []string{llm.RedactSecrets(text)},
 		Model: e.model,
 	})
 	if err != nil {

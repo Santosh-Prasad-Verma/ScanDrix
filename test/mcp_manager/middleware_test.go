@@ -13,6 +13,7 @@ import (
 )
 
 func TestAuthGuardEdgeCases(t *testing.T) {
+	t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
 	jwtSecret := "test-jwt-secret-key-32-chars-long!"
 
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,6 +81,7 @@ func TestAuthGuardEdgeCases(t *testing.T) {
 	validClaims := jwt.MapClaims{
 		"sub":            "user-1",
 		"organizationId": "org-success-123",
+		"role":           "MEMBER",
 		"exp":            time.Now().Add(1 * time.Hour).Unix(),
 	}
 	validToken, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, validClaims).SignedString([]byte(jwtSecret))

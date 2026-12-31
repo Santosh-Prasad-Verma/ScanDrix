@@ -286,6 +286,12 @@ func (c *BillingController) handleCreateOrder(w http.ResponseWriter, r *http.Req
 	if req.Quantity > 0 {
 		qty = req.Quantity
 	}
+	currUpper := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currUpper != "" && currUpper != "INR" && currUpper != "USD" {
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported currency: only INR and USD are allowed", nil)
+		return
+	}
+	req.Currency = currUpper
 
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idempotencyKey == "" {
@@ -482,6 +488,12 @@ func (c *BillingController) HandleValidateCoupon(w http.ResponseWriter, r *http.
 	if qty <= 0 {
 		qty = 1
 	}
+	currUpper := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currUpper != "" && currUpper != "INR" && currUpper != "USD" {
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported currency: only INR and USD are allowed", nil)
+		return
+	}
+	req.Currency = currUpper
 	normTier, curr, interval, unitAmount, subtotal, err := c.billingSvc.ResolvePlanSubtotal(r.Context(), planTier, req.Currency, req.BillingInterval, qty)
 	if err != nil {
 		slog.Warn("HandleValidateCoupon plan resolution failed", "workspace_id", wsID, "error", err)
@@ -533,13 +545,18 @@ func (c *BillingController) handleVerifyPayment(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Never trust client-supplied invoice RecipientEmail or RecipientName; derive from DB owner record.
+	var ownerEmail, ownerName string
+	if c.repo != nil {
+		ownerEmail, ownerName, _ = resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
+	}
 	lic, err := c.billingSvc.VerifyAndUpgrade(r.Context(), wsID, razorpay.VerifyPaymentRequest{
 		OrderID:        req.OrderID,
 		PaymentID:      req.PaymentID,
 		Signature:      req.Signature,
 		PlanTier:       req.PlanTier,
-		RecipientEmail: req.RecipientEmail,
-		RecipientName:  req.RecipientName,
+		RecipientEmail: ownerEmail,
+		RecipientName:  ownerName,
 	})
 	if err != nil {
 		slog.Warn("Payment verification failed", "workspace_id", wsID, "order_id", req.OrderID, "error", err)

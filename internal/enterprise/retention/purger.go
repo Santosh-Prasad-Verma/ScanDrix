@@ -3,6 +3,7 @@ package retention
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -11,12 +12,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/scandrix/backend/internal/database"
 )
 
 const (
-	DefaultPurgeBatchSize = 500
-	defaultMaxSweepBatches = 50
+	DefaultPurgeBatchSize      = 500
+	defaultMaxSweepBatches     = 50
+	defaultMaxImmediateBatches = 100
 	// DefaultOutboxPublishedRetention keeps published outbox events 14 days for replay/audit before purging.
 	DefaultOutboxPublishedRetention = 14 * 24 * time.Hour
 	// DefaultInboxCompletedRetention keeps completed inbox deduplication records 30 days.
@@ -24,6 +27,11 @@ const (
 	// DefaultStageCheckpointRetention keeps intermediate review stage checkpoints 30 days.
 	DefaultStageCheckpointRetention = 30 * 24 * time.Hour
 )
+
+// WorkspaceCacheFlusher invalidates cached workspace keys after hard deletion (satisfied by *database.Repository).
+type WorkspaceCacheFlusher interface {
+	FlushWorkspaceCache(ctx context.Context, wsID uuid.UUID)
+}
 
 // RetentionArtifactDeleter deletes backed object-storage artifacts (across primary + fallback rails).
 type RetentionArtifactDeleter interface {
@@ -67,12 +75,14 @@ type AuditRecorder interface {
 // Purger executes bounded batched deletions (`LIMIT 500`) across expired and zero-retention
 // workspace data + backing object storage while preserving immutable audit logs and anonymous telemetry.
 type Purger struct {
-	client          *database.Client
-	runner          retentionTxRunner
-	batchSize       int
-	maxSweepBatches int
-	auditor         AuditRecorder
-	artifactStore   RetentionArtifactDeleter
+	client              *database.Client
+	runner              retentionTxRunner
+	batchSize           int
+	maxSweepBatches     int
+	maxImmediateBatches int
+	auditor             AuditRecorder
+	artifactStore       RetentionArtifactDeleter
+	cacheFlusher        WorkspaceCacheFlusher
 }
 
 // NewPurger initializes the zero-retention & data-expiration sweeper.
@@ -82,11 +92,12 @@ func NewPurger(client *database.Client, auditor AuditRecorder) *Purger {
 		runner = client
 	}
 	return &Purger{
-		client:          client,
-		runner:          runner,
-		batchSize:       DefaultPurgeBatchSize,
-		maxSweepBatches: defaultMaxSweepBatches,
-		auditor:         auditor,
+		client:              client,
+		runner:              runner,
+		batchSize:           DefaultPurgeBatchSize,
+		maxSweepBatches:     defaultMaxSweepBatches,
+		maxImmediateBatches: defaultMaxImmediateBatches,
+		auditor:             auditor,
 	}
 }
 
@@ -95,11 +106,26 @@ func newPurgerWithRunner(runner retentionTxRunner, auditor AuditRecorder, batchS
 		batchSize = DefaultPurgeBatchSize
 	}
 	return &Purger{
-		runner:          runner,
-		batchSize:       batchSize,
-		maxSweepBatches: defaultMaxSweepBatches,
-		auditor:         auditor,
+		runner:              runner,
+		batchSize:           batchSize,
+		maxSweepBatches:     defaultMaxSweepBatches,
+		maxImmediateBatches: defaultMaxImmediateBatches,
+		auditor:             auditor,
 	}
+}
+
+// WithCacheFlusher attaches a cache invalidator invoked after a suspended workspace is hard-deleted.
+func (p *Purger) WithCacheFlusher(flusher WorkspaceCacheFlusher) *Purger {
+	if p == nil {
+		return nil
+	}
+	if flusher != nil {
+		v := reflect.ValueOf(flusher)
+		if !(v.Kind() == reflect.Ptr && v.IsNil()) {
+			p.cacheFlusher = flusher
+		}
+	}
+	return p
 }
 
 // WithArtifactStore attaches an object storage deleter (e.g. *storage.DualRailStorage) so
@@ -263,175 +289,212 @@ func purgeVerifyArtifactsTx(ctx context.Context, tx pgx.Tx, wsID *uuid.UUID, now
 
 // PurgeWorkspaceImmediate strips persisted code, vector, AST, stream, and object-storage payloads
 // immediately after review completion when the workspace has enabled zero_retention_enabled = true.
+// It loops in bounded batches until drained (capped at maxImmediateBatches).
 func (p *Purger) PurgeWorkspaceImmediate(ctx context.Context, wsID uuid.UUID) (PurgeSummary, error) {
 	var sum PurgeSummary
 	if p == nil || p.runner == nil || wsID == uuid.Nil {
 		return sum, nil
 	}
 
+	maxBatches := p.maxImmediateBatches
+	if maxBatches <= 0 {
+		maxBatches = defaultMaxImmediateBatches
+	}
+	limit := int64(p.batchSize)
 	var zeroEnabled bool
-	var storageKeysToDelete []string
-	var verifyKeysToDelete []string
-	seenKeys := make(map[string]struct{})
+	drained := false
 
-	err := p.runner.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
-		if qErr := tx.QueryRow(ctx, `SELECT COALESCE(zero_retention_enabled, false) FROM public.workspaces WHERE id = $1`, wsID).Scan(&zeroEnabled); qErr != nil {
-			return qErr
+	for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+
+		var batchArt, batchVerify, batchRev, batchVec, batchChunks, batchSym, batchAST, batchMem, batchStream int64
+		var storageKeysToDelete []string
+		var verifyKeysToDelete []string
+		seenKeys := make(map[string]struct{})
+
+		err := p.runner.ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+			if qErr := tx.QueryRow(ctx, `SELECT COALESCE(zero_retention_enabled, false) FROM public.workspaces WHERE id = $1`, wsID).Scan(&zeroEnabled); qErr != nil {
+				return qErr
+			}
+			if !zeroEnabled {
+				return nil
+			}
+
+			// Delete review_artifacts rows and return candidate storage object keys to remove from both S3 rails.
+			artRows, err := tx.Query(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.review_artifacts
+					WHERE workspace_id = $1
+					ORDER BY created_at ASC
+					LIMIT $2
+				)
+				DELETE FROM public.review_artifacts a
+				USING stale s
+				WHERE a.id = s.id
+				RETURNING a.id::text, COALESCE(a.target_path, '');
+			`, wsID, p.batchSize)
+			if err != nil {
+				return err
+			}
+			for artRows.Next() {
+				var aid, tpath string
+				if scanErr := artRows.Scan(&aid, &tpath); scanErr == nil {
+					batchArt++
+					storageKeysToDelete = append(storageKeysToDelete, collectArtifactStorageKeys(aid, tpath, seenKeys)...)
+				}
+			}
+			if rErr := artRows.Err(); rErr != nil {
+				artRows.Close()
+				return rErr
+			}
+			artRows.Close()
+
+			verifyDeleted, vKeys, vErr := purgeVerifyArtifactsTx(ctx, tx, &wsID, time.Time{}, p.batchSize)
+			if vErr != nil {
+				return vErr
+			}
+			batchVerify = verifyDeleted
+			verifyKeysToDelete = append(verifyKeysToDelete, vKeys...)
+
+			tagRev, err := tx.Exec(ctx, `
+				WITH target AS (
+					SELECT id FROM public.pull_request_reviews
+					WHERE workspace_id = $1 AND COALESCE(summary, '') <> '[PURGED_ZERO_RETENTION]'
+					ORDER BY created_at ASC
+					LIMIT $2
+				)
+				UPDATE public.pull_request_reviews r
+				SET summary = '[PURGED_ZERO_RETENTION]'
+				FROM target t
+				WHERE r.id = t.id
+			`, wsID, p.batchSize)
+			if err != nil {
+				return err
+			}
+			batchRev = tagRev.RowsAffected()
+
+			if tagVec, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.drixy_embedding_vectors
+					WHERE workspace_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.drixy_embedding_vectors d
+				USING stale s WHERE d.id = s.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchVec = tagVec.RowsAffected()
+			}
+
+			if tagChunks, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.code_chunks
+					WHERE workspace_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.code_chunks c
+				USING stale s WHERE c.id = s.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchChunks = tagChunks.RowsAffected()
+			}
+
+			if tagSym, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.code_symbols
+					WHERE workspace_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.code_symbols s
+				USING stale st WHERE s.id = st.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchSym = tagSym.RowsAffected()
+			}
+
+			if tagAST, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT n.id FROM public.code_ast_nodes n
+					JOIN public.tracked_repositories tr ON tr.id = n.repository_id
+					WHERE tr.workspace_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.code_ast_nodes n
+				USING stale st WHERE n.id = st.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchAST = tagAST.RowsAffected()
+			}
+
+			if tagMem, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.security_memory
+					WHERE workspace_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.security_memory m
+				USING stale s WHERE m.id = s.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchMem = tagMem.RowsAffected()
+			}
+
+			if tagStream, err := tx.Exec(ctx, `
+				WITH stale AS (
+					SELECT id FROM public.review_stream_events
+					WHERE organization_id = $1
+					LIMIT $2
+				)
+				DELETE FROM public.review_stream_events e
+				USING stale s WHERE e.id = s.id
+			`, wsID, p.batchSize); err != nil {
+				return err
+			} else {
+				batchStream = tagStream.RowsAffected()
+			}
+
+			return nil
+		})
+		if err != nil {
+			return sum, fmt.Errorf("zero retention immediate purge: %w", err)
 		}
 		if !zeroEnabled {
-			return nil
+			return sum, nil
 		}
 
-		// Delete review_artifacts rows and return candidate storage object keys to remove from both S3 rails.
-		artRows, err := tx.Query(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.review_artifacts
-				WHERE workspace_id = $1
-				ORDER BY created_at ASC
-				LIMIT $2
-			)
-			DELETE FROM public.review_artifacts a
-			USING stale s
-			WHERE a.id = s.id
-			RETURNING a.id::text, COALESCE(a.target_path, '');
-		`, wsID, p.batchSize)
-		if err != nil {
-			return err
-		}
-		for artRows.Next() {
-			var aid, tpath string
-			if scanErr := artRows.Scan(&aid, &tpath); scanErr == nil {
-				sum.ReviewArtifactsDeleted++
-				storageKeysToDelete = append(storageKeysToDelete, collectArtifactStorageKeys(aid, tpath, seenKeys)...)
-			}
-		}
-		if rErr := artRows.Err(); rErr != nil {
-			artRows.Close()
-			return rErr
-		}
-		artRows.Close()
-
-		verifyDeleted, vKeys, vErr := purgeVerifyArtifactsTx(ctx, tx, &wsID, time.Time{}, p.batchSize)
-		if vErr != nil {
-			return vErr
-		}
-		sum.VerifyArtifactsDeleted = verifyDeleted
-		verifyKeysToDelete = append(verifyKeysToDelete, vKeys...)
-
-		tagRev, err := tx.Exec(ctx, `
-			WITH target AS (
-				SELECT id FROM public.pull_request_reviews
-				WHERE workspace_id = $1 AND COALESCE(summary, '') <> '[PURGED_ZERO_RETENTION]'
-				ORDER BY created_at ASC
-				LIMIT $2
-			)
-			UPDATE public.pull_request_reviews r
-			SET summary = '[PURGED_ZERO_RETENTION]'
-			FROM target t
-			WHERE r.id = t.id
-		`, wsID, p.batchSize)
-		if err != nil {
-			return err
-		}
-		sum.ZeroRetentionReviewsNull = tagRev.RowsAffected()
-
-		if tagVec, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.drixy_embedding_vectors
-				WHERE workspace_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.drixy_embedding_vectors d
-			USING stale s WHERE d.id = s.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.EmbeddingVectorsDeleted = tagVec.RowsAffected()
-		}
-
-		if tagChunks, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.code_chunks
-				WHERE workspace_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.code_chunks c
-			USING stale s WHERE c.id = s.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.CodeChunksDeleted = tagChunks.RowsAffected()
-		}
-
-		if tagSym, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.code_symbols
-				WHERE workspace_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.code_symbols s
-			USING stale st WHERE s.id = st.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.CodeSymbolsDeleted = tagSym.RowsAffected()
-		}
-
-		if tagAST, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT n.id FROM public.code_ast_nodes n
-				JOIN public.tracked_repositories tr ON tr.id = n.repository_id
-				WHERE tr.workspace_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.code_ast_nodes n
-			USING stale st WHERE n.id = st.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.CodeASTNodesDeleted = tagAST.RowsAffected()
-		}
-
-		if tagMem, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.security_memory
-				WHERE workspace_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.security_memory m
-			USING stale s WHERE m.id = s.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.SecurityMemoryDeleted = tagMem.RowsAffected()
-		}
-
-		if tagStream, err := tx.Exec(ctx, `
-			WITH stale AS (
-				SELECT id FROM public.review_stream_events
-				WHERE organization_id = $1
-				LIMIT $2
-			)
-			DELETE FROM public.review_stream_events e
-			USING stale s WHERE e.id = s.id
-		`, wsID, p.batchSize); err != nil {
-			return err
-		} else {
-			sum.StreamEventsDeleted = tagStream.RowsAffected()
-		}
-
-		return nil
-	})
-	if err != nil {
-		return sum, fmt.Errorf("zero retention immediate purge: %w", err)
-	}
-
-	if zeroEnabled {
-		sum.StorageObjectsDeleted = p.deleteStorageKeys(ctx, storageKeysToDelete)
+		sum.ReviewArtifactsDeleted += batchArt
+		sum.VerifyArtifactsDeleted += batchVerify
+		sum.ZeroRetentionReviewsNull += batchRev
+		sum.EmbeddingVectorsDeleted += batchVec
+		sum.CodeChunksDeleted += batchChunks
+		sum.CodeSymbolsDeleted += batchSym
+		sum.CodeASTNodesDeleted += batchAST
+		sum.SecurityMemoryDeleted += batchMem
+		sum.StreamEventsDeleted += batchStream
+		sum.StorageObjectsDeleted += p.deleteStorageKeys(ctx, storageKeysToDelete)
 		sum.StorageObjectsDeleted += p.deleteStorageKeysInBucket(ctx, "verify-artifacts", verifyKeysToDelete)
+
+		if batchArt < limit && batchVerify < limit && batchRev < limit &&
+			batchVec < limit && batchChunks < limit && batchSym < limit &&
+			batchAST < limit && batchMem < limit && batchStream < limit {
+			drained = true
+			break
+		}
 	}
 
-	if p.auditor != nil && zeroEnabled && (sum.ReviewArtifactsDeleted > 0 || sum.VerifyArtifactsDeleted > 0 || sum.ZeroRetentionReviewsNull > 0 || sum.EmbeddingVectorsDeleted > 0 || sum.CodeChunksDeleted > 0 || sum.CodeSymbolsDeleted > 0 || sum.CodeASTNodesDeleted > 0 || sum.SecurityMemoryDeleted > 0 || sum.StorageObjectsDeleted > 0) {
+	if zeroEnabled && !drained {
+		slog.Warn("Zero-retention immediate purge reached batch cap; rows may remain for subsequent sweep",
+			"workspace_id", wsID, "max_batches", maxBatches, "batch_size", p.batchSize)
+	}
+
+	if p.auditor != nil && zeroEnabled && (sum.ReviewArtifactsDeleted > 0 || sum.VerifyArtifactsDeleted > 0 || sum.ZeroRetentionReviewsNull > 0 || sum.EmbeddingVectorsDeleted > 0 || sum.CodeChunksDeleted > 0 || sum.CodeSymbolsDeleted > 0 || sum.CodeASTNodesDeleted > 0 || sum.SecurityMemoryDeleted > 0 || sum.StreamEventsDeleted > 0 || sum.StorageObjectsDeleted > 0) {
 		_ = p.auditor.RecordRetentionPurge(ctx, wsID, sum)
 	}
 	return sum, nil
@@ -842,41 +905,132 @@ func (p *Purger) sweepIDETables(ctx context.Context, now time.Time, maxBatches i
 	return nil
 }
 
+func execOptionalWorkspaceDelete(ctx context.Context, tx pgx.Tx, savepoint, query string, args ...any) error {
+	if _, err := tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, query, args...); err != nil {
+		if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr != nil {
+			return fmt.Errorf("rollback savepoint %s after %w: %v", savepoint, err, rbErr)
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "42703") {
+			if _, relErr := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); relErr != nil {
+				return relErr
+			}
+			return nil
+		}
+		return err
+	}
+	if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	return nil
+}
+
 // sweepSuspendedWorkspaces hard-deletes workspaces that have remained in SUSPENDED state
-// for more than 30 days under GDPR/DPDP retention limits after backed storage objects have been purged.
+// for more than 30 days under GDPR/DPDP retention limits, strictly gated on zero remaining
+// S3-backed artifact rows (review_artifacts, verify_scenario_executions), deleting
+// non-cascading workspace rows explicitly before DELETE FROM public.workspaces, and
+// flushing cached workspace keys post-commit when a cache flusher is configured.
 func (p *Purger) sweepSuspendedWorkspaces(ctx context.Context, now time.Time, maxBatches int, sum *PurgeSummary) error {
 	limit := int64(p.batchSize)
 	for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var deletedCount int64
+		var deletedIDs []uuid.UUID
 		err := p.runner.ExecAsSystem(ctx, func(tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `
-				WITH expired AS (
-					SELECT id
-					FROM public.workspaces
-					WHERE status = 'SUSPENDED'
-					  AND updated_at < ($1::timestamptz - interval '30 days')
-					ORDER BY updated_at ASC
+			var verifyExists bool
+			if err := tx.QueryRow(ctx, `SELECT to_regclass('public.verify_scenario_executions') IS NOT NULL`).Scan(&verifyExists); err != nil {
+				return err
+			}
+
+			selectSQL := `
+				SELECT w.id
+				FROM public.workspaces w
+				WHERE w.status = 'SUSPENDED'
+				  AND w.updated_at < ($1::timestamptz - interval '30 days')
+				  AND NOT EXISTS (SELECT 1 FROM public.review_artifacts a WHERE a.workspace_id = w.id)
+				ORDER BY w.updated_at ASC
+				LIMIT $2
+			`
+			if verifyExists {
+				selectSQL = `
+					SELECT w.id
+					FROM public.workspaces w
+					WHERE w.status = 'SUSPENDED'
+					  AND w.updated_at < ($1::timestamptz - interval '30 days')
+					  AND NOT EXISTS (SELECT 1 FROM public.review_artifacts a WHERE a.workspace_id = w.id)
+					  AND NOT EXISTS (SELECT 1 FROM public.verify_scenario_executions e WHERE e.workspace_id = w.id)
+					ORDER BY w.updated_at ASC
 					LIMIT $2
-				)
-				DELETE FROM public.workspaces w
-				USING expired e
-				WHERE w.id = e.id
-			`, now, p.batchSize)
+				`
+			}
+
+			rows, err := tx.Query(ctx, selectSQL, now, p.batchSize)
 			if err != nil {
 				return err
 			}
-			deletedCount = tag.RowsAffected()
+			var candidateIDs []uuid.UUID
+			for rows.Next() {
+				var id uuid.UUID
+				if scanErr := rows.Scan(&id); scanErr != nil {
+					rows.Close()
+					return scanErr
+				}
+				candidateIDs = append(candidateIDs, id)
+			}
+			if rErr := rows.Err(); rErr != nil {
+				rows.Close()
+				return rErr
+			}
+			rows.Close()
+
+			for _, wsID := range candidateIDs {
+				wsText := wsID.String()
+				nonCascadingDeletes := []struct {
+					sp    string
+					query string
+					arg   any
+				}{
+					{"sp_del_drixy_rules", `DELETE FROM public.drixy_rules WHERE organization_id = $1`, wsText},
+					{"sp_del_drixy_rule_likes", `DELETE FROM public.drixy_rule_likes WHERE organization_id = $1`, wsText},
+					{"sp_del_agent_sessions", `DELETE FROM public.scandrix_agent_sessions WHERE organization_id = $1 OR tenant_id = $1`, wsText},
+					{"sp_del_cli_auth_sessions", `DELETE FROM public.cli_auth_sessions WHERE workspace_id = $1`, wsID},
+					{"sp_del_consumer_dlq", `DELETE FROM public.consumer_dead_letters WHERE workspace_id = $1`, wsID},
+					{"sp_del_review_checkpoints", `DELETE FROM public.review_stage_checkpoints WHERE tenant_id = $1`, wsID},
+					{"sp_del_stream_events", `DELETE FROM public.review_stream_events WHERE organization_id = $1`, wsID},
+					{"sp_del_sandbox_leases", `DELETE FROM public.sandbox_leases WHERE organization_id = $1`, wsID},
+					{"sp_del_stripe_events", `DELETE FROM public.stripe_webhook_events WHERE workspace_id = $1`, wsID},
+				}
+				for _, step := range nonCascadingDeletes {
+					if delErr := execOptionalWorkspaceDelete(ctx, tx, step.sp, step.query, step.arg); delErr != nil {
+						return delErr
+					}
+				}
+
+				tag, delErr := tx.Exec(ctx, `DELETE FROM public.workspaces WHERE id = $1`, wsID)
+				if delErr != nil {
+					return delErr
+				}
+				if tag.RowsAffected() > 0 {
+					deletedIDs = append(deletedIDs, wsID)
+				}
+			}
 			return nil
 		})
 		if err != nil {
 			slog.Warn("Scheduled suspended-workspace hard deletion failed", "batch", batchIdx, "error", err)
 			return err
 		}
-		sum.SuspendedWorkspacesHardDeleted += deletedCount
-		if deletedCount < limit {
+		if p.cacheFlusher != nil {
+			for _, wsID := range deletedIDs {
+				p.cacheFlusher.FlushWorkspaceCache(ctx, wsID)
+			}
+		}
+		sum.SuspendedWorkspacesHardDeleted += int64(len(deletedIDs))
+		if int64(len(deletedIDs)) < limit {
 			break
 		}
 	}

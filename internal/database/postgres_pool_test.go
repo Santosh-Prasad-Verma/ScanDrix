@@ -122,3 +122,30 @@ func TestPostgresPool_QueryExecMode(t *testing.T) {
 		t.Fatalf("WithTenantTxVoid failed: %v", err)
 	}
 }
+
+func TestCheckRuntimeRolePrivileges(t *testing.T) {
+	for _, env := range []string{"production", "staging"} {
+		if err := checkRuntimeRolePrivileges(env, false, false); err != nil {
+			t.Errorf("%s should allow non-super, non-bypassrls role: %v", env, err)
+		}
+		if err := checkRuntimeRolePrivileges(env, true, false); err == nil {
+			t.Errorf("%s must reject SUPERUSER role", env)
+		}
+		if err := checkRuntimeRolePrivileges(env, false, true); err == nil {
+			t.Errorf("%s must reject BYPASSRLS role", env)
+		}
+	}
+	if err := checkRuntimeRolePrivileges("development", true, true); err != nil {
+		t.Errorf("development should warn instead of failing: %v", err)
+	}
+}
+
+func TestResolveRuntimeEnvironmentPrecedence(t *testing.T) {
+	t.Setenv("APP_ENV", "")
+	t.Setenv("ENVIRONMENT", "staging")
+	t.Setenv("SCANDRIX_ENV", "production")
+	t.Setenv("GO_ENV", "development")
+	if got := resolveRuntimeEnvironment(); got != "production" {
+		t.Fatalf("expected production precedence, got %q", got)
+	}
+}

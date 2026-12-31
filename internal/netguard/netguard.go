@@ -212,7 +212,7 @@ func NewClient(timeoutSeconds int, opts Options) *http.Client {
 				if v4 := ip.To4(); v4 != nil {
 					ip = v4
 				}
-				if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.String() == "100.100.100.200" {
+				if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.String() == "100.100.100.200" || ip.Equal(awsIPv6IMDS) {
 					return fmt.Errorf("ssrf guard: dial to link-local or metadata IP %s blocked", ip.String())
 				}
 				if blockPrivate && isPrivateOrLocalIP(ip) {
@@ -319,13 +319,15 @@ func isLoopback(host string) bool {
 	return false
 }
 
+var awsIPv6IMDS = net.ParseIP("fd00:ec2::254")
+
 func isMetadataTarget(host string) bool {
-	lower := strings.ToLower(host)
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if lower == "metadata.google.internal" || lower == "metadata.turing.internal" {
 		return true
 	}
 	if ip := parseHostIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.Equal(awsIPv6IMDS) {
 			return true
 		}
 		if ip.String() == "100.100.100.200" || ip.String() == "169.254.169.254" || ip.String() == "169.254.170.2" {

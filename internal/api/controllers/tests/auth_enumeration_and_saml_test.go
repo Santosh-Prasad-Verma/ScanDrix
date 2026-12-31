@@ -245,9 +245,20 @@ func TestEmailEnumerationNeutralityAndProdVerifyDefault(t *testing.T) {
 		t.Fatalf("expected pending user resend to email once (got calls=%d code=%d)", mailer.calls(), wResendPending.Code)
 	}
 
-	// 4. Production default RequireEmailVerification=true: signup leaves user pending and returns requiresEmailVerification=true,
-	//    and duplicate signup does NOT leak 409 Conflict oracle.
-	newPayload := `{"email":"brandnew@gmail.com","password":"Zq7-Kv4-Mn9-Tb2-Xc6-Rp8","workspace_name":"New Org"}`
+	// 4. Production fails closed (503) when Turnstile secret is unset, and once configured
+	//    defaults to RequireEmailVerification=true without leaking a 409 Conflict oracle.
+	newPayloadUnverified := `{"email":"brandnew@gmail.com","password":"Zq7-Kv4-Mn9-Tb2-Xc6-Rp8","workspace_name":"New Org"}`
+	reqNoTurnstile := httptest.NewRequest(http.MethodPost, "/register", bytes.NewBufferString(newPayloadUnverified))
+	wNoTurnstile := httptest.NewRecorder()
+	router.ServeHTTP(wNoTurnstile, reqNoTurnstile)
+	if wNoTurnstile.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when Turnstile secret is unset in production, got %d: %s", wNoTurnstile.Code, wNoTurnstile.Body.String())
+	}
+
+	ctrl.SetTurnstileSecretKey("test-turnstile-secret")
+	ctrl.SetTurnstileVerifier(func(context.Context, string, string, string) error { return nil })
+
+	newPayload := `{"email":"brandnew@gmail.com","password":"Zq7-Kv4-Mn9-Tb2-Xc6-Rp8","workspace_name":"New Org","turnstile_token":"ok-tok"}`
 	reqNew := httptest.NewRequest(http.MethodPost, "/register", bytes.NewBufferString(newPayload))
 	wNew := httptest.NewRecorder()
 	router.ServeHTTP(wNew, reqNew)
@@ -263,7 +274,7 @@ func TestEmailEnumerationNeutralityAndProdVerifyDefault(t *testing.T) {
 		t.Fatalf("must not mint accessToken before email confirmation")
 	}
 
-	dupPayload := `{"email":"existing@gmail.com","password":"Zq7-Kv4-Mn9-Tb2-Xc6-Rp8","workspace_name":"Dup Org"}`
+	dupPayload := `{"email":"existing@gmail.com","password":"Zq7-Kv4-Mn9-Tb2-Xc6-Rp8","workspace_name":"Dup Org","turnstile_token":"ok-tok"}`
 	reqDup := httptest.NewRequest(http.MethodPost, "/register", bytes.NewBufferString(dupPayload))
 	wDup := httptest.NewRecorder()
 	router.ServeHTTP(wDup, reqDup)

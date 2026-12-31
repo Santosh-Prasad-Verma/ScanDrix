@@ -167,20 +167,28 @@ func TestCodebaseConfigCacheService_Invalidation(t *testing.T) {
 	}
 
 	_, _, _ = cache.GetOrResolveConfig(context.Background(), "org-alpha", "repo-1", "c1", "c2", []string{"main.go"}, mockResolver)
+	_, _, _ = cache.GetOrResolveConfig(context.Background(), "org-beta", "repo-2", "c1", "c2", []string{"main.go"}, mockResolver)
 
 	stats := cache.GetStats()
-	if stats.EntriesCount != 1 {
-		t.Fatalf("expected 1 cached entry, got %d", stats.EntriesCount)
+	if stats.EntriesCount != 2 {
+		t.Fatalf("expected 2 cached entries, got %d", stats.EntriesCount)
 	}
 
-	// Invalidate repository
+	// Invalidate repository only — other tenant's entry must remain cached
 	cache.InvalidateRepository("repo-1")
 
 	statsAfter := cache.GetStats()
-	if statsAfter.EntriesCount != 0 {
-		t.Fatalf("expected 0 entries after invalidation, got %d", statsAfter.EntriesCount)
+	if statsAfter.EntriesCount != 1 {
+		t.Fatalf("expected 1 entry remaining after scoped invalidation, got %d", statsAfter.EntriesCount)
 	}
 	if statsAfter.Invalidations != 1 {
 		t.Fatalf("expected 1 invalidation recorded, got %d", statsAfter.Invalidations)
+	}
+
+	if evicted := cache.InvalidateOrganization("org-beta"); evicted != 1 {
+		t.Fatalf("expected 1 entry evicted for org-beta, got %d", evicted)
+	}
+	if cache.GetStats().EntriesCount != 0 {
+		t.Fatalf("expected 0 entries remaining after org-beta invalidation, got %d", cache.GetStats().EntriesCount)
 	}
 }

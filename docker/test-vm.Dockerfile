@@ -3,6 +3,7 @@
 # Executes isolated PR build, test, and exploit verification against unpacked opaque archives
 # with non-root uid=10001, zero sudo/SUID binaries, zero Shadowsocks, and executable /tmp for go test.
 FROM golang:1.26.0-bookworm AS go-tools
+ENV GOTOOLCHAIN=local
 
 FROM python:3.12-slim-bookworm
 
@@ -31,13 +32,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=go-tools /usr/local/go /usr/local/go
-ENV PATH="/usr/local/go/bin:${PATH}"
+ENV PATH="/usr/local/go/bin:${PATH}" \
+    GOTOOLCHAIN=local
 
 # Optional browser runtime pre-baked offline (installed cleanly as root without sudo)
 RUN mkdir -p /opt/scandrix-verify && \
     cd /opt/scandrix-verify && \
     npm init -y && \
-    npm install playwright@1.52.0 && \
+    npm install --no-audit --no-fund playwright@1.52.0 && \
     npx playwright install-deps chromium && \
     npx playwright install chromium && \
     chmod -R a+rX /opt/scandrix-verify

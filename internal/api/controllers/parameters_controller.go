@@ -263,6 +263,22 @@ func (c *ParametersController) handleFindByKey(w http.ResponseWriter, r *http.Re
 	})
 }
 
+var allowedParameterKeys = map[paramdomain.ParameterKey]bool{
+	paramdomain.KeyCodeReviewConfig:            true,
+	paramdomain.KeyPlatformConfigs:             true,
+	paramdomain.KeyLanguageConfig:              true,
+	paramdomain.KeyIssueCreationConfig:         true,
+	paramdomain.KeyCentralizedConfig:           true,
+	paramdomain.KeyDrixyRulesConfig:            true,
+	paramdomain.KeyNotificationConfigs:         true,
+	paramdomain.KeyTeamArtifactsConfig:         true,
+	paramdomain.KeyOrganizationArtifactsConfig: true,
+	paramdomain.KeyCommunicationStyle:          true,
+	paramdomain.KeyCheckinConfig:               true,
+	paramdomain.KeyBoardPriorityType:           true,
+	paramdomain.KeyDeploymentType:              true,
+}
+
 func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *http.Request) {
 	wsID, _ := auth.WorkspaceFromContext(r.Context())
 	var req struct {
@@ -272,8 +288,14 @@ func (c *ParametersController) handleCreateOrUpdate(w http.ResponseWriter, r *ht
 			TeamID string `json:"teamId"`
 		} `json:"organizationAndTeamData"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeJSONError(w, r, http.StatusBadRequest, "invalid parameters payload", nil)
+		return
+	}
+	if !allowedParameterKeys[paramdomain.ParameterKey(req.Key)] {
+		writeJSONError(w, r, http.StatusBadRequest, "unsupported parameter key", nil)
 		return
 	}
 
@@ -660,10 +682,11 @@ func (c *ParametersController) handleCentralizedConfigSync(w http.ResponseWriter
 
 	if c.centralizedConfigSvc != nil && wsID != uuid.Nil {
 		if err := c.centralizedConfigSvc.SyncRepositoryConfig(r.Context(), wsID.String(), teamID); err != nil {
+			slog.Error("parameters.centralized_config_sync_failed", "workspace_id", wsID, "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statusCode": http.StatusInternalServerError,
-				"error":      err.Error(),
+				"error":      "failed synchronizing centralized configuration",
 			})
 			return
 		}
@@ -706,9 +729,10 @@ func (c *ParametersController) handleCentralizedStatus(w http.ResponseWriter, r 
 
 	status, err := c.centralizedConfigSvc.ValidateCentralizedConfig(r.Context(), wsID.String(), teamID)
 	if err != nil {
+		slog.Error("parameters.centralized_status_failed", "workspace_id", wsID, "error", err)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"enabled":      false,
-			"errorMessage": err.Error(),
+			"errorMessage": "failed validating centralized configuration",
 			"success":      false,
 		})
 		return
@@ -790,10 +814,11 @@ func (c *ParametersController) handleCentralizedInit(w http.ResponseWriter, r *h
 				DefaultBranch:       branch,
 			})
 			if err != nil {
+				slog.Error("parameters.centralized_init_repo_failed", "workspace_id", wsID, "error", err)
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": false,
-					"error":   err.Error(),
+					"error":   "failed initializing centralized repository configuration",
 				})
 				return
 			}
@@ -807,10 +832,11 @@ func (c *ParametersController) handleCentralizedInit(w http.ResponseWriter, r *h
 		}
 
 		if err := c.centralizedConfigSvc.InitCentralizedConfig(r.Context(), wsID.String(), teamID, branch); err != nil {
+			slog.Error("parameters.centralized_init_failed", "workspace_id", wsID, "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"success": false,
-				"error":   err.Error(),
+				"error":   "failed initializing centralized configuration",
 			})
 			return
 		}
@@ -858,10 +884,11 @@ func (c *ParametersController) handleCentralizedSync(w http.ResponseWriter, r *h
 				CentralRepositoryID: repoID,
 			})
 			if err != nil {
+				slog.Error("parameters.centralized_sync_repo_failed", "workspace_id", wsID, "error", err)
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": false,
-					"error":   err.Error(),
+					"error":   "failed synchronizing centralized repository configuration",
 				})
 				return
 			}
@@ -874,10 +901,11 @@ func (c *ParametersController) handleCentralizedSync(w http.ResponseWriter, r *h
 		}
 
 		if err := c.centralizedConfigSvc.SyncRepositoryConfig(r.Context(), wsID.String(), teamID); err != nil {
+			slog.Error("parameters.centralized_sync_failed", "workspace_id", wsID, "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"success": false,
-				"error":   err.Error(),
+				"error":   "failed synchronizing centralized configuration",
 			})
 			return
 		}
@@ -915,10 +943,11 @@ func (c *ParametersController) handleCentralizedConfigInit(w http.ResponseWriter
 
 	if c.centralizedConfigSvc != nil && wsID != uuid.Nil {
 		if err := c.centralizedConfigSvc.InitCentralizedConfig(r.Context(), wsID.String(), teamID, branch); err != nil {
+			slog.Error("parameters.centralized_config_init_failed", "workspace_id", wsID, "error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"statusCode": http.StatusInternalServerError,
-				"error":      err.Error(),
+				"error":      "failed initializing centralized configuration",
 			})
 			return
 		}
@@ -963,11 +992,12 @@ func (c *ParametersController) handleCentralizedConfigDownload(w http.ResponseWr
 
 	files, err := c.centralizedConfigSvc.DownloadConfig(r.Context(), wsID.String(), teamID)
 	if err != nil {
+		slog.Error("parameters.centralized_config_download_failed", "workspace_id", wsID, "error", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"statusCode": http.StatusInternalServerError,
-			"error":      err.Error(),
+			"error":      "failed downloading centralized configuration",
 		})
 		return
 	}

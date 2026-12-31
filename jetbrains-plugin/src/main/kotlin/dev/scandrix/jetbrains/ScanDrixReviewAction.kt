@@ -144,10 +144,18 @@ class ScanDrixReviewAction : AnAction() {
         }.queue()
     }
 
+    private fun escapeHtml(raw: String): String =
+        raw
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;")
+
     private fun notify(project: com.intellij.openapi.project.Project, msg: String, kind: NotificationType) {
         NotificationGroupManager.getInstance()
             .getNotificationGroup("ScanDrix Notifications")
-            .createNotification(msg, kind)
+            .createNotification(escapeHtml(msg), kind)
             .notify(project)
     }
 }

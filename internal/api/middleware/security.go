@@ -186,8 +186,12 @@ func isAllowedCSRFOrigin(origin string, _ *http.Request, allowedMap map[string]b
 	if allowedMap[originNorm] {
 		return true
 	}
-	return originNorm == "https://scandrix.dev" ||
-		(strings.HasPrefix(originNorm, "https://") && strings.HasSuffix(originNorm, ".scandrix.dev"))
+	switch originNorm {
+	case "https://scandrix.dev", "https://www.scandrix.dev", "https://app.scandrix.dev":
+		return true
+	default:
+		return false
+	}
 }
 
 func extractOriginPrefix(rawURL string) string {

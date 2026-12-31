@@ -33,6 +33,7 @@ func TestConfigDefaultsAndOverrides(t *testing.T) {
 	t.Setenv("MCP_MANAGER_SECRET", testSecret)
 	t.Setenv("JWT_SECRET", generateRandomTestKey())
 	t.Setenv("API_MCP_MANAGER_CORS_ORIGINS", "http://localhost:3000, https://app.scandrix.io")
+	t.Setenv("API_DOCS_ENABLED", "true")
 	t.Setenv("MCP_DOCS_USER", "secureuser")
 	t.Setenv("MCP_DOCS_PASSWORD", "securepass")
 	t.Setenv("SCANDRIX_MCP_SERVER_URL", "https://custom-mcp.scandrix.io")

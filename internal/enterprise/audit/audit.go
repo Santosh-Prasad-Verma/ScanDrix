@@ -82,8 +82,14 @@ func (l *AuditLogger) Record(ctx context.Context, event AuditEvent) error {
 
 // ToCEF formats the audit event into standard Common Event Format (CEF) for SIEM ingest.
 func (e *AuditEvent) ToCEF() string {
+	action := sanitizeCEFHeader(string(e.Action))
 	return fmt.Sprintf("CEF:0|Scandrix|CoreEngine|1.0|%s|%s|5|src=%s suser=%s cs1Label=WorkspaceID cs1=%s cs2Label=TargetID cs2=%s",
-		e.Action, e.Action, e.IPAddress, e.ActorEmail, e.WorkspaceID, e.TargetID,
+		action,
+		action,
+		sanitizeCEFExtension(e.IPAddress),
+		sanitizeCEFExtension(e.ActorEmail),
+		sanitizeCEFExtension(e.WorkspaceID.String()),
+		sanitizeCEFExtension(e.TargetID),
 	)
 }
 

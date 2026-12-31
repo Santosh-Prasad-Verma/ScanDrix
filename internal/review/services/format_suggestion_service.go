@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/scandrix/backend/internal/review"
 	"github.com/scandrix/backend/internal/review/domain"
 )
 
@@ -335,7 +336,7 @@ func (s *FormatSuggestionContentService) BuildCommentBody(
 		sb.WriteString(fmt.Sprintf("<div align=\"right\"><sub>🛡️ %s &bull; <a href=\"https://scandrix.dev\">ScanDrix</a></sub></div>", s.tr(opts.Locale, "slsa_verified")))
 	}
 
-	return strings.TrimSpace(sb.String())
+	return review.SanitizeMarkdownComment(strings.TrimSpace(sb.String()))
 }
 
 func (s *FormatSuggestionContentService) renderBadgesRow(sug *domain.CodeSuggestion, locale LanguageLocale) string {

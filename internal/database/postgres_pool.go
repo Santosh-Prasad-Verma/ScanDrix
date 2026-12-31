@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strconv"
@@ -92,7 +93,64 @@ func NewPostgresPool(ctx context.Context, poolerURL string) (*pgxpool.Pool, erro
 		return nil, fmt.Errorf("failed connecting to PostgreSQL database: %w", err)
 	}
 
+	if err := validateRuntimeRolePrivileges(pingCtx, pool); err != nil {
+		pool.Close()
+		return nil, err
+	}
+
 	return pool, nil
+}
+
+func resolveRuntimeEnvironment() string {
+	candidates := []string{
+		strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("ENVIRONMENT"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("SCANDRIX_ENV"))),
+		strings.ToLower(strings.TrimSpace(os.Getenv("GO_ENV"))),
+	}
+	for _, c := range candidates {
+		if c == "production" || c == "prod" {
+			return "production"
+		}
+	}
+	for _, c := range candidates {
+		if c == "staging" || c == "stage" {
+			return "staging"
+		}
+	}
+	for _, c := range candidates {
+		if c != "" {
+			return c
+		}
+	}
+	return "development"
+}
+
+func checkRuntimeRolePrivileges(env string, rolSuper, rolBypassRLS bool) error {
+	isDeployed := env == "production" || env == "staging"
+	if !rolSuper && !rolBypassRLS {
+		return nil
+	}
+	if isDeployed {
+		return fmt.Errorf("database role privilege violation in %s: current_user must not have SUPERUSER (%t) or BYPASSRLS (%t)", env, rolSuper, rolBypassRLS)
+	}
+	slog.Warn("Database runtime role has elevated RLS-bypassing privileges",
+		"env", env, "rolsuper", rolSuper, "rolbypassrls", rolBypassRLS)
+	return nil
+}
+
+func validateRuntimeRolePrivileges(ctx context.Context, pool *pgxpool.Pool) error {
+	env := resolveRuntimeEnvironment()
+	var rolSuper, rolBypassRLS bool
+	err := pool.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&rolSuper, &rolBypassRLS)
+	if err != nil {
+		if env == "production" || env == "staging" {
+			return fmt.Errorf("failed verifying database runtime role privileges in %s: %w", env, err)
+		}
+		slog.Warn("Unable to verify database runtime role privileges", "env", env, "error", err)
+		return nil
+	}
+	return checkRuntimeRolePrivileges(env, rolSuper, rolBypassRLS)
 }
 
 // WithTenantTx executes a tenant-scoped operation inside an explicit transaction block

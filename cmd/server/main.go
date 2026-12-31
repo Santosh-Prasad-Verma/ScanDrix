@@ -460,7 +460,7 @@ func main() {
 	if artifactStorage != nil {
 		retentionArtifactDeleter = artifactStorage
 	}
-	cronScheduler.Register(retention.NewPurgeCronJob(retention.NewPurger(dbClient, nil).WithArtifactStore(retentionArtifactDeleter), 1*time.Hour))
+	cronScheduler.Register(retention.NewPurgeCronJob(retention.NewPurger(dbClient, nil).WithArtifactStore(retentionArtifactDeleter).WithCacheFlusher(repo), 1*time.Hour))
 	cronScheduler.Register(cron.NewRepoReportCron(repo, 24*time.Hour, 15))
 	scmResolverForCron := apiservices.NewSCMContextResolver(repo, scmProviders, ghTokenRotator)
 	cronScheduler.Register(cron.NewSecurityScanScheduler(repo, 5*time.Minute, func(sCtx context.Context, wsID, repoID, scanID uuid.UUID, mode string, modelID *string, maxUsd *float64, maxTokens *int64) {

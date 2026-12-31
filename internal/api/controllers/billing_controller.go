@@ -179,9 +179,7 @@ func NewBillingController(
 	if sec == "" {
 		sec = os.Getenv("BILLING_WEBHOOK_SECRET")
 	}
-	if sec == "" {
-		sec = os.Getenv("RAZORPAY_WEBHOOK_SECRET")
-	}
+	// Do not fall back to RAZORPAY_WEBHOOK_SECRET: internal billing webhooks require a distinct secret.
 	var mailSender mailer.EmailSender
 	var mailBaseURL string
 	if billingSvc != nil {
@@ -579,12 +577,20 @@ func (c *BillingController) HandleUpdateCreditAutoTopUp(w http.ResponseWriter, r
 		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_PAYLOAD", "invalid auto top-up payload")
 		return
 	}
-	if req.ThresholdUsd != nil && (*req.ThresholdUsd < 1 || *req.ThresholdUsd > 1000) {
+	if req.ThresholdUsd != nil && (math.IsNaN(*req.ThresholdUsd) || math.IsInf(*req.ThresholdUsd, 0) || *req.ThresholdUsd < 1 || *req.ThresholdUsd > 1000) {
 		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_THRESHOLD", "thresholdUsd must be between 1 and 1000")
 		return
 	}
-	if req.AmountUsd != nil && (*req.AmountUsd < 5 || *req.AmountUsd > 500) {
+	if req.AmountUsd != nil && (math.IsNaN(*req.AmountUsd) || math.IsInf(*req.AmountUsd, 0) || *req.AmountUsd < 5 || *req.AmountUsd > 500) {
 		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_AMOUNT", "amountUsd must be between 5 and 500")
+		return
+	}
+	if req.MonthlyLimitUsd != nil && (math.IsNaN(*req.MonthlyLimitUsd) || math.IsInf(*req.MonthlyLimitUsd, 0) || *req.MonthlyLimitUsd < 5 || *req.MonthlyLimitUsd > 50000) {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_MONTHLY_LIMIT", "monthlyLimitUsd must be between 5 and 50000")
+		return
+	}
+	if req.MonthlyLimitUsd != nil && req.AmountUsd != nil && *req.MonthlyLimitUsd < *req.AmountUsd {
+		writeBillingCodeError(w, http.StatusBadRequest, "INVALID_MONTHLY_LIMIT", "monthlyLimitUsd must be at least amountUsd")
 		return
 	}
 	updated, uErr := c.db.UpsertCreditAutoTopUp(r.Context(), wsID, req.Enabled, req.ThresholdUsd, req.AmountUsd, req.MonthlyLimitUsd)

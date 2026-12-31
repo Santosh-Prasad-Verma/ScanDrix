@@ -114,7 +114,7 @@ func (s *BillingService) CheckoutReadiness() (bool, string) {
 		return false, "RAZORPAY_KEY_SECRET is missing"
 	}
 	if err := s.rejectTestCredentialsInProduction(); err != nil {
-		return false, "RAZORPAY_KEY_ID uses rzp_test_* in production without SCANDRIX_ALLOW_TEST_BILLING=true"
+		return false, err.Error()
 	}
 	return true, "ready"
 }
@@ -162,9 +162,9 @@ func (s *BillingService) CancelWorkspaceSubscription(
 		razorpaySubID = strings.TrimSpace(subRec.SubscriptionID)
 	}
 	if razorpaySubID == "" && s.repo.Client() != nil && s.repo.Client().Pool != nil {
-		_ = s.repo.Client().ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
+		if qErr := s.repo.Client().ExecWithTenant(ctx, wsID, func(tx pgx.Tx) error {
 			var orderID string
-			if qErr := tx.QueryRow(ctx, `
+			if err := tx.QueryRow(ctx, `
 				SELECT order_id
 				FROM billing_transactions
 				WHERE workspace_id = $1
@@ -172,16 +172,28 @@ func (s *BillingService) CancelWorkspaceSubscription(
 				  AND LOWER(status) IN ('paid', 'captured', 'active')
 				ORDER BY created_at DESC
 				LIMIT 1
-			`, wsID).Scan(&orderID); qErr == nil && strings.HasPrefix(orderID, "sub_order_") {
+			`, wsID).Scan(&orderID); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			if strings.HasPrefix(orderID, "sub_order_") {
 				razorpaySubID = strings.TrimPrefix(orderID, "sub_order_")
 			}
 			return nil
-		})
+		}); qErr != nil {
+			return CancelSubscriptionResult{}, fmt.Errorf("failed looking up active razorpay subscription: %w", qErr)
+		}
 	}
-	if razorpaySubID != "" && s.client != nil && s.keyID != "" && s.keySecret != "" {
+	if razorpaySubID != "" {
+		if s.client == nil || s.keyID == "" || s.keySecret == "" {
+			return CancelSubscriptionResult{}, errors.New("razorpay client not configured to cancel active recurring subscription")
+		}
 		if cErr := s.client.CancelSubscription(ctx, razorpaySubID, cancelAtCycleEnd); cErr != nil {
-			slog.Warn("Razorpay subscription cancellation returned warning; proceeding with DB cancellation scheduling",
+			slog.Error("Razorpay subscription cancellation failed; aborting DB cancellation",
 				"workspace_id", wsID, "subscription_id", razorpaySubID, "error", cErr)
+			return CancelSubscriptionResult{}, fmt.Errorf("failed cancelling subscription at payment provider: %w", cErr)
 		}
 	}
 
@@ -296,6 +308,7 @@ func (s *BillingService) sendPaymentInvoiceToOwner(
 	}
 	recipientEmail := ""
 	recipientName := "Subscriber"
+	dbOwnerNameFound := false
 	orgName := string(planTier) + " Workspace"
 
 	if s.repo != nil {
@@ -305,6 +318,7 @@ func (s *BillingService) sendPaymentInvoiceToOwner(
 		}
 		if name != "" {
 			recipientName = name
+			dbOwnerNameFound = true
 		}
 		lic, _ := s.repo.GetActiveLicense(ctx, wsID)
 		if lic != nil && lic.OrganizationName != "" {
@@ -314,7 +328,7 @@ func (s *BillingService) sendPaymentInvoiceToOwner(
 	if recipientEmail == "" && recipientEmailParam != "" {
 		recipientEmail = recipientEmailParam
 	}
-	if recipientNameParam != "" {
+	if !dbOwnerNameFound && recipientNameParam != "" {
 		recipientName = recipientNameParam
 	}
 	if recipientEmail == "" {
@@ -523,6 +537,9 @@ func (s *BillingService) ResolvePlanSubtotal(ctx context.Context, plan license.L
 	curr = strings.ToUpper(strings.TrimSpace(currency))
 	if curr == "" {
 		curr = "INR"
+	}
+	if curr != "INR" && curr != "USD" {
+		return normTier, curr, "", 0, 0, fmt.Errorf("unsupported currency: %s (only INR and USD are supported)", currency)
 	}
 	interval = strings.ToLower(strings.TrimSpace(billingInterval))
 	if interval == "" {

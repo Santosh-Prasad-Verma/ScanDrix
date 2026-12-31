@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -483,7 +482,7 @@ func (r *CascadeResolver) ResolveSevenStep(ctx context.Context, input SevenStepR
 	}
 
 	if repoInRepo != nil && strings.TrimSpace(repoInRepo.RemoteConfigURL) != "" {
-		remoteCfg, warnings, err := r.parser.FetchRemoteConfig(ctx, repoInRepo.RemoteConfigURL, &http.Client{Timeout: 5 * time.Second})
+		remoteCfg, warnings, err := r.parser.FetchRemoteConfig(ctx, repoInRepo.RemoteConfigURL, nil)
 		result.Warnings = append(result.Warnings, warnings...)
 		if err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("failed remote_config fetch (%s): %v", repoInRepo.RemoteConfigURL, err))

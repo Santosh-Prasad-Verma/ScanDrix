@@ -2,12 +2,14 @@ package finetuning
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scandrix/backend/internal/llm"
 )
 
 // FeedbackStatus indicates developer sentiment on an AI code review finding.
@@ -53,30 +55,66 @@ func NewFineTuningDatasetBuilder() *FineTuningDatasetBuilder {
 	}
 }
 
-// RecordSample adds a reviewed code suggestion with developer feedback.
+// RecordSample adds a reviewed code suggestion with developer feedback scoped to a workspace.
 func (b *FineTuningDatasetBuilder) RecordSample(sample ReviewSuggestionTrainingSample) {
+	if sample.WorkspaceID == uuid.Nil {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.samples = append(b.samples, sample)
 }
 
-// ExportJSONL filters accepted samples and writes OpenAI-compatible fine-tuning JSONL to a writer.
+// ExportJSONLForWorkspace filters accepted samples strictly for workspaceID, redacts secrets,
+// and writes OpenAI-compatible fine-tuning JSONL to a writer.
+func (b *FineTuningDatasetBuilder) ExportJSONLForWorkspace(workspaceID uuid.UUID, w io.Writer) (int, error) {
+	if workspaceID == uuid.Nil {
+		return 0, errors.New("workspace_id is required for fine-tuning JSONL export")
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return writeRedactedJSONL(b.samples, workspaceID, w)
+}
+
+// ExportJSONL refuses mixed-tenant or unscoped datasets and otherwise writes secret-redacted JSONL.
+// Prefer ExportJSONLForWorkspace for explicit tenant scoping.
 func (b *FineTuningDatasetBuilder) ExportJSONL(w io.Writer) (int, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	count := 0
+	var targetWS uuid.UUID
 	for _, s := range b.samples {
-		// Only train models on accepted suggestions
 		if s.Status != FeedbackAccepted {
+			continue
+		}
+		if s.WorkspaceID == uuid.Nil {
+			return 0, errors.New("unscoped fine-tuning sample refused; workspace_id is required")
+		}
+		if targetWS == uuid.Nil {
+			targetWS = s.WorkspaceID
+		} else if s.WorkspaceID != targetWS {
+			return 0, errors.New("cross-tenant fine-tuning export refused; use ExportJSONLForWorkspace")
+		}
+	}
+	if targetWS == uuid.Nil {
+		return 0, nil
+	}
+	return writeRedactedJSONL(b.samples, targetWS, w)
+}
+
+func writeRedactedJSONL(samples []ReviewSuggestionTrainingSample, workspaceID uuid.UUID, w io.Writer) (int, error) {
+	count := 0
+	for _, s := range samples {
+		if s.Status != FeedbackAccepted || s.WorkspaceID != workspaceID {
 			continue
 		}
 
 		entry := ChatFineTuningEntry{
 			Messages: []OpenAIMessage{
-				{Role: "system", Content: s.SystemPrompt},
-				{Role: "user", Content: fmt.Sprintf("Review the following code diff:\n\n%s", s.InputCodeDiff)},
-				{Role: "assistant", Content: s.ExpectedSuggestion},
+				{Role: "system", Content: llm.RedactSecrets(s.SystemPrompt)},
+				{Role: "user", Content: fmt.Sprintf("Review the following code diff:\n\n%s", llm.RedactSecrets(s.InputCodeDiff))},
+				{Role: "assistant", Content: llm.RedactSecrets(s.ExpectedSuggestion)},
 			},
 		}
 

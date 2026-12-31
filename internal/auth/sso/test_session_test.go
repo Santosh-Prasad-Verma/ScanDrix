@@ -271,8 +271,20 @@ func TestSEC009_WorkbenchRejectsUnsignedSAMLAndFakeOIDCCode(t *testing.T) {
 		t.Fatalf("expected nonce mismatch to fail closed, got %+v err=%v", resBadNonce, err)
 	}
 
-	nonceToSign = confOIDC.Nonce
-	resGood, err := oidcWB.VerifyOIDCCallback(ctx, confOIDC.SessionID, "auth_code_ok", "", "")
+	// Single-use session: replaying the consumed session must be rejected.
+	if _, replayErr := oidcWB.VerifyOIDCCallback(ctx, confOIDC.SessionID, "auth_code_ok", "", ""); replayErr == nil {
+		t.Fatal("expected replayed SSO test session callback to be rejected")
+	}
+
+	confOIDCGood, _ := oidcWB.CreateSessionWithConfig(ctx, uuid.New(), sso.ProviderTypeOIDC, idpURL+"/authorize", []string{"acme.test"}, "owner@acme.test", sso.SSOTestConfig{
+		OIDCIssuer:  idpURL,
+		ClientID:    "cid-1",
+		TokenURL:    idpURL + "/token",
+		JWKSURI:     idpURL + "/jwks",
+		RedirectURI: "https://app.scandrix.dev/api/v1/auth/sso/test-connection/callback",
+	})
+	nonceToSign = confOIDCGood.Nonce
+	resGood, err := oidcWB.VerifyOIDCCallback(ctx, confOIDCGood.SessionID, "auth_code_ok", "", "")
 	if err != nil || resGood.Status != sso.TestSessionStatusSuccess || resGood.Attributes == nil || resGood.Attributes.Email != "alice@acme.test" {
 		t.Fatalf("expected verified OIDC ID token callback to succeed with email claim, got %+v err=%v", resGood, err)
 	}

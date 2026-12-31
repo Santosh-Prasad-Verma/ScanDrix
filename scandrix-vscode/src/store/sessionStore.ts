@@ -5,30 +5,14 @@ const KEY_CHECKPOINTS = 'scandrix.checkpoints.v1';
 const KEY_SESSIONS = 'scandrix.sessions.v1';
 const KEY_CLI_PROMPTED = 'scandrix.cliBootstrapPrompted.v1';
 const MAX_SESSIONS_PER_REPO = 20;
-const MAX_SNAPSHOT_SESSIONS_PER_REPO = 3;
-const MAX_SNAPSHOT_FIELD_CHARS = 64 * 1024;
 
-function trimSessionSnapshots(sessions: PersistedReviewSession[]): PersistedReviewSession[] {
-  const perRepoIdx = new Map<string, number>();
-  return sessions.map((s) => {
-    const idx = perRepoIdx.get(s.repoRoot) ?? 0;
-    perRepoIdx.set(s.repoRoot, idx + 1);
-    const keepSnapshots = idx < MAX_SNAPSHOT_SESSIONS_PER_REPO;
-    return {
-      ...s,
-      findings: s.findings.map((f) => {
-        if (!keepSnapshots) {
-          const { beforeText: _b, afterText: _a, ...rest } = f;
-          return rest;
-        }
-        return {
-          ...f,
-          beforeText: f.beforeText && f.beforeText.length <= MAX_SNAPSHOT_FIELD_CHARS ? f.beforeText : undefined,
-          afterText: f.afterText && f.afterText.length <= MAX_SNAPSHOT_FIELD_CHARS ? f.afterText : undefined,
-        };
-      }),
-    };
-  });
+function stripSessionSnapshots(sessions: PersistedReviewSession[]): PersistedReviewSession[] {
+  // Never persist raw before/after source snapshots into unencrypted workspaceState (state.vscdb);
+  // live in-memory findings still drive Reviewed Diff preview and Quick Fix during the session.
+  return sessions.map((s) => ({
+    ...s,
+    findings: s.findings.map(({ beforeText: _b, afterText: _a, ...rest }) => rest),
+  }));
 }
 
 export class SessionStore {
@@ -85,7 +69,7 @@ export class SessionStore {
       return true;
     });
 
-    await this.workspaceState.update(KEY_SESSIONS, trimSessionSnapshots(bounded));
+    await this.workspaceState.update(KEY_SESSIONS, stripSessionSnapshots(bounded));
   }
 
   async updateFindingStatus(reviewId: string, findingId: string, status: LocalFindingStatus): Promise<void> {

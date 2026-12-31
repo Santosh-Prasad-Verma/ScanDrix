@@ -73,9 +73,31 @@ func TestMCPAuthGuard_RejectsAlgNoneAndMissingExpiration(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts valid HS256 JWT with exp and organizationId", func(t *testing.T) {
+	t.Run("rejects HS256 JWT without explicit legacy opt-in", func(t *testing.T) {
 		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 			"organizationId": "org-1",
+			"role":           "MEMBER",
+			"exp":            time.Now().Add(time.Hour).Unix(),
+		})
+		signed, err := tok.SignedString([]byte(secret))
+		if err != nil {
+			t.Fatalf("sign hs256 token: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/mcp/status", nil)
+		req.Header.Set("Authorization", "Bearer "+signed)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 when HS256 legacy opt-in is disabled, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("accepts valid HS256 JWT with explicit opt-in, exp, organizationId, and role", func(t *testing.T) {
+		t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
+		optInHandler := mcpapi.AuthGuard(secret)(next)
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"organizationId": "org-1",
+			"role":           "MEMBER",
 			"exp":            time.Now().Add(time.Hour).Unix(),
 		})
 		signed, err := tok.SignedString([]byte(secret))
@@ -85,9 +107,52 @@ func TestMCPAuthGuard_RejectsAlgNoneAndMissingExpiration(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/mcp/status", nil)
 		req.Header.Set("Authorization", "Bearer "+signed)
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		optInHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for valid JWT, got %d: %s", rec.Code, rec.Body.String())
+			t.Fatalf("expected 200 for valid JWT with legacy opt-in, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("rejects JWT missing role claim on protected routes", func(t *testing.T) {
+		t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
+		optInHandler := mcpapi.AuthGuard(secret)(next)
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"organizationId": "org-1",
+			"exp":            time.Now().Add(time.Hour).Unix(),
+		})
+		signed, err := tok.SignedString([]byte(secret))
+		if err != nil {
+			t.Fatalf("sign token without role: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/mcp/status", nil)
+		req.Header.Set("Authorization", "Bearer "+signed)
+		rec := httptest.NewRecorder()
+		optInHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for JWT missing role claim, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("requires issuer in production", func(t *testing.T) {
+		t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("MCP_JWT_ISSUER", "")
+		prodHandler := mcpapi.AuthGuard(secret)(next)
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"organizationId": "org-1",
+			"role":           "MEMBER",
+			"exp":            time.Now().Add(time.Hour).Unix(),
+		})
+		signed, err := tok.SignedString([]byte(secret))
+		if err != nil {
+			t.Fatalf("sign prod token: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/mcp/status", nil)
+		req.Header.Set("Authorization", "Bearer "+signed)
+		rec := httptest.NewRecorder()
+		prodHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 in production without MCP_JWT_ISSUER, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
 }
@@ -165,6 +230,7 @@ func TestMCPRouter_ConnectionConfigMovedToInternalHMACAndRBACEnforced(t *testing
 		return s
 	}
 
+	t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
 	r := mcpapi.NewRouter(mcpapi.RouterConfig{
 		Handler:        &mcpapi.MCPHandler{},
 		JWTSecret:      jwtSecret,

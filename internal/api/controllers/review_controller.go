@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -131,11 +133,21 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 	var planTier string = "COMMUNITY"
 	if c.repo != nil {
 		planDetails, err := c.repo.GetWorkspacePlanDetails(r.Context(), wsID)
-		if err == nil && planDetails != nil {
+		if err != nil {
+			slog.Error("Failed loading workspace plan details for review trigger", "workspace_id", wsID, "error", err)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "failed to verify workspace plan limits", nil)
+			return
+		}
+		if planDetails != nil {
 			planTier = planDetails.PlanTier
 			if planDetails.MaxConcurrentReviews > 0 {
 				activeCount, countErr := c.repo.CountActiveReviews(r.Context(), wsID)
-				if countErr == nil && activeCount >= planDetails.MaxConcurrentReviews {
+				if countErr != nil {
+					slog.Error("Failed counting active reviews for workspace quota", "workspace_id", wsID, "error", countErr)
+					writeJSONError(w, r, http.StatusServiceUnavailable, "failed to verify concurrent review quota", nil)
+					return
+				}
+				if activeCount >= planDetails.MaxConcurrentReviews {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusTooManyRequests)
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -154,31 +166,50 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 	reviewID := uuid.New()
 
 	// Resolve tracked repository and optional PR metadata/diff for real repo triggers.
+	// Always derive repo ID, namespace slug, and external ID from the DB record.
 	repoID := req.RepositoryID
+	reqExtID := strings.TrimSpace(req.RepositoryExternalID)
+	reqNamespace := strings.TrimSpace(req.RepoNamespace)
+	hasRepoSelector := repoID != uuid.Nil || reqExtID != "" || reqNamespace != ""
 	var matchedRepo *models.TrackedRepository
 	if c.repo != nil {
-		if repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID); listErr == nil {
-			for i := range repos {
-				tr := &repos[i]
-				if repoID != uuid.Nil && tr.ID == repoID {
-					matchedRepo = tr
-					break
-				}
-				if req.RepositoryExternalID != "" && tr.ExternalID == req.RepositoryExternalID {
-					matchedRepo = tr
-					break
-				}
-				if req.RepoNamespace != "" && strings.EqualFold(tr.NamespacePath, req.RepoNamespace) {
-					matchedRepo = tr
-					break
-				}
+		repos, listErr := c.repo.ListTrackedRepositories(r.Context(), wsID)
+		if listErr != nil {
+			slog.Error("Failed listing tracked repositories for review trigger", "workspace_id", wsID, "error", listErr)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "failed to verify tracked repository", nil)
+			return
+		}
+		for i := range repos {
+			tr := &repos[i]
+			if repoID != uuid.Nil && tr.ID == repoID {
+				matchedRepo = tr
+				break
 			}
-			if matchedRepo != nil {
-				repoID = matchedRepo.ID
-			} else if repoID == uuid.Nil && len(repos) > 0 {
-				matchedRepo = &repos[0]
-				repoID = matchedRepo.ID
+			if repoID == uuid.Nil && reqExtID != "" && tr.ExternalID == reqExtID {
+				matchedRepo = tr
+				break
 			}
+			if repoID == uuid.Nil && reqExtID == "" && reqNamespace != "" && strings.EqualFold(tr.NamespacePath, reqNamespace) {
+				matchedRepo = tr
+				break
+			}
+		}
+		if matchedRepo != nil {
+			if reqNamespace != "" && !strings.EqualFold(reqNamespace, strings.TrimSpace(matchedRepo.NamespacePath)) {
+				writeJSONError(w, r, http.StatusForbidden, "repository namespace does not match tracked repository", nil)
+				return
+			}
+			if reqExtID != "" && strings.TrimSpace(matchedRepo.ExternalID) != "" && reqExtID != strings.TrimSpace(matchedRepo.ExternalID) {
+				writeJSONError(w, r, http.StatusForbidden, "repository external id does not match tracked repository", nil)
+				return
+			}
+			repoID = matchedRepo.ID
+		} else if hasRepoSelector {
+			writeJSONError(w, r, http.StatusNotFound, "tracked repository not found in workspace", nil)
+			return
+		} else if len(repos) > 0 {
+			matchedRepo = &repos[0]
+			repoID = matchedRepo.ID
 		}
 		if repoID == uuid.Nil {
 			if tr, err := c.repo.TrackRepository(r.Context(), wsID, models.ProviderGitHub, "manual-scan", "workspace/manual-review", "main"); err == nil && tr != nil {
@@ -188,12 +219,11 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	repoNamespace := strings.TrimSpace(req.RepoNamespace)
-	if repoNamespace == "" && matchedRepo != nil && matchedRepo.NamespacePath != "" {
-		repoNamespace = matchedRepo.NamespacePath
-	}
-	if repoNamespace == "" {
-		repoNamespace = "api-triggered"
+	repoNamespace := "api-triggered"
+	if matchedRepo != nil && strings.TrimSpace(matchedRepo.NamespacePath) != "" {
+		repoNamespace = strings.TrimSpace(matchedRepo.NamespacePath)
+	} else if c.repo == nil && reqNamespace != "" {
+		repoNamespace = reqNamespace
 	}
 
 	var providerModel models.SCMProvider
@@ -267,9 +297,13 @@ func (c *ReviewController) handleTriggerReview(w http.ResponseWriter, r *http.Re
 					writeJSONError(w, r, http.StatusUnprocessableEntity, "GitLab integration token could not be decrypted or is missing", nil)
 					return
 				}
-				extID := req.RepositoryExternalID
-				if matchedRepo != nil && matchedRepo.ExternalID != "" {
-					extID = matchedRepo.ExternalID
+				extID := ""
+				if matchedRepo != nil {
+					extID = strings.TrimSpace(matchedRepo.ExternalID)
+				}
+				if extID == "" {
+					writeJSONError(w, r, http.StatusUnprocessableEntity, "GitLab repository external ID is missing", nil)
+					return
 				}
 				if enrichErr := c.enrichGitLabMRDetails(r.Context(), token, extID, &req); enrichErr != nil {
 					slog.Warn("GitLab MR diff enrichment failed", "repo", repoNamespace, "mr", req.PullNumber, "error", enrichErr)
@@ -651,8 +685,24 @@ func (c *ReviewController) handleListFindings(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	pagination := ParsePagination(r, PaginationOptions{DefaultLimit: 100, MaxLimit: 500})
+	total := len(findings)
+	paged := findings
+	if pagination.Offset >= total {
+		paged = []models.CodeFinding{}
+	} else {
+		end := pagination.Offset + pagination.Limit
+		if end > total {
+			end = total
+		}
+		paged = findings[pagination.Offset:end]
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(findings)
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	w.Header().Set("X-Page", strconv.Itoa(pagination.Page))
+	w.Header().Set("X-Limit", strconv.Itoa(pagination.Limit))
+	_ = json.NewEncoder(w).Encode(paged)
 }
 
 func (c *ReviewController) handleDismissFinding(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +846,11 @@ func (c *ReviewController) enrichGitHubPRDetails(ctx context.Context, token, rep
 	if baseURL == "" {
 		baseURL = "https://api.github.com"
 	}
-	metaURL := fmt.Sprintf("%s/repos/%s/pulls/%d", baseURL, repoFullName, req.PullNumber)
+	parts := strings.Split(strings.TrimSpace(repoFullName), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." {
+		return fmt.Errorf("invalid GitHub repository path")
+	}
+	metaURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", baseURL, url.PathEscape(parts[0]), url.PathEscape(parts[1]), req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed constructing GitHub metadata request: %w", err)
@@ -875,7 +929,12 @@ func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, pro
 	if baseURL == "" {
 		baseURL = "https://gitlab.com/api/v4"
 	}
-	metaURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d", baseURL, projectID, req.PullNumber)
+	trimmedProjectID := strings.TrimSpace(projectID)
+	if trimmedProjectID == "" || trimmedProjectID == "." || trimmedProjectID == ".." {
+		return fmt.Errorf("invalid GitLab project identifier")
+	}
+	escapedProjectID := url.PathEscape(trimmedProjectID)
+	metaURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d", baseURL, escapedProjectID, req.PullNumber)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed constructing GitLab metadata request: %w", err)
@@ -919,7 +978,7 @@ func (c *ReviewController) enrichGitLabMRDetails(ctx context.Context, token, pro
 	}
 	resp.Body.Close()
 
-	changesURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/changes", baseURL, projectID, req.PullNumber)
+	changesURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/changes", baseURL, escapedProjectID, req.PullNumber)
 	changesReq, err := http.NewRequestWithContext(ctx, http.MethodGet, changesURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed constructing GitLab changes request: %w", err)

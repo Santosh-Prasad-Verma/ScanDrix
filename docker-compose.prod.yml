@@ -38,7 +38,7 @@ services:
     restart: "no"
     entrypoint: ["/app/bin/scandrix-migrate", "/app/migrations"]
     environment:
-      - DATABASE_URL=${DIRECT_URL:-${DATABASE_URL}}
+      - DATABASE_URL=${DIRECT_URL:?DIRECT_URL (migration owner DSN with sslmode=require) must be provided in .env}
     networks:
       - scandrix-network
 
@@ -56,7 +56,7 @@ services:
     entrypoint: ["/app/bin/scandrix-api"]
     environment:
       - PORT=8080
-      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:?DATABASE_RUNTIME_URL (least-privilege scandrix_runtime DSN with sslmode=require) must be provided in .env}
       # Single-host prod compose runs the bundled `redis` service with --requirepass.
       # (docker-compose.ha.yml overrides REDIS_URL for external Multi-AZ Redis.)
       - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
@@ -64,8 +64,9 @@ services:
       - APP_BASE_URL=${APP_BASE_URL:-https://app.scandrix.dev}
       - API_PUBLIC_URL=${API_PUBLIC_URL:-https://api.scandrix.dev}
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be provided in .env}
+      - GDPR_PSEUDONYM_SECRET=${GDPR_PSEUDONYM_SECRET:?GDPR_PSEUDONYM_SECRET must be distinct from JWT_SECRET}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/livez || exit 1"]
       interval: 15s
@@ -94,11 +95,11 @@ services:
     entrypoint: ["/app/bin/scandrix-webhooks"]
     environment:
       - PORT=8081
-      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:?DATABASE_RUNTIME_URL (least-privilege scandrix_runtime DSN with sslmode=require) must be provided in .env}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8081/livez || exit 1"]
       interval: 15s
@@ -127,7 +128,7 @@ services:
     entrypoint: ["/app/bin/scandrix-worker"]
     environment:
       - HEALTH_PROBE_PORT=8082
-      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be provided in .env}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:?DATABASE_RUNTIME_URL (least-privilege scandrix_runtime DSN with sslmode=require) must be provided in .env}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be provided in .env}@redis:6379/0
       - RABBITMQ_URL=${RABBITMQ_URL:?RABBITMQ_URL must be provided in .env}
     healthcheck:

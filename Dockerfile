@@ -4,7 +4,7 @@
 # download a toolchain at image-build time (AUDIT_REMEDIATION.md F-58).
 # `--platform=$BUILDPLATFORM` builds natively on the runner host without QEMU.
 FROM --platform=$BUILDPLATFORM golang:1.26.0-alpine AS builder
-ENV GOTOOLCHAIN=auto
+ENV GOTOOLCHAIN=local
 
 RUN apk add --no-cache git ca-certificates tzdata
 
@@ -45,11 +45,20 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # Stage 2: Minimal Shared Runtime Base (no Node/npm/Chromium)
 FROM alpine:3.21 AS runner-base
 
-RUN apk add --no-cache ca-certificates tzdata git wget && \
+RUN apk add --no-cache ca-certificates tzdata git wget nodejs npm chromium nss freetype harfbuzz ttf-freefont && \
     addgroup -g 10001 -S scandrix && \
     adduser -u 10001 -S scandrix -G scandrix -h /home/scandrix
 
 WORKDIR /app
+
+# Install headless Playwright Chromium driver for Verify worker runs
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser \
+    VERIFY_RUNNER_PACKAGE_JSON=/app/verify-runner/package.json
+RUN mkdir -p /app/verify-runner && \
+    printf '{"name":"scandrix-verify-runner","private":true}\n' > /app/verify-runner/package.json && \
+    npm install --prefix /app/verify-runner --no-save --no-audit --no-fund playwright-core@1.52.0 && \
+    npm cache clean --force
 
 # Copy compiled binaries, migrations, skills, and license notices from builder
 COPY --from=builder /build/bin/ /app/bin/

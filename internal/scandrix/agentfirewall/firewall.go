@@ -157,14 +157,16 @@ func (f *Firewall) Evaluate(ctx context.Context, req ToolCallRequest) (*Evaluati
 		}, nil
 	}
 
-	// 2. Classify Danger Tier
-	tier := Tier3ActiveProbe
+	// 2. Classify Danger Tier (fail closed: unknown tools require HITL approval)
+	tier := Tier4Mutating
 	if f.readTools[req.ToolName] {
 		tier = Tier1ReadOnly
 	} else if f.computeTools[req.ToolName] {
 		tier = Tier2SafeCompute
 	} else if f.mutatingTools[req.ToolName] {
 		tier = Tier4Mutating
+	} else if req.TargetURL != "" {
+		tier = Tier3ActiveProbe
 	}
 
 	// 3. Evaluate Tier-Specific Policies
@@ -265,7 +267,7 @@ func (f *Firewall) ApproveTicket(ticketID, approver, sigHex string, pubKey ed255
 	if err != nil {
 		return fmt.Errorf("invalid signature hex: %w", err)
 	}
-	msg := fmt.Appendf(nil, "%s:%s:%s", t.ID, t.ToolName, approver)
+	msg := fmt.Appendf(nil, "%s:%s:%s:%s", t.WorkspaceID, t.ID, t.ToolName, approver)
 	if !ed25519.Verify(pubKey, msg, sigBytes) {
 		return errors.New("cryptographic approval signature verification failed")
 	}

@@ -154,7 +154,13 @@ func (r *Repository) CloneIntegrationToTeam(ctx context.Context, wsID, sourceTea
 		`, wsID, sourceTeamID, targetTeamID).Scan(&cnt); err != nil {
 			return err
 		}
-		if cnt < 1 {
+		if sourceTeamID == targetTeamID {
+			if cnt < 1 {
+				return pgx.ErrNoRows
+			}
+			return nil
+		}
+		if cnt < 2 {
 			return pgx.ErrNoRows
 		}
 		_, err := tx.Exec(ctx, `
