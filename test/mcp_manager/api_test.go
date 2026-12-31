@@ -22,6 +22,7 @@ import (
 func createTestJWT(jwtSecret, orgID string) string {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"organizationId": orgID,
+		"role":           "MEMBER",
 		"exp":            time.Now().Add(1 * time.Hour).Unix(),
 	})
 	tokenStr, _ := token.SignedString([]byte(jwtSecret))
@@ -101,6 +102,7 @@ func TestDocsBasicAuth(t *testing.T) {
 }
 
 func TestAuthGuardTenantIsolation(t *testing.T) {
+	t.Setenv("MCP_ALLOW_LEGACY_HS256", "true")
 	jwtSecret := "top-secret-jwt-key-for-testing-12345"
 	router := setupTestRouter(jwtSecret)
 

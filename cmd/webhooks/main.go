@@ -180,6 +180,7 @@ func main() {
 	r.Use(telemetry.MeasureHTTP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(scandrixMiddleware.SecurityHeaders)
 
 	// Prometheus metrics & Health Endpoints (ScanDrix & Cloud Probes)
 	mountWebhooksMetrics(r)

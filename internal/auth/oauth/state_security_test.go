@@ -1,6 +1,8 @@
 package oauth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -29,5 +31,23 @@ func TestOAuthStateTransportRetainsBindingMetadata(t *testing.T) {
 	}
 	if restored.Provider != entry.Provider || !restored.CreatedAt.Equal(entry.CreatedAt) {
 		t.Fatal("distributed state lost provider or expiry metadata")
+	}
+}
+
+func TestOAuthHandoffBindVerification(t *testing.T) {
+	sum := sha256.Sum256([]byte("browser-nonce-abc"))
+	bindHash := hex.EncodeToString(sum[:])
+
+	if !VerifyHandoffBind(bindHash, "browser-nonce-abc") {
+		t.Fatal("expected matching browser binding nonce to pass")
+	}
+	if VerifyHandoffBind(bindHash, "wrong-nonce") {
+		t.Fatal("expected mismatched browser binding nonce to fail")
+	}
+	if VerifyHandoffBind(bindHash, "") {
+		t.Fatal("expected empty browser binding nonce to fail when hash is set")
+	}
+	if !VerifyHandoffBind("", "") {
+		t.Fatal("expected legacy empty hash to allow callers without binding cookie")
 	}
 }

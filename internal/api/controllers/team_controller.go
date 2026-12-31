@@ -503,6 +503,31 @@ func (c *TeamController) handleFirstCreatedTeam(w http.ResponseWriter, r *http.R
 	_ = json.NewEncoder(w).Encode(first)
 }
 
+type teamAuditLogger interface {
+	InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
+}
+
+func (c *TeamController) recordAudit(r *http.Request, wsID uuid.UUID, action, targetType, targetID string, meta map[string]any) {
+	if c == nil || c.repo == nil || wsID == uuid.Nil {
+		return
+	}
+	logger, ok := c.repo.(teamAuditLogger)
+	if !ok || logger == nil {
+		return
+	}
+	actorID, actorEmail := "", ""
+	if p, ok := auth.AccountProfileFromContext(r.Context()); ok && p != nil {
+		if p.ID != uuid.Nil {
+			actorID = p.ID.String()
+		}
+		actorEmail = p.Email
+	}
+	raw, _ := json.Marshal(meta)
+	if err := logger.InsertAuditLog(r.Context(), wsID, actorID, actorEmail, r.RemoteAddr, action, targetType, targetID, raw); err != nil {
+		slog.Warn("team.audit_log_failed", "workspace_id", wsID, "action", action, "target_id", targetID, "error", err)
+	}
+}
+
 func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *http.Request) {
 	wsID, err := auth.WorkspaceFromContext(r.Context())
 	if err != nil {
@@ -540,6 +565,10 @@ func (c *TeamController) handleUpdateTeamMemberRole(w http.ResponseWriter, r *ht
 		writeJSONError(w, r, http.StatusNotFound, "team member not found", nil)
 		return
 	}
+	c.recordAudit(r, wsID, "team.member_role_updated", "team_member", userID.String(), map[string]any{
+		"team_id": teamID.String(),
+		"role":    normRole,
+	})
 	if c.mailer != nil {
 		targetEmail, targetName := resolveMemberEmailAndName(r.Context(), c.repo, wsID, teamID, userID)
 		if targetEmail != "" {
@@ -753,6 +782,10 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 				memberID = *res.UUID
 			}
 			c.recordInvitationMetadata(r.Context(), wsID, teamID, memberID, res.Email, string(req.Role), inviterEmail)
+			c.recordAudit(r, wsID, "team.member_added", "team_member", memberID.String(), map[string]any{
+				"team_id": teamID.String(),
+				"role":    string(req.Role),
+			})
 			c.invalidateTeamCache(r.Context(), wsID)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -800,6 +833,10 @@ func (c *TeamController) handleAddTeamMember(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, r, http.StatusInternalServerError, "failed adding member", nil)
 		return
 	}
+	c.recordAudit(r, wsID, "team.member_added", "team_member", userID.String(), map[string]any{
+		"team_id": teamID.String(),
+		"role":    string(req.Role),
+	})
 	c.invalidateTeamCache(r.Context(), wsID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -842,6 +879,9 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 			writeJSONError(w, r, http.StatusInternalServerError, "failed to delete team member", nil)
 			return
 		}
+		c.recordAudit(r, wsID, "team.member_removed", "team_member", userID.String(), map[string]any{
+			"team_id": teamID.String(),
+		})
 		if c.mailer != nil && targetEmail != "" {
 			_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 			_ = c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
@@ -869,6 +909,9 @@ func (c *TeamController) handleRemoveTeamMember(w http.ResponseWriter, r *http.R
 		writeJSONError(w, r, http.StatusInternalServerError, "failed removing team member", nil)
 		return
 	}
+	c.recordAudit(r, wsID, "team.member_removed", "team_member", userID.String(), map[string]any{
+		"team_id": teamID.String(),
+	})
 	if c.mailer != nil && targetEmail != "" {
 		_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 		_ = c.mailer.SendRoleOrMembershipChangedEmail(r.Context(), targetEmail, templates.RoleOrMembershipChangedDetails{
@@ -1076,6 +1119,9 @@ func (c *TeamController) handleDeleteTeamMemberGeneric(w http.ResponseWriter, r 
 			writeJSONError(w, r, http.StatusBadRequest, err.Error(), nil)
 			return
 		}
+		c.recordAudit(r, wsID, "team.member_removed", "team_member", memberUUID.String(), map[string]any{
+			"remove_all": removeAll,
+		})
 		if c.mailer != nil && targetEmail != "" {
 			_, _, orgName := resolveWorkspaceOwnerAndName(r.Context(), c.repo, wsID)
 			actionLabel := "Removed from team"

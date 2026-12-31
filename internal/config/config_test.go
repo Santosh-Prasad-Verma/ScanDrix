@@ -51,8 +51,16 @@ func TestConfigLoadProductionValidation(t *testing.T) {
 // whole production API is an availability bug.
 //
 // The other requirements in this block (JWT_SECRET, DATABASE_URL, SMTP_HOST) are
+func clearDirectDBEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DIRECT_URL", "")
+	t.Setenv("MIGRATION_DATABASE_URL", "")
+	t.Setenv("DATABASE_URL_UNPOOLED", "")
+}
+
 // genuinely load-bearing and are asserted separately.
 func TestProductionBootsWithoutObjectStorage(t *testing.T) {
+	clearDirectDBEnv(t)
 	for k, v := range map[string]string{
 		"APP_ENV":                 "production",
 		"DATABASE_URL":            "postgres://localhost:5432/db?sslmode=require",
@@ -165,6 +173,7 @@ func TestProductionStillRequiresJWTAndDatabaseAndSMTP(t *testing.T) {
 }
 
 func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -190,6 +199,7 @@ func TestResendAPIKeyFallbackForSMTP(t *testing.T) {
 }
 
 func TestBrevoFallbackForSMTP(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -217,6 +227,7 @@ func TestBrevoFallbackForSMTP(t *testing.T) {
 }
 
 func TestNotificationEmailProviderChainSatifiesProdValidationWithoutSMTP(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -297,6 +308,7 @@ func TestConfigS3PrimaryAndAvatarBucket(t *testing.T) {
 }
 
 func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -337,6 +349,7 @@ func TestConfigRequireEmailVerificationDefaultsTrueInProduction(t *testing.T) {
 }
 
 func TestConfigNoUnsafeProductionFallbacks(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -399,6 +412,7 @@ func TestConfigQueueFailoverHierarchy(t *testing.T) {
 }
 
 func TestProductionBootsWithQueueFallbackOnly(t *testing.T) {
+	clearDirectDBEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db?sslmode=require")
 	t.Setenv("JWT_SECRET", "a-sufficiently-long-test-secret-value")
@@ -419,6 +433,7 @@ func TestProductionBootsWithQueueFallbackOnly(t *testing.T) {
 }
 
 func TestConfigProductionFailClosedVLLMAndURLs(t *testing.T) {
+	clearDirectDBEnv(t)
 	base := map[string]string{
 		"APP_ENV":                 "production",
 		"DATABASE_URL":            "postgres://localhost:5432/db?sslmode=require",

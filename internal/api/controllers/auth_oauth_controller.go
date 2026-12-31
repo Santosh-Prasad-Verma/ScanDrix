@@ -337,7 +337,11 @@ func (c *AuthController) handleOAuthAuthorize(w http.ResponseWriter, r *http.Req
 	// State + PKCE verifier + ID-token nonce are minted together and held
 	// server-side. The verifier never reaches the browser: only its S256
 	// challenge does. AUDIT_REMEDIATION.md.
-	state, codeVerifier, nonce, err := c.oauthStateStore.GeneratePKCEWithLink(provider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID)
+	handoffBindHash := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("handoff_bind_hash")))
+	if len(handoffBindHash) != 64 || strings.Trim(handoffBindHash, "0123456789abcdef") != "" {
+		handoffBindHash = ""
+	}
+	state, codeVerifier, nonce, err := c.oauthStateStore.GeneratePKCEWithLinkAndBind(provider, frontendOrigin, redirectPath, linkWorkspaceID, linkUserID, handoffBindHash)
 	if err != nil {
 		c.respondOAuthError(w, r, frontendOrigin, linkWorkspaceID, http.StatusInternalServerError, "Failed initializing OAuth sign-in state.")
 		return
@@ -689,6 +693,7 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 						DisplayName:       displayName,
 						Role:              string(userRole),
 						RedirectPath:      redirectPath,
+						HandoffBindHash:   stateData.HandoffBindHash,
 					}); hErr == nil && handoffCode != "" {
 						http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
 						return
@@ -811,8 +816,9 @@ func (c *AuthController) handleOAuthCallback(w http.ResponseWriter, r *http.Requ
 				WorkspaceID:  wsID.String(),
 				Email:        sessionEmail,
 				DisplayName:  displayName,
-				Role:         string(userRole),
-				RedirectPath: redirectPath,
+				Role:            string(userRole),
+				RedirectPath:    redirectPath,
+				HandoffBindHash: stateData.HandoffBindHash,
 			}); hErr == nil && handoffCode != "" {
 				http.Redirect(w, r, targetOrigin+"/api/auth/oauth/complete?code="+url.QueryEscape(handoffCode), http.StatusFound)
 				return
@@ -852,6 +858,7 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 
 	var req struct {
 		Code string `json:"code"`
+		Bind string `json:"bind"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
 		writeJSONError(w, r, http.StatusBadRequest, "handoff code is required", nil)
@@ -861,6 +868,10 @@ func (c *AuthController) handleExchangeOAuthHandoff(w http.ResponseWriter, r *ht
 	session, ok := c.oauthStateStore.ConsumeHandoffSession(strings.TrimSpace(req.Code))
 	if !ok || session == nil {
 		writeJSONError(w, r, http.StatusUnauthorized, "invalid or expired OAuth handoff code", nil)
+		return
+	}
+	if !oauth.VerifyHandoffBind(session.HandoffBindHash, strings.TrimSpace(req.Bind)) {
+		writeJSONError(w, r, http.StatusForbidden, "OAuth browser binding verification failed", nil)
 		return
 	}
 

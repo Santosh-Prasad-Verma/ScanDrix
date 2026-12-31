@@ -272,6 +272,10 @@ func (e *Engine) RunLoopWithCandidates(
 
 	loopCfg := agentloop.LoadAgentLoopConfig()
 	if maxSteps > 0 {
+		const maxAllowedAgentSteps = 100
+		if maxSteps > maxAllowedAgentSteps {
+			maxSteps = maxAllowedAgentSteps
+		}
 		loopCfg.MaxSteps = maxSteps
 	}
 	loopParams := agentloop.AgentLoopParams{
@@ -399,14 +403,49 @@ func (e *Engine) BuildAgentRunnerWithOptions(slot byok.NormalizedModel, zeroRete
 			ZeroRetention:   zeroRetention,
 			Temperature:     req.Temperature,
 		}
-		if req.MaxTokens != nil {
+		if req.MaxTokens != nil && *req.MaxTokens > 0 {
 			kReq.MaxTokens = *req.MaxTokens
+		} else if slot.MaxOutputTokens > 0 {
+			kReq.MaxTokens = slot.MaxOutputTokens
+		} else {
+			kReq.MaxTokens = 4096
+		}
+
+		estimatedTokens := 0
+		for _, m := range chatMsgs {
+			estimatedTokens += len(m.Content) / 4
+		}
+		limiter := e.getLimiter(slot)
+		if err := limiter.Acquire(c, estimatedTokens); err != nil {
+			return nil, fmt.Errorf("rate limiter acquire error: %w", err)
+		}
+		actualTokens := 0
+		defer func() {
+			limiter.Release(estimatedTokens, actualTokens)
+		}()
+
+		breaker := e.breakerRegistry.GetOrCreate(slotBreakerKey(slot))
+		if !breaker.Allow() {
+			return nil, fmt.Errorf("%w for provider '%s'", ErrCircuitOpen, string(slot.Provider))
 		}
 
 		res, err := executeAndInstrumentLLM(c, mod, slot, kReq, "agent-turn", "")
 		if err != nil {
+			classified := ClassifyLLMError(err, 0, string(slot.Provider))
+			if classified.Category == CategoryTransient {
+				breaker.RecordFailure()
+			}
+			if classified.Category == CategoryRateLimit {
+				cooldown := 30 * time.Second
+				if slot.CooldownMs > 0 {
+					cooldown = time.Duration(slot.CooldownMs) * time.Millisecond
+				}
+				limiter.ArmCooldown(cooldown)
+			}
 			return nil, err
 		}
+		breaker.RecordSuccess()
+		actualTokens = res.Usage.TotalTokens
 
 		var toolCalls []contracts.ToolCallRecord
 		for _, tc := range res.ToolCalls {
@@ -550,6 +589,8 @@ func (e *Engine) executeSlot(
 	}
 	if slot.MaxOutputTokens > 0 {
 		req.MaxTokens = slot.MaxOutputTokens
+	} else {
+		req.MaxTokens = 4096
 	}
 	if slot.ReasoningEffort != "" {
 		req.ReasoningEffort = kernel.ReasoningEffort(slot.ReasoningEffort)

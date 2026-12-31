@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -13,18 +14,27 @@ import (
 	"github.com/scandrix/backend/pkg/models"
 )
 
+type rbacAuditLogger interface {
+	InsertAuditLog(ctx context.Context, wsID uuid.UUID, actorID, actorEmail, ipAddress, action, targetType, targetID string, metadata []byte) error
+}
+
 // PermissionsController handles user capabilities and RBAC authorization introspection.
 type PermissionsController struct {
 	policyEngine   *rbac.PolicyEngine
 	repoAccessCtrl *rbac.RepositoryAccessController
+	auditLogger    rbacAuditLogger
 }
 
 // NewPermissionsController initializes the permissions controller with optional database or custom assignment store.
 func NewPermissionsController(store ...any) *PermissionsController {
 	engine := rbac.NewPolicyEngine()
 	var assignmentStore rbac.RepositoryAssignmentStore
+	var auditLog rbacAuditLogger
 
 	if len(store) > 0 && store[0] != nil {
+		if logger, ok := store[0].(rbacAuditLogger); ok {
+			auditLog = logger
+		}
 		switch s := store[0].(type) {
 		case rbac.RepositoryAssignmentStore:
 			assignmentStore = s
@@ -36,6 +46,24 @@ func NewPermissionsController(store ...any) *PermissionsController {
 	return &PermissionsController{
 		policyEngine:   engine,
 		repoAccessCtrl: rbac.NewRepositoryAccessController(assignmentStore, engine),
+		auditLogger:    auditLog,
+	}
+}
+
+func (c *PermissionsController) recordAudit(r *http.Request, wsID uuid.UUID, action, targetType, targetID string, meta map[string]any) {
+	if c == nil || c.auditLogger == nil || wsID == uuid.Nil {
+		return
+	}
+	actorID, actorEmail := "", ""
+	if p, ok := auth.AccountProfileFromContext(r.Context()); ok && p != nil {
+		if p.ID != uuid.Nil {
+			actorID = p.ID.String()
+		}
+		actorEmail = p.Email
+	}
+	raw, _ := json.Marshal(meta)
+	if err := c.auditLogger.InsertAuditLog(r.Context(), wsID, actorID, actorEmail, r.RemoteAddr, action, targetType, targetID, raw); err != nil {
+		slog.Warn("permissions.audit_log_failed", "workspace_id", wsID, "action", action, "target_id", targetID, "error", err)
 	}
 }
 
@@ -205,6 +233,9 @@ func (c *PermissionsController) handleAssignRepositories(w http.ResponseWriter, 
 		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
+	c.recordAudit(r, wsID, "permissions.repositories_assigned", "user", userID.String(), map[string]any{
+		"repo_ids": req.RepoIDs,
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(assignment)
@@ -265,6 +296,9 @@ func (c *PermissionsController) handleRevokeRepository(w http.ResponseWriter, r 
 		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
+	c.recordAudit(r, wsID, "permissions.repository_revoked", "user", userID.String(), map[string]any{
+		"repo_id": repoID.String(),
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(assignment)
@@ -293,6 +327,10 @@ func (c *PermissionsController) handleAssignRepositoriesLegacy(w http.ResponseWr
 		writeJSONError(w, r, http.StatusInternalServerError, "Failed to manage repository permissions", err)
 		return
 	}
+	c.recordAudit(r, wsID, "permissions.repositories_assigned", "user", uid.String(), map[string]any{
+		"repo_ids": req.RepoIDs,
+		"legacy":   true,
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(assignment)

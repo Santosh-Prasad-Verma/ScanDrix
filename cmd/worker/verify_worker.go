@@ -70,12 +70,15 @@ func (c *verifyMaintenanceCron) Run(ctx context.Context) error {
 	if c.store == nil {
 		return nil
 	}
-	due, err := c.store.ClaimDueSchedules(ctx, 20)
+	due, err := c.store.ClaimDueSchedules(ctx, 10)
 	if err != nil {
 		slog.Warn("Verify schedule claim failed", "error", err)
 		return nil
 	}
 	for _, sc := range due {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		run, rErr := c.store.CreateRun(ctx, verify.VerifyRun{
 			WorkspaceID:       sc.WorkspaceID,
 			RepositoryID:      sc.RepositoryID,
@@ -199,18 +202,31 @@ func executeVerifyRunScenarios(
 		_ = store.UpdateRunState(ctx, run.WorkspaceID, run.ID, verify.StageDone, verify.OutcomeGeneratedNotRun, 0, "no active Verify scenarios or journeys found")
 		return
 	}
+	const maxVerifyScenariosPerRun = 20
+	if len(scenarios) > maxVerifyScenariosPerRun {
+		scenarios = scenarios[:maxVerifyScenariosPerRun]
+	}
 
-	_ = store.UpdateRunState(ctx, run.WorkspaceID, run.ID, verify.StageTesting, verify.OutcomeInProgress, 0, "")
+	runCtx, cancelRun := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancelRun()
+
+	_ = store.UpdateRunState(runCtx, run.WorkspaceID, run.ID, verify.StageTesting, verify.OutcomeInProgress, 0, "")
 	var outcomes []verify.VerifyOutcome
 	totalActions := 0
 	for _, sc := range scenarios {
+		if runCtx.Err() != nil {
+			slog.Warn("Verify run stopped due to context timeout/cancellation", "run_id", run.ID, "err", runCtx.Err())
+			break
+		}
+		scCtx, cancelSc := context.WithTimeout(runCtx, 2*time.Minute)
 		execID := uuid.New()
-		out := verify.ExecuteScenarioLocalPlaywright(ctx, verify.PlaywrightExecutionConfig{
+		out := verify.ExecuteScenarioLocalPlaywright(scCtx, verify.PlaywrightExecutionConfig{
 			TargetBaseURL: targetBaseURL,
 			Headless:      true,
 			ActionBudget:  run.ActionBudgetLimit,
 			RawMediaStore: mediaStore,
 		}, run.WorkspaceID, run.ID, execID, sc)
+		cancelSc()
 		totalActions += out.ActionsUsed
 		outcomes = append(outcomes, out.Outcome)
 

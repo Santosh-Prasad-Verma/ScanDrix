@@ -324,6 +324,7 @@ func TestLiveRouterAndCLI_E2E_Neon(t *testing.T) {
 		srv.URL, url.QueryEscape(dcrOut.ClientID), url.QueryEscape("http://127.0.0.1:51999/cb"), url.QueryEscape(challenge))
 	reqCons, _ := http.NewRequestWithContext(ctx, http.MethodPost, authzURL, nil)
 	reqCons.Header.Set("Authorization", "Bearer "+exOut.AccessToken)
+	reqCons.Header.Set("Origin", srv.URL)
 	respCons, cErr := noRedirectClient.Do(reqCons)
 	if cErr != nil || respCons.StatusCode != http.StatusFound {
 		t.Fatalf("MCP consent failed err=%v code=%v", cErr, respCons)

@@ -213,3 +213,38 @@ func TestLinkedRepoGraph_ConcurrentStress(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestLinkedRepoGraph_WorkspaceIsolation(t *testing.T) {
+	engine := NewLinkedRepoGraphEngine()
+	engine.RegisterPackage(PackageNode{
+		WorkspaceID: "ws-a",
+		ID:          "shared-lib",
+		RepoName:    "acme/a-lib",
+	})
+	engine.RegisterPackage(PackageNode{
+		WorkspaceID: "ws-a",
+		ID:          "svc-a",
+		RepoName:    "acme/a-svc",
+		DependsOn:   []string{"shared-lib"},
+	})
+	engine.RegisterPackage(PackageNode{
+		WorkspaceID: "ws-b",
+		ID:          "shared-lib",
+		RepoName:    "other/b-lib",
+	})
+	engine.RegisterPackage(PackageNode{
+		WorkspaceID: "ws-b",
+		ID:          "svc-b",
+		RepoName:    "other/b-svc",
+		DependsOn:   []string{"shared-lib"},
+	})
+
+	repA := engine.AnalyzeWorkspaceCrossRepoBlastRadius(context.Background(), "ws-a", "acme/a-lib", []string{"shared-lib"}, nil)
+	if len(repA.DirectDependents) != 1 || repA.DirectDependents[0] != "svc-a" {
+		t.Fatalf("expected ws-a dependents [svc-a], got %v", repA.DirectDependents)
+	}
+	repB := engine.AnalyzeWorkspaceCrossRepoBlastRadius(context.Background(), "ws-b", "other/b-lib", []string{"shared-lib"}, nil)
+	if len(repB.DirectDependents) != 1 || repB.DirectDependents[0] != "svc-b" {
+		t.Fatalf("expected ws-b dependents [svc-b], got %v", repB.DirectDependents)
+	}
+}

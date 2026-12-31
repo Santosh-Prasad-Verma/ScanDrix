@@ -337,9 +337,17 @@ func TestInboxLeaseReclaimAndDurableDeadLetter(t *testing.T) {
 		_ = client.ExecAsSystem(context.Background(), func(tx pgx.Tx) error {
 			_, _ = tx.Exec(context.Background(), `DELETE FROM inbox_records WHERE message_id = $1`, msgID)
 			_, _ = tx.Exec(context.Background(), `DELETE FROM consumer_dead_letters WHERE task_id = $1`, taskUUID)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM workspaces WHERE id = $1`, wsID)
 			return nil
 		})
 	})
+
+	if err := client.ExecAsSystem(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'DLQ Test')`, wsID, "w2-dlq-"+wsID.String()[:8])
+		return err
+	}); err != nil {
+		t.Fatalf("seed workspace for DLQ FK: %v", err)
+	}
 
 	// 1. Race 4 concurrent claims on the same message_id + consumer_group_id: strictly 1 must win.
 	var wg sync.WaitGroup

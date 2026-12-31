@@ -497,11 +497,15 @@ func (r *Repository) EnqueueVerifiedWebhookTx(ctx context.Context, eventID, paym
 	return inserted, err
 }
 
-// RevokePaymentCredits records a clawback in the double-entry ledger and halts or downgrades the tenant.
+// RevokePaymentCredits records a clawback in the double-entry ledger, marks matching
+// transactions and prepaid credit checkout orders refunded/disputed, and downgrades
+// the workspace license on full refund or dispute.
 func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, orderID, paymentID, reason string, deltaCredits int) error {
 	if r == nil || r.client == nil || r.client.Pool == nil {
 		return nil
 	}
+	lowerReason := strings.ToLower(strings.TrimSpace(reason))
+	isDispute := strings.Contains(lowerReason, "dispute")
 	queryLedger := `
 		INSERT INTO org_credit_ledger (workspace_id, order_id, payment_id, delta_credits, reason, created_at)
 		VALUES ($1, $2, $3, $4, $5, NOW())
@@ -509,9 +513,15 @@ func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, o
 	`
 	queryTx := `
 		UPDATE billing_transactions
-		SET status = CASE WHEN $4 LIKE '%dispute%' THEN 'disputed' ELSE 'refunded' END,
+		SET status = CASE WHEN $4 THEN 'disputed' ELSE 'refunded' END,
 		    updated_at = NOW()
 		WHERE workspace_id = $1 AND (payment_id = $2 OR order_id = $3);
+	`
+	queryCreditOrder := `
+		UPDATE billing_credit_checkout_orders
+		SET status = CASE WHEN $4 THEN 'disputed' ELSE 'refunded' END
+		WHERE workspace_id = $1 AND (payment_id = $2 OR order_id = $3)
+		  AND status IN ('created', 'paid');
 	`
 	queryLicense := `
 		UPDATE organization_licenses
@@ -530,16 +540,28 @@ func (r *Repository) RevokePaymentCredits(ctx context.Context, wsID uuid.UUID, o
 		WHERE workspace_id = $1;
 	`
 	err := r.client.ExecWithTenant(ctx, wsID, func(pgTx pgx.Tx) error {
-		refundPaymentID := fmt.Sprintf("refund_%s_%s", strings.TrimSpace(paymentID), strings.TrimSpace(reason))
+		trimmedPayment := strings.TrimSpace(paymentID)
+		trimmedReason := strings.TrimSpace(reason)
+		refundPaymentID := fmt.Sprintf("refund_%s_%s", trimmedPayment, trimmedReason)
+		if strings.Contains(lowerReason, "partial") || strings.Contains(lowerReason, "credit_refund") {
+			refundPaymentID = fmt.Sprintf("refund_%s_%s_%d", trimmedPayment, trimmedReason, deltaCredits)
+		}
 		if _, err := pgTx.Exec(ctx, queryLedger, wsID, orderID, refundPaymentID, -deltaCredits, reason); err != nil {
 			return err
 		}
-		if _, err := pgTx.Exec(ctx, queryTx, wsID, paymentID, orderID, reason); err != nil {
+		if _, err := pgTx.Exec(ctx, queryTx, wsID, paymentID, orderID, isDispute); err != nil {
 			return err
 		}
-		if reason == "FULL_REFUND" || strings.Contains(strings.ToLower(reason), "dispute") {
-			_, _ = pgTx.Exec(ctx, queryLicense, wsID)
-			_, _ = pgTx.Exec(ctx, querySeats, wsID)
+		if _, err := pgTx.Exec(ctx, queryCreditOrder, wsID, paymentID, orderID, isDispute); err != nil {
+			return err
+		}
+		if reason == "FULL_REFUND" || (isDispute && reason != "CREDIT_REFUND") {
+			if _, err := pgTx.Exec(ctx, queryLicense, wsID); err != nil {
+				return err
+			}
+			if _, err := pgTx.Exec(ctx, querySeats, wsID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

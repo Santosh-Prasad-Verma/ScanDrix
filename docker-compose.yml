@@ -118,8 +118,8 @@ services:
     environment:
       # Migrations need CREATE EXTENSION (superuser-only), so the privileged DSN
       # is confined to this one-shot job and never reaches a service container.
-      - MIGRATION_DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable
-      - DATABASE_URL=${MIGRATION_DATABASE_URL:-postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - MIGRATION_DATABASE_URL=postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=${POSTGRES_SSLMODE:-disable}
+      - DATABASE_URL=${MIGRATION_DATABASE_URL:-postgres://${POSTGRES_USER:-scandrix_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=${POSTGRES_SSLMODE:-disable}}
     depends_on:
       postgres:
         condition: service_healthy
@@ -150,7 +150,7 @@ services:
       - PORT=8080
       - API_CLOUD_MODE=${API_CLOUD_MODE:-false}
       - SCANDRIX_CLOUD_MODE=${SCANDRIX_CLOUD_MODE:-false}
-      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=${POSTGRES_SSLMODE:-disable}}
       - DATABASE_MAX_CONNS=${API_DATABASE_MAX_CONNS:-25}
       - DATABASE_MIN_CONNS=${API_DATABASE_MIN_CONNS:-2}
       - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
@@ -301,7 +301,7 @@ services:
     entrypoint: ["/app/bin/scandrix-webhooks"]
     environment:
       - PORT=8081
-      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=${POSTGRES_SSLMODE:-disable}}
       - DATABASE_MAX_CONNS=${WEBHOOKS_DATABASE_MAX_CONNS:-10}
       - DATABASE_MIN_CONNS=${WEBHOOKS_DATABASE_MIN_CONNS:-1}
       - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
@@ -402,7 +402,7 @@ services:
       # NOBYPASSRLS) so the RLS policies are actually enforced rather than
       # bypassed. Verified end to end: a review persists the same review row,
       # findings and audit trail under this role as under the owner role.
-      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=disable}
+      - DATABASE_URL=${DATABASE_RUNTIME_URL:-postgres://${SCANDRIX_RUNTIME_USER:-scandrix_runtime}:${SCANDRIX_RUNTIME_PASSWORD:?SCANDRIX_RUNTIME_PASSWORD must be provided in .env}@postgres:5432/${POSTGRES_DB:-scandrix}?sslmode=${POSTGRES_SSLMODE:-disable}}
       - DATABASE_MAX_CONNS=${WORKER_DATABASE_MAX_CONNS:-15}
       - DATABASE_MIN_CONNS=${WORKER_DATABASE_MIN_CONNS:-2}
       - DATABASE_ACQUIRE_TIMEOUT=${DATABASE_ACQUIRE_TIMEOUT:-3s}
