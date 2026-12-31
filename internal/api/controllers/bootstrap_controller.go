@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -15,6 +16,16 @@ import (
 	"github.com/scandrix/backend/internal/llm"
 	"github.com/scandrix/backend/pkg/models"
 )
+
+const (
+	bootstrapCacheTTL     = 20 * time.Second
+	bootstrapCacheMaxKeys = 500
+)
+
+type bootstrapCacheEntry struct {
+	payload   []byte
+	expiresAt time.Time
+}
 
 // BootstrapController consolidates initial workspace shell reads into one
 // single parallelized HTTP response while preserving per-section RBAC policies.
@@ -28,6 +39,8 @@ type BootstrapController struct {
 	capsCtrl     *CapabilitiesController
 	licCtrl      *LicenseController
 	billingCtrl  *BillingController
+	cacheMu      sync.RWMutex
+	cacheEntries map[string]bootstrapCacheEntry
 }
 
 // BootstrapConfig wires sibling controllers into BootstrapController without duplicating queries.
@@ -54,6 +67,7 @@ func NewBootstrapController(cfg BootstrapConfig) *BootstrapController {
 		capsCtrl:     cfg.Capabilities,
 		licCtrl:      cfg.License,
 		billingCtrl:  cfg.Billing,
+		cacheEntries: make(map[string]bootstrapCacheEntry),
 	}
 }
 
@@ -87,6 +101,22 @@ func (c *BootstrapController) HandleGetWorkspaceBootstrap(w http.ResponseWriter,
 	}
 	canReadBilling := engine.Can(role, rbac.ActionRead, rbac.ResourceBilling)
 	canManageMembers := engine.Can(role, rbac.ActionManage, rbac.ResourceMembers)
+
+	// Short-lived per-workspace+role+team composite cache prevents every dashboard
+	// navigation from paying 9 concurrent cross-region DB fan-outs.
+	cacheKey := wsID.String() + "|" + string(role) + "|" + requestedTeamID
+	now := time.Now()
+	c.cacheMu.RLock()
+	if entry, ok := c.cacheEntries[cacheKey]; ok && now.Before(entry.expiresAt) {
+		cached := entry.payload
+		c.cacheMu.RUnlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "private, max-age=10")
+		w.Header().Set("X-ScanDrix-Cache", "HIT")
+		_, _ = w.Write(cached)
+		return
+	}
+	c.cacheMu.RUnlock()
 
 	var (
 		wg                 sync.WaitGroup
@@ -186,8 +216,7 @@ func (c *BootstrapController) HandleGetWorkspaceBootstrap(w http.ResponseWriter,
 
 	selectedTeamID := selectWorkspaceTeamID(teams, requestedTeamID)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	body, mErr := json.Marshal(map[string]any{
 		"workspaceId":              wsID.String(),
 		"teams":                    teams,
 		"selectedTeamId":           selectedTeamID,
@@ -204,6 +233,34 @@ func (c *BootstrapController) HandleGetWorkspaceBootstrap(w http.ResponseWriter,
 			"canManageMembers": canManageMembers,
 		},
 	})
+	if mErr != nil {
+		writeJSONError(w, r, http.StatusInternalServerError, "failed encoding bootstrap response", mErr)
+		return
+	}
+	c.cacheMu.Lock()
+	if c.cacheEntries == nil {
+		c.cacheEntries = make(map[string]bootstrapCacheEntry)
+	}
+	if len(c.cacheEntries) >= bootstrapCacheMaxKeys {
+		for k, v := range c.cacheEntries {
+			if now.After(v.expiresAt) {
+				delete(c.cacheEntries, k)
+			}
+		}
+		if len(c.cacheEntries) >= bootstrapCacheMaxKeys {
+			c.cacheEntries = make(map[string]bootstrapCacheEntry)
+		}
+	}
+	c.cacheEntries[cacheKey] = bootstrapCacheEntry{
+		payload:   body,
+		expiresAt: time.Now().Add(bootstrapCacheTTL),
+	}
+	c.cacheMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "private, max-age=10")
+	w.Header().Set("X-ScanDrix-Cache", "MISS")
+	_, _ = w.Write(body)
 }
 
 func selectWorkspaceTeamID(teams []dtos.TeamResponse, requested string) string {

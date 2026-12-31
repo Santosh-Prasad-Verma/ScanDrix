@@ -263,8 +263,9 @@ func (c *Client) ExecWithTenant(ctx context.Context, tenantID uuid.UUID, fn func
 	if _, err := tx.Exec(ctx, setTenantSQL, tenantID.String(), stmtTimeout, idleTxTimeout); err != nil {
 		return fmt.Errorf("failed to set tenant RLS context: %w", err)
 	}
-	// Enable hnsw.iterative_scan behind a pgvector >= 0.8 + SAVEPOINT guard so older pgvector installs never abort (DB-002).
-	EnableHNSWIterativeScanTx(ctx, c.Pool, tx)
+	// Note: hnsw.iterative_scan is enabled only inside pgvector search methods
+	// (code_chunk_repository.go, embeddings_repository.go) to avoid 3 extra
+	// SAVEPOINT/SET/RELEASE round-trips on every non-vector tenant query.
 
 	if err := fn(tx); err != nil {
 		return err

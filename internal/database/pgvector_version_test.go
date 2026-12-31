@@ -66,6 +66,7 @@ func TestEnableHNSWIterativeScanTx_NoSelfDeadlockWhenMaxConnsOne(t *testing.T) {
 
 	start := time.Now()
 	err = client.ExecWithTenant(ctx, uuid.New(), func(tx pgx.Tx) error {
+		EnableHNSWIterativeScanTx(ctx, client.Pool, tx)
 		var setting string
 		return tx.QueryRow(ctx, "SELECT current_setting('hnsw.iterative_scan', true)").Scan(&setting)
 	})
