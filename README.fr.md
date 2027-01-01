@@ -56,7 +56,7 @@
 
 ```bash
 git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git && cd ScanDrix
-cp .env.example .env && make docker-up && make build
+make init-env && make docker-up && make build
 ```
 
 ## Pourquoi les équipes choisissent ScanDrix
@@ -162,7 +162,7 @@ Choisissez le workflow adapté à votre façon d'utiliser ScanDrix.
       Exécutez localement l'API backend Go, le worker, la passerelle de webhooks et les services associés :
       <br /><br />
       <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code><br />
-      <code>cd ScanDrix &amp;&amp; cp .env.example .env &amp;&amp; make docker-up build</code>
+      <code>cd ScanDrix &amp;&amp; make init-env &amp;&amp; make docker-up build</code>
       <br /><br />
       <a href="./CONTRIBUTING.md">Guide de contribution</a> ·
       <a href="https://docs.scandrix.dev/how-to-use/quickstart">Docs démarrage rapide</a>

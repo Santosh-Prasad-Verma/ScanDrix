@@ -56,7 +56,7 @@
 
 ```bash
 git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git && cd ScanDrix
-cp .env.example .env && make docker-up && make build
+make init-env && make docker-up && make build
 ```
 
 ## Почему команды выбирают ScanDrix
@@ -162,7 +162,7 @@ Cockpit помогает командам отслеживать покрыти�
       Запустите Go backend API, воркер, шлюз webhooks и сопутствующие сервисы локально:
       <br /><br />
       <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code><br />
-      <code>cd ScanDrix &amp;&amp; cp .env.example .env &amp;&amp; make docker-up build</code>
+      <code>cd ScanDrix &amp;&amp; make init-env &amp;&amp; make docker-up build</code>
       <br /><br />
       <a href="./CONTRIBUTING.md">Руководство контрибьютора</a> ·
       <a href="https://docs.scandrix.dev/how-to-use/quickstart">Документация по быстрому старту</a>

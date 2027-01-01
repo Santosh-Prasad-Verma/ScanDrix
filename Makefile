@@ -1,4 +1,4 @@
-.PHONY: all build test test-race eval bench clean docker-up docker-down fmt lint run-api run-worker run-webhooks env-check test-bruno neon-migrate neon-test db-verify-rls db-backup-neon storage-check
+.PHONY: all build test test-race eval bench clean init-env docker-up docker-down fmt lint run-api run-worker run-webhooks env-check test-bruno neon-migrate neon-test db-verify-rls db-backup-neon storage-check
 
 BIN_DIR := ./bin
 APPS := api server webhooks worker mcp-manager ast-cli analytics-cli try migrate envcheck canary clone-enclave sandbox-forensics scandrix
@@ -47,6 +47,9 @@ eval:
 bench:
 	@echo "Running micro-benchmarks with memory profiling..."
 	go test -bench=. -benchmem ./test/benchmark/...
+
+init-env:
+	@bash scripts/init-env.sh
 
 docker-up:
 	@echo "Starting full ScanDrix cluster..."
