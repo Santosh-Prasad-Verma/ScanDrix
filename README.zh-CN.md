@@ -56,7 +56,7 @@
 
 ```bash
 git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git && cd ScanDrix
-cp .env.example .env && make docker-up && make build
+make init-env && make docker-up && make build
 ```
 
 ## 为什么团队选择 ScanDrix
@@ -162,7 +162,7 @@ Cockpit 帮助团队在整个组织范围内跟踪 ScanDrix 审查覆盖率、DO
       在本地运行 Go 后端 API、worker、webhook 网关和依赖服务：
       <br /><br />
       <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code><br />
-      <code>cd ScanDrix &amp;&amp; cp .env.example .env &amp;&amp; make docker-up build</code>
+      <code>cd ScanDrix &amp;&amp; make init-env &amp;&amp; make docker-up build</code>
       <br /><br />
       <a href="./CONTRIBUTING.md">贡献指南</a> ·
       <a href="https://docs.scandrix.dev/how-to-use/quickstart">快速开始文档</a>

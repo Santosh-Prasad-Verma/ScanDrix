@@ -56,7 +56,7 @@
 
 ```bash
 git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git && cd ScanDrix
-cp .env.example .env && make docker-up && make build
+make init-env && make docker-up && make build
 ```
 
 ## 팀들이 ScanDrix를 선택하는 이유
@@ -162,7 +162,7 @@ ScanDrix를 사용하는 방식에 맞는 워크플로우를 선택하세요.
       Go 백엔드 API, 워커, 웹훅 게이트웨이 및 백킹 서비스를 로컬에서 실행하세요:
       <br /><br />
       <code>git clone https://github.com/Santosh-Prasad-Verma/ScanDrix.git</code><br />
-      <code>cd ScanDrix &amp;&amp; cp .env.example .env &amp;&amp; make docker-up build</code>
+      <code>cd ScanDrix &amp;&amp; make init-env &amp;&amp; make docker-up build</code>
       <br /><br />
       <a href="./CONTRIBUTING.md">기여 가이드</a> ·
       <a href="https://docs.scandrix.dev/how-to-use/quickstart">빠른 시작 문서</a>
